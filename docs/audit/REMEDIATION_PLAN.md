@@ -2,7 +2,7 @@
 
 Audit date: 2026-12-12, revision `5792c26`.
 
-**Status:** Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10 and 2.1) and Batch B (items 1.1, 1.3, 1.4, 1.6 and 1.8) were approved and implemented on 2026-12-12; see [Implementation log](#implementation-log) at the end. Phase 1 is complete. All other items are still proposals awaiting approval. No source code was changed during the audit itself.
+**Status:** Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10 and 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6 and 1.8) and Batch C (items 2.2, 2.3, 2.7, 2.9 and 2.10) were approved and implemented on 2026-12-12; see [Implementation log](#implementation-log) at the end. Phase 1 is complete; in Phase 2, items 2.4, 2.5, 2.6 and 2.8 remain. All other items are still proposals awaiting approval. No source code was changed during the audit itself.
 
 **Batching:** Each item below is meant as a small, independently testable batch that adds regression tests, and is benchmarked where relevant (benchmark IDs B-n are in [TESTING_AND_BENCHMARK_PLAN.md](TESTING_AND_BENCHMARK_PLAN.md)).
 
@@ -81,7 +81,7 @@ Audit date: 2026-12-12, revision `5792c26`.
 
 1. **Batch A (Phase 1 quick wins, low risk, about 2–3 days):** 1.2, 1.5, 1.7, 1.9, 1.10, 2.1. These are all small and independently testable, and four of them (1.2, 1.7, 1.9, 2.1) were confirmed at runtime or in tests.
 2. **Batch B (Phase 1 core, about 4–6 days):** 1.1, 1.3, 1.4, 1.6, 1.8.
-3. **Batch C (Phase 2 performance):** 2.2, 2.3, 2.5, 2.6, 2.7, with B-1, B-4, B-5 and B-7 benchmark comparisons.
+3. **Batch C (Phase 2 performance):** 2.2, 2.3, 2.5, 2.6, 2.7, with B-1, B-4, B-5 and B-7 benchmark comparisons. *As approved and implemented:* 2.2, 2.3, 2.7, 2.9 and 2.10 (the items whose bottlenecks were measured), with B-1 and B-3 repeated; 2.5 and 2.6 moved to a later batch.
 
 Each batch ends with the same checks that CI runs:
 - `cd backend && ./mvnw -B test`, with Docker available so that the 40 PostgreSQL Testcontainers tests run;
@@ -170,3 +170,54 @@ Each item was implemented with regression tests. Where a test could run against 
   - The web image build with the real nginx base image (CI builds it).
   - Binary attributes against a real Active Directory (`objectGUID`, `thumbnailPhoto`) or OpenLDAP (`userCertificate;binary`). The tests use the in-memory server.
   - Metrics timings on production-sized directories. The 2 s, 50 ms and 10-minute limits are settings, not measured optimums.
+
+### Batch C (2026-12-12)
+
+Approved as items 2.2, 2.3, 2.7, 2.9 and 2.10. Each was implemented with regression tests. Where a test could run against the code before the fix, it was run there first and shown to fail. No dependency or database migration was added. Code commit: `c7febdb`.
+
+| Item | What changed | Deviations from the plan |
+|---|---|---|
+| 2.2 (ENT-06, MET-14) | `LdapDirectory`: the pool no longer opens connections beyond `LDAP_POOL_SIZE` (`setCreateIfNecessary(false)`). It still starts with one connection and grows to the pool size as needed. A caller waits at most `LDAP_TIMEOUT_MS` for a free connection. Long reads (`scan`) take a fair permit, so they use at most the pool size minus two connections, and the others stay free for page views; a long read that waits longer than its time limit for a permit gets a 503 "busy". Every minute a background health check reads the root DSE. Connections are replaced after 10 minutes, and abandoned on a response timeout. A scan that stops early while the server still has results releases the server's paging state (a request of size 0 with the cookie). A scan whose connection was dropped before it delivered anything is retried once on a fresh connection. New metrics: `ens_dsp_ldap_pool_max`, `..._connections_opened_total`, `..._connections_closed_defunct_total`, `..._connections_closed_expired_total`, `..._checkouts_waited_total`, `..._checkouts_failed_total`. README: `LDAP_POOL_SIZE` row and metrics | The two connections kept free from long reads are a fixed number (one for a pool of 2, none for a pool of 1), not a setting. The audit's "503 after idle" scan failure was **not reproduced**: with the in-memory server closing its connections cleanly, the old code recovered too (`LdapPoolTest.aScanAfterTheServerDroppedIdleConnectionsStillWorks` passes on both). The health check, maximum age and retry are kept as defensive measures for connections that firewalls drop silently. The entry list ends its scans through the size limit, which already ends the server's paged search, so the paging release applies only when a reader stops early (metrics, analyses, exports) |
+| 2.3 (ENT-08 quick win) | New `service/EntryListCache`: the sorted result of page one (up to 1000 entries) is kept for 60 s, keyed by user, definition, filter, sort attribute and order. Pages after the first are cut from it. At most 50,000 entries are held in all; the least recently used results go first. A change made through the portal (`EntryChanged`) drops that directory's lists. Page one always reads the directory. README: "Paging the list view" | The minimum 2–3 characters per search term was **not** added: single-character searches are meaningful for CJK names. The cache is per user and per instance, not per session. A change made outside the portal shows on later pages after at most 60 s, or at once on page one. The 1000-entry limit and the arbitrary-subset sort (the functional side of ENT-08) remain for item 2.4 |
+| 2.7 (HOOK-01) | `WebhookService`: the member-list difference uses a case-insensitive `TreeSet` of names and a `HashSet` of parsed DNs (linear; order and duplicates as before). `JdbcDeliveries.enqueue` inserts with one `batchUpdate` | Deliveries are still computed inside the audit transaction: with the diff linear, the hold time is small, and moving them would change the event flow. The batch insert needs PostgreSQL and was only compiled here (CI runs the Testcontainers tests) |
+| 2.9 (AUD-02, AUD-03, AUD-06; AUD-16 in part) | `AuditSearch`: every stored line is checked against the category, action, outcome, severity and definition filters and the free text before it is parsed (lines are written in one compact form, so the check never drops a match). Each search has a 20 s budget, then says it stopped. Two searches or exports run at once per instance; a third waits up to 5 s, then gets 429 "busy". New `exactTotal` request parameter: with `false`, counting stops ten pages past the page asked for, and the page carries `totalExact: false`. The audit page sends it and shows "551+ events · page 1 of 12+". Without the parameter the count is exact, as before. An entry's history follows renames through a map of name keys (linear, within the search budget). `JdbcAuditStore.scanNewestFirst` stops after a whole page of rows older than the `from` month. `POST /api/admin/audit/verify` runs one check at a time (409 while one runs). README updated | **Keyset paging (`before`, `hasMore`) was not added.** The opt-in estimated count gives the same cost profile for the newest pages and keeps the API and the UI's paging. Offset paging over a live log can still repeat or skip a row when events arrive between pages. A filter that matches rarely still reads the whole history (about 0.9 s at 20k events here). **No SQL push-down and no `V14` index:** a `CREATE INDEX` on a large `dsp_audit_event` blocks audit writes during a rolling upgrade unless built `CONCURRENTLY`, which Flyway cannot do inside its transaction; the early stop is the plan's minimum. AUD-16: export still buffers up to 100,000 lines, and verify still runs in the request; only the single-check guard was added |
+| 2.10 (AUD-01, AUD-15) | `FileAuditStore`: appends no longer take the store's read/write lock; the store's monitor keeps them apart from the swap. Pruning finds the prunable range and copies the part of the partly expired file that is kept while appends and searches go on. It then takes the exclusive lock, polling `tryLock` so that it never queues ahead of reads (after 5 minutes it queues). Under that lock it deletes the wholly expired files (decided from the next file's first seq, without reading them), adds to the copy what was appended meanwhile, and swaps the copy in. A file with an unreadable line is copied, not deleted, so such lines are kept as before. Prunes run one at a time. `JdbcAuditStore.prune` records the pruned-through marker first, then deletes 10,000 rows per statement, each in its own transaction | The JDBC prune still reads every prunable row once to find the range (in pages of 1,000). An interrupted chunked prune leaves a prefix that retention chose to delete; verification already accepts an anchor at or before the marker. The chunked delete needs PostgreSQL and was only compiled here |
+
+**Verification** (2026-12-12, in this container; no Docker, so the 40 PostgreSQL Testcontainers tests were skipped and are left to CI):
+
+- **Tests first run against the old code.**
+  - `LdapPoolTest`: 16 threads × 20 searches on a pool of 2 made 18 binds (new: 2). A scan stopped after one page left the paging state (page sizes `[500]`; new: `[500, 0]`). Four long scans on a pool of 4 held all 4 connections (new: at most 2).
+  - `EntryListPagingTest.laterPagesReuseTheSearchOfPageOne` and `aChangeThroughThePortalIsSeenOnTheNextPage` failed: pages 2 and 3 each searched the directory again.
+  - `AuditPruneConcurrencyTest.appendsAndSearchesGoOnWhileOldEventsArePruned` failed: during a 1,249 ms prune of 120,000 of 200,000 events, one append waited 908 ms. New code: a 995 ms prune, 123 appends during it, the slowest 57 ms (acceptance: under 100 ms); `verify()` intact, every event after the cut present and in order, and the store reopens intact.
+  - Entry history over a chain of renames (`AuditSearch`): with the old code, a chain of 250 renames did not finish within 15 minutes. A thread dump after 800 s of CPU showed it in `namesOf` → `sameDn`. New code: 121 ms for 250, 68 ms for 500, 73 ms for 1,000 renames (the test asserts 3,000 renames in under 5 s).
+  - Webhook diff: the old algorithm, run separately, took 3,294 ms for 1,000 vs 1,000 members, 12,407 ms for 2,000 and 48,527 ms for 4,000. New: 71 ms for 10,000 vs 10,000 (`WebhookMemberDiffTest`, which also compares the output with the old algorithm on 300 random inputs).
+  - `LdapPoolTest.aScanAfterTheServerDroppedIdleConnectionsStillWorks` and `EntryListPagingTest.pageOneAlwaysShowsTheDirectoryAsItIs` pass on both versions (guards).
+- **Backend** (`./mvnw -B -o test`): 544 tests, 0 failures, 0 errors, 40 skipped (Docker only), BUILD SUCCESS. That is 18 more than after Batch B (526).
+- **Frontend:** `npm run typecheck` passes; `npm test -w web` 19 files, 117 tests pass (1 new: the audit page asks for an estimated total and shows "551+"); `npm run build -w web` passes (665.39 kB, 188.25 kB gzip); accessibility e2e 66 of 66 pass, light and dark (same scratch configuration as Batch A).
+- **Runtime, B-1** (demo server, 20,000 imported people, `GET /api/directories/def-staff/entries?pageSize=50`). The old code (`9830103`, run from a separate worktree) and the new code were measured on the same machine one after the other, three 20 s runs each:
+
+  | Page 1 | Old code | New code |
+  |---|---|---|
+  | 1 user, p50 | 169 ms | 166 ms |
+  | 8 users | 23.5–25.2 req/s, p95 409–446 ms | 23.3–25.0 req/s, p95 396–449 ms |
+  | 32 users | 23.5–24.2 req/s; p50 1.30–1.34 s; p95 1.63–1.72 s; p99 1.79–1.88 s | 24.7–25.1 req/s; p50 1.27–1.29 s; p95 1.45–1.48 s; p99 2.14–2.18 s |
+
+  - **LDAP connections:** the pool opened 10 connections in all (its size) over every run, with 0 failed checkouts; requests that found all 10 busy waited for one (1,485 waits counted). The audit baseline was about 195 extra connections opened and closed in 10 s at 32 users.
+  - **Pages 2 and later** (page 3, 32 users): 1,472 req/s, p50 18 ms, p99 48 ms, with no LDAP checkout. Old code: 24.8 req/s, p50 1,281 ms. Sorted by `sn`, page 4: 1,579 req/s, p99 48 ms.
+  - **Trade-off:** page one's p99 at 32 users is about 0.3 s higher, because requests now queue for the 10 connections instead of opening new ones. Throughput and p95 are unchanged or better. On a real directory, raise `LDAP_POOL_SIZE` if `ens_dsp_ldap_pool_checkouts_waited_total` grows steadily.
+  - **Earlier single runs disagree.** Two earlier server sessions of the new code, each with one 30 s run at 32 users, gave 20.6 and 22.5 req/s (p95 2.0 and 1.8 s). The second of them had the paging release switched off by a temporary flag, removed afterwards. The cause of that spread was not found: the repeated runs above vary by only about ±3%. A difference this size needs k6 or Gatling on stable hardware to settle. While checking, the paging release was timed on the embedded server at 141 ms, the cost of a full search of the 20,000 entries. The entry list does not send it, because its scans end through the size limit.
+- **Runtime, B-3** (the same server, 20,184 audit events, 27 MB file; median of 5):
+
+  | Search | Exact count | `exactTotal=false` |
+  |---|---|---|
+  | Newest page, no filter | 1,063 ms (all 20,184 read) | 35 ms (501 read) |
+  | Page 5, no filter | — | 39 ms (701 read) |
+  | `category=data` (20,004 matches) | 1,050 ms | 38 ms (640 read) |
+  | `category=license` (1 match) | — | 870 ms (all read) |
+  | Free text `q=user000123` (1 match) | 961 ms | 958 ms |
+
+  The newest pages now cost the same however long the history is. Searches that match rarely still read everything, at about 43–48 µs per event here (the audit baseline was about 62 µs per event at 27.7k events for the newest page). The acceptance criterion, "newest-page p95 under 300 ms at 1M events", holds for the estimated count by construction (it reads at most eleven pages of matches). It was not measured at 1M events.
+- **Not verified here.**
+  - PostgreSQL: the chunked prune, the early stop of month-filtered scans and the batched delivery insert. They were compiled only; CI runs the Testcontainers suite.
+  - A real directory: the pool limit under production load, the paging release on OpenLDAP or Active Directory, and connections dropped silently by a firewall.
+  - Pruning a real multi-gigabyte audit directory. The test prunes 120,000 of 200,000 events (about 60 MB).

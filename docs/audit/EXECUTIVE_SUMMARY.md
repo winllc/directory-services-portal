@@ -11,7 +11,7 @@ Audit date: 2026-12-12. Repository `winllc/directory-services-portal`, revision 
 - browser checks;
 - targeted reproductions of the most severe findings.
 
-Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A and B of the remediation plan (items 1.1–1.10 and 2.1, which is all of Phase 1) were then approved and implemented, including the fix for the Critical MET-01; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). Phases 2–5 still await approval. The findings below describe the audited revision.
+Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A, B and C of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01) and items 2.1, 2.2, 2.3, 2.7, 2.9 and 2.10 of Phase 2. See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The rest of Phase 2 and Phases 3–5 still await approval. The findings below describe the audited revision.
 
 ## 1. Overall health
 

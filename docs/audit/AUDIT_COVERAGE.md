@@ -34,9 +34,9 @@ Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision
 | 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
 | 6 Reporting | Done (this directory) |
-| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1) and Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) approved on 2026-12-12; all other items await approval |
-| 8 Implementation | Batches A and B done, which completes Phase 1 (REMEDIATION_PLAN, Implementation log) |
-| 9 Final verification | Done for Batches A and B (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
+| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) and Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) approved on 2026-12-12; all other items await approval |
+| 8 Implementation | Batches A, B and C done: all of Phase 1 and items 2.1, 2.2, 2.3, 2.7, 2.9 and 2.10 of Phase 2 (REMEDIATION_PLAN, Implementation log) |
+| 9 Final verification | Done for Batches A, B and C (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
 
 ## 3. Modules and files reviewed
 
@@ -109,6 +109,8 @@ The test suites were executed (§4). Test sources were read only to find coverag
 | Vitest scratch tests | Real components with user-event | FE-01 confirmation |
 | `javap` (reviewers) | JDK `Pattern$GroupCurly`, UnboundID pool defaults, Spring Boot scheduler default | Supporting evidence for MET-01, ENT-06, JOB-07 |
 
+Added for remediation (Batch C): a `git worktree` of the previous commit to measure old and new code back to back on the same machine (B-1), the new pool metrics on the management port, `jstack` on the old rename search, and a standalone UnboundID probe (`Probe2.java`) timing the paging release on the embedded server.
+
 Added for remediation (Batch B): `nginx` 1.24 and `gettext-base` (apt) to render and check the web templates; `shellcheck`; Helm 3.16.4 (in the scratch folder) for `helm lint` and `helm template`; the demo server again for B-10 and B-12.
 
 Not available: OWASP Dependency-Check, Trivy/Grype for the filesystem (offline databases), k6/JMeter/Gatling, Lighthouse, async-profiler, Docker.
@@ -163,7 +165,8 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
 | LIC-01 | A clock-jump test in an isolated environment |
 | SEC-02 | A black-holed second directory against a real Kubernetes probe |
 | DB-01, CLU-03 | Toxiproxy fault tests against PostgreSQL |
-| AUD-03, AUD-15, DB-02 | `EXPLAIN ANALYZE` on a populated PostgreSQL before adding indexes |
+| AUD-03, AUD-15, DB-02 | `EXPLAIN ANALYZE` on a populated PostgreSQL before adding indexes. The Batch C changes for AUD-03 (early stop) and AUD-15 (chunked prune), and the batched delivery insert of HOOK-01, were compiled only and need the Testcontainers run in CI |
+| ENT-06 | The pool limit, the paging release and silently dropped connections against a real OpenLDAP or AD (Batch C changed the pool; the "503 after idle" failure was not reproduced with the in-memory server) |
 | ENT-04, MET-12 | Real AD and OpenLDAP size limits and ranged retrieval |
 | MET-04, ANA-01, ANA-02, JOB-02 | Heap measurement at 100k-entry scale (B-8) |
 | FE-18 | `curl -sI -H 'Accept-Encoding: gzip'` against the real nginx image |
@@ -178,6 +181,7 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
   - one entry `uid=binprobe` was imported;
   - 27.5k synthetic people were imported.
 - **Cleanup:** the demo server was stopped, and its data directory (`backend/data`, created by the run because of INF-06) was deleted. `vite preview` was also stopped.
+- **Batch C measurements:** four demo-server sessions with 20,000 synthetic people each, and one more for the accessibility suite (one from a temporary `git worktree` of the previous commit, removed afterwards). For one session a temporary flag in `LdapDirectory` turned the paging release off; it was removed, and the committed code never had it. `backend/data` was deleted again afterwards.
 - **External systems:** no external system was contacted except npm advisories through `npm audit`.
 - **Repository and secrets:**
   - no repository source, configuration or test file was modified;
