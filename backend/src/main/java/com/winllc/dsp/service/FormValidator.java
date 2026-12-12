@@ -5,13 +5,16 @@ import com.winllc.dsp.model.DropdownSource;
 import com.winllc.dsp.model.FormDefinition;
 import com.winllc.dsp.model.FormField;
 import com.winllc.dsp.model.OptionItem;
+import com.winllc.dsp.util.SafeRegex;
 import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.regex.Pattern;
-import java.util.regex.PatternSyntaxException;
+import java.util.stream.Collectors;
 
 /**
  * Server-side validation of submitted entry values against a form. Mirrors the client-side
@@ -27,6 +30,9 @@ public final class FormValidator {
   private static final Pattern EMAIL = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
   private static final Pattern PHONE = Pattern.compile("^\\+?[0-9 ()./-]{3,}(\\s*(x|ext\\.?)\\s*\\d+)?$", Pattern.CASE_INSENSITIVE);
   private static final Pattern NUMBER = Pattern.compile("^-?\\d+(\\.\\d+)?$");
+  /** Compiled field patterns by pattern text (a field's pattern is checked against every value written). */
+  private static final Map<String, SafeRegex> PATTERNS = new ConcurrentHashMap<>();
+  private static final int MAX_PATTERNS = 512;
 
   /** Trim, drop blanks and duplicates. Accepts a string, a list or null. */
   public static List<String> normalize(Object raw) {
@@ -51,14 +57,24 @@ public final class FormValidator {
   }
 
   public static String validateField(FormField field, List<String> values, List<OptionItem> resolvedOptions) {
+    return validateAgainst(field, values, allowedValues(field, resolvedOptions));
+  }
+
+  /**
+   * The values a drop-down without custom values accepts, or null when any value is (callers that
+   * check many entries against the same field compute it once).
+   */
+  public static Set<String> allowedValues(FormField field, List<OptionItem> resolvedOptions) {
+    if (!field.dropdownWidget() || field.allowsCustomValues()) return null;
+    List<OptionItem> options = field.dropdown() instanceof DropdownSource.Static s ? s.options() : resolvedOptions;
+    return options == null ? null : options.stream().map(OptionItem::value).collect(Collectors.toSet());
+  }
+
+  /** {@link #validateField} with the drop-down's accepted values already worked out ({@link #allowedValues}). */
+  public static String validateAgainst(FormField field, List<String> values, Set<String> allowed) {
     String label = field.label();
     if (field.required() && values.isEmpty()) return label + " is required";
     if (!field.multiValued() && values.size() > 1) return label + " accepts a single value";
-    java.util.Set<String> allowed = null;
-    if (field.dropdownWidget() && !field.allowsCustomValues()) {
-      List<OptionItem> options = field.dropdown() instanceof DropdownSource.Static s ? s.options() : resolvedOptions;
-      if (options != null) allowed = options.stream().map(OptionItem::value).collect(java.util.stream.Collectors.toSet());
-    }
     for (String v : values) {
       if (field.maxLength() != null && v.length() > field.maxLength()) {
         return label + " must be at most " + field.maxLength() + " characters";
@@ -90,16 +106,35 @@ public final class FormValidator {
         default -> {}
       }
       if (field.pattern() != null && !field.pattern().isEmpty()) {
-        Pattern p;
+        SafeRegex p;
         try {
-          p = Pattern.compile("^(?:" + field.pattern() + ")$");
-        } catch (PatternSyntaxException e) {
+          p = fieldPattern(field.pattern());
+        } catch (IllegalArgumentException e) {
           return label + " has an invalid validation pattern";
         }
-        if (!p.matcher(v).matches()) return "\"" + v + "\" does not match the required format for " + label;
+        try {
+          if (!p.matches(v)) return "\"" + v + "\" does not match the required format for " + label;
+        } catch (SafeRegex.InputTooLongException e) {
+          return label + " is too long to check against its required format";
+        } catch (SafeRegex.LimitException e) {
+          return label + " could not be checked against its required format: " + e.getMessage();
+        }
       }
     }
     return null;
+  }
+
+  /**
+   * A field's pattern, anchored and compiled once. Patterns saved before the checks of
+   * {@link SafeRegex#compile} existed still work ({@link SafeRegex#compileStored}).
+   */
+  private static SafeRegex fieldPattern(String pattern) {
+    SafeRegex r = PATTERNS.get(pattern);
+    if (r != null) return r;
+    r = SafeRegex.compileStored(pattern, true, false);
+    if (PATTERNS.size() >= MAX_PATTERNS) PATTERNS.clear();
+    PATTERNS.put(pattern, r);
+    return r;
   }
 
   private static boolean isUrl(String v) {

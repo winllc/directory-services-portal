@@ -15,6 +15,7 @@ import com.unboundid.ldap.sdk.LDAPException;
 import com.unboundid.ldap.sdk.LDAPSearchException;
 import com.unboundid.ldap.sdk.LDAPURL;
 import com.unboundid.ldap.sdk.Modification;
+import com.unboundid.ldap.sdk.ModificationType;
 import com.unboundid.ldap.sdk.PostConnectProcessor;
 import com.unboundid.ldap.sdk.RDN;
 import com.unboundid.ldap.sdk.ResultCode;
@@ -70,8 +71,13 @@ import org.slf4j.LoggerFactory;
  */
 public class LdapDirectory implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(LdapDirectory.class);
-  private static final Set<String> BINARY_ATTRIBUTES =
-      Set.of("jpegphoto", "thumbnailphoto", "usercertificate", "usercertificate;binary", "objectguid", "objectsid", "photo");
+  /**
+   * Attributes whose values are bytes, not text: read base64-encoded ({@link #toEntry}) and, written
+   * through this class, given base64-encoded and written as the bytes they encode.
+   */
+  private static final Set<String> BINARY_ATTRIBUTES = Set.of("jpegphoto", "thumbnailphoto", "photo", "audio", "usercertificate",
+      "usercertificate;binary", "usersmimecertificate", "userpkcs12", "cacertificate", "crosscertificatepair",
+      "certificaterevocationlist", "authorityrevocationlist", "deltarevocationlist", "objectguid", "objectsid");
 
   /**
    * Connection settings. {@code urls}: one or more servers holding the same data, tried in order
@@ -474,11 +480,12 @@ public class LdapDirectory implements AutoCloseable {
     return null;
   }
 
+  /** Values of binary attributes ({@link #isBinary}) are given base64-encoded, as {@link #toEntry} returns them. */
   public void add(String dn, Map<String, List<String>> attributes) {
     timed("add", () -> {
       List<Attribute> attrs = new ArrayList<>();
       attributes.forEach((k, v) -> {
-        if (!v.isEmpty()) attrs.add(new Attribute(k, v));
+        if (!v.isEmpty()) attrs.add(isBinary(k) ? new Attribute(k, decode(k, v)) : new Attribute(k, v));
       });
       try {
         pool().add(new Entry(dn, attrs));
@@ -488,6 +495,7 @@ public class LdapDirectory implements AutoCloseable {
     });
   }
 
+  /** Values as given: build binary ones with {@link #modification} from the base64 an entry is read with. */
   public void modify(String dn, List<Modification> changes) {
     timed("modify", () -> {
       if (changes.isEmpty()) return;
@@ -586,9 +594,42 @@ public class LdapDirectory implements AutoCloseable {
     });
   }
 
+  /**
+   * The bytes a binary attribute's values encode (base64, as {@link #toEntry} returns them;
+   * whitespace is ignored).
+   *
+   * @throws IllegalArgumentException when a value is not base64
+   */
+  public static byte[][] decode(String attribute, List<String> values) {
+    byte[][] out = new byte[values.size()][];
+    for (int i = 0; i < out.length; i++) out[i] = decodeValue(attribute, values.get(i));
+    return out;
+  }
+
+  /** One value of a binary attribute: its bytes. @throws IllegalArgumentException when it is not base64 */
+  public static byte[] decodeValue(String attribute, String value) {
+    try {
+      return Base64.getDecoder().decode(value.replaceAll("\\s+", ""));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(attribute + " values are binary and must be base64-encoded", e);
+    }
+  }
+
+  /**
+   * A change of {@code values} as entries are read ({@link #toEntry}): for a binary attribute the
+   * bytes its base64 values encode, otherwise the text. The way to build a change from values read
+   * or typed, for {@link #modify} and {@link #modifyValues}.
+   *
+   * @throws IllegalArgumentException when a binary attribute's value is not base64
+   */
+  public static Modification modification(ModificationType type, String attribute, List<String> values) {
+    return isBinary(attribute) ? new Modification(type, attribute, decode(attribute, values))
+        : new Modification(type, attribute, values.toArray(String[]::new));
+  }
+
   /** Attributes whose values are binary (returned base64-encoded). */
   public static boolean isBinary(String attribute) {
-    String a = attribute.toLowerCase();
+    String a = attribute.toLowerCase(Locale.ROOT);
     int semi = a.indexOf(';');
     return BINARY_ATTRIBUTES.contains(a) || (semi > 0 && BINARY_ATTRIBUTES.contains(a.substring(0, semi)));
   }
@@ -598,7 +639,7 @@ public class LdapDirectory implements AutoCloseable {
     for (Attribute a : entry.getAttributes()) {
       String name = a.getName().toLowerCase();
       List<String> values = attributes.computeIfAbsent(name, k -> new ArrayList<>());
-      if (BINARY_ATTRIBUTES.contains(name) || BINARY_ATTRIBUTES.contains(a.getBaseName().toLowerCase())) {
+      if (isBinary(name)) {
         for (byte[] b : a.getValueByteArrays()) values.add(Base64.getEncoder().encodeToString(b));
       } else {
         values.addAll(List.of(a.getValues()));

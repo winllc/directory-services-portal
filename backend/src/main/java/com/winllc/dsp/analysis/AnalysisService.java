@@ -373,8 +373,9 @@ public class AnalysisService {
               continue;
             }
           }
+          // The accepted drop-down values are worked out once here, not for every entry.
           out.add(new Check("form:" + resolved.get(s).definition().id() + ":" + f.id(), f.label() + " (form rules)", f.attribute(), "form",
-              "error", s, null, f, options, null, null));
+              "error", s, null, f, options, null, FormValidator.allowedValues(f, options)));
         }
       }
     }
@@ -528,7 +529,7 @@ public class AnalysisService {
   private void evaluate(Check c, int idx, int source, DirectoryEntry e, String title, List<String> vals, IssueSink sink,
       Map<Integer, Map<String, List<Holder>>> uniques, Map<Integer, Map<String, List<Holder>>> references) {
     if (c.field() != null) {
-      String message = FormValidator.validateField(c.field(), FormValidator.normalize(vals), c.options());
+      String message = FormValidator.validateAgainst(c.field(), FormValidator.normalize(vals), c.allowed());
       if (message != null) sink.add(c, idx, source, e.dn(), title, c.attribute(), vals, message);
       return;
     }
@@ -549,8 +550,21 @@ public class AnalysisService {
         }
       }
       case "pattern" -> {
-        List<String> bad = vals.stream().filter(v -> !c.regex().matches(v)).toList();
+        List<String> bad = new ArrayList<>();
+        List<String> unchecked = new ArrayList<>();
+        String reason = null;
+        for (String v : vals) {
+          try {
+            if (!c.regex().matches(v)) bad.add(v);
+          } catch (SafeRegex.LimitException limit) {
+            unchecked.add(v);
+            reason = limit.getMessage();
+          }
+        }
         if (!bad.isEmpty()) sink.add(c, idx, source, e.dn(), title, c.attribute(), bad, "Does not match " + r.pattern());
+        if (!unchecked.isEmpty()) {
+          sink.add(c, idx, source, e.dn(), title, c.attribute(), unchecked, "Could not be checked against " + r.pattern() + ": " + reason);
+        }
       }
       case "format" -> {
         List<String> bad = vals.stream().filter(v -> !validFormat(r.format(), v)).toList();

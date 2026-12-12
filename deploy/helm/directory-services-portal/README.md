@@ -473,6 +473,7 @@ Existing claims (`existingClaim`) are never touched.
 | `web.securityContext` | no privilege escalation, drop ALL, read-only root filesystem | rendered config, `/tmp` and `/var/log/nginx` are emptyDirs |
 | `web.livenessProbe`, `web.readinessProbe` | `GET /` on 8080 (HTTPS 8443 with `tls.enabled`) | |
 | `web.trustedProxies` | `[]` | addresses or CIDRs of the proxies in front of the web pods (the ingress controller's pod CIDR, a load balancer) whose `X-Forwarded-For` names the client (`WEB_TRUSTED_PROXIES`, for the web tier and the API); see [Notes](#notes) |
+| `web.signInLimitPerMinute` | `60` | sign-in requests (login, certificate, consent) per client address a minute that the web tier passes on (`WEB_SIGN_IN_LIMIT_PER_MINUTE`); `0` = no limit there. Keep it at least twice `server.login.rateLimitPerMinute` |
 | `api.*` / `web.*`: `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | empty | scheduling and metadata |
 | `api.*` / `web.*`: `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | anything else |
 
@@ -551,6 +552,7 @@ Existing claims (`existingClaim`) are never touched.
 | `server.session.maxPerUser` | `ENS_SESSION_MAX_PER_USER` | `0` (no limit; STIG suggests `3`) |
 | `server.groupRefreshInterval` | `GROUP_REFRESH_INTERVAL` | `5m` |
 | `server.login.maxFailures` / `.lockoutWindow` | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_WINDOW` | `8` / `15m` |
+| `server.login.rateLimitPerMinute` | `LOGIN_RATE_LIMIT_PER_MINUTE` | `30` (sign-in attempts per client address a minute; `0` = no limit) |
 | `server.cookieSecure` | `ENS_COOKIE_SECURE` | `auto` (true with ingress TLS, a Route or `tls.enabled`) |
 | `server.cspReportOnly` | `ENS_CSP_REPORT_ONLY` (API and web tier) | `false` |
 | `server.seedDemoConfig` | `SEED_DEMO_CONFIG` | `false` |

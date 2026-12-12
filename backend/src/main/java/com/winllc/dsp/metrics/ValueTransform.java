@@ -28,9 +28,15 @@ public final class ValueTransform {
   /** A value's bucket: {@code key} groups (case-insensitively), {@code label} is shown. */
   public record Bucket(String key, String label) {}
 
+  /** How long all of one widget's regex matches may take together, over every entry. */
+  static final long REGEX_BUDGET_NANOS = 2_000_000_000L;
+
   private final String type;
   private final int prefixLength;
   private final SafeRegex regex;
+  /** {@link #REGEX_BUDGET_NANOS}; tests shorten it. Each widget has its own transform, used by one thread at a time. */
+  long regexBudgetNanos = REGEX_BUDGET_NANOS;
+  private long regexSpentNanos;
 
   private ValueTransform(String type, int prefixLength, SafeRegex regex) {
     this.type = type;
@@ -84,7 +90,7 @@ public final class ValueTransform {
       }
       case "prefix" -> v = v.substring(0, Math.min(prefixLength, v.length()));
       case "regex" -> {
-        v = regex.extract(v);
+        v = extract(v);
         if (v == null || v.isEmpty()) return null;
       }
       case "year", "quarter", "month", "week", "day" -> {
@@ -97,6 +103,33 @@ public final class ValueTransform {
       default -> {}
     }
     return new Bucket(v.toLowerCase(Locale.ROOT), v);
+  }
+
+  /**
+   * The regex transform of one value, within what is left of the widget's budget: once it is used
+   * up, the widget fails (each match also has its own, shorter budget). A value too long to match
+   * has no bucket.
+   */
+  private String extract(String v) {
+    long left = regexBudgetNanos - regexSpentNanos;
+    if (left <= 0) throw budgetUsedUp();
+    long start = System.nanoTime();
+    try {
+      return regex.extract(v, left);
+    } catch (SafeRegex.InputTooLongException e) {
+      return null;
+    } catch (SafeRegex.TimeoutException e) {
+      regexSpentNanos += System.nanoTime() - start;
+      start = System.nanoTime();
+      throw regexSpentNanos >= regexBudgetNanos ? budgetUsedUp() : e;
+    } finally {
+      regexSpentNanos += System.nanoTime() - start;
+    }
+  }
+
+  private SafeRegex.TimeoutException budgetUsedUp() {
+    return new SafeRegex.TimeoutException("The regular expression took too long over these entries (more than "
+        + Math.max(1, regexBudgetNanos / 1_000_000_000L) + " s in all); simplify it");
   }
 
   /** LDAP GeneralizedTime (20260314093000Z), an ISO date or an ISO timestamp, as a UTC date. */

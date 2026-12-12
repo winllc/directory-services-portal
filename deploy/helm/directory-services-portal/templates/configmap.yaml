@@ -81,6 +81,7 @@ data:
   ENS_SESSION_MAX_PER_USER: {{ include "dsp.str" $v.server.session.maxPerUser | quote }}
   GROUP_REFRESH_INTERVAL: {{ include "dsp.str" $v.server.groupRefreshInterval | quote }}
   LOGIN_MAX_FAILURES: {{ include "dsp.str" $v.server.login.maxFailures | quote }}
+  LOGIN_RATE_LIMIT_PER_MINUTE: {{ include "dsp.str" $v.server.login.rateLimitPerMinute | quote }}
   # Integration API, webhooks, import and export
   API_RATE_LIMIT_PER_MINUTE: {{ include "dsp.str" $v.integrations.api.rateLimitPerMinute | quote }}
   API_TOKEN_MAX_DAYS: {{ include "dsp.str" $v.integrations.api.maxTokenDays | quote }}

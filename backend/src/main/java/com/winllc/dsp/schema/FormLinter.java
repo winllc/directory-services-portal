@@ -8,7 +8,6 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.regex.PatternSyntaxException;
 
 /** Structural and schema checks for forms. Errors block saving; warnings are advisory. */
 public final class FormLinter {
@@ -72,9 +71,10 @@ public final class FormLinter {
       }
       if (f.pattern() != null && !f.pattern().isEmpty()) {
         try {
-          java.util.regex.Pattern.compile(f.pattern());
-        } catch (PatternSyntaxException e) {
-          errors.add("Field \"" + f.label() + "\" has an invalid pattern");
+          // The checks every new pattern must pass: one the time budget can't stop is refused here.
+          com.winllc.dsp.util.SafeRegex.compile(f.pattern(), true, false);
+        } catch (IllegalArgumentException e) {
+          errors.add("Field \"" + f.label() + "\" has an invalid pattern: " + e.getMessage());
         }
       }
       if (index != null) {

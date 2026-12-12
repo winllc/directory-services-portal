@@ -12,8 +12,10 @@ import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.model.DirectoryEntry;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.web.ApiException;
+import java.text.Normalizer;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -73,8 +75,11 @@ public class AuthService {
   /**
    * Audited as {@code auth.login} (method password): a failure names the attempted user as an
    * anonymous actor, and the failure that reaches the limit ({@code LOGIN_MAX_FAILURES} within
-   * {@code LOGIN_LOCKOUT_WINDOW}) also records {@code auth.lockout}. The success is recorded before
-   * the session exists, so a sign-in that can't be audited fails.
+   * {@code LOGIN_LOCKOUT_WINDOW}) also records {@code auth.lockout}. Of the attempts refused after
+   * that, only the first in the window is recorded. The success is recorded before the session
+   * exists, so a sign-in that can't be audited fails.
+   *
+   * <p>{@code clientKey}: whom the lockout counts against ({@link SignInLimiter#clientKey}).
    */
   public SessionUser login(String directoryId, String username, String password, String clientKey) {
     // The attempted name is recorded as typed (truncated): it is what an investigation searches for.
@@ -92,21 +97,28 @@ public class AuthService {
       throw ApiException.badRequest("That directory is not available for sign-in", Map.of("directory", "Not available"));
     }
     event.directory(dir.id());
+    // A name no directory user can have is never looked up, and not counted: counting it would
+    // keep a failure count for every string a client makes up.
+    if (!USERNAME.matcher(username).matches() || password.isEmpty()) {
+      event.anonymous(attempted).failed("Unknown user");
+      throw new ApiException(HttpStatus.UNAUTHORIZED, "Invalid username or password");
+    }
     // Per directory: the same name in two directories is two users.
-    String throttleKey = clientKey + "|" + dir.id() + "|" + username.toLowerCase();
+    String throttleKey = clientKey + "|" + dir.id() + "|" + throttleName(username);
     int maxFailures = Math.max(1, props.getLogin().getMaxFailures());
     // Counted before the password is tried, in one atomic step: concurrent attempts can't all
     // pass the check, so no more than LOGIN_MAX_FAILURES passwords are tried per window. A
     // success clears the count; an attempt the directory couldn't answer is not counted.
     int count = throttle.recordFailure(throttleKey, windowMs());
     if (count > maxFailures) {
-      event.anonymous(attempted).denied("Too many failed attempts");
+      // The first refusal in the window is recorded; the rest add nothing to the trail.
+      if (count == maxFailures + 1) event.anonymous(attempted).denied("Too many failed attempts");
       throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "Too many failed login attempts. Try again later.");
     }
     String dn;
     boolean ok;
     try {
-      dn = USERNAME.matcher(username).matches() && !password.isEmpty() ? findUserDn(dir, username) : null;
+      dn = findUserDn(dir, username);
       ok = dn != null && dir.ldap().authenticate(dn, password);
     } catch (RuntimeException e) {
       throttle.undo(throttleKey);
@@ -126,6 +138,15 @@ public class AuthService {
     SessionUser user = buildUser(dir, dn, username, "password", null);
     event.by(user).target("user", user.dn(), user.displayName()).success();
     return user;
+  }
+
+  /**
+   * The user name as the lockout counts it: compatibility-normalized (NFKC) and lower-cased
+   * without regard to the server's locale, as directories compare names, so spellings the
+   * directory takes for one user share one count.
+   */
+  static String throttleName(String username) {
+    return Normalizer.normalize(username, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
   }
 
   private long windowMs() {

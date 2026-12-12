@@ -335,6 +335,83 @@ class EntryChangesTest extends ApiTestSupport {
     assertThat(java.nio.file.Files.readString(AUDIT_FILE)).doesNotContain("Bobs-Old-Secret-42");
   }
 
+  /** Puts a jpegPhoto field (a binary attribute, edited as base64 text) on the staff form. */
+  private void photoOnTheStaffForm() {
+    store.update(d -> {
+      String formId = d.definitions.stream().filter(def -> def.id().equals("def-staff")).findFirst().orElseThrow().formId();
+      d.forms.replaceAll(form -> {
+        if (!form.id().equals(formId)) return form;
+        tools.jackson.databind.node.ObjectNode tree = mapper.valueToTree(form);
+        tools.jackson.databind.node.ObjectNode field = ((tools.jackson.databind.node.ArrayNode) tree.get("fields")).addObject();
+        field.put("id", "photo").put("attribute", "jpegPhoto").put("label", "Photo").put("widget", "text").put("multiValued", false)
+            .put("required", false).put("readOnly", false).put("selfEditable", false);
+        return mapper.treeToValue(tree, com.winllc.dsp.model.FormDefinition.class);
+      });
+      return null;
+    });
+  }
+
+  /** The bytes the directory holds (read base64-encoded, as the API returns them). */
+  private byte[] photoOf(String dn) {
+    String value = read(dn).first("jpegPhoto");
+    return value == null ? null : java.util.Base64.getDecoder().decode(value);
+  }
+
+  @Test
+  void binaryValuesAreWrittenAsTheBytesTheirBase64Encodes() throws Exception {
+    photoOnTheStaffForm();
+    byte[] photo = {(byte) 0xFF, (byte) 0xD8, (byte) 0xFF, (byte) 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, (byte) 0x80};
+    String base64 = java.util.Base64.getEncoder().encodeToString(photo);
+    Client admin = login("admin");
+
+    // Update: before, the directory was given the base64 text itself.
+    MvcResult update = admin.put("/api/directories/staff/entry" + q(BOB), Map.of("values", Map.of("jpegPhoto", base64)));
+    assertThat(status(update)).as(error(update)).isEqualTo(200);
+    assertThat(photoOf(BOB)).isEqualTo(photo);
+    assertThat(body(admin.get("/api/directories/staff/entry" + q(BOB))).toString()).contains(base64);
+    // The same bytes, wrapped as base64 often is: no change.
+    modifies.clear();
+    String wrapped = base64.substring(0, 8) + "\n" + base64.substring(8);
+    assertThat(status(admin.put("/api/directories/staff/entry" + q(BOB), Map.of("values", Map.of("jpegPhoto", wrapped))))).isEqualTo(200);
+    assertThat(modifies).isEmpty();
+    assertThat(photoOf(BOB)).isEqualTo(photo);
+
+    // Not base64: refused, nothing written.
+    MvcResult invalid = admin.put("/api/directories/staff/entry" + q(BOB), Map.of("values", Map.of("jpegPhoto", "not base64!")));
+    assertThat(status(invalid)).isEqualTo(400);
+    assertThat(body(invalid).get("details").get("jpegphoto").asString()).isEqualTo("Photo must be base64-encoded");
+    assertThat(photoOf(BOB)).isEqualTo(photo);
+
+    // Create.
+    Map<String, Object> values = new HashMap<>(Map.of("uid", "yan", "givenName", "Yan", "sn", "Yu", "cn", "Yan Yu",
+        "mail", "yan@example.com", "departmentNumber", "Sales", "jpegPhoto", base64));
+    MvcResult created = admin.post("/api/directories/staff/entries", Map.of("values", values));
+    assertThat(status(created)).as(error(created)).isEqualTo(201);
+    assertThat(photoOf("uid=yan,ou=people," + B)).isEqualTo(photo);
+
+    // LDIF import (jpegPhoto:: is base64 in LDIF), then export: the same bytes both ways.
+    String ldif = "dn: uid=xia,ou=people," + B + "\nobjectClass: inetOrgPerson\nuid: xia\ngivenName: Xia\nsn: Xu\ncn: Xia Xu\n"
+        + "mail: xia@example.com\ndepartmentNumber: Sales\njpegPhoto:: " + base64 + "\n";
+    MvcResult imported = admin.send(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post(
+        java.net.URI.create("/api/directories/staff/import?format=ldif")).header("X-DSP-Request", "1")
+        .contentType("text/plain").content(ldif.getBytes(StandardCharsets.UTF_8)));
+    JsonNode result = awaitResult(admin, imported);
+    assertThat(result.get("created").asInt()).as(result.toString()).isEqualTo(1);
+    assertThat(photoOf("uid=xia,ou=people," + B)).isEqualTo(photo);
+    MvcResult export = admin.post("/api/directories/staff/export?format=ldif", null);
+    assertThat(status(export)).isEqualTo(200);
+    String exported = export.getResponse().getContentAsString(StandardCharsets.UTF_8);
+    com.unboundid.ldif.LDIFReader reader = new com.unboundid.ldif.LDIFReader(new java.io.ByteArrayInputStream(exported.getBytes(StandardCharsets.UTF_8)));
+    boolean found = false;
+    for (com.unboundid.ldap.sdk.Entry e = reader.readEntry(); e != null; e = reader.readEntry()) {
+      if (e.getDN().equalsIgnoreCase("uid=xia,ou=people," + B)) {
+        assertThat(e.getAttributeValueBytes("jpegPhoto")).isEqualTo(photo);
+        found = true;
+      }
+    }
+    assertThat(found).as(exported).isTrue();
+  }
+
   @Test
   void theFirstChangeToAnEntryWithoutTheFormsAuxiliaryClassAddsIt() throws Exception {
     // Provisioned by another system: an inetOrgPerson without the acmePerson extension.

@@ -16,9 +16,18 @@ public class JobContext {
 
   private final Job job;
   private final AtomicLong entries = new AtomicLong();
+  /** System.nanoTime() past which the job stops; 0 for none. */
+  private final long deadlineNanos;
+  private final String timeoutMessage;
 
   JobContext(Job job) {
+    this(job, 0, null);
+  }
+
+  JobContext(Job job, long deadlineNanos, String timeoutMessage) {
     this.job = job;
+    this.deadlineNanos = deadlineNanos;
+    this.timeoutMessage = timeoutMessage;
   }
 
   public static JobContext current() {
@@ -44,18 +53,21 @@ public class JobContext {
     job.progress(done, expectedEntries == null ? -1L : done + expectedEntries, phase);
   }
 
-  /** Count entries read; checks for cancellation every few hundred entries. */
+  /** Count entries read; checks for cancellation and the time limit every 32 entries, reports progress every 256. */
   public void entryRead() {
     if (job == null) return;
     long n = entries.incrementAndGet();
-    if ((n & 0xff) == 0) {
-      job.progress(n, null, null);
+    if ((n & 0x1f) == 0) {
+      if ((n & 0xff) == 0) job.progress(n, null, null);
       checkCancelled();
     }
   }
 
+  /** Stops the work (by throwing) once the job is cancelled or past its time limit. */
   public void checkCancelled() {
-    if (job != null && job.cancelRequested()) throw new JobCancelledException();
+    if (job == null) return;
+    if (job.cancelRequested()) throw new JobCancelledException();
+    if (deadlineNanos != 0 && System.nanoTime() - deadlineNanos > 0) throw new JobTimedOutException(timeoutMessage);
   }
 
   public long entries() {

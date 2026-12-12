@@ -8,8 +8,10 @@ import com.winllc.dsp.web.ApiException;
 import jakarta.annotation.PostConstruct;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -68,6 +70,16 @@ public class JobService implements DisposableBean {
   private final ExecutorService metrics;
   private final ExecutorService analysis;
   private final int maxActivePerUser;
+  /**
+   * Metrics jobs one user may have on the pool at once: at most half its threads, so one user
+   * can't hold up everyone's dashboards. Their other metrics jobs wait their turn (still queued).
+   */
+  private final int maxMetricsPerUser;
+  /** Per user: metrics jobs given to the pool and not finished, and those waiting for their turn. */
+  private final Map<String, Integer> metricsOnPool = new HashMap<>();
+  private final Map<String, ArrayDeque<Waiting>> metricsWaiting = new HashMap<>();
+  /** A metrics job that stops (fails) at its next checkpoint once it has run this long. */
+  Duration metricsTimeout;
   private final Duration retain;
   private final int maxJobs;
   /** The shared copy (null alone). */
@@ -84,6 +96,8 @@ public class JobService implements DisposableBean {
     this.metrics = pool("metrics", cfg.getMetricsThreads());
     this.analysis = pool("analysis", cfg.getAnalysisThreads());
     this.maxActivePerUser = Math.max(1, cfg.getMaxActivePerUser());
+    this.maxMetricsPerUser = Math.max(1, Math.max(1, cfg.getMetricsThreads()) / 2);
+    this.metricsTimeout = Duration.ofMinutes(Math.max(1, cfg.getMetricsTimeoutMinutes()));
     this.retain = Duration.ofMinutes(Math.max(1, cfg.getRetainMinutes()));
     this.maxJobs = Math.max(50, cfg.getMaxJobs());
   }
@@ -200,18 +214,80 @@ public class JobService implements DisposableBean {
     }
     publish(job);
     Job running = job;
-    running.future = (spec.pool() == Pool.ANALYSIS ? analysis : metrics).submit(() -> execute(running, work));
+    if (spec.pool() == Pool.ANALYSIS) {
+      running.future = analysis.submit(() -> execute(running, work, null));
+    } else {
+      toMetricsPool(new Waiting(running, work));
+    }
     return running;
   }
 
-  private void execute(Job job, Supplier<Object> work) {
+  /** A metrics job not yet given to the pool. */
+  private record Waiting(Job job, Supplier<Object> work) {}
+
+  /** Gives the job to the metrics pool, or keeps it waiting while its owner already has their share there. */
+  private void toMetricsPool(Waiting w) {
+    String owner = w.job().owner;
+    synchronized (this) {
+      int on = metricsOnPool.getOrDefault(owner, 0);
+      if (on >= maxMetricsPerUser) {
+        metricsWaiting.computeIfAbsent(owner, k -> new ArrayDeque<>()).add(w);
+        return;
+      }
+      metricsOnPool.put(owner, on + 1);
+    }
+    submitMetrics(w);
+  }
+
+  private void submitMetrics(Waiting w) {
+    try {
+      w.job().future = metrics.submit(() -> {
+        try {
+          execute(w.job(), w.work(), metricsTimeout);
+        } finally {
+          metricsFinished(w.job().owner);
+        }
+      });
+    } catch (java.util.concurrent.RejectedExecutionException e) {
+      // Shutting down: destroy() fails the job.
+      metricsFinished(w.job().owner);
+    }
+  }
+
+  /** One of the owner's metrics jobs left the pool: their next waiting one (if any) takes its place. */
+  private void metricsFinished(String owner) {
+    Waiting next = null;
+    synchronized (this) {
+      ArrayDeque<Waiting> queue = metricsWaiting.get(owner);
+      while (queue != null && !queue.isEmpty()) {
+        Waiting w = queue.poll();
+        if (!w.job().status().finished()) {
+          next = w;
+          break;
+        }
+        // Cancelled while it waited.
+        w.job().done.complete(null);
+      }
+      if (queue != null && queue.isEmpty()) metricsWaiting.remove(owner);
+      if (next == null) {
+        int on = metricsOnPool.getOrDefault(owner, 1) - 1;
+        if (on <= 0) metricsOnPool.remove(owner);
+        else metricsOnPool.put(owner, on);
+      }
+    }
+    if (next != null) submitMetrics(next);
+  }
+
+  private void execute(Job job, Supplier<Object> work, Duration timeout) {
     if (!job.start()) {
       publish(job);
       job.done.complete(null);
       return;
     }
     publish(job);
-    JobContext ctx = new JobContext(job);
+    JobContext ctx = timeout == null ? new JobContext(job)
+        : new JobContext(job, System.nanoTime() + timeout.toNanos(),
+            "This computation took longer than " + describe(timeout) + " and was stopped. Narrow it down (fewer charts, a smaller filter) or try again later.");
     JobContext.bind(ctx);
     try {
       Object value = work.get();
@@ -234,6 +310,13 @@ public class JobService implements DisposableBean {
       publish(job);
       job.done.complete(null);
     }
+  }
+
+  private static String describe(Duration d) {
+    long minutes = d.toMinutes();
+    if (minutes >= 1) return minutes + (minutes == 1 ? " minute" : " minutes");
+    long seconds = Math.max(1, d.toSeconds());
+    return seconds + (seconds == 1 ? " second" : " seconds");
   }
 
   /** Drop finished jobs past their retention, and the oldest finished ones beyond the cap. */

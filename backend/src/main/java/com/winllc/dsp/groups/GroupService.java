@@ -226,6 +226,75 @@ public class GroupService {
   // Governed mode
   // ---------------------------------------------------------------------------
 
+  /** Single sign-on settings, for administrators' groups given as DNs; none in some tests. */
+  private com.winllc.dsp.sso.SsoProperties sso;
+
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  void setSso(com.winllc.dsp.sso.SsoProperties sso) {
+    this.sso = sso;
+  }
+
+  /**
+   * Whether membership of {@code groupDn} makes a portal administrator: an administrators' group of
+   * a configured directory ({@code ADMIN_GROUPS}), or a single sign-on administrators' group given
+   * as a DN.
+   */
+  boolean privileged(String groupDn) {
+    for (Directories.Directory d : directories.all()) {
+      if (d.config().adminGroupList().stream().anyMatch(g -> Dns.isValid(g) && Dns.equal(g, groupDn))) return true;
+    }
+    if (sso == null) return false;
+    for (com.winllc.dsp.sso.SsoProperties.Provider p : List.of(sso.getOidc(), sso.getSaml())) {
+      if (p.adminGroupList().stream().anyMatch(g -> Dns.isValid(g) && Dns.equal(g, groupDn))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Warns, once the portal has started, about open-group filters that match an administrators'
+   * group: joining it is refused ({@link #requireUnprivileged}), but the filter says otherwise.
+   */
+  @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+  void warnAboutOpenAdministratorGroups() {
+    List<String> admin = new ArrayList<>();
+    try {
+      for (Directories.Directory d : directories.all()) d.config().adminGroupList().stream().filter(Dns::isValid).forEach(admin::add);
+      if (sso != null) {
+        for (com.winllc.dsp.sso.SsoProperties.Provider p : List.of(sso.getOidc(), sso.getSaml())) {
+          p.adminGroupList().stream().filter(Dns::isValid).forEach(admin::add);
+        }
+      }
+      for (DirectoryDefinition def : store.snapshot().definitions) {
+        if (!def.groupAccess() || def.groups() == null || def.groups().openFilter() == null || !directories.available(def.directory())) continue;
+        Filter of = openFilter(def);
+        for (String dn : admin) {
+          if (!Dns.isUnder(dn, def.baseDn(), true)) continue;
+          try {
+            if (entries.matchesInNamespace(def, dn, of)) {
+              log.warn("Group access: the open-group filter of \"{}\" matches {}, whose members are portal administrators. Joining it"
+                  + " is refused all the same; narrow the filter so it says so.", LogSafe.of(def.name()), LogSafe.of(dn));
+            }
+          } catch (RuntimeException e) {
+            // Outside the namespace, or the directory can't say: nothing to warn about.
+          }
+        }
+      }
+    } catch (RuntimeException e) {
+      log.debug("Could not check the open-group filters against the administrators' groups: {}", LogSafe.of(e.getMessage()));
+    }
+  }
+
+  /**
+   * Group access (owners, joining, approving requests, end dates) never decides who administers the
+   * portal: on an administrators' group ({@link #privileged}) only an administrator, or someone who
+   * may write the group's directory anyway, makes those changes.
+   */
+  private void requireUnprivileged(SessionUser user, DirectoryDefinition def, String groupDn) {
+    if (!privileged(groupDn) || (user != null && (user.isAdmin() || canEdit(user, def)))) return;
+    throw ApiException.forbidden("This group makes its members portal administrators: only an administrator can add members to it,"
+        + " change its owners or its members' end dates");
+  }
+
   /** The governance system of the definition's directory, or null when it isn't governed. */
   private String governedSystem(DirectoryDefinition def) {
     return governance.properties().systemFor(entries.directoryId(def));
@@ -473,7 +542,8 @@ public class GroupService {
         boolean owner = names(e.values(def.groups().ownerAttributeOrDefault()), user);
         boolean takesRequests = (requestable == null || requestable.contains(key)) && (isMember || governanceAllows(def, e.dn()));
         out.add(new GroupSummary(def.id(), def.name(), e.dn(), title(def, e), e.first("description"), isMember, owner, owner || editor,
-            takesRequests, takesRequests && !governed && open.contains(key), pending.get(def.id() + "|" + key), isMember ? until.get(key) : null));
+            takesRequests, takesRequests && !governed && open.contains(key) && !privileged(e.dn()), pending.get(def.id() + "|" + key),
+            isMember ? until.get(key) : null));
       }
     }
     out.sort(Comparator.comparing(GroupSummary::name, String.CASE_INSENSITIVE_ORDER).thenComparing(GroupSummary::definitionName));
@@ -504,16 +574,20 @@ public class GroupService {
     Filter rf = requestFilter(def);
     boolean requestable = (rf == null || entries.matchesInNamespace(def, e.dn(), rf)) && (isMember || governanceAllows(def, e.dn()));
     Filter of = openFilter(def);
-    boolean joinable = requestable && governedSystem(def) == null && of != null && entries.matchesInNamespace(def, e.dn(), of);
+    // An administrators' group is never joined at once, whatever the open-group filter says.
+    boolean joinable = requestable && governedSystem(def) == null && of != null && !privileged(e.dn())
+        && entries.matchesInNamespace(def, e.dn(), of);
     String pending = myPending(user).get(def.id() + "|" + normal(e.dn()));
     int open = canManage ? requests.list(r -> r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn())).size() : 0;
     MembershipExpiries.Expiry ends = isMember ? expiries.find(def.id(), e.dn(), mine) : null;
     GroupSummary summary = new GroupSummary(def.id(), def.name(), e.dn(), title(def, e), e.first("description"), isMember, owner, canManage,
         requestable, joinable, pending, ends == null ? null : ends.until());
     List<Person> ownerList = people(def, owners.stream().limit(MAX_OWNERS_SHOWN).toList(), true);
+    // What requireUnprivileged refuses isn't offered either.
+    boolean guarded = privileged(e.dn()) && !(user.isAdmin() || canEdit(user, def));
     return new GroupDetail(summary, ownerList, owners.size() > MAX_OWNERS_SHOWN, partial ? null : values.size(), member.attribute(),
-        def.groups().requireReason(), def.groups().allowLeave(), open, canManage && def.groups().ownersManage(), maxDays(def),
-        ownsContainer(user, def, parentOf(e.dn())));
+        def.groups().requireReason(), def.groups().allowLeave(), open, canManage && def.groups().ownersManage() && !guarded, maxDays(def),
+        ownsContainer(user, def, parentOf(e.dn())) && !guarded);
   }
 
   /**
@@ -597,6 +671,7 @@ public class GroupService {
   public Member setMemberUntil(SessionUser user, String definitionId, String dn, String member, String until) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
+    requireUnprivileged(user, def, e.dn());
     FormField field = memberField(def);
     String value = member == null ? "" : member.trim();
     if (value.isEmpty() || !entries.matchesInNamespace(def, e.dn(), Filter.createEqualityFilter(field.attribute(), value))) {
@@ -634,6 +709,8 @@ public class GroupService {
       List<String> remove, LocalDate until, String via) {
     List<String> adding = distinct(add);
     List<String> removing = distinct(remove);
+    // Removing (leaving, expiry) takes rights away; adding through group access must not grant them.
+    if (!adding.isEmpty()) requireUnprivileged(user, def, groupDn);
     String attribute = memberField(def).attribute();
     if (until == null) {
       Memberships.Change change = memberships.change(user, def, groupDn, attribute, add, remove, via);
@@ -674,6 +751,7 @@ public class GroupService {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
     if (!def.groups().ownersManage()) throw ApiException.forbidden("This directory's owners can't change a group's owners");
+    requireUnprivileged(user, def, e.dn());
     String attr = def.groups().ownerAttributeOrDefault();
     FormField field = entries.form(def).fields().stream().filter(f -> f.multiValued() && f.attribute().equalsIgnoreCase(attr)).findFirst()
         .orElseThrow(() -> ApiException.badRequest("This directory's form has no field for the owner attribute (" + attr + ")"));
@@ -913,6 +991,17 @@ public class GroupService {
     FormDefinition form = entries.form(def);
     Map<String, Object> input = new LinkedHashMap<>();
     if (values != null) values.forEach((k, v) -> input.put(k.toLowerCase(Locale.ROOT), v));
+    // The creator becomes a member: never of a group that makes its members administrators.
+    List<String> named = FormValidator.normalize(input.get(form.rdnAttribute().toLowerCase(Locale.ROOT)));
+    if (!named.isEmpty() && Dns.isValid(parent)) {
+      String dn = null;
+      try {
+        dn = Dns.build(form.rdnAttribute(), named.get(0), parent);
+      } catch (RuntimeException notADn) {
+        // Not a valid name: the form's validation says so.
+      }
+      if (dn != null) requireUnprivileged(user, def, dn);
+    }
     Map<String, List<String>> extra = new LinkedHashMap<>();
     creatorValues(user, def, form).forEach((attribute, mine) -> {
       if (!FormValidator.normalize(input.get(attribute)).isEmpty()) return;
@@ -936,6 +1025,8 @@ public class GroupService {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = entries.readInNamespace(def, dn, List.of(def.titleAttribute()));
     if (!ownsContainer(user, def, parentOf(e.dn()))) throw ApiException.forbidden("Only an owner of the group's organizational unit can delete it");
+    // Deleting an administrators' group, then creating it again, would change who administers the portal.
+    requireUnprivileged(user, def, e.dn());
     String name = title(def, e);
     entries.remove(user, def, e.dn(), VIA_CONTAINER_OWNER);
     try {
@@ -1175,6 +1266,8 @@ public class GroupService {
     String why = note == null || note.isBlank() ? null : note.trim();
     if (why != null && why.length() > MAX_REASON) throw ApiException.badRequest("The note is too long", Map.of("note", "At most " + MAX_REASON + " characters"));
     DirectoryDefinition def = managedDefinition(user, r.definitionId());
+    // Refused before the request is closed: it stays open for an administrator to decide.
+    if (approve) requireUnprivileged(user, def, r.groupDn());
     LocalDate ends = approve ? approvedUntil(def, r, until) : null;
     String granted = ends == null ? null : ends.toString();
     AuditLog.Draft event = audit.event(approve ? "group.access-approved" : "group.access-rejected").by(user).definition(def.id())

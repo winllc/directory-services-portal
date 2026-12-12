@@ -247,6 +247,31 @@ class MetricsTest extends ApiTestSupport {
     assertThat(seen).hasSize(600).doesNotHaveDuplicates();
   }
 
+  /** MET-01, as reproduced: a reader's pattern that loops without reading input pinned a metrics thread until restart. */
+  @Test
+  void aPatternThatWouldPinAMetricsThreadIsRefusedAndChartsCarryOn() throws Exception {
+    Client alice = login("alice");
+    String pinning = "(?:(?:\\z){2147483647}){2147483647}";
+    for (int i = 0; i < 4; i++) {
+      long start = System.nanoTime();
+      JsonNode r = evaluate(alice, widget("pin" + i, "def-staff", "distribution", "attribute", "mail", "transform", "regex",
+          "transformArg", pinning));
+      assertThat(r.get("pin" + i).get("details").get("transformArg").asString()).contains("Repetition counts above 1000");
+      assertThat((System.nanoTime() - start) / 1_000_000).isLessThan(5_000);
+    }
+    // Nested small counts and chained empty choices are refused too.
+    JsonNode r = evaluate(alice,
+        widget("nested", "def-staff", "distribution", "attribute", "mail", "transform", "regex", "transformArg", "(?:(?:\\z){1000}){1000}"),
+        widget("chained", "def-staff", "distribution", "attribute", "mail", "transform", "regex", "transformArg",
+            "(?:\\z|\\z)".repeat(28) + "(?!)"),
+        widget("n", "def-staff", "count"),
+        widget("domains", "def-staff", "distribution", "attribute", "mail", "transform", "regex", "transformArg", "@(.+)$"));
+    assertThat(r.get("nested").get("details").get("transformArg").asString()).contains("can match nothing");
+    assertThat(r.get("chained").get("details").get("transformArg").asString()).contains("too many ways");
+    assertThat(r.get("n").get("result").get("total").asLong()).isEqualTo(8);
+    assertThat(rows(r.get("domains").get("result"))).containsKey("example.com");
+  }
+
   @Test
   void userRegexesRunWithATimeBudget() {
     // Polynomial backtracking: without the budget this runs for minutes.

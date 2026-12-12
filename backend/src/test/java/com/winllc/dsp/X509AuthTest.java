@@ -377,6 +377,30 @@ class X509AuthTest extends ApiTestSupport {
   }
 
   @Test
+  void autoLoginOverTheSignInLimitSaysWhyInsteadOfSigningIn() throws Exception {
+    props.getX509().setAutoLogin(true);
+    props.getLogin().setRateLimitPerMinute(1);
+    try {
+      X509Certificate c = cert("CN=alice");
+      MvcResult first = mvc.perform(get("/api/auth/me").with(x509(c)).with(r -> {
+        r.setRemoteAddr("10.67.1.1");
+        return r;
+      })).andReturn();
+      assertThat(body(first).get("user").get("username").asString()).isEqualTo("alice");
+      // A new browser from the same address: over the limit, no sign-in and no failure; the page says why.
+      MvcResult second = mvc.perform(get("/api/auth/me").with(x509(c)).with(r -> {
+        r.setRemoteAddr("10.67.1.1");
+        return r;
+      })).andReturn();
+      assertThat(status(second)).isEqualTo(200);
+      assertThat(body(second).get("user").isNull()).isTrue();
+      assertThat(body(second).get("certificateError").asString()).startsWith("Too many sign-in attempts from this address");
+    } finally {
+      props.getLogin().setRateLimitPerMinute(0);
+    }
+  }
+
+  @Test
   void passwordSignInCanBeDisabled() throws Exception {
     props.setPasswordLoginEnabled(false);
     MvcResult pw = anonymous(json(post("/api/auth/login"), Map.of("username", "alice", "password", "password")));

@@ -2,6 +2,8 @@
 
 Audit date: 2026-12-12, revision `5792c26`. Paths are relative to `backend/src/main/java/com/winllc/dsp/` unless they start with `web/`, `shared/` or `deploy/`.
 
+**Remediation status:** the findings below describe revision `5792c26`. Batch A fixed FE-01 and AUD-07, and Batch B fixed ENT-01. Each fix has regression tests; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The line numbers below refer to the audited revision.
+
 **Severity:** Critical / High / Medium / Low / Informational, as defined in the audit brief.
 
 **Confidence:**

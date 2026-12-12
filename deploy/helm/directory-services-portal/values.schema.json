@@ -331,6 +331,10 @@
             }
           }
         },
+        "signInLimitPerMinute": {
+          "type": "integer",
+          "minimum": 0
+        },
         "extraEnv": {
           "type": "array"
         },
@@ -786,6 +790,10 @@
             "lockoutWindow": {
               "type": "string",
               "pattern": "^([0-9]+(ns|us|ms|s|m|h|d)?)?$"
+            },
+            "rateLimitPerMinute": {
+              "type": "integer",
+              "minimum": 0
             }
           }
         },

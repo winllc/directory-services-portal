@@ -89,6 +89,28 @@ class HelpersTest {
     assertThat(r.values()).isEqualTo(Map.of("mail", List.of("a@b.co")));
   }
 
+  private static FormField patterned(String pattern) {
+    return new FormField("code", "employeeNumber", "Code", null, "text", false, false, false, false, null, pattern, null, null, null, null,
+        null, null);
+  }
+
+  /** ENT-07: a form pattern is checked when the form is saved, compiled once, and matched with a budget. */
+  @Test
+  void formPatternsAreCheckedWhenSavedAndStoredOnesKeepWorking() {
+    FormField safe = patterned("[A-Z]{2}\\d{4}");
+    assertThat(FormValidator.validateField(safe, List.of("AB1234"), null)).isNull();
+    assertThat(FormValidator.validateField(safe, List.of("ab1234"), null)).contains("does not match");
+    assertThat(FormValidator.validateField(safe, List.of("A".repeat(5000)), null)).contains("too long to check");
+    // Saved before the checks existed: still used as written (with the budget), so entries can still be edited.
+    FormField stored = patterned("(\\w*)+");
+    assertThat(FormValidator.validateField(stored, List.of("abc"), null)).isNull();
+    assertThat(FormValidator.validateField(stored, List.of("a-b"), null)).contains("does not match");
+    // Saving the form again asks for a pattern the budget can stop.
+    FormLinter.Lint lint = FormLinter.lint("T", List.of("inetOrgPerson"), "uid", List.of(FORM.fields().get(0), stored), null);
+    assertThat(lint.errors()).anyMatch(e -> e.contains("Code") && e.contains("can match nothing"));
+    assertThat(FormLinter.lint("T", List.of("inetOrgPerson"), "uid", List.of(FORM.fields().get(0), safe), null).errors()).isEmpty();
+  }
+
   @Test
   void lintsFormsAgainstTheSchema() throws Exception {
     SchemaIndex index = new SchemaIndex(SchemaMapper.toSnapshot(Schema.getDefaultStandardSchema(), "cn=schema"));

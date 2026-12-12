@@ -2,6 +2,8 @@
 
 Audit date: 2026-12-12, revision `5792c26`. Paths are relative to `backend/src/main/java/com/winllc/dsp/` unless they start with `web/`, `deploy/` or `com/enssolutions/`. Conventions are as in [BUG_REPORT.md](BUG_REPORT.md).
 
+**Remediation status:** the findings below describe revision `5792c26`. Fixed since, with regression tests (see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md)): Batch A fixed AUD-04, SEC-02 and SEC-04. Batch B fixed MET-01, SEC-01, SEC-03, ENT-02, ENT-07 and GRP-02. Batch B also added a guard this report did not list: a pattern deep enough to overflow the regex engine's stack is now refused (`SafeRegex.TooComplexException`). For GRP-02, it now also covers an owner of the groups' organizational unit deleting an administrators' group and creating it again with themselves as a member. The line numbers below refer to the audited revision.
+
 This was a defensive review.
 - **Approach:** Runtime checks ran only against a local demo server on synthetic data. No external systems were contacted, and no exploit code beyond minimal reproductions was written.
 - **Redaction:** No credentials, tokens or production data appear in this report. Demo passwords from the public demo seed are not repeated here.

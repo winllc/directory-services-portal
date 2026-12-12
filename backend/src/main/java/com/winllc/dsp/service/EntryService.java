@@ -40,6 +40,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -565,7 +566,39 @@ public class EntryService {
       DirectoryEntry current) {
     FormValidator.Result result = FormValidator.validate(form, values, mode, resolveOptions(def, form, values, current));
     if (!result.errors().isEmpty()) throw ApiException.badRequest("Some fields are invalid", result.errors());
-    return result.values();
+    Map<String, List<String>> out = new LinkedHashMap<>(result.values());
+    Map<String, String> errors = new LinkedHashMap<>();
+    for (FormField f : form.fields()) {
+      String key = f.attribute().toLowerCase();
+      if (!out.containsKey(key) || !LdapDirectory.isBinary(f.attribute())) continue;
+      try {
+        out.put(key, binaryValues(f, out.get(key)));
+      } catch (ApiException e) {
+        errors.put(key, f.label() + " must be base64-encoded");
+      }
+    }
+    if (!errors.isEmpty()) throw ApiException.badRequest("Some fields are invalid", errors);
+    return out;
+  }
+
+  /**
+   * A binary field's values (base64, as entries are read) in the form the directory returns them,
+   * so an unchanged value compares equal and the directory is given the bytes they encode
+   * ({@link LdapDirectory#add}); other fields' values as they are.
+   *
+   * @throws ApiException (400) when a value is not base64
+   */
+  static List<String> binaryValues(FormField field, List<String> values) {
+    if (values == null || values.isEmpty() || !LdapDirectory.isBinary(field.attribute())) return values;
+    List<String> out = new ArrayList<>(values.size());
+    for (String v : values) {
+      try {
+        out.add(Base64.getEncoder().encodeToString(LdapDirectory.decodeValue(field.attribute(), v)));
+      } catch (IllegalArgumentException e) {
+        throw ApiException.badRequest("Some fields are invalid", Map.of(field.attribute().toLowerCase(), field.label() + " must be base64-encoded"));
+      }
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------------------
@@ -749,7 +782,7 @@ public class EntryService {
       if (newRdn != null && key.equals(rdnKey)) {
         // The rename sets the new value and removes the old one; anything more is set after it.
         renameChange = change(attr, prev, next);
-        if (next.size() > 1) afterRename.add(new Modification(ModificationType.REPLACE, attr, next.toArray(String[]::new)));
+        if (next.size() > 1) afterRename.add(LdapDirectory.modification(ModificationType.REPLACE, attr, next));
         continue;
       }
       if (MEMBER_ATTRIBUTES.contains(key)) {
@@ -776,7 +809,8 @@ public class EntryService {
       if (next.isEmpty()) {
         if (!prev.isEmpty()) changes.add(new Modification(ModificationType.DELETE, attr));
       } else {
-        changes.add(new Modification(ModificationType.REPLACE, attr, next.toArray(String[]::new)));
+        // A binary attribute's base64 values are written as the bytes they encode.
+        changes.add(LdapDirectory.modification(ModificationType.REPLACE, attr, next));
       }
     }
     if (!recorded.isEmpty() || newRdn != null) requireStillInDefinition(def, form, index, written, "The entry would no longer belong to this directory");
@@ -887,12 +921,15 @@ public class EntryService {
       event.target("entry", current.dn(), name);
       String attr = field.attribute();
       String key = attr.toLowerCase();
+      // Binary values as the directory returns them, so they compare with the present ones.
+      List<String> adding = binaryValues(field, add);
+      List<String> removing = binaryValues(field, remove);
       boolean partial = current.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range="));
       List<String> present = current.values(attr);
       Set<String> presentKeys = valueKeys(present, dnValued);
-      Set<String> removeKeys = valueKeys(remove, dnValued);
-      List<String> toAdd = partial ? List.copyOf(add) : add.stream().filter(v -> !presentKeys.contains(valueKey(v, dnValued))).toList();
-      List<String> toRemove = partial ? List.copyOf(remove) : present.stream().filter(p -> removeKeys.contains(valueKey(p, dnValued))).toList();
+      Set<String> removeKeys = valueKeys(removing, dnValued);
+      List<String> toAdd = partial ? List.copyOf(adding) : adding.stream().filter(v -> !presentKeys.contains(valueKey(v, dnValued))).toList();
+      List<String> toRemove = partial ? List.copyOf(removing) : present.stream().filter(p -> removeKeys.contains(valueKey(p, dnValued))).toList();
       Set<String> addKeys = valueKeys(toAdd, dnValued);
       toRemove = toRemove.stream().filter(v -> !addKeys.contains(valueKey(v, dnValued))).toList();
       if (!toAdd.isEmpty()) {
@@ -906,8 +943,8 @@ public class EntryService {
       }
       if (toAdd.isEmpty() && toRemove.isEmpty()) return new ValueChange(current.dn(), attr, List.of(), List.of(), partial);
       List<Modification> changes = new ArrayList<>();
-      if (!toAdd.isEmpty()) changes.add(new Modification(ModificationType.ADD, attr, toAdd.toArray(String[]::new)));
-      if (!toRemove.isEmpty()) changes.add(new Modification(ModificationType.DELETE, attr, toRemove.toArray(String[]::new)));
+      if (!toAdd.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.ADD, attr, toAdd));
+      if (!toRemove.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.DELETE, attr, toRemove));
       AuditEvent.Change recorded = change(attr, toRemove, toAdd);
       event.changes(List.of(recorded)).detail("change", "values");
       audit.requireWritable();
@@ -1058,6 +1095,17 @@ public class EntryService {
       throw ApiException.forbidden("Self service is turned off for \"" + def.name() + "\": " + problem + ". Ask an administrator.");
     }
     boolean byDn = "dn".equalsIgnoreCase(am.userAttribute());
+    // A user who can change the attribute on their own entry by an ordinary write grant elsewhere
+    // could set it to a colleague's value and be matched to the colleague's entry here. Unless they
+    // may write this directory anyway, self service by that attribute is refused for them.
+    if (!byDn && !access(user, def).atLeast(AccessLevel.WRITE)) {
+      DirectoryDefinition via = ownAttributeWritableVia(user, am.userAttribute(), def, config);
+      if (via != null) {
+        throw ApiException.forbidden("Self service in \"" + def.name() + "\" finds your entry by \"" + am.userAttribute()
+            + "\", which you can change on your own entry in \"" + via.name() + "\", so it is not available to you. Ask an"
+            + " administrator to match by an attribute users can't change, such as the DN or entryUUID.");
+      }
+    }
     List<String> values = userAttributeValues(user, am.userAttribute());
     if (values.isEmpty()) return List.of();
     Filter filter = Filter.createANDFilter(
@@ -1073,6 +1121,36 @@ public class EntryService {
           + "), so none is treated as yours. Ask an administrator.");
     }
     return found;
+  }
+
+  /**
+   * A definition other than {@code matching} where {@code user} may write their own entry (a write
+   * grant, their entry within its base, scope and filter) and its form lets them change
+   * {@code attribute}; null when there is none. Self service itself is {@link SelfMatchCheck}'s.
+   * Should the directory not answer whether the entry is in it, it is taken to be.
+   */
+  private DirectoryDefinition ownAttributeWritableVia(SessionUser user, String attribute, DirectoryDefinition matching,
+      com.winllc.dsp.store.StoreData config) {
+    for (DirectoryDefinition d : config.definitions) {
+      if (d.id().equals(matching.id()) || d.readOnly() || !directories.same(d.directory(), user.directory())) continue;
+      int depth = Dns.depthBelow(user.dn(), d.baseDn());
+      if (depth < 1 || ("one".equals(d.scope()) && depth != 1)) continue;
+      FormDefinition form = config.forms.stream().filter(f -> f.id().equals(d.formId())).findFirst().orElse(null);
+      if (form == null) continue;
+      SchemaIndex index = schema.mergedIndex(d.directory());
+      String wanted = index.primaryAttributeName(attribute);
+      boolean editable = form.fields().stream()
+          .anyMatch(f -> FormValidator.isWritable(form, f, FormValidator.Mode.UPDATE) && index.primaryAttributeName(f.attribute()).equalsIgnoreCase(wanted));
+      if (!editable || !access(user, d).atLeast(AccessLevel.WRITE)) continue;
+      try {
+        if (ldap(d).search(user.dn(), SearchScope.BASE, baseFilter(d, form), 1, List.of("1.1")).entries().isEmpty()) continue;
+      } catch (RuntimeException e) {
+        org.slf4j.LoggerFactory.getLogger(EntryService.class).debug("Could not tell whether {} is in \"{}\": taken to be",
+            com.winllc.dsp.util.LogSafe.of(user.dn()), com.winllc.dsp.util.LogSafe.of(d.name()));
+      }
+      return d;
+    }
+    return null;
   }
 
   private void assertSelf(SessionUser user, DirectoryDefinition def, FormDefinition form, String dn) {

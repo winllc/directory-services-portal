@@ -134,7 +134,7 @@ public class MetricEngine {
         for (Map.Entry<Integer, Aggregator> p : pending.entrySet()) {
           RuntimeException ex = failed.get(p.getKey());
           if (ex != null) {
-            out.put(ids[p.getKey()], ex instanceof SafeRegex.TimeoutException
+            out.put(ids[p.getKey()], ex instanceof SafeRegex.LimitException
                 ? new Outcome(null, ex.getMessage(), Map.of("transformArg", ex.getMessage()), null)
                 : Outcome.failed(ex));
             continue;

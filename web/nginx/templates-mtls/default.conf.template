@@ -13,6 +13,10 @@ map "$ssl_client_verify:$uri" $dsp_client_cert {
     default "";
 }
 
+# Sign-in requests per client address (WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh): a flood
+# is refused here, before the API's own per-address limit (LOGIN_RATE_LIMIT_PER_MINUTE).
+${DSP_SIGN_IN_ZONE}
+
 server {
     listen 8080;
     server_name _;
@@ -87,6 +91,21 @@ server {
         proxy_set_header X-DSP-Proxy-Secret "${DSP_PROXY_SECRET}";
         # The verified certificate, in the header the API reads (X509_HEADER, see entrypoint.sh).
         ${DSP_CERT_HEADERS_HTTPS}
+        # Sign-in (password, certificate, the consent banner): everything above, plus the
+        # per-address limit. A nested location runs its own rewrite directives only, hence the set.
+        location ~ ^/api/auth/(login|x509|consent)$ {
+            ${DSP_SIGN_IN_LIMIT}
+            error_page 429 = @dsp_sign_in_limited;
+            set $api_upstream ${API_URL};
+            proxy_pass $api_upstream;
+        }
+    }
+
+    # What a browser gets when the limit refuses a sign-in: the API's error format, so the login
+    # page shows the message.
+    location @dsp_sign_in_limited {
+        default_type application/json;
+        return 429 '{"error":"Too many sign-in attempts from this address. Wait a minute, then try again.","code":"rate_limited"}';
     }
 
     # Hashed build assets never change.

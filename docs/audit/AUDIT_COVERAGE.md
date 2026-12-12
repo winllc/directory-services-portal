@@ -34,9 +34,9 @@ Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision
 | 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
 | 6 Reporting | Done (this directory) |
-| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1) approved on 2026-12-12; all other items await approval |
-| 8 Implementation | Batch A done (REMEDIATION_PLAN, Implementation log) |
-| 9 Final verification | Done for Batch A (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
+| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1) and Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) approved on 2026-12-12; all other items await approval |
+| 8 Implementation | Batches A and B done, which completes Phase 1 (REMEDIATION_PLAN, Implementation log) |
+| 9 Final verification | Done for Batches A and B (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
 
 ## 3. Modules and files reviewed
 
@@ -108,6 +108,8 @@ The test suites were executed (§4). Test sources were read only to find coverag
 | Playwright Chromium | Scripted navigation (150 SPA navigations), request logging, heap sampling | No leaks or console errors; request counts |
 | Vitest scratch tests | Real components with user-event | FE-01 confirmation |
 | `javap` (reviewers) | JDK `Pattern$GroupCurly`, UnboundID pool defaults, Spring Boot scheduler default | Supporting evidence for MET-01, ENT-06, JOB-07 |
+
+Added for remediation (Batch B): `nginx` 1.24 and `gettext-base` (apt) to render and check the web templates; `shellcheck`; Helm 3.16.4 (in the scratch folder) for `helm lint` and `helm template`; the demo server again for B-10 and B-12.
 
 Not available: OWASP Dependency-Check, Trivy/Grype for the filesystem (offline databases), k6/JMeter/Gatling, Lighthouse, async-profiler, Docker.
 

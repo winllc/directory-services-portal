@@ -2,6 +2,8 @@
 
 Audit date: 2026-12-12, revision `5792c26`. Paths are relative to `backend/src/main/java/com/winllc/dsp/` unless they start with `web/`, `deploy/` or `backend/src/main/resources/`. Conventions are as in [BUG_REPORT.md](BUG_REPORT.md).
 
+**Remediation status:** the findings below describe revision `5792c26`. Batch A fixed AUD-05 and JOB-07. Batch B fixed MET-02 and ANA-06, and the MET-01 hang that MET-02 builds on. Each fix has regression tests; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The measurements in this report were taken before those fixes and were not repeated.
+
 **Important:** every number in this report was measured in this audit's environment, which is described in §1, or is marked as an estimate or hypothesis. No number is extrapolated into a promised improvement.
 
 ## 1. Measurement environment and its limits

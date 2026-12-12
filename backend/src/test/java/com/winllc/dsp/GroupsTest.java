@@ -525,6 +525,65 @@ class GroupsTest extends ApiTestSupport {
     assertThat(status(login("admin").put("/api/admin/definitions/def-groups", def))).isEqualTo(400);
   }
 
+  /**
+   * GRP-02: group access never makes a portal administrator. The demo's administrators' group
+   * (directory-admins) is guarded even when the definition's filters would open it: joining,
+   * approving, adding members, owners and end dates, and deleting or creating it as an owner of
+   * its organizational unit are refused to all but administrators and editors.
+   */
+  @Test
+  void anAdministratorsGroupIsNeverJoinedOrGrantedThroughGroupAccess() throws Exception {
+    String carolDn = "uid=carol,ou=people," + B;
+    String daveDn = "uid=dave,ou=people," + B;
+    // Misconfigured on purpose: no request filter, and an open filter that names the group.
+    setGroups(groups(Map.of("openFilter", "(|(cn=directory-admins)(cn=social-club))", "ownersManageOwners", true,
+        "containerOwnerAttribute", "seeAlso", "allowLeave", true)));
+    Client dave = login("dave");
+    Map<String, JsonNode> all = byName(body(dave.get("/api/groups")));
+    assertThat(all.get("directory-admins").get("open").asBoolean()).isFalse();
+    assertThat(all.get("social-club").get("open").asBoolean()).isTrue();
+    assertThat(body(dave.get("/api/groups/def-groups/group" + q(ADMINS))).get("group").get("open").asBoolean()).isFalse();
+    MvcResult joined = dave.post("/api/groups/def-groups/join" + q(ADMINS), null);
+    assertThat(status(joined)).as(joined.getResponse().getContentAsString()).isEqualTo(403);
+    assertThat(member(dave, ADMINS)).isFalse();
+
+    // Asking is allowed; an owner who isn't an administrator can't grant it, nor add anyone.
+    String asked = ask(dave, ADMINS, "Please");
+    directory.modify(ADMINS, List.of(new Modification(ModificationType.ADD, "owner", carolDn)));
+    Client carol = login("carol");
+    assertThat(status(carol.post("/api/groups/requests/" + asked + "/approve", Map.of()))).isEqualTo(403);
+    assertThat(requests.find(asked).pending()).isTrue();
+    assertThat(status(carol.post("/api/groups/def-groups/members" + q(ADMINS), Map.of("add", List.of(carolDn), "remove", List.of()))))
+        .isEqualTo(403);
+    assertThat(status(carol.post("/api/groups/def-groups/owners" + q(ADMINS), Map.of("add", List.of(daveDn), "remove", List.of()))))
+        .isEqualTo(403);
+    String until = LocalDate.now(ZoneOffset.UTC).plusDays(30).toString();
+    assertThat(status(carol.post("/api/groups/def-groups/members/until" + q(ADMINS),
+        Map.of("member", "uid=admin,ou=people," + B, "until", until)))).isEqualTo(403);
+    assertThat(body(carol.get("/api/groups/def-groups/group" + q(ADMINS))).get("canManageOwners").asBoolean()).isFalse();
+    assertThat(member(carol, ADMINS)).isFalse();
+    // Removing members still works: it takes rights away.
+    directory.modify(ADMINS, List.of(new Modification(ModificationType.ADD, "member", "uid=bob,ou=people," + B)));
+    MvcResult removed = carol.post("/api/groups/def-groups/members" + q(ADMINS), Map.of("add", List.of(), "remove", List.of("uid=bob,ou=people," + B)));
+    assertThat(status(removed)).as(removed.getResponse().getContentAsString()).isEqualTo(200);
+    // Other groups carol owns are unaffected.
+    assertThat(body(carol.get("/api/groups/def-groups/group" + q(ENGINEERING))).get("canManageOwners").asBoolean()).isTrue();
+
+    // An owner of ou=groups can't delete the group to create it again with herself in it.
+    ownUnit(GROUPS_OU, carolDn);
+    assertThat(body(carol.get("/api/groups/def-groups/group" + q(ADMINS))).get("canDelete").asBoolean()).isFalse();
+    assertThat(body(carol.get("/api/groups/def-groups/group" + q(ENGINEERING))).get("canDelete").asBoolean()).isTrue();
+    assertThat(status(carol.del("/api/groups/def-groups/group" + q(ADMINS)))).isEqualTo(403);
+    assertThat(status(carol.post("/api/groups/def-groups/group", Map.of("container", GROUPS_OU, "values", Map.of("cn", "Directory-Admins")))))
+        .isEqualTo(403);
+    assertThat(entry(ADMINS)).isNotNull();
+
+    // An administrator still decides it.
+    MvcResult approved = login("admin").post("/api/groups/requests/" + asked + "/approve", Map.of());
+    assertThat(status(approved)).as(approved.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(member(dave, ADMINS)).isTrue();
+  }
+
   /** The audit events of an action whose {@code details[key]} is {@code value}, newest first (the trail spans the class's tests). */
   List<JsonNode> events(String action, String key, String value) throws Exception {
     List<JsonNode> out = new ArrayList<>();

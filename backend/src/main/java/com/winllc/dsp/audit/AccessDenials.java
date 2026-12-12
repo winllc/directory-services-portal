@@ -35,7 +35,8 @@ import org.springframework.stereotype.Component;
  * whatever its address ({@code details.anyAddress}), so the map cannot grow without bound.
  *
  * <p>The same collapsing records a wrong or revoked token on the SIEM pull API as a failed
- * {@code auth.login} (method {@code api-token}), per network block.
+ * {@code auth.login} (method {@code api-token}), per network block, and sign-ins the per-address
+ * limit refused ({@link #signInRefused}), per network block and method.
  */
 @Component
 public class AccessDenials {
@@ -70,6 +71,8 @@ public class AccessDenials {
 
     boolean anyPath;
     boolean anyAddress;
+    /** auth.login windows: the sign-in method (api-token, password, x509). */
+    String loginMethod;
     /** The network block, for windows that collapse a block (anonymous denials, refused tokens). */
     String network;
     /** Anonymous windows only: a sample of the distinct paths, and the hashes of those counted. */
@@ -150,8 +153,21 @@ public class AccessDenials {
   public void tokenRefused(HttpServletRequest request) {
     Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), request.getRequestURI(),
         "invalid or revoked token", null, request.getRemoteAddr(), request.getHeader("User-Agent"));
+    fresh.loginMethod = "api-token";
     fresh.network = AddressBlocks.of(request.getRemoteAddr());
     collapse("token|" + fresh.network, "token|*", fresh, true);
+  }
+
+  /**
+   * A sign-in ({@code method} password or x509) refused before it was tried, by the per-address
+   * limit: a failed {@code auth.login} with {@code reason}, collapsed per network block and method.
+   */
+  public void signInRefused(HttpServletRequest request, String method, String reason) {
+    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), request.getRequestURI(), reason, null,
+        request.getRemoteAddr(), request.getHeader("User-Agent"));
+    fresh.loginMethod = method;
+    fresh.network = AddressBlocks.of(request.getRemoteAddr());
+    collapse("sign-in|" + method + "|" + fresh.network, "sign-in|" + method + "|*", fresh, true);
   }
 
   /**
@@ -185,7 +201,7 @@ public class AccessDenials {
 
   private void recordFirst(Window w) {
     if (w.action.equals("auth.login")) {
-      AuditLog.Draft d = audit.event("auth.login").anonymous(null).detail("method", "api-token").detail("path", w.path)
+      AuditLog.Draft d = audit.event("auth.login").anonymous(null).detail("method", w.loginMethod).detail("path", w.path)
           .detail("count", 1);
       flags(d, w);
       d.failed(w.reason);
@@ -231,7 +247,7 @@ public class AccessDenials {
 
   private void recordRepeats(Window w) {
     if (w.action.equals("auth.login")) {
-      AuditLog.Draft d = audit.event("auth.login").source(w.ip, w.userAgent).anonymous(null).detail("method", "api-token")
+      AuditLog.Draft d = audit.event("auth.login").source(w.ip, w.userAgent).anonymous(null).detail("method", w.loginMethod)
           .detail("path", w.path).detail("count", w.repeats).detail("collapsed", true)
           .detail("firstAt", AuditLog.TIME.format(w.start)).detail("lastAt", AuditLog.TIME.format(w.last));
       flags(d, w);

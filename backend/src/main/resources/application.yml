@@ -135,9 +135,12 @@ portal:
   login-hint: ${LOGIN_HINT:}
   # Failed password sign-ins: after max-failures within lockout-window (from the first failure),
   # further attempts for that user name from that address are refused until the window ends.
+  # rate-limit-per-minute: sign-in attempts (password, certificate, consent) per client address
+  # (an IPv6 /64), whatever the user name; 0 = no limit.
   login:
     max-failures: ${LOGIN_MAX_FAILURES:8}
     lockout-window: ${LOGIN_LOCKOUT_WINDOW:15m}
+    rate-limit-per-minute: ${LOGIN_RATE_LIMIT_PER_MINUTE:30}
   # How often a signed-in user's groups and administrator status are read again from the
   # directory (checked on request; 0 = only at sign-in).
   group-refresh-interval: ${GROUP_REFRESH_INTERVAL:5m}
@@ -159,6 +162,8 @@ portal:
     analysis-threads: ${JOBS_ANALYSIS_THREADS:2}
     max-active-per-user: ${JOBS_MAX_ACTIVE_PER_USER:5}
     retain-minutes: ${JOBS_RETAIN_MINUTES:1440}
+    # A metrics computation (dashboard, overview, explorer) running longer than this is stopped.
+    metrics-timeout-minutes: ${JOBS_METRICS_TIMEOUT_MINUTES:10}
   # The optional shared database (PostgreSQL) that lets several API replicas run side by side:
   # sessions, the sign-in lockout, configuration, the audit store, jobs and cluster locks. Unset,
   # all of these stay in memory and DATA_DIR as before (a single instance). Prefer

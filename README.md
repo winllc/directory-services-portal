@@ -682,7 +682,11 @@ seconds after its check ends, so a hung directory never holds the probe past its
   user attribute in any self-service form: otherwise a user who can edit `mail` could claim a
   colleague's entry), and must find exactly one entry unless the user attribute is `dn` (entries
   that name the user, such as their devices). The form linter warns before a form makes a match
-  attribute self-editable.
+  attribute self-editable. It is also refused for a user who can change the user attribute on
+  their own entry through an ordinary write grant on another definition (one holding their entry
+  whose form lets them edit it), unless they may write the matching definition anyway: they would
+  otherwise be one `mail` change away from a colleague's entry. Prefer an attribute nobody can
+  change, such as the DN or `entryUUID`.
 - **Export** a directory's entries, or the current search's, as CSV or LDIF; **import** CSV or LDIF
   (checked first) where the user may write; export and change a group's members in bulk. See
   [Import and export](#import-and-export).
@@ -761,6 +765,12 @@ seconds after its check ends, so a hung directory never holds the probe past its
     the members of groups one doesn't own. Those who may edit the definition keep creating and
     deleting in the directory editor, as before. Like that, both need the directory editor's
     license, and a license that isn't read-only.
+- **Administrators' groups are guarded.** A group whose members are portal administrators (the
+  directory's `ADMIN_GROUPS`, or an `SSO_*_ADMIN_GROUPS` entry given as a DN) is never open, and
+  only an administrator or someone who may edit the definition can approve a request for it, add
+  members or owners, change an end date, or delete or create it as an owner of its unit (403 for
+  anyone else). Requests can still be made, and removing members works as for other groups. If
+  the open-group filter matches such a group, the API logs a warning at startup.
 - **My groups** lists the user's groups. Members can **leave** a group when its directory allows
   it; otherwise they ask the owners.
 - **Settings** (per definition): the member field (automatic: member, uniqueMember or memberUid),
@@ -906,8 +916,11 @@ the background (see [Background tasks](#background-tasks)).
   entry timestamps. Extra filters follow the same rule, so a filter can't be used to probe
   values the user couldn't otherwise see. Password attributes can never be charted or filtered
   on.
-- User-supplied regular expressions run with a time budget, so a pathological pattern fails
-  that chart instead of tying up the server.
+- User-supplied regular expressions run with a time budget (50 ms per value, 2 s per chart), so
+  a pathological pattern fails that chart instead of tying up the server. Patterns the budget
+  can't stop are refused when they are entered: counts above 1000, a repeated part that can match
+  nothing (such as `(a*)+`), and back-references. Values longer than 4096 characters are not
+  matched.
 - At most `METRICS_MAX_ENTRIES` entries are read per directory; larger results are marked as
   partial.
 
@@ -967,7 +980,9 @@ Analyses, and metrics that take a while, run on the server independently of the 
   computing it again; asking for the same thing while it runs joins the running task.
 - Tasks belong to the user who started them. Each user can have `JOBS_MAX_ACTIVE_PER_USER` tasks
   running or queued. Metrics and analyses have separate worker pools (`JOBS_METRICS_THREADS`,
-  `JOBS_ANALYSIS_THREADS`), so a long analysis never holds up dashboards. Finished tasks are kept
+  `JOBS_ANALYSIS_THREADS`), so a long analysis never holds up dashboards. One user's metrics tasks
+  use at most half of the metrics threads; their other tasks wait their turn (shown as queued). A
+  metrics task stops (fails) after `JOBS_METRICS_TIMEOUT_MINUTES` (10). Finished tasks are kept
   for `JOBS_RETAIN_MINUTES`.
 - Tasks live in the API's memory: a restart cancels running ones (saved analysis results on disk
   are kept). Run a single API instance.
@@ -1132,6 +1147,9 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   base64-encoded, `attr:: …`). *Check file* runs every row without writing and shows what would be created,
   updated, left unchanged or refused, with the field messages; *Import* then writes. Existing
   entries get the values given (an empty cell leaves an attribute alone); others are created;
+  binary attributes (`jpegPhoto`, `userCertificate`, `userSMIMECertificate`, `cACertificate`, ...)
+  are read and written as base64 in CSV and on forms, and as their bytes in LDIF (a value that is
+  not base64 is refused);
   the import can be limited to only creating or only updating. Each entry goes through the same
   permission checks, namespace, form validation and audit (`entry.create`, `entry.update`) as the
   entry form; the import itself is audited as `data.imported`. Limits: `IMPORT_MAX_BYTES` (5 MiB;
@@ -1171,7 +1189,7 @@ Splunk or any SIEM.
 
 | Category | Actions |
 |---|---|
-| authentication | `auth.login` (success or failure; `details.method` `password` or `x509`, the attempted user name or certificate subject, serial and issuer, and the reason on failure), `auth.logout`, `auth.lockout` (`LOGIN_MAX_FAILURES` failures within `LOGIN_LOCKOUT_WINDOW`, by default 8 in 15 minutes; severity alert), `auth.session-expired` (reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`, see [Sessions](#sessions)), `auth.consent-acknowledged` (see [Notice and consent banner](#notice-and-consent-banner)), `auth.password-changed` / `auth.password-reset` (a password attribute changed through *My profile* / by an administrator) |
+| authentication | `auth.login` (success or failure; `details.method` `password` or `x509`, the attempted user name or certificate subject, serial and issuer, and the reason on failure; attempts `LOGIN_RATE_LIMIT_PER_MINUTE` refused are one failure per network block and minute, with `details.count`), `auth.logout`, `auth.lockout` (`LOGIN_MAX_FAILURES` failures within `LOGIN_LOCKOUT_WINDOW`, by default 8 in 15 minutes; severity alert), `auth.session-expired` (reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`, see [Sessions](#sessions)), `auth.consent-acknowledged` (see [Notice and consent banner](#notice-and-consent-banner)), `auth.password-changed` / `auth.password-reset` (a password attribute changed through *My profile* / by an administrator) |
 | authorization | `access.denied` for every 403: role refused, `license_required`, `license_read_only`, `feature_not_licensed`, CSRF header missing, the portal's own permission checks (method, path, reason code). Identical denials within 60 s are folded into one more event with `details.count`: for a signed-in user, the same path and reason; for anonymous requests, the same reason from the same network block (`details.network`, the /24 or /64) whatever the path, with a sample in `details.paths` and `details.distinctPaths` |
 | account | `grant.save`, `grant.revoke`: permissions on directories for users and groups |
 | data | `entry.create`, `entry.update`, `entry.self_update`, `entry.delete` (each changed attribute as `<attribute>.old` / `.new`; a delete keeps every attribute the entry held, on its form or not, with secrets as `[redacted]` and binary values such as `jpegPhoto` in base64; a rename records `previousDn`; an update whose rename the directory refused after its other changes were made is recorded as what was done, with `partial`; like every detail, each attribute's values are cut at 1,000 characters), `form.*`, `definition.*`, `schema.import`, `schema.attribute_type.*`, `schema.object_class.*`, `analysis.export` and `data.exported` (findings CSV, schema export) |
@@ -1652,8 +1670,9 @@ Session controls (DISA STIG; the ENS platform baseline):
 | `ENS_SESSION_ABSOLUTE_TIMEOUT` | `12h` | a session ends this long after sign-in, whatever its activity |
 | `ENS_SESSION_MAX_PER_USER` | `0` (no limit) | concurrent sessions per user; signing in once more ends the **oldest** (STIG suggests `3`) |
 | `GROUP_REFRESH_INTERVAL` | `5m` | how often a signed-in user's groups and administrator status are read again from the directory, checked on their next request (`0`: only at sign-in). An account that no longer exists, or that the directory marks disabled or locked (as for API tokens), ends its sessions |
-| `LOGIN_MAX_FAILURES` | `8` | failed password sign-ins for one user name from one address before further attempts are refused (`429`, `auth.lockout`) (STIG suggests `3`). Each attempt is counted, atomically, before its password is tried (a success clears the count), so parallel requests can't try more |
-| `LOGIN_LOCKOUT_WINDOW` | `15m` | the window the failures are counted in, from the first; the refusal lasts until it ends. Failures are kept in the API's memory (a restart clears them), or in the shared database (see [High availability](#high-availability-several-api-instances)) |
+| `LOGIN_MAX_FAILURES` | `8` | failed password sign-ins for one user name from one address before further attempts are refused (`429`, `auth.lockout`) (STIG suggests `3`). Each attempt is counted, atomically, before its password is tried (a success clears the count), so parallel requests can't try more. The name is compared as directories compare it (compatibility-normalized, case-insensitive), an IPv6 client by its /64; a name no user can have is refused without being counted. Of the attempts refused after the limit, the first in the window is recorded |
+| `LOGIN_LOCKOUT_WINDOW` | `15m` | the window the failures are counted in, from the first; the refusal lasts until it ends. Failures are kept in the API's memory (a restart clears them; at most 50,000 name and address pairs: beyond that, counts whose window has passed and then arbitrary ones are forgotten early, with a WARN), or in the shared database (see [High availability](#high-availability-several-api-instances)) |
+| `LOGIN_RATE_LIMIT_PER_MINUTE` | `30` | sign-in attempts (password, certificate, certificate auto sign-in) per client address a minute, in a burst of as many, whatever the user name; acknowledging the consent banner has a limit of its own of the same size. Checked before anything is recorded or the directory is asked; over it, `429` with `Retry-After` (auto sign-in shows the reason on the login page instead). Refusals are recorded as failed `auth.login` events collapsed per network block and minute. Counted across replicas with the shared database, an IPv6 client by its /64. Behind a proxy not in `WEB_TRUSTED_PROXIES` every user shares the proxy's limit (a WARN, at most hourly, when a private address reaches it). `0` = no limit |
 
 Idle time counts what the user does: the web client marks its background polling (task progress,
 license and audit status) with `X-DSP-Background: 1`, which keeps nothing alive, so an open but
@@ -1739,6 +1758,7 @@ responses for anyone who reaches it directly:
 | `ENS_COOKIE_SECURE` | `false` | Always mark the session cookie (`DSP_SESSION`) `Secure`, for TLS terminated at a proxy. Over direct TLS it is `Secure` anyway. `COOKIE_SECURE` is the older name and still works |
 | `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works |
 | `WEB_TRUSTED_PROXIES` | | web tier (and the API, which only warns without it): addresses or CIDRs, comma-separated, of proxies in front of the web tier (an ingress controller's pod CIDR, a load balancer, a TLS proxy on the Docker host as the web container sees it) whose `X-Forwarded-For` names the client. nginx then takes the client's address from it (`set_real_ip_from`, `real_ip_recursive`) and forwards that to the API. Unset, everyone behind such a proxy has its address, for the per-address limits and the audit trail alike. List only proxies; `0.0.0.0/0` is refused. Helm: `web.trustedProxies`; native package: in `portal.env`, then run `install.sh` again |
+| `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |
 
 The session cookie is `HttpOnly` and `SameSite=Strict` (stricter than the baseline's `Lax`; the
 browser only ever reaches the API through the same origin).

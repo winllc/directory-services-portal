@@ -140,7 +140,8 @@ compose files (`COMPOSE_FILE`) and ports; the rest configures the portal:
   audit log is writable). `MANAGEMENT_SERVER_PORT` adds a Prometheus endpoint (see the comments
   in `.env`); `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` writes JSON log lines.
 - `ENS_SESSION_*` (idle timeout, administrators' idle timeout, absolute lifetime, sessions per
-  user), `GROUP_REFRESH_INTERVAL` and `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_WINDOW`: session and
+  user), `GROUP_REFRESH_INTERVAL`, `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_WINDOW` and
+  `LOGIN_RATE_LIMIT_PER_MINUTE` (with the web tier's `WEB_SIGN_IN_LIMIT_PER_MINUTE`): session and
   sign-in controls. An `.env` from an earlier release keeps `SESSION_TTL_MINUTES=480`, which still
   applies until you replace it with `ENS_SESSION_IDLE_TIMEOUT` (new installs: `30m`).
 - `ENS_CONSENT_BANNER_ENABLED=true` for the DoD notice-and-consent banner before sign-in (DISA

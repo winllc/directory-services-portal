@@ -121,6 +121,14 @@ public class PortalProperties {
   public static class Login {
     private int maxFailures = 8;
     private Duration lockoutWindow = Duration.ofMinutes(15);
+    /**
+     * Sign-in attempts (password, certificate, consent) per client address a minute, in a burst
+     * of as many; 0 turns the limit off.
+     */
+    private int rateLimitPerMinute = 30;
+
+    public int getRateLimitPerMinute() { return rateLimitPerMinute; }
+    public void setRateLimitPerMinute(int rateLimitPerMinute) { this.rateLimitPerMinute = rateLimitPerMinute; }
 
     public int getMaxFailures() { return maxFailures; }
     public void setMaxFailures(int maxFailures) { this.maxFailures = maxFailures; }
@@ -171,6 +179,8 @@ public class PortalProperties {
     /** How long finished jobs and their results are kept. */
     private int retainMinutes = 24 * 60;
     private int maxJobs = 500;
+    /** A metrics computation that runs longer than this is stopped (it fails). */
+    private int metricsTimeoutMinutes = 10;
 
     public int getMetricsThreads() { return metricsThreads; }
     public void setMetricsThreads(int metricsThreads) { this.metricsThreads = metricsThreads; }
@@ -182,6 +192,8 @@ public class PortalProperties {
     public void setRetainMinutes(int retainMinutes) { this.retainMinutes = retainMinutes; }
     public int getMaxJobs() { return maxJobs; }
     public void setMaxJobs(int maxJobs) { this.maxJobs = maxJobs; }
+    public int getMetricsTimeoutMinutes() { return metricsTimeoutMinutes; }
+    public void setMetricsTimeoutMinutes(int metricsTimeoutMinutes) { this.metricsTimeoutMinutes = metricsTimeoutMinutes; }
   }
 
   /**

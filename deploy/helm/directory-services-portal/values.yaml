@@ -200,6 +200,10 @@ web:
   # failed API tokens, the sign-in lockout) count them together. List only proxies: X-Forwarded-For
   # from a listed address is believed.
   trustedProxies: []
+  # WEB_SIGN_IN_LIMIT_PER_MINUTE: sign-in requests (login, certificate, consent) per client address
+  # a minute that the web tier passes to the API; 0 = no limit here. Keep it at least twice
+  # server.login.rateLimitPerMinute, so the API (which audits refusals) normally answers first.
+  signInLimitPerMinute: 60
 
   extraEnv: []
   extraEnvFrom: []
@@ -439,9 +443,13 @@ server:
   groupRefreshInterval: 5m
   # LOGIN_MAX_FAILURES / LOGIN_LOCKOUT_WINDOW: failed password sign-ins per user name and address
   # before further attempts are refused, and the window they are counted in.
+  # LOGIN_RATE_LIMIT_PER_MINUTE: sign-in attempts (password, certificate, consent) per client
+  # address (an IPv6 /64) a minute, whatever the user name; 0 = no limit. Behind a proxy set
+  # web.trustedProxies, or every user shares the proxy's limit.
   login:
     maxFailures: 8
     lockoutWindow: 15m
+    rateLimitPerMinute: 30
   # ENS_COOKIE_SECURE. "auto": true when browsers use HTTPS (tls.enabled, ingress.tls or an
   # edge/passthrough/reencrypt route), else false. Or true / false.
   cookieSecure: auto
