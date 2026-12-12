@@ -11,7 +11,7 @@ Audit date: 2026-12-12. Repository `winllc/directory-services-portal`, revision 
 - browser checks;
 - targeted reproductions of the most severe findings.
 
-Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to G of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, and items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3. See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The rest of Phases 3–5 still awaits approval. The findings below describe the audited revision.
+Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to H of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3, and nine of the fifteen findings of item 3.11 (sessions, tokens and access checks). See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The rest of Phases 3–5 still awaits approval. The findings below describe the audited revision.
 
 ## 1. Overall health
 
@@ -122,7 +122,7 @@ Ranked by value ÷ risk. Details, dependencies and acceptance criteria are in [R
 
 ## 7. Requires further investigation
 
-- **Shared-database behaviour:** needs Docker and PostgreSQL. Covers CLU-*, DB-*, AUD-03/08/15, JOB-01/04, LIC-03, and the 40 skipped Testcontainers tests.
+- **Shared-database behaviour:** needs PostgreSQL. Covers CLU-*, DB-*, AUD-03/08/15, JOB-01/04 and LIC-03. Since Batch H the existing PostgreSQL tests (43) also run against a local server (`DSP_TEST_DATABASE_URL`), and all pass here; that run found and fixed a Batch F defect in the shared webhook back-off. Multi-replica load and failure behaviour, and the items above that have no PostgreSQL test, are still unverified.
 - **Real AD and OpenLDAP:** ENT-04 and MET-12 (size limits and ranged retrieval), ENT-06 (LDAPS handshake cost of churn), and server-side sort on Active Directory for 2.4. (Batch G tested 2.4 against a local OpenLDAP 2.6 with its sort overlay: see the Implementation log.)
 - **Configuration-dependent access issues:** ENT-02 and GRP-02 need the production definitions to tell whether they are exposed today.
 - **Heap at 100k-entry scale:** MET-04, ANA-01/02, JOB-02.

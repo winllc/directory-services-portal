@@ -34,7 +34,7 @@ Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision
 | 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
 | 6 Reporting | Done (this directory) |
-| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9), Batch F (items 3.3, 3.6, 3.7) and Batch G (item 2.4) approved on 2026-12-12; all other items await approval |
+| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9), Batch F (items 3.3, 3.6, 3.7), Batch G (item 2.4) and Batch H (nine findings of item 3.11: SEC-05, SEC-06, SEC-09, SEC-10, SEC-16, ENT-05, ENT-14, MET-15, GRP-18) approved on 2026-12-12; all other items await approval |
 | 8 Implementation | Batches A to G done: all of Phases 1 and 2, and items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3 (REMEDIATION_PLAN, Implementation log) |
 | 9 Final verification | Done for Batches A to G (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
 
@@ -113,6 +113,8 @@ Added for remediation (Batch F): the same `git worktree` comparison against the 
 
 Added for remediation (Batch G): OpenLDAP 2.6.10 (`slapd`, `ldap-utils`) installed in the container from the distribution's package mirror and run on the loopback interface only, with the `sssvlv` overlay at its defaults and 20,028 synthetic entries, then stopped; small Java probes against it with the LDAP SDK (sorted windows on one and on many connections, what frees a sorted list, answers past the end, scan counts, 4/8/32-thread sorted pages); the B-1 driver against it and against the embedded directory, for the code before the batch (a temporary `git worktree` of `dec8d85`) and after.
 
+Added for remediation (Batch H): a throwaway PostgreSQL 16.15 cluster (the server already in the container image; a new data directory, loopback only, `fsync=off`), reached by the PostgreSQL tests through the new `DSP_TEST_DATABASE_URL` switch instead of Testcontainers; it was stopped and its data directory deleted afterwards. The same `git worktree` comparison against the previous commit, for the API-level and web tests.
+
 Added for remediation (Batch E): the same `git worktree` comparison against the previous commit, with calls to methods the old code lacks stubbed out; UnboundID operation interceptors that cap search and page sizes, lose a modify's answer after the directory made the change, or refuse a modify; a Mockito mail sender that fails for one entry; a governance console stub that can answer 404 for one request or for every path; the old web form files swapped in for one run and restored (checked with `cmp`).
 
 Added for remediation (Batch D): a `git worktree` of the previous commit again, running the new backend tests against the old code; a JDK `HttpServer` stub of the governance console; UnboundID operation interceptors counting searches and entries read; for the web tests, the previous file swapped in for one run and restored (checked with `cmp`).
@@ -145,7 +147,7 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
 
 ## 6. Environmental limitations
 
-1. **No Docker daemon.** The 40 PostgreSQL Testcontainers tests were skipped, and no shared-database (multi-replica) runtime behaviour was exercised. CLU, DB, AUD-03/08/15, JOB-01/04 and LIC-03 are code-based only.
+1. **No Docker daemon.** During the audit and Batches A to G the PostgreSQL Testcontainers tests (40, then 41) were skipped, and no shared-database (multi-replica) runtime behaviour was exercised. CLU, DB, AUD-03/08/15, JOB-01/04 and LIC-03 are code-based only. From Batch H the PostgreSQL tests (43) run against a local PostgreSQL 16 instead (`DSP_TEST_DATABASE_URL`), all passing; they cover two replicas in one JVM against one database, not separate processes under load or a database failing.
 2. **Embedded directory in the same JVM.** Absolute latencies include directory CPU (64.8% of samples), and the in-memory server's paged-results implementation is pathologically slow (13.6 s for 27.5k entries at page size 500), which distorts metrics recount times. No real OpenLDAP or AD was available, so server size limits, ranged retrieval and the LDAPS handshake cost are unmeasured.
 3. **C1-only JIT** (`spring-boot:test-run` adds `-XX:TieredStopAtLevel=1`) and a 4-vCPU container: throughput numbers are lower bounds.
 4. **No k6, JMeter, Gatling, Lighthouse or async-profiler.** Python closed-loop scripts and JFR were used instead. Core Web Vitals (LCP, INP) were not measured.
@@ -173,16 +175,16 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
 | LIC-01 | A clock-jump test in an isolated environment |
 | SEC-02 | A black-holed second directory against a real Kubernetes probe |
 | DB-01, CLU-03 | Toxiproxy fault tests against PostgreSQL |
-| AUD-03, AUD-15, DB-02 | `EXPLAIN ANALYZE` on a populated PostgreSQL before adding indexes. The Batch C changes for AUD-03 (early stop) and AUD-15 (chunked prune), and the batched delivery insert of HOOK-01, were compiled only and need the Testcontainers run in CI |
+| AUD-03, AUD-15, DB-02 | `EXPLAIN ANALYZE` on a populated PostgreSQL before adding indexes. The Batch C changes for AUD-03 (early stop) and AUD-15 (chunked prune), and the batched delivery insert of HOOK-01, ran only as far as the existing PostgreSQL tests reach them (Batch H, local server); they have no test of their own |
 | GRP-01, GRP-14 | Group search against a real governance console under load (Batch D measured a loopback stub) |
 | ENT-03, GRP-12, ANA-03 | Batched one-level reads (OR of up to 100 RDNs) against real OpenLDAP and AD size and filter limits; the time to save a 5,000-member group (B-4) |
 | ENT-06 | The pool limit, the paging release and silently dropped connections against a real OpenLDAP or AD (Batch C changed the pool; the "503 after idle" failure was not reproduced with the in-memory server) |
 | ENT-04, MET-12 | Real AD and OpenLDAP size limits and ranged retrieval (Batch E pages the expiry scan; tested against the embedded server with a 100-entry cap) |
 | ENT-11, GRP-15 | Which production directories list the assertion control (`1.3.6.1.1.12`) and the permissive-modify control, and how each compares asserted values; without the assertion control the gap between read and write stays open |
-| GRP-07, GRP-25 (shared database) | The `EntryChanged` follow-ups that run after the audit event's transaction with PostgreSQL: `SharedGroupAccessTest.whatFollowsAChangeInTheEditorCommitsAfterItsAuditEvent` (added in Batch E, Docker only, not run here) |
+| GRP-07, GRP-25 (shared database) | The `EntryChanged` follow-ups that run after the audit event's transaction with PostgreSQL: `SharedGroupAccessTest.whatFollowsAChangeInTheEditorCommitsAfterItsAuditEvent` (added in Batch E; first run in Batch H against a local PostgreSQL, passes) |
 | GRP-04, GRP-05 | A real governance console: whether it honours `Idempotency-Key`, and what it answers for a request it no longer has |
 | MET-04, ANA-01, ANA-02, JOB-02 | Heap measurement at 100k-entry scale. Batch F measured B-8 at 1,000 entries of 500 values per source on the embedded server (REMEDIATION_PLAN, Batch F) |
-| CLU-06, CLU-07, HOOK-03, JOB-04, JOB-05, JOB-06 | Batch F changes compiled only: they need the PostgreSQL Testcontainers run in CI, and new PostgreSQL tests for the job mirror (TESTING_AND_BENCHMARK_PLAN §2) |
+| CLU-06, CLU-07, HOOK-03, JOB-04, JOB-05, JOB-06 | Batch F changes. Batch H ran the existing PostgreSQL tests against a local server: the webhook cases of `SharedStoreTest` (HOOK-03; one failed on the Batch F code and was fixed), `SharedImportTest` (the first import, CLU-07) and the job cases of `SharedStoreTest` (the job mirror) pass. Still without a test of their own: CLU-06 (the delete lock), the import cut short (CLU-07), and JOB-04/05/06 (`JobMirrorTest`, TESTING_AND_BENCHMARK_PLAN §2) |
 | ENT-08 (Batch G) | Server-side sort and VLV on Active Directory and 389 Directory Server (count accuracy, refusals for large searches, whether a context ID is returned, and so the cost of a reconnect per directory-sorted page); OpenLDAP 2.6 with `sssvlv` was tested locally, a tuned OpenLDAP with ordering rules added to its schema was not |
 | FE-18 | `curl -sI -H 'Accept-Encoding: gzip'` against the real nginx image |
 | FE-11 | React Profiler with an AD-sized schema |
@@ -196,6 +198,7 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
   - one entry `uid=binprobe` was imported;
   - 27.5k synthetic people were imported.
 - **Cleanup:** the demo server was stopped, and its data directory (`backend/data`, created by the run because of INF-06) was deleted. `vite preview` was also stopped.
+- **Batch H:** one local PostgreSQL cluster for the PostgreSQL tests (synthetic data; stopped and deleted afterwards; the container image's own cluster untouched), one temporary `git worktree` of the previous commit (removed), and one demo-server session for the accessibility suite (`backend/data` deleted afterwards). No external system was contacted.
 - **Batch G measurements:** five demo-server sessions (two against the local OpenLDAP, three against the embedded directory with 20,000 synthetic people; one from a temporary `git worktree` of the previous commit), and one more for the accessibility suite. The OpenLDAP server, its data and the worktree were removed afterwards, and `backend/data` deleted.
 - **Batch F measurements:** all in tests against the embedded directory and local receivers, and one temporary heap benchmark class run on both versions and then deleted; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
 - **Batch E measurements:** all in tests against the embedded directory and a loopback console stub; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
