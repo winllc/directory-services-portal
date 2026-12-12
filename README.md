@@ -648,6 +648,12 @@ seconds after its check ends, so a hung directory never holds the probe past its
     the exact LDAP filter.
   - Submitted values are always checked against the directory, including values beyond the
     display limit.
+  - A directory's options are listed and searched only for someone who can set the field (it is
+    editable for them, in the directory or on their own profile); others get just the labels of
+    the values they are shown.
+  - A password attribute (`userPassword`, `unicodePwd`, … by any name, option or OID) can't be a
+    value, label, sort, search or second-line attribute, nor in a template; the same goes for a
+    directory's list, search and title attributes.
 - Each field can also be required, read-only or self-service. You can add a format
   (email/phone/url/number/DN), a regex pattern, a max length, a placeholder, help text and a
   section. A live preview shows the result.
@@ -1373,7 +1379,12 @@ within 10 seconds fails and is retried. Where no event may be missing, use HEC o
    It returns NDJSON in seq order (or `{"events": […], "next": <seq>}` with
    `Accept: application/json`); pass the last seq back as `after`. Tokens only read the audit
    trail, need no session or CSRF header, work while the portal is unlicensed or read-only, and
-   record their last use instead of auditing each pull.
+   record their last use instead of auditing each pull. A token expires (90 days by default, at
+   most `API_TOKEN_MAX_DAYS`; tokens made before expiry dates existed expire 90 days after the
+   upgrade), and only an administrator by the directory (`ADMIN_USERS` / `ADMIN_GROUPS`, not a
+   sign-on provider's groups) can create one. Each pull checks, at most once a minute, that its
+   creator still is one: once they are not (or their account is gone, disabled or locked), pulls
+   get 401; while the directory can't be read, 503 (keep the cursor and retry).
 
 ### X.509 client-certificate sign-in
 Users can sign in with a client certificate (smart cards such as CAC/PIV, or any PKI-issued user
@@ -1486,7 +1497,9 @@ Options:
   are then refused.
 - `X509_AUTO_LOGIN=true` signs users in as soon as their browser presents a valid certificate.
   After an explicit sign-out, automatic sign-in stays off until the user clicks "Sign in with
-  certificate".
+  certificate". Only the portal's own page signs in this way (its requests carry
+  `X-DSP-Request`, or the browser says `Sec-Fetch-Site: same-origin`): another site's page
+  can't start a session, which could also end the user's own under `ENS_SESSION_MAX_PER_USER`.
 - `PASSWORD_LOGIN_ENABLED=false` makes the portal certificate-only.
 
 Certificate sign-ins and rejections are logged with the certificate subject, serial and issuer.
@@ -1514,8 +1527,8 @@ make a user an administrator **only** when one of them is listed in `SSO_*_ADMIN
 |---|---|---|
 | `PORTAL_PUBLIC_URL` | | the address users open, e.g. `https://portal.example.com`: redirect URI, SAML entity id and ACS are built from it, never from the request's `Host`. **Required for SAML** (unless `SSO_SAML_ENTITY_ID` is set), recommended for OIDC. Give the web tier `PUBLIC_HOST` (its host[:port]) too |
 | `SSO_IDP_ADMIN_SESSION_LIFETIME` | `1h` | a session whose administrator rights come only from the provider's groups ends this long after sign-in (the provider is asked again then) |
-| `SSO_START_LIMIT_PER_MINUTE` | `600` | sign-ons one client address may start per minute (across replicas with the shared database, else per API replica; the address as resolved with `SERVER_FORWARD_HEADERS_STRATEGY`). Each start keeps a sign-in request for 10 minutes; more are sent back to `/login?sso_error=busy` with `Retry-After`. Behind a proxy in front of the web tier that is not in `WEB_TRUSTED_PROXIES`, every user has the proxy's address and all share this limit (a startup WARN while single sign-on is on and `WEB_TRUSTED_PROXIES` is unset) |
-| `SSO_MAX_PENDING_REQUESTS` | `10000` | sign-in requests in flight kept in memory at most (without the shared database, where expired rows are deleted every minute); when full, new starts get `sso_error=busy` |
+| `SSO_START_LIMIT_PER_MINUTE` | `600` | sign-ons one client address may start per minute (across replicas with the shared database, else per API replica; the address as resolved with `SERVER_FORWARD_HEADERS_STRATEGY`). Each start keeps a sign-in request for 5 minutes; more are sent back to `/login?sso_error=busy` with `Retry-After`. IPv6 clients are counted by their /64. Behind a proxy in front of the web tier that is not in `WEB_TRUSTED_PROXIES`, every user has the proxy's address and all share this limit (a startup WARN while single sign-on is on and `WEB_TRUSTED_PROXIES` is unset) |
+| `SSO_MAX_PENDING_REQUESTS` | `10000` | sign-in requests in flight kept at most, in memory or in the shared database (expired ones are deleted every minute). When full, the oldest request of the client address (IPv6: /64) holding the most is dropped to make room, so one client starting sign-ons in bulk displaces its own requests, not other users'. No start is refused for room |
 | `SSO_OIDC_ISSUER_URI` | | the issuer; `https://` (http only for localhost). Its discovery document must name the same issuer |
 | `SSO_OIDC_CLIENT_ID` | | with the issuer, turns OpenID Connect on |
 | `SSO_OIDC_CLIENT_SECRET_FILE` / `SSO_OIDC_CLIENT_SECRET` | | the client secret (prefer the file); empty: a public client |

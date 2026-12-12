@@ -45,11 +45,13 @@ public interface Deliveries {
   List<Delivery> claim(Instant now, int limit, Duration lease, Set<String> skip);
 
   /**
-   * Moves a webhook's pending deliveries that are due before {@code until} to {@code until} (never
-   * earlier): its receiver gave no answer, so the whole webhook waits out the backoff, not one
-   * delivery at a time. Returns how many were moved.
+   * Moves a webhook's other pending deliveries that are due before {@code until} to {@code until}
+   * (never earlier): its receiver gave no answer to delivery {@code triedId}, so the whole webhook
+   * waits out the backoff, not one delivery at a time. If the tried delivery still waits, they wait
+   * exactly as long as it does, so that it stays first in line and its backoff grows. Returns how
+   * many were moved.
    */
-  int postpone(String webhookId, Instant until);
+  int postpone(String webhookId, String triedId, Instant until);
 
   /** Records an attempt's outcome. */
   void record(Delivery delivery);

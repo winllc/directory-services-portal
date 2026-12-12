@@ -29,7 +29,6 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -38,7 +37,7 @@ import tools.jackson.databind.JsonNode;
  * a gadget written into spring_session_attributes is refused and reads as absent (signed out, not
  * a server error).
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedSessionSerializationTest extends ApiTestSupport {
   static final TestOidcProvider OIDC;
 

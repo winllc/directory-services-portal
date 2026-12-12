@@ -150,7 +150,7 @@ final class JobMirror {
       String id = (String) row.get("id");
       Job.View v = mapper.readValue((String) row.get("view_json"), Job.View.class);
       Job.View failed = new Job.View(v.id(), v.kind(), v.title(), "failed", v.target(), v.link(), v.entries(), v.expectedEntries(), null,
-          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen());
+          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen(), v.reads());
       // Conditional, so a replica that is still alive after all (its heartbeat came in meanwhile) keeps its job.
       int n = jdbc.update("UPDATE dsp_job SET status = 'FAILED', view_json = ?, finished_at = now() WHERE id = ? AND " + STALE,
           mapper.writeValueAsString(failed), id, STOPPED_AFTER.toMillis());

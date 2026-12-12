@@ -3,6 +3,7 @@ package com.winllc.dsp.integration;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.winllc.dsp.SharedDatabaseSupport;
+import com.winllc.dsp.SharedDatabaseTest;
 import com.zaxxer.hikari.HikariDataSource;
 import java.util.ArrayList;
 import java.util.List;
@@ -16,13 +17,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
  * Per-client-address limits (failed API tokens, single sign-on starts) with the shared database
  * (PostgreSQL): counted in dsp_rate_limit, so they hold across replicas.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedRateLimitTest {
   HikariDataSource ds;
   JdbcTemplate jdbc;
@@ -31,8 +31,8 @@ class SharedRateLimitTest {
   void database() {
     ds = new HikariDataSource();
     ds.setJdbcUrl(SharedDatabaseSupport.newDatabase());
-    ds.setUsername(SharedDatabaseSupport.postgres().getUsername());
-    ds.setPassword(SharedDatabaseSupport.postgres().getPassword());
+    ds.setUsername(SharedDatabaseSupport.username());
+    ds.setPassword(SharedDatabaseSupport.password());
     Flyway.configure().dataSource(ds).load().migrate();
     jdbc = new JdbcTemplate(ds);
   }

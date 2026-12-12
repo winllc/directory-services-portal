@@ -159,11 +159,12 @@ public class FileDeliveries implements Deliveries {
   }
 
   @Override
-  public synchronized int postpone(String webhookId, Instant until) {
+  public synchronized int postpone(String webhookId, String triedId, Instant until) {
+    // The tried delivery, recorded as waiting until {@code until}, is not moved: nothing to align to here.
     int moved = 0;
     for (Map.Entry<String, Delivery> e : pending.entrySet()) {
       Delivery d = e.getValue();
-      if (d.webhookId().equals(webhookId) && d.nextAttemptAt().isBefore(until)) {
+      if (d.webhookId().equals(webhookId) && !d.id().equals(triedId) && d.nextAttemptAt().isBefore(until)) {
         e.setValue(new Delivery(d.id(), d.webhookId(), d.eventId(), d.eventType(), d.payload(), d.status(), d.attempts(), until, d.createdAt(),
             d.lastAttemptAt(), d.lastStatus(), d.lastError(), d.deliveredAt()));
         moved++;

@@ -2,6 +2,7 @@ package com.winllc.dsp.sso;
 
 import com.winllc.dsp.config.EnsProperties;
 import com.winllc.dsp.service.ConsentService;
+import com.winllc.dsp.service.SignInLimiter;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -33,7 +34,8 @@ public class SsoRequests {
   /** Request attribute: the {@link Pending} taken from the store when the provider answered. */
   public static final String PENDING = SsoRequests.class.getName() + ".pending";
   static final String COOKIE_PATH = "/api/auth/sso/";
-  static final Duration LIFETIME = Duration.ofMinutes(10);
+  /** Long enough to sign in at the provider (and pass its second factor); not much longer. */
+  static final Duration LIFETIME = Duration.ofMinutes(5);
   private static final SecureRandom RANDOM = new SecureRandom();
 
   /** A request in flight and whether the notice-and-consent banner was acknowledged before it. */
@@ -105,7 +107,7 @@ public class SsoRequests {
     byte[] bytes = new byte[32];
     RANDOM.nextBytes(bytes);
     String handle = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    store.put(handle, new Pending(value, !consent.required(request)), LIFETIME);
+    store.put(handle, SignInLimiter.clientKey(request.getRemoteAddr()), new Pending(value, !consent.required(request)), LIFETIME);
     boolean secure = request.isSecure() || ens.getCookie().isSecure();
     // SameSite=None is only accepted on a Secure cookie; without TLS, fall back to Lax (SAML then needs HTTPS).
     String site = "None".equals(sameSite) && !secure ? "Lax" : sameSite;

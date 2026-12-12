@@ -184,8 +184,8 @@ class WebhookThroughputTest extends ApiTestSupport {
       }
 
       @Override
-      public int postpone(String webhookId, Instant until) {
-        return real.postpone(webhookId, until);
+      public int postpone(String webhookId, String triedId, Instant until) {
+        return real.postpone(webhookId, triedId, until);
       }
 
       @Override

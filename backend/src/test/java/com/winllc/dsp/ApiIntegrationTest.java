@@ -340,8 +340,13 @@ class ApiIntegrationTest extends ApiTestSupport {
       assertThat(own.get("options").get(0).get("value").asString()).isEqualTo(carol);
       JsonNode other = body(frank.get("/api/directories/partners/options/f-acmesponsor" + q(ALICE).replace("?dn=", "?value=")));
       assertThat(other.get("options").size()).isZero();
-      // Readers are not affected.
-      assertThat(status(login("bob").get("/api/directories/partners/options/f-acmesponsor?q=an"))).isEqualTo(200);
+      // A reader gets the labels of the values he is shown, but can't list or search the people
+      // either (ENT-05); someone who can change the field can.
+      Client bob = login("bob");
+      assertThat(status(bob.get("/api/directories/partners/options/f-acmesponsor?q=an"))).isEqualTo(403);
+      assertThat(body(bob.get("/api/directories/partners/options/f-acmesponsor" + q(carol).replace("?dn=", "?value="))).get("options").size())
+          .isEqualTo(1);
+      assertThat(status(login("carol").get("/api/directories/partners/options/f-acmesponsor?q=an"))).isEqualTo(200);
     }
 
     @Test

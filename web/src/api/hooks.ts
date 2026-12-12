@@ -508,6 +508,10 @@ export const useAuditStatus = () =>
 
 export const useAuditTokens = () => useQuery({ queryKey: keys.auditTokens, queryFn: () => api.get<AuditToken[]>('/api/admin/audit/tokens') });
 
+/** The longest an audit API token may last (API_TOKEN_MAX_DAYS). */
+export const useAuditTokenSettings = () =>
+  useQuery({ queryKey: ['admin', 'audit-token-settings'], queryFn: () => api.get<{ maxTokenDays: number }>('/api/admin/audit/tokens/settings') });
+
 export function useVerifyAudit() {
   const qc = useQueryClient();
   return useMutation({
@@ -519,7 +523,7 @@ export function useVerifyAudit() {
 export function useCreateAuditToken() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (name: string) => api.post<{ token: AuditToken; secret: string }>('/api/admin/audit/tokens', { name }),
+    mutationFn: (req: { name: string; expiresInDays: number }) => api.post<{ token: AuditToken; secret: string }>('/api/admin/audit/tokens', req),
     // The answer holds the token's value: never kept in the mutation cache once the page let go of it.
     gcTime: 0,
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.auditTokens }),

@@ -760,7 +760,7 @@ public class WebhookService {
     // No HTTP answer at all (refused, unreachable, TLS failure, timeout, or the address refused by
     // the guard): the receiver, not this delivery, is the problem, so the webhook's other due
     // deliveries wait as long as this one rather than each taking an attempt of its own.
-    int moved = deliveries.postpone(w.id(), next);
+    int moved = deliveries.postpone(w.id(), d.id(), next);
     if (moved > 0) {
       log.info("Webhook {} ({}) gave no answer: {} more deliveries wait until {}", LogSafe.of(w.name()), w.id(), moved, next);
     }

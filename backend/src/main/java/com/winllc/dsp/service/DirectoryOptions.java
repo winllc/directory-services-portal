@@ -72,7 +72,9 @@ public class DirectoryOptions {
     Filter base = baseFilter(src);
     String q = query == null ? "" : query.trim();
     if (q.isEmpty()) return base;
-    List<String> attrs = src.effectiveSearchAttributes().stream().filter(a -> !"dn".equalsIgnoreCase(a)).toList();
+    // Never a password attribute (one saved before forms refused it): typed text would test its values.
+    List<String> attrs = src.effectiveSearchAttributes().stream().filter(a -> !"dn".equalsIgnoreCase(a) && !EntryService.isHidden(a)).toList();
+    if (attrs.isEmpty()) return Filter.createANDFilter(base, Filter.createNOTFilter(Filter.createPresenceFilter("objectClass")));
     List<Filter> parts = new ArrayList<>(List.of(base));
     for (String word : Arrays.stream(q.split("\\s+")).limit(MAX_WORDS).toList()) {
       List<Filter> any = new ArrayList<>();

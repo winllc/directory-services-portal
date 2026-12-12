@@ -61,9 +61,17 @@ public class JobService implements DisposableBean {
    * the job already running, and within {@code reuseFor} after it finished gets its result.
    */
   public record Spec(String kind, String title, Job.Target target, String link, String dedupeKey, Pool pool, Duration reuseFor,
-      boolean latestOnly) {
+      boolean latestOnly, List<String> reads) {
     public Spec(String kind, String title, Job.Target target, String link, String dedupeKey, Pool pool, Duration reuseFor) {
-      this(kind, title, target, link, dedupeKey, pool, reuseFor, false);
+      this(kind, title, target, link, dedupeKey, pool, reuseFor, false, null);
+    }
+
+    /**
+     * The same work, computed from these directory definitions: its result is shown to its owner
+     * (from the job list too) only while they can still read all of them ({@link Job.View#reads()}).
+     */
+    public Spec reading(List<String> definitionIds) {
+      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, latestOnly, definitionIds);
     }
 
     /**
@@ -72,7 +80,7 @@ public class JobService implements DisposableBean {
      * and all (an unsaved analysis run: each one can hold tens of megabytes of findings).
      */
     public Spec latest() {
-      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, true);
+      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, true, reads);
     }
   }
 
@@ -231,7 +239,7 @@ public class JobService implements DisposableBean {
             "You already have " + active + " computations running. Wait for one to finish, or cancel one.");
       }
       job = new Job("job-" + UUID.randomUUID(), spec.kind(), spec.title(), user.key(), spec.target(), spec.link(), spec.dedupeKey(),
-          spec.latestOnly());
+          spec.latestOnly(), spec.reads());
       jobs.put(job.id, job);
     }
     publish(job);

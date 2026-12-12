@@ -263,7 +263,8 @@ public class EntryService {
   private static DirectoryEntry sanitize(DirectoryEntry e) {
     Map<String, List<String>> attrs = new LinkedHashMap<>();
     e.attributes().forEach((k, v) -> {
-      if (!HIDDEN.contains(k.toLowerCase())) attrs.put(k.toLowerCase(), v);
+      // isHidden: also with an attribute option (userPassword;x), which a directory may return.
+      if (!isHidden(k)) attrs.put(k.toLowerCase(), v);
     });
     return new DirectoryEntry(e.dn(), attrs);
   }
@@ -368,7 +369,11 @@ public class EntryService {
     Filter filter = baseFilter(def, form);
     String q = query == null ? "" : query.trim();
     if (q.isEmpty()) return filter;
-    List<String> attrs = def.searchAttributes().isEmpty() ? List.of(def.titleAttribute()) : def.searchAttributes();
+    // Never a password attribute (one saved before definitions refused it): the search would test its values.
+    List<String> attrs = (def.searchAttributes().isEmpty() ? List.of(def.titleAttribute()) : def.searchAttributes()).stream()
+        .filter(a -> !isHidden(a)).toList();
+    // Nothing to search: no match (not the empty OR filter, which not every directory accepts).
+    if (attrs.isEmpty()) return Filter.createANDFilter(filter, Filter.createNOTFilter(Filter.createPresenceFilter("objectClass")));
     List<Filter> terms = new ArrayList<>(List.of(filter));
     // Every term must match at least one searchable attribute (substring match).
     for (String term : Arrays.stream(q.split("\\s+")).limit(5).toList()) {
@@ -663,8 +668,27 @@ public class EntryService {
       own.forEach(e -> held.addAll(e.values(field.attribute())));
       values = values.stream().filter(held::contains).toList();
       if (values.isEmpty()) return new DirectoryOptions.Page(List.of(), false, null);
+    } else if (canRead && (values == null || values.isEmpty()) && field.dropdown() instanceof DropdownSource.Ldap && !mayChoose(user, def, form, field)) {
+      // Reading the directory is not choosing a value: listing or searching a directory source
+      // (possibly over a subtree outside the definition) is for those who can set the field.
+      throw ApiException.forbidden("You can't change this field");
     }
     return fieldOptionPage(def, field, q, values);
+  }
+
+  /**
+   * Whether the user may set the field, and so list and search its options: write access and a
+   * field writable on create or update, or self service on their own entry and a self-editable
+   * field. Others with read access only get the labels of given values.
+   */
+  private boolean mayChoose(SessionUser user, DirectoryDefinition def, FormDefinition form, FormField field) {
+    if (def.readOnly()) return false;
+    if (access(user, def).atLeast(AccessLevel.WRITE)
+        && (FormValidator.isWritable(form, field, FormValidator.Mode.CREATE) || FormValidator.isWritable(form, field, FormValidator.Mode.UPDATE))) {
+      return true;
+    }
+    return FormValidator.isWritable(form, field, FormValidator.Mode.SELF) && def.selfMatch() != null && !(def.selfMatch() instanceof SelfMatch.None)
+        && !findSelf(user, def, form).isEmpty();
   }
 
   /**

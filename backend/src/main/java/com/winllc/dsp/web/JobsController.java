@@ -3,7 +3,10 @@ package com.winllc.dsp.web;
 import com.winllc.dsp.analysis.AnalysisResult;
 import com.winllc.dsp.jobs.Job;
 import com.winllc.dsp.jobs.JobService;
+import com.winllc.dsp.model.AccessLevel;
+import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.SessionUser;
+import com.winllc.dsp.service.EntryService;
 import jakarta.validation.Valid;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
@@ -25,9 +28,11 @@ import org.springframework.web.bind.annotation.RestController;
 @RequestMapping("/api/jobs")
 public class JobsController {
   private final JobService jobs;
+  private final EntryService entries;
 
-  public JobsController(JobService jobs) {
+  public JobsController(JobService jobs, EntryService entries) {
     this.jobs = jobs;
+    this.entries = entries;
   }
 
   public record SeenRequest(@NotNull @Size(max = 500) List<@Size(max = 64) String> ids) {}
@@ -67,12 +72,35 @@ public class JobsController {
     Job job = jobs.get(user, id);
     switch (job.status()) {
       case SUCCEEDED -> {
+        requireStillAllowed(user, job.view());
         Object result = job.result();
         return new JobResult(job.view(), result instanceof AnalysisResult r ? r.withoutFindings() : result);
       }
       case FAILED -> throw new ApiException(HttpStatus.CONFLICT, "The computation failed: " + job.error());
       case CANCELLED -> throw new ApiException(HttpStatus.CONFLICT, "The computation was cancelled");
       default -> throw new ApiException(HttpStatus.CONFLICT, "The computation is still running");
+    }
+  }
+
+  /**
+   * A result is shown only while its owner may still see what it was computed from (MET-15): every
+   * directory it read, and for an analysis the administrator role.
+   */
+  private void requireStillAllowed(SessionUser user, Job.View view) {
+    if ("analysis".equals(view.kind()) && !user.isAdmin()) {
+      throw ApiException.forbidden("Only administrators can see analysis results");
+    }
+    if (view.reads() == null) return;
+    for (String definitionId : view.reads()) {
+      DirectoryDefinition def;
+      try {
+        def = entries.definition(definitionId);
+      } catch (ApiException e) {
+        def = null;
+      }
+      if (def == null || !entries.access(user, def).atLeast(AccessLevel.READ)) {
+        throw ApiException.forbidden("You no longer have access to a directory this result was computed from. Run it again.");
+      }
     }
   }
 

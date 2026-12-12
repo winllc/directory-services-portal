@@ -112,14 +112,29 @@ public class SessionService implements HttpSessionListener {
   }
 
   /**
-   * Starts the session of a new sign-in: a fresh session id (no fixation), the security context,
-   * then the session controls ({@link #signedIn}).
+   * Starts the session of a new sign-in: a new session (no fixation), the security context, then
+   * the session controls ({@link #signedIn}). Nothing of the browser's session before it carries
+   * over but the notice-and-consent acknowledgement: not another user's rights (administrator
+   * rights a sign-on provider asserted), single logout details or anything else kept for them.
    */
   public void establish(SessionUser user, HttpServletRequest request, HttpServletResponse response) {
     SecurityContext context = context(user);
     SecurityContextHolder.setContext(context);
-    request.getSession(true);
-    request.changeSessionId();
+    boolean acknowledged = false;
+    HttpSession before = request.getSession(false);
+    if (before != null) {
+      try {
+        acknowledged = Boolean.TRUE.equals(before.getAttribute(ConsentService.ACKNOWLEDGED));
+        SessionUser previous = userOf(before);
+        before.setAttribute(ENDED, "signed-in-again");
+        if (previous != null && !ownerKey(previous).equals(ownerKey(user))) recordExpiry(previous, "replaced-by-sign-in");
+        before.invalidate();
+      } catch (IllegalStateException e) {
+        // Already invalid.
+      }
+    }
+    HttpSession session = request.getSession(true);
+    if (acknowledged) session.setAttribute(ConsentService.ACKNOWLEDGED, Boolean.TRUE);
     contexts.saveContext(context, request, response);
     signedIn(request, user);
   }

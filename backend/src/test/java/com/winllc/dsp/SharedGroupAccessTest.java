@@ -39,7 +39,6 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -47,7 +46,7 @@ import tools.jackson.databind.JsonNode;
  * replica runs it, and the end dates of memberships are rows every replica reads. A second
  * "replica" is simulated with components built on the same database.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedGroupAccessTest extends ApiTestSupport {
   static final String ENGINEERING = "cn=engineering,ou=groups," + B;
   static final String SALES = "cn=sales,ou=groups," + B;

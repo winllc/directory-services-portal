@@ -350,7 +350,8 @@ public final class WebhookRuns {
     assertThat(store.recent(a, 10)).filteredOn(d -> Deliveries.PENDING.equals(d.status())).allMatch(d -> d.attempts() == 0);
 
     Instant until = now.plus(Duration.ofMinutes(10));
-    assertThat(store.postpone(a, until)).isEqualTo(2);
+    // No tried delivery of its own waiting: they wait until the time given.
+    assertThat(store.postpone(a, UUID.randomUUID().toString(), until)).isEqualTo(2);
     Map<String, Deliveries.Delivery> rows = new ConcurrentHashMap<>();
     store.recent(a, 10).forEach(d -> rows.put(d.id(), d));
     // With the shared database, by its clock: the same time, give or take the round trip.

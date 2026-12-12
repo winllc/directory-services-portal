@@ -21,6 +21,7 @@ import {
   useAuditActions,
   useAuditStatus,
   useAuditTokens,
+  useAuditTokenSettings,
   useCreateAuditToken,
   useRevokeAuditToken,
   useVerifyAudit,
@@ -607,17 +608,20 @@ function DeliveryTab() {
 
 function TokensTab() {
   const tokens = useAuditTokens();
+  const settings = useAuditTokenSettings();
   const create = useCreateAuditToken();
   const revoke = useRevokeAuditToken();
   const toast = useToast();
   const [name, setName] = useState('');
+  const [days, setDays] = useState(90);
+  const maxDays = settings.data?.maxTokenDays ?? 365;
   const [created, setCreated] = useState<{ token: AuditToken; secret: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [revoking, setRevoking] = useState<AuditToken | null>(null);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    create.mutate(name.trim(), {
+    create.mutate({ name: name.trim(), expiresInDays: days }, {
       onSuccess: (r) => {
         setCreated(r);
         setCopied(false);
@@ -632,11 +636,22 @@ function TokensTab() {
       <p className="muted">
         SIEMs such as Splunk can pull the audit trail from <code>GET /api/audit/events?after=&lt;seq&gt;&amp;limit=500</code> with{' '}
         <code>Authorization: Bearer &lt;token&gt;</code>. Tokens can only read the audit log, and keep working while the portal is unlicensed or
-        read-only.
+        read-only. A token expires, and stops working once the administrator who created it no longer is one.
       </p>
       <form className="audit-token-form" onSubmit={submit}>
         <FormRow label="New token" htmlFor="audit-token-name">
           <input id="audit-token-name" className="input" placeholder="e.g. Splunk production" value={name} maxLength={100} onChange={(e) => setName(e.target.value)} />
+        </FormRow>
+        <FormRow label="Expires after (days)" htmlFor="audit-token-days" hint={`At most ${maxDays} days.`}>
+          <input
+            id="audit-token-days"
+            className="input"
+            type="number"
+            min={1}
+            max={maxDays}
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value))}
+          />
         </FormRow>
         <Button type="submit" variant="primary" icon={<Plus size={14} />} disabled={!name.trim()} loading={create.isPending}>
           Create token
@@ -651,6 +666,7 @@ function TokensTab() {
               <th>Name</th>
               <th>Token</th>
               <th>Created</th>
+              <th>Expires</th>
               <th>Last used</th>
               <th>Status</th>
               <th aria-label="Actions" />
@@ -666,16 +682,19 @@ function TokensTab() {
                 <td className="small">
                   <Time iso={t.createdAt} /> <span className="muted">by {t.createdBy}</span>
                 </td>
+                <td className="small">{t.expiresAt ? <Time iso={t.expiresAt} /> : <span className="muted">Never</span>}</td>
                 <td className="small">{t.lastUsedAt ? <Time iso={t.lastUsedAt} /> : <span className="muted">Never</span>}</td>
                 <td>
-                  {t.active ? (
+                  {t.status === 'active' ? (
                     <Badge tone="success">Active</Badge>
+                  ) : t.status === 'expired' ? (
+                    <Badge tone="warning">Expired</Badge>
                   ) : (
                     <Badge title={t.revokedAt ? `Revoked ${t.revokedAt} by ${t.revokedBy}` : undefined}>Revoked</Badge>
                   )}
                 </td>
                 <td className="cell-actions">
-                  {t.active && (
+                  {t.status === 'active' && (
                     <Button size="sm" variant="ghost" icon={<Trash2 size={14} />} onClick={() => setRevoking(t)}>
                       Revoke
                     </Button>

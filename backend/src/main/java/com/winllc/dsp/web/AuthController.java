@@ -129,15 +129,16 @@ public class AuthController {
   /**
    * Current session; {@code user} is null when signed out. With certificate auto-login enabled,
    * a browser presenting a valid certificate is signed in here transparently, once the
-   * notice-and-consent banner (if enabled) has been acknowledged. {@code consentRequired}: the
-   * banner must be acknowledged before signing in.
+   * notice-and-consent banner (if enabled) has been acknowledged, and only when the portal's own
+   * page asks ({@link #ownPage}). {@code consentRequired}: the banner must be acknowledged before
+   * signing in.
    */
   @GetMapping("/me")
   public Map<String, Object> me(@AuthenticationPrincipal SessionUser user, HttpServletRequest request, HttpServletResponse response) {
     Map<String, Object> body = new HashMap<>();
     SessionUser current = user;
     boolean consentRequired = current == null && consent.required(request);
-    if (current == null && !consentRequired && x509.available() && autoLoginAllowed(request) && x509.hasCertificate(request)) {
+    if (current == null && !consentRequired && ownPage(request) && x509.available() && autoLoginAllowed(request) && x509.hasCertificate(request)) {
       // Counted as a certificate sign-in; over the limit the page shows why, instead of failing.
       long wait = signIn.admit(request, "x509");
       if (wait > 0) {
@@ -154,6 +155,17 @@ public class AuthController {
     body.put("user", current);
     body.put("consentRequired", consentRequired);
     return body;
+  }
+
+  /**
+   * Whether a GET of {@code /me} comes from the portal's own page: only then may it sign in with a
+   * certificate. A request another site's page makes (an image, a link, a form) must not start a
+   * session, which would also end the user's real one under the per-user session limit. The web
+   * client marks its requests with {@code X-DSP-Request}, which another site can't add without a
+   * CORS preflight the portal never grants; browsers also say {@code Sec-Fetch-Site: same-origin}.
+   */
+  static boolean ownPage(HttpServletRequest request) {
+    return "1".equals(request.getHeader("X-DSP-Request")) || "same-origin".equals(request.getHeader("Sec-Fetch-Site"));
   }
 
   private boolean autoLoginAllowed(HttpServletRequest request) {

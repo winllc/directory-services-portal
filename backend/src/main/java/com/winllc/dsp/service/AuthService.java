@@ -187,13 +187,16 @@ public class AuthService {
     // A directory no longer configured or enabled (license) has no users: as if the entry were gone.
     Directories.Directory dir = directoryOf(user);
     if (dir == null) return null;
+    // Known by name alone (an audit API token of an earlier version): found as at sign-in.
+    String dn = user.dn() != null ? user.dn() : findUserDn(dir, user.username());
+    if (dn == null) return null;
     List<String> attrs = new java.util.ArrayList<>(userAttributes(dir));
     attrs.addAll(LOCK_ATTRIBUTES);
-    DirectoryEntry entry = dir.ldap().get(user.dn(), attrs);
+    DirectoryEntry entry = dir.ldap().get(dn, attrs);
     if (entry == null) return null;
     String locked = lockReason(entry);
     if (locked != null) return new Checked(null, locked);
-    return new Checked(toUser(dir, entry, user.dn(), user.username(), user.authMethod(), user.certificateSubject(), true), null);
+    return new Checked(toUser(dir, entry, dn, user.username(), user.authMethod(), user.certificateSubject(), true), null);
   }
 
   static String lockReason(DirectoryEntry entry) {

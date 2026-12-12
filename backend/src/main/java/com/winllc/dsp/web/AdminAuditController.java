@@ -8,9 +8,12 @@ import com.winllc.dsp.audit.AuditProperties;
 import com.winllc.dsp.audit.AuditSearch;
 import com.winllc.dsp.audit.AuditStore;
 import com.winllc.dsp.audit.AuditTokens;
+import com.winllc.dsp.integration.ApiTokenOwners;
+import com.winllc.dsp.integration.IntegrationProperties;
 import com.winllc.dsp.model.SessionUser;
 import jakarta.servlet.http.HttpServletResponse;
 import java.io.IOException;
+import java.time.Duration;
 import java.io.Writer;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
@@ -47,10 +50,15 @@ public class AdminAuditController {
   private final AuditSearch search;
   private final AuditDelivery delivery;
   private final AuditTokens tokens;
+  private final ApiTokenOwners owners;
+  private final IntegrationProperties integration;
   private final AuditProperties props;
   private final AtomicBoolean verifying = new AtomicBoolean();
 
-  public AdminAuditController(AuditLog audit, AuditSearch search, AuditDelivery delivery, AuditTokens tokens, AuditProperties props) {
+  public AdminAuditController(AuditLog audit, AuditSearch search, AuditDelivery delivery, AuditTokens tokens, AuditProperties props,
+      ApiTokenOwners owners, IntegrationProperties integration) {
+    this.owners = owners;
+    this.integration = integration;
     this.audit = audit;
     this.search = search;
     this.delivery = delivery;
@@ -233,9 +241,20 @@ public class AdminAuditController {
     return tokens.list();
   }
 
-  public record TokenRequest(String name) {}
+  /** {@code expiresInDays}: 1 to API_TOKEN_MAX_DAYS; 90 (or that maximum, if lower) when absent. */
+  public record TokenRequest(String name, Integer expiresInDays) {}
 
-  /** Creates a token; the response is the only time its value is shown. */
+  /** The longest a token may last, for the admin page. */
+  @GetMapping("/tokens/settings")
+  public Map<String, Object> tokenSettings() {
+    return Map.of("maxTokenDays", Math.max(1, integration.getApi().getMaxTokenDays()));
+  }
+
+  /**
+   * Creates a token; the response is the only time its value is shown. Only an administrator by
+   * the directory or ADMIN_USERS / ADMIN_GROUPS may: the token is refused once its creator is no
+   * longer one, and administrator rights a sign-on provider asserted can't be checked again.
+   */
   @PostMapping("/tokens")
   public ResponseEntity<AuditTokens.Created> createToken(@AuthenticationPrincipal SessionUser user, @RequestBody TokenRequest body)
       throws IOException {
@@ -243,10 +262,30 @@ public class AdminAuditController {
     if (name.isEmpty() || name.length() > 100) {
       throw ApiException.badRequest("Invalid request", Map.of("name", "Give the token a name of at most 100 characters"));
     }
+    int maxDays = Math.max(1, integration.getApi().getMaxTokenDays());
+    int days = body.expiresInDays() == null ? Math.min(90, maxDays) : body.expiresInDays();
+    if (days < 1 || days > maxDays) {
+      throw ApiException.badRequest("Invalid request", Map.of("expiresInDays", "Between 1 and " + maxDays + " days"));
+    }
+    ApiTokenOwners.Owner owner = owners.current(user.username(), user.dn(), user.directory());
+    if (owner.user() == null || !owner.user().isAdmin()) {
+      throw ApiException.forbidden("Only an administrator by the directory (ADMIN_USERS or ADMIN_GROUPS) can create an audit API token: "
+          + "administrator rights from your sign-in provider are not checked again when the token is used");
+    }
     audit.requireWritable();
-    AuditTokens.Created created = tokens.create(name, user.username());
-    audit.event("audit.token-created").target("audit-token", created.token().id(), name)
-        .detail("prefix", created.token().prefix()).detail("scope", "audit:read").success();
+    AuditTokens.Created created = tokens.create(name, user, Duration.ofDays(days));
+    try {
+      audit.event("audit.token-created").target("audit-token", created.token().id(), name)
+          .detail("prefix", created.token().prefix()).detail("scope", "audit:read").detail("expiresAt", created.token().expiresAt()).success();
+    } catch (RuntimeException e) {
+      // No token without its audit record.
+      try {
+        tokens.revoke(created.token().id(), "system");
+      } catch (IOException | RuntimeException again) {
+        e.addSuppressed(again);
+      }
+      throw e;
+    }
     return ResponseEntity.status(HttpStatus.CREATED).body(created);
   }
 

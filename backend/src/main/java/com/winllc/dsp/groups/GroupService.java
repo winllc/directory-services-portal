@@ -1405,8 +1405,10 @@ public class GroupService {
         }
       }
       case "decided" -> {
+        // A governed request is decided in the console, recorded as decided by "governance": never
+        // by a local user, even one whose login name is "governance" (GRP-18).
         for (AccessRequests.Request r : requests.list(r -> (AccessRequests.APPROVED.equals(r.status()) || AccessRequests.REJECTED.equals(r.status()))
-            && (user.isAdmin() || user.key().equals(r.decidedBy())))) {
+            && (user.isAdmin() || (!r.governed() && user.key().equals(r.decidedBy()))))) {
           out.add(view(r, reviewer.name(r.definitionId()), false));
         }
       }

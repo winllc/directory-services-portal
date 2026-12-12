@@ -25,6 +25,20 @@ public final class FormLinter {
     if (l.searchAttributes() != null && l.searchAttributes().stream().anyMatch(a -> a.equalsIgnoreCase("dn"))) {
       errors.add(name + ": the entry DN can't be searched; pick attributes");
     }
+    // A password attribute as a value, label, description, sort or search attribute would show or
+    // test password values (a substring search is an oracle on the hashes).
+    List<String> roles = new ArrayList<>();
+    roles.add(l.labelAttribute());
+    roles.add(l.valueAttribute());
+    if (l.descriptionAttribute() != null) roles.add(l.descriptionAttribute());
+    if (l.sortAttribute() != null) roles.add(l.sortAttribute());
+    if (l.searchAttributes() != null) roles.addAll(l.searchAttributes());
+    roles.addAll(l.templateAttributes());
+    for (String a : new java.util.LinkedHashSet<>(roles)) {
+      if (a != null && (index != null ? com.winllc.dsp.service.EntryService.isHidden(a, index) : com.winllc.dsp.service.EntryService.isHidden(a))) {
+        errors.add(name + ": \"" + a + "\" is a password attribute and can't be listed or searched");
+      }
+    }
     if ("exact".equals(l.match()) && l.minCharsOrDefault() > 0 && l.searchMode()) {
       // Fine, but worth knowing: exact matching needs the whole value typed.
       warnings.add(name + " matches exactly: users must type a whole value");

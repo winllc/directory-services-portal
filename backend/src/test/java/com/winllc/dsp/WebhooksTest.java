@@ -201,8 +201,8 @@ class WebhooksTest extends ApiTestSupport {
       }
 
       @Override
-      public int postpone(String webhookId, Instant until) {
-        return real.postpone(webhookId, until);
+      public int postpone(String webhookId, String triedId, Instant until) {
+        return real.postpone(webhookId, triedId, until);
       }
 
       @Override
@@ -343,8 +343,8 @@ class WebhooksTest extends ApiTestSupport {
       }
 
       @Override
-      public int postpone(String webhookId, Instant until) {
-        return real.postpone(webhookId, until);
+      public int postpone(String webhookId, String triedId, Instant until) {
+        return real.postpone(webhookId, triedId, until);
       }
 
       @Override

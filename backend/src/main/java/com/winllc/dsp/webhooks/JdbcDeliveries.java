@@ -85,10 +85,15 @@ public class JdbcDeliveries implements Deliveries {
   }
 
   @Override
-  public int postpone(String webhookId, Instant until) {
+  public int postpone(String webhookId, String triedId, Instant until) {
     long in = Math.max(0, Duration.between(Instant.now(), until).toMillis());
-    return jdbc.update("UPDATE dsp_webhook_delivery SET next_attempt_at = " + NOW_PLUS + " WHERE webhook_id = ? AND status = 'pending'"
-        + " AND next_attempt_at < " + NOW_PLUS, in, webhookId, in);
+    // Exactly the time the tried delivery waits until, as stored: it was recorded by a statement of
+    // its own, a moment earlier, and measured from the attempt's start. A moment earlier than it,
+    // and an untried delivery would be first in line instead, retried at the backoff's first step
+    // each time, so the backoff of a dead receiver would never grow.
+    String target = "COALESCE((SELECT t.next_attempt_at FROM dsp_webhook_delivery t WHERE t.id = ? AND t.status = 'pending'), " + NOW_PLUS + ")";
+    return jdbc.update("UPDATE dsp_webhook_delivery SET next_attempt_at = " + target + " WHERE webhook_id = ? AND id <> ? AND status = 'pending'"
+        + " AND next_attempt_at < " + target, triedId, in, webhookId, triedId, triedId, in);
   }
 
   @Override

@@ -5,6 +5,7 @@ import com.winllc.dsp.model.AccessLevel;
 import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.service.EntryService;
+import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.web.ApiException;
 import java.io.IOException;
 import java.time.Duration;
@@ -31,6 +32,7 @@ import org.springframework.web.bind.annotation.RestController;
 @RestController
 @RequestMapping("/api/admin/api-tokens")
 public class AdminApiTokensController {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(AdminApiTokensController.class);
   private final ApiTokens tokens;
   private final ApiTokenOwners owners;
   private final ApiRateLimiter limiter;
@@ -95,13 +97,30 @@ public class AdminApiTokensController {
       if (entries.access(user, def) == AccessLevel.NONE) throw ApiException.forbidden("You cannot give a token a directory you cannot access");
       defs.add(def.id());
     }
+    // No token without its audit record: none is made while the audit log can't be written, and
+    // one whose record then fails is revoked before the error is returned.
+    audit.requireWritable();
     ApiTokens.Created created = tokens.create(name, List.copyOf(scopes), List.copyOf(defs), Duration.ofDays(days), rate, user.username(), user.dn(),
         user.directory());
-    audit.event("api.token-created").target("api-token", created.token().id(), name)
-        .detail("prefix", created.token().prefix()).detail("scopes", String.join(" ", scopes))
-        .detail("definitions", defs.isEmpty() ? "all accessible" : String.join(" ", defs))
-        .detail("expiresAt", created.token().expiresAt()).detail("rateLimitPerMinute", rate).success();
+    try {
+      audit.event("api.token-created").target("api-token", created.token().id(), name)
+          .detail("prefix", created.token().prefix()).detail("scopes", String.join(" ", scopes))
+          .detail("definitions", defs.isEmpty() ? "all accessible" : String.join(" ", defs))
+          .detail("expiresAt", created.token().expiresAt()).detail("rateLimitPerMinute", rate).success();
+    } catch (RuntimeException e) {
+      revokeUnaudited(created.token().id(), e);
+      throw e;
+    }
     return ResponseEntity.status(HttpStatus.CREATED).body(created);
+  }
+
+  private void revokeUnaudited(String id, RuntimeException cause) {
+    try {
+      tokens.revoke(id, "system");
+    } catch (IOException | RuntimeException e) {
+      cause.addSuppressed(e);
+      log.error("API token {} was created but neither audited nor revoked: revoke it by hand ({})", id, LogSafe.of(e.getMessage()));
+    }
   }
 
   @DeleteMapping("/{id}")

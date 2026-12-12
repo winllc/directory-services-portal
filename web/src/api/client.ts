@@ -42,7 +42,9 @@ export function setLicenseRefusalHandler(fn: ((code: string) => void) | undefine
 
 async function request<T>(method: Method, url: string, body?: unknown, contentType = 'application/json', options: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (method !== 'GET') headers['X-DSP-Request'] = '1';
+  // Every request: the server checks it on changes (CSRF), and only signs in with a certificate on a
+  // GET of /api/auth/me that carries it (another site can't add it).
+  headers['X-DSP-Request'] = '1';
   if (options.background) headers['X-DSP-Background'] = '1';
   if (body !== undefined) headers['Content-Type'] = contentType;
   const res = await fetch(url, {

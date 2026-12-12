@@ -337,6 +337,14 @@ class GroupsTest extends ApiTestSupport {
       mine = body(dave.get("/api/groups/requests?scope=mine")).get(0);
       assertThat(mine.get("request").get("status").asString()).isEqualTo(AccessRequests.APPROVED);
       assertThat(mine.get("request").get("decidedBy").asString()).isEqualTo("governance");
+      // A local user whose login name is "governance" did not decide it, and doesn't see it as decided.
+      directory.add("uid=governance,ou=people," + B, Map.of("objectClass", List.of("top", "person", "organizationalPerson", "inetOrgPerson"),
+          "uid", List.of("governance"), "cn", List.of("Gov Ernance"), "sn", List.of("Ernance"), "userPassword", List.of("password")));
+      try {
+        assertThat(body(login("governance").get("/api/groups/requests?scope=decided")).size()).isZero();
+      } finally {
+        directory.delete("uid=governance,ou=people," + B);
+      }
 
       // An end date asked for goes to the console as the item's end: the start of the next day.
       LocalDate last = LocalDate.now(ZoneOffset.UTC).plusDays(10);

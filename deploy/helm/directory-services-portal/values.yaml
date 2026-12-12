@@ -700,7 +700,8 @@ integrations:
     # API_RATE_LIMIT_PER_MINUTE: requests per minute per API token, unless the token sets its own
     # (counted per API replica).
     rateLimitPerMinute: 120
-    # API_TOKEN_MAX_DAYS: the longest lifetime an administrator may give a token.
+    # API_TOKEN_MAX_DAYS: the longest lifetime an administrator may give a token (an audit pull
+    # token too).
     maxTokenDays: 365
   webhooks:
     # WEBHOOKS_ENABLED: false stops sending and creating webhooks; queued deliveries stay queued,

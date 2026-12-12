@@ -37,7 +37,6 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -45,7 +44,7 @@ import tools.jackson.databind.JsonNode;
  * configuration, the audit chain and jobs behave the same whichever replica a request reaches. A
  * second "replica" is simulated with components built on the same database.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedStoreTest extends ApiTestSupport {
   @DynamicPropertySource
   static void sharedDatabase(DynamicPropertyRegistry registry) {

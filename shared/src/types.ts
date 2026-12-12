@@ -791,9 +791,12 @@ export interface AuditToken {
   prefix: string;
   createdBy: string;
   createdAt: string;
+  /** Tokens expire; one made before expiry dates existed expires 90 days after the upgrade. */
+  expiresAt: string | null;
   lastUsedAt: string | null;
   revokedAt: string | null;
   revokedBy: string | null;
+  status: 'active' | 'expired' | 'revoked';
   active: boolean;
 }
 
@@ -1269,6 +1272,11 @@ export interface Job {
   error?: string;
   /** Its "ready" notification has been shown. */
   seen: boolean;
+  /**
+   * The directory definitions its result was computed from: the result is shown only while the
+   * user can still read all of them (otherwise 403; run it again).
+   */
+  reads?: string[];
 }
 
 /** 202 answer of an endpoint whose work continues in the background. */

@@ -23,6 +23,7 @@ import jakarta.validation.constraints.Size;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -70,10 +71,29 @@ public class MetricsController {
     this.reuse = Duration.ofSeconds(Math.max(0, props.getMetrics().getCacheSeconds()));
   }
 
-  private ResponseEntity<Object> compute(SessionUser user, String title, Job.Target target, String link, String key, boolean refresh,
-      java.util.function.Supplier<Object> work) {
-    JobService.Spec spec = new JobService.Spec("metrics", title, target, link, key, JobService.Pool.METRICS, reuse);
+  /**
+   * {@code reads}: the directories the user can read now among those the work uses. A result is
+   * reused (or joined) only by a request that can read the same ones, and fetched from the job
+   * list only while the user still can (MET-15): one that lost access gets those charts refused.
+   */
+  private ResponseEntity<Object> compute(SessionUser user, String title, Job.Target target, String link, String key, List<String> reads,
+      boolean refresh, java.util.function.Supplier<Object> work) {
+    JobService.Spec spec = new JobService.Spec("metrics", title, target, link, key + "|reads:" + reads, JobService.Pool.METRICS, reuse)
+        .reading(reads);
     return JobsController.respond(jobs.runOrWait(user, spec, work, wait, refresh));
+  }
+
+  /** The directories of these widgets the user can read now, by id. */
+  private List<String> readableOf(SessionUser user, List<MetricWidget> widgets) {
+    Map<String, DirectoryDefinition> byId = new HashMap<>();
+    store.snapshot().definitions.forEach(d -> byId.put(d.id(), d));
+    return widgets.stream()
+        .map(MetricWidget::definitionId)
+        .filter(id -> id != null && byId.containsKey(id))
+        .distinct()
+        .filter(id -> entries.access(user, byId.get(id)).atLeast(AccessLevel.READ))
+        .sorted()
+        .toList();
   }
 
   public record SourceInfo(String id, String name, String slug, String icon, String description, List<DataSources.AttributeChoice> attributes) {}
@@ -118,7 +138,8 @@ public class MetricsController {
   public ResponseEntity<Object> summary(@AuthenticationPrincipal SessionUser user, @RequestParam(defaultValue = "false") boolean refresh) {
     List<DirectoryDefinition> defs = readable(user);
     String key = "summary:" + defs.stream().map(d -> d.id() + "@" + d.updatedAt()).toList();
-    return compute(user, "Directory sizes", new Job.Target("metrics-summary", "all"), "/metrics", key, refresh, () -> {
+    return compute(user, "Directory sizes", new Job.Target("metrics-summary", "all"), "/metrics", key, defs.stream().map(DirectoryDefinition::id).sorted().toList(),
+        refresh, () -> {
       List<MetricWidget> widgets = defs.stream()
           .map(d -> new MetricWidget(d.id(), d.name(), null, d.id(), null, "count", null, null, null, null, null, null, null, null, null,
               null, null, null, null, "stat", null))
@@ -141,8 +162,8 @@ public class MetricsController {
     entries.require(user, def, AccessLevel.READ);
     List<MetricWidget> all = OverviewGenerator.widgets(def, entries.form(def));
     String key = "overview:" + def.id() + "@" + def.updatedAt();
-    return compute(user, def.name() + " overview", new Job.Target("overview", def.id()), "/metrics/directories/" + def.slug(), key, refresh,
-        () -> overviewOf(user, def, all, refresh));
+    return compute(user, def.name() + " overview", new Job.Target("overview", def.id()), "/metrics/directories/" + def.slug(), key,
+        List.of(def.id()), refresh, () -> overviewOf(user, def, all, refresh));
   }
 
   private OverviewResponse overviewOf(SessionUser user, DirectoryDefinition def, List<MetricWidget> all, boolean refresh) {
@@ -174,7 +195,7 @@ public class MetricsController {
     List<MetricWidget> widgets = body.widgets();
     String title = widgets.size() == 1 ? widgets.get(0).title() : widgets.size() + " charts";
     String link = body.returnTo() == null || body.returnTo().isBlank() ? "/metrics/explore" : body.returnTo();
-    return compute(user, title, new Job.Target("evaluate", null), link, "evaluate:" + widgets, refresh,
+    return compute(user, title, new Job.Target("evaluate", null), link, "evaluate:" + widgets, readableOf(user, widgets), refresh,
         () -> engine.evaluate(user, widgets, refresh));
   }
 
@@ -209,6 +230,6 @@ public class MetricsController {
     Dashboard d = dashboard(user, id);
     if (d.widgets().isEmpty()) return ResponseEntity.ok(new DashboardResults(Map.of()));
     return compute(user, d.name(), new Job.Target("dashboard", d.id()), "/metrics/dashboards/" + d.id(), "dashboard:" + d.id() + "@" + d.updatedAt(),
-        refresh, () -> new DashboardResults(engine.evaluate(user, d.widgets(), refresh)));
+        readableOf(user, d.widgets()), refresh, () -> new DashboardResults(engine.evaluate(user, d.widgets(), refresh)));
   }
 }

@@ -36,13 +36,15 @@ public class SsoProperties {
   private java.time.Duration idpAdminLifetime = java.time.Duration.ofHours(1);
   /**
    * Sign-ons a client address may start per minute (across replicas with the shared database);
-   * more are sent back to the login page. Each start keeps a sign-in request for 10 minutes, so
-   * this bounds what one client can make the portal hold (600 a minute: 6,000, under the default
-   * SSO_MAX_PENDING_REQUESTS). High enough for everyone behind one proxy whose address the web tier
-   * cannot see past (WEB_TRUSTED_PROXIES unset) to sign in at a morning peak.
+   * more are sent back to the login page. Each start keeps a sign-in request for 5 minutes. High
+   * enough for everyone behind one proxy whose address the web tier cannot see past
+   * (WEB_TRUSTED_PROXIES unset) to sign in at a morning peak.
    */
   private int startLimitPerMinute = 600;
-  /** Sign-in requests in flight kept in memory at most (without the shared database); more are refused. */
+  /**
+   * Sign-in requests in flight kept at most (in memory, or in the shared database). When full, the
+   * oldest request of the client holding the most goes; no new sign-on is refused for room.
+   */
   private int maxPendingRequests = 10_000;
 
   public int getStartLimitPerMinute() { return startLimitPerMinute; }

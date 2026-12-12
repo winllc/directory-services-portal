@@ -261,7 +261,8 @@ describe('audit log page', () => {
 
   it('creates an API token, shows it once, and revokes tokens', async () => {
     const tokens = [
-      { id: 't1', name: 'Splunk', prefix: 'ensat_abcdef', createdBy: 'admin', createdAt: '2026-10-01T00:00:00.000Z', lastUsedAt: null, revokedAt: null, revokedBy: null, active: true },
+      { id: 't1', name: 'Splunk', prefix: 'ensat_abcdef', createdBy: 'admin', createdAt: '2026-10-01T00:00:00.000Z', expiresAt: '2026-12-30T00:00:00.000Z', lastUsedAt: null, revokedAt: null, revokedBy: null, status: 'active', active: true },
+      { id: 't0', name: 'Old SIEM', prefix: 'ensat_oldold', createdBy: 'admin', createdAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-04-01T00:00:00.000Z', lastUsedAt: null, revokedAt: null, revokedBy: null, status: 'expired', active: false },
     ];
     const fetchMock = mockApi(admin, {
       '/api/admin/audit': page([]),
@@ -275,9 +276,17 @@ describe('audit log page', () => {
     renderAt('/admin/audit');
     await user.click(await screen.findByRole('tab', { name: 'API tokens' }));
     expect(await screen.findByText('ensat_abcdef…')).toBeInTheDocument();
+    // An expired token says so, and has nothing to revoke.
+    const old = screen.getByText('ensat_oldold…').closest('tr')!;
+    expect(within(old).getByText('Expired')).toBeInTheDocument();
+    expect(within(old).queryByRole('button', { name: 'Revoke' })).not.toBeInTheDocument();
     await user.type(screen.getByLabelText('New token'), 'SIEM');
+    await user.clear(screen.getByLabelText(/Expires after/));
+    await user.type(screen.getByLabelText(/Expires after/), '30');
     await user.click(screen.getByRole('button', { name: 'Create token' }));
     expect(await screen.findByTestId('audit-token-secret')).toHaveTextContent('ensat_SECRETVALUE');
+    const post = fetchMock.mock.calls.find((c) => (c[0] as string).endsWith('/api/admin/audit/tokens') && c[1]?.method === 'POST')!;
+    expect(JSON.parse(post[1]!.body as string)).toEqual({ name: 'SIEM', expiresInDays: 30 });
     await user.click(screen.getByRole('button', { name: 'Done' }));
     expect(screen.queryByText('ensat_SECRETVALUE')).not.toBeInTheDocument();
 

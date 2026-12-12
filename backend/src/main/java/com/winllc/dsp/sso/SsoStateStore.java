@@ -12,6 +12,10 @@ import java.io.Serializable;
 import java.sql.Timestamp;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.HashMap;
+import java.util.Iterator;
+import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
@@ -31,10 +35,13 @@ public class SsoStateStore {
   private static final ObjectInputFilter CLASSES = ObjectInputFilter.Config.createFilter(
       "maxdepth=20;maxrefs=10000;maxbytes=262144;java.base/*;com.winllc.dsp.sso.*;org.springframework.security.**;!*");
 
-  private record Entry(Object value, Instant expires) {}
+  private record Entry(Object value, Instant expires, String owner) {}
 
   private final JdbcTemplate jdbc;
-  private final Map<String, Entry> requests = new ConcurrentHashMap<>();
+  /** Requests in memory, oldest first; guarded by {@code this}. */
+  private final LinkedHashMap<String, Entry> requests = new LinkedHashMap<>();
+  /** The keys of each client's requests in memory, oldest first; guarded by {@code this}. */
+  private final Map<String, LinkedHashSet<String>> byOwner = new HashMap<>();
   private final Map<String, Instant> assertions = new ConcurrentHashMap<>();
   private final int maxPending;
 
@@ -48,44 +55,97 @@ public class SsoStateStore {
     this.maxPending = Math.max(1, maxPending);
   }
 
-  /** The sign-in request store is full (in memory only): no new sign-on can start until some expire. */
-  public static final class FullException extends RuntimeException {
-    FullException() {
-      super("Too many sign-ons in progress; try again in a few minutes");
+  /**
+   * Keeps {@code value} under {@code handle} (stored by its SHA-256) for {@code ttl}, as a request
+   * of {@code owner} (the client: {@code SignInLimiter.clientKey} of its address). At most
+   * {@code SSO_MAX_PENDING_REQUESTS} are kept, in memory or in the shared database: when full,
+   * expired ones are dropped first, then the oldest request of the client holding the most. A new
+   * sign-on is never refused for room, so anonymous starts from one client can't lock everyone
+   * else out of single sign-on: they displace that client's own requests. (Behind a proxy that
+   * hides client addresses every request has one owner, and the oldest goes.)
+   */
+  public void put(String handle, String owner, Serializable value, Duration ttl) {
+    String key = AuditJson.sha256Hex(handle);
+    String who = owner == null ? "" : owner.length() > 100 ? owner.substring(0, 100) : owner;
+    Instant expires = Instant.now().plus(ttl);
+    if (jdbc != null) {
+      jdbc.update("INSERT INTO dsp_sso_request (id, payload, expires_at, owner_key) VALUES (?, ?, ?, ?)", key, serialize(value),
+          Timestamp.from(expires), who);
+      trimShared();
+      return;
+    }
+    synchronized (this) {
+      if (requests.size() >= maxPending) dropExpired(Instant.now());
+      while (requests.size() >= maxPending) evictFromLargestOwner();
+      requests.put(key, new Entry(value, expires, who));
+      byOwner.computeIfAbsent(who, k -> new LinkedHashSet<>()).add(key);
     }
   }
 
   /**
-   * Keeps {@code value} under {@code handle} (stored by its SHA-256) for {@code ttl}. In memory, at
-   * most {@code SSO_MAX_PENDING_REQUESTS} are kept: when full, expired ones are dropped first, and
-   * if none has expired the new one is refused ({@link FullException}) rather than displacing a
-   * sign-on in progress.
+   * Over the cap in the shared database: expired requests go, then the oldest of the client holding
+   * the most. Replicas trimming at once may drop a few more of that client's than needed.
    */
-  public void put(String handle, Serializable value, Duration ttl) {
-    String key = AuditJson.sha256Hex(handle);
-    Instant expires = Instant.now().plus(ttl);
-    if (jdbc != null) {
-      jdbc.update("INSERT INTO dsp_sso_request (id, payload, expires_at) VALUES (?, ?, ?)", key, serialize(value), Timestamp.from(expires));
-      return;
-    }
-    if (requests.size() >= maxPending) {
-      Instant now = Instant.now();
-      requests.values().removeIf(e -> e.expires().isBefore(now));
-      if (requests.size() >= maxPending) throw new FullException();
-    }
-    requests.put(key, new Entry(value, expires));
+  private void trimShared() {
+    Long live = jdbc.queryForObject("SELECT count(*) FROM dsp_sso_request WHERE expires_at > now()", Long.class);
+    if (live == null || live <= maxPending) return;
+    jdbc.update("DELETE FROM dsp_sso_request WHERE expires_at <= now()");
+    jdbc.update("DELETE FROM dsp_sso_request WHERE id IN (SELECT id FROM dsp_sso_request WHERE owner_key = ("
+        + "SELECT owner_key FROM dsp_sso_request GROUP BY owner_key ORDER BY count(*) DESC, min(expires_at) LIMIT 1)"
+        + " ORDER BY expires_at LIMIT ?)", live - maxPending);
   }
 
-  /** False when the in-memory store is full of unexpired sign-in requests (never with the database). */
-  public boolean acceptsMore() {
-    if (jdbc != null || requests.size() < maxPending) return true;
-    Instant now = Instant.now();
-    requests.values().removeIf(e -> e.expires().isBefore(now));
-    return requests.size() < maxPending;
+  /** Drops the oldest request of the client with the most in memory (the oldest such client on a tie). */
+  private void evictFromLargestOwner() {
+    String largest = null;
+    int most = 0;
+    for (Map.Entry<String, LinkedHashSet<String>> e : byOwner.entrySet()) {
+      int n = e.getValue().size();
+      if (n > most || (n == most && largest != null && older(e.getValue(), byOwner.get(largest)))) {
+        largest = e.getKey();
+        most = n;
+      }
+    }
+    if (largest == null) {
+      // Nothing indexed by owner (cannot happen): drop the oldest of all.
+      remove(requests.keySet().iterator().next());
+      return;
+    }
+    remove(byOwner.get(largest).iterator().next());
+  }
+
+  private boolean older(LinkedHashSet<String> a, LinkedHashSet<String> b) {
+    Entry x = requests.get(a.iterator().next());
+    Entry y = requests.get(b.iterator().next());
+    return x != null && y != null && x.expires().isBefore(y.expires());
+  }
+
+  /** Requests are kept oldest first, nearly always in order of expiry: stops at the first live one. */
+  private void dropExpired(Instant now) {
+    Iterator<Map.Entry<String, Entry>> it = requests.entrySet().iterator();
+    while (it.hasNext()) {
+      Map.Entry<String, Entry> e = it.next();
+      if (!e.getValue().expires().isBefore(now)) break;
+      it.remove();
+      forget(e.getKey(), e.getValue().owner());
+    }
+  }
+
+  private Entry remove(String key) {
+    Entry e = requests.remove(key);
+    if (e != null) forget(key, e.owner());
+    return e;
+  }
+
+  private void forget(String key, String owner) {
+    LinkedHashSet<String> keys = byOwner.get(owner);
+    if (keys == null) return;
+    keys.remove(key);
+    if (keys.isEmpty()) byOwner.remove(owner);
   }
 
   /** Sign-in requests kept in memory (for tests and metrics). */
-  int pendingInMemory() {
+  synchronized int pendingInMemory() {
     return requests.size();
   }
 
@@ -97,8 +157,10 @@ public class SsoStateStore {
       List<byte[]> rows = jdbc.query("SELECT payload FROM dsp_sso_request WHERE id = ? AND expires_at > now()", (rs, i) -> rs.getBytes(1), key);
       return rows.isEmpty() ? null : deserialize(rows.get(0));
     }
-    Entry e = requests.get(key);
-    return e == null || e.expires().isBefore(Instant.now()) ? null : e.value();
+    synchronized (this) {
+      Entry e = requests.get(key);
+      return e == null || e.expires().isBefore(Instant.now()) ? null : e.value();
+    }
   }
 
   /** Removes and returns the value under {@code handle}: whoever takes it first gets it, once. */
@@ -110,7 +172,10 @@ public class SsoStateStore {
           (rs, i) -> rs.getBoolean(2) ? rs.getBytes(1) : null, key);
       return rows.isEmpty() || rows.get(0) == null ? null : deserialize(rows.get(0));
     }
-    Entry e = requests.remove(key);
+    Entry e;
+    synchronized (this) {
+      e = remove(key);
+    }
     return e == null || e.expires().isBefore(Instant.now()) ? null : e.value();
   }
 
@@ -126,7 +191,7 @@ public class SsoStateStore {
     return assertions.putIfAbsent(assertionId, expires) == null;
   }
 
-  /** Every minute: expired requests (10 minutes) and assertion ids leave memory or the database promptly. */
+  /** Every minute: expired requests (5 minutes) and assertion ids leave memory or the database promptly. */
   @Scheduled(fixedDelay = 60_000, initialDelay = 60_000)
   void sweep() {
     Instant now = Instant.now();
@@ -135,7 +200,11 @@ public class SsoStateStore {
       jdbc.update("DELETE FROM dsp_saml_assertion WHERE expires_at < now()");
       return;
     }
-    requests.values().removeIf(e -> e.expires().isBefore(now));
+    synchronized (this) {
+      // Not dropExpired: a request kept for less time than an older one is not at the front.
+      List<String> expired = requests.entrySet().stream().filter(e -> e.getValue().expires().isBefore(now)).map(Map.Entry::getKey).toList();
+      expired.forEach(this::remove);
+    }
     assertions.values().removeIf(e -> e.isBefore(now));
   }
 

@@ -25,14 +25,13 @@ import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
  * Webhooks with the shared database (PostgreSQL): an entry change's deliveries are written in the
  * transaction that stores its audit event, so they commit together or not at all and nothing waits
  * in a replica's memory; signing secrets are stored encrypted with DSP_SECRETS_KEY.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedWebhookOutboxTest extends ApiTestSupport {
   static final String BOB = "uid=bob,ou=people," + B;
   static final String KEY = Base64.getEncoder().encodeToString("0123456789abcdef0123456789abcdef".getBytes());
