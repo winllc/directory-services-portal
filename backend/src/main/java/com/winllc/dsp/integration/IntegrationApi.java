@@ -154,7 +154,10 @@ public class IntegrationApi {
   @Tag(name = "Entries")
   @Operation(summary = "Search a directory's entries",
       description = "Scope entries:read. Every word of q must match one of the directory's search attributes (substring). "
-          + "Pages of up to 200; at most the first 1000 matches are returned (truncated is then true).")
+          + "Pages of up to 200. A directory that offers server-side sort and the virtual list view sorts and pages the whole search, "
+          + "and total counts every match. Otherwise the portal sorts the first LIST_SORT_MAX_ENTRIES matches (10,000) itself, and "
+          + "truncated is true when more matched (total is then how many were sorted). sort is an attribute the list shows or the "
+          + "form holds, or dn; any other sorts by the title attribute.")
   @GetMapping("/directories/{id}/entries")
   public EntryListResponse search(@AuthenticationPrincipal SessionUser owner, @PathVariable String id,
       @RequestParam(required = false) String q, @RequestParam(required = false) Integer page,

@@ -50,8 +50,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Function;
 import java.util.function.Supplier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -68,9 +68,13 @@ public class EntryService {
   /** Attributes that are never returned to clients, by name and by their standard OIDs. */
   private static final Set<String> HIDDEN = Set.of("userpassword", "unicodepwd", "sambantpassword", "sambalmpassword", "krbprincipalkey",
       "2.5.4.35", "1.2.840.113556.1.4.90", "1.3.6.1.4.1.7165.2.1.25", "1.3.6.1.4.1.7165.2.1.24", "2.16.840.1.113719.1.301.4.9.1");
-  private static final int LIST_LIMIT = 1000;
-  /** Sorted list results, so paging through them doesn't search again. */
+  /** The order of list searches the portal sorted itself, so paging through them doesn't search again. */
   private final EntryListCache lists;
+  /** Whether a directory that offers server-side sort and virtual list view sorts and cuts lists (LIST_SERVER_SORT). */
+  private final boolean serverSort;
+  /** Most matches the portal reads to sort a list itself (LIST_SORT_MAX_ENTRIES). */
+  private final int sortMax;
+  private static final java.util.regex.Pattern SPACES = java.util.regex.Pattern.compile("\\s+");
   /** Most new values of one directory-backed drop down a save looks up (each may be a directory search). */
   static final int MAX_NEW_VALUES = 5_000;
   /** Group member attributes: changed value by value, never replaced as a whole (see {@link #changeValues}). */
@@ -89,8 +93,12 @@ public class EntryService {
   public record ListQuery(String q, Integer page, Integer pageSize, String sort, String order) {}
 
   public EntryService(Directories directories, ConfigStore store, SchemaService schema, AuditLog audit, DirectoryOptions options,
-      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events, EntryListCache lists) {
+      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events, EntryListCache lists,
+      @Value("${portal.entries.server-sort:true}") boolean serverSort,
+      @Value("${portal.entries.sort-max-entries:10000}") int sortMax) {
     this.lists = lists;
+    this.serverSort = serverSort;
+    this.sortMax = Math.max(1, sortMax);
     this.directories = directories;
     this.events = events;
     this.meters = meters;
@@ -385,42 +393,134 @@ public class EntryService {
     }).truncated();
   }
 
+  /**
+   * One page of the definition's entries matching {@code q}, sorted (ENT-08). A directory that
+   * offers server-side sort and the virtual list view sorts the whole search and returns only the
+   * page, with its count of every match as the total. Otherwise (or when the directory refuses the
+   * sort for this search, or the search also matches the base entry) the portal reads the sort
+   * attribute of up to {@link #sortMax} matches, sorts them, keeps that order for the pages after
+   * the first ({@link EntryListCache}), and reads each page's entries; {@code truncated} then says
+   * that more entries matched than were sorted.
+   *
+   * <p>Only the attributes the definition shows or its form holds (never a secret) and {@code dn}
+   * sort; any other sort attribute sorts by the title attribute.
+   */
   public EntryListResponse list(SessionUser user, DirectoryDefinition def, ListQuery query) {
     require(user, def, AccessLevel.READ);
     FormDefinition form = form(def);
     Filter filter = searchFilter(def, form, query.q());
-    String sortAttr = (query.sort() == null || query.sort().isBlank() ? def.titleAttribute() : query.sort()).toLowerCase();
-    String order = "desc".equals(query.order()) ? "desc" : "asc";
+    String sortAttr = sortAttribute(def, form, query.sort());
+    boolean desc = "desc".equals(query.order());
     int pageSize = Math.min(Math.max(query.pageSize() == null ? 25 : query.pageSize(), 1), 200);
     int page = Math.max(query.page() == null ? 1 : query.page(), 1);
+    int from = (int) Math.min(Integer.MAX_VALUE - 200L, (page - 1L) * pageSize);
+    Set<String> attrs = new LinkedHashSet<>(List.of("objectClass", def.titleAttribute()));
+    attrs.addAll(def.listAttributes());
+    List<String> wanted = new ArrayList<>(attrs);
+    LdapDirectory ldap = ldap(def);
+    SearchScope scope = scope(def.scope());
 
-    // Page 1 searches; the pages after it reuse that search while it is fresh (ENT-08).
-    EntryListCache.Key cacheKey = new EntryListCache.Key(user.key(), def, filter.toString(), sortAttr, order);
+    // A search the portal sorted keeps its order for the pages after the first.
+    EntryListCache.Key cacheKey = new EntryListCache.Key(user.key(), def, filter.toString(), sortAttr, desc ? "desc" : "asc");
     EntryListCache.Sorted kept = page > 1 ? lists.get(cacheKey) : null;
-    List<DirectoryEntry> sorted;
-    boolean truncated;
-    if (kept != null) {
-      sorted = kept.entries();
-      truncated = kept.truncated();
-    } else {
-      Set<String> attrs = new LinkedHashSet<>(List.of("objectClass", def.titleAttribute()));
-      attrs.addAll(def.listAttributes());
-      LdapDirectory.Result result = ldap(def).search(def.baseDn(), scope(def.scope()), filter, LIST_LIMIT, new ArrayList<>(attrs));
-      Function<DirectoryEntry, String> key = e -> ("dn".equals(sortAttr) ? e.dn() : e.values(sortAttr).stream().findFirst().orElse("")).toLowerCase();
-      Comparator<DirectoryEntry> cmp = Comparator.comparing(key);
-      if ("desc".equals(order)) cmp = cmp.reversed();
-      sorted = result.entries().stream()
-          .filter(e -> !Dns.equal(e.dn(), def.baseDn()))
-          .map(EntryService::sanitize)
-          .sorted(cmp)
-          .toList();
-      truncated = result.truncated();
-      lists.put(cacheKey, sorted, truncated, directoryId(def));
+    if (kept == null && serverSort && !"dn".equals(sortAttr) && ldap.supportsSortedPages() && baseOutside(ldap, def, scope, filter)) {
+      LdapDirectory.SortedPage sorted = ldap.sortedPage(def.baseDn(), scope, filter, sortAttr, desc, from, pageSize, wanted);
+      if (sorted != null) {
+        listed("directory");
+        return new EntryListResponse(sorted.entries().stream().map(EntryService::sanitize).toList(), sorted.total(), page, pageSize, false);
+      }
     }
+    if (kept == null) {
+      kept = sortHere(ldap, def, scope, filter, sortAttr, desc);
+      lists.put(cacheKey, kept.dns(), kept.truncated(), directoryId(def));
+    }
+    listed("portal");
+    List<String> order = kept.dns();
+    List<String> window = order.subList(Math.min(from, order.size()), Math.min(from + pageSize, order.size()));
+    Map<String, DirectoryEntry> found = window.isEmpty() ? Map.of() : ldap.findByDn(window, filter, wanted);
+    List<DirectoryEntry> entries = new ArrayList<>(window.size());
+    for (String dn : window) {
+      // An entry deleted or changed out of the search since the order was read is left out.
+      DirectoryEntry e = found.get(LdapDirectory.normalDn(dn));
+      if (e != null) entries.add(sanitize(e));
+    }
+    return new EntryListResponse(entries, order.size(), page, pageSize, kept.truncated());
+  }
 
-    int from = Math.min((page - 1) * pageSize, sorted.size());
-    int to = Math.min(from + pageSize, sorted.size());
-    return new EntryListResponse(sorted.subList(from, to), sorted.size(), page, pageSize, truncated);
+  private void listed(String sortedBy) {
+    if (meters != null) {
+      Counter.builder("ens.dsp.entry.list.pages").description("Entry list pages, by who sorted them (directory or portal)")
+          .tag("sorted", sortedBy).register(meters).increment();
+    }
+  }
+
+  /**
+   * The attribute a list sorts on (lower case): the requested one when the definition shows it or
+   * its form holds it and it isn't secret, or {@code dn}; otherwise the title attribute. Sorting on
+   * any other attribute would let a reader learn the order of values the list doesn't show.
+   */
+  private static String sortAttribute(DirectoryDefinition def, FormDefinition form, String requested) {
+    String title = def.titleAttribute().toLowerCase(Locale.ROOT);
+    if (requested == null || requested.isBlank()) return title;
+    String wanted = requested.toLowerCase(Locale.ROOT);
+    if ("dn".equals(wanted)) return wanted;
+    for (String a : returnAttributes(def, form)) {
+      if (a.toLowerCase(Locale.ROOT).equals(wanted) && !isHidden(a)) return wanted;
+    }
+    return title;
+  }
+
+  /**
+   * Whether the search cannot return its base entry (which the list leaves out), so that a window
+   * the directory cuts holds only entries of the list: always for a one-level search, otherwise
+   * checked (and remembered for a minute).
+   */
+  private boolean baseOutside(LdapDirectory ldap, DirectoryDefinition def, SearchScope scope, Filter filter) {
+    if (scope == SearchScope.ONE) return true;
+    EntryListCache.Search search = new EntryListCache.Search(def, filter.toString());
+    if (lists.baseOutside(search)) return true;
+    boolean outside = ldap.search(def.baseDn(), SearchScope.BASE, filter, 1, List.of("1.1")).entries().isEmpty();
+    if (outside) lists.markBaseOutside(search);
+    return outside;
+  }
+
+  /**
+   * The DNs of up to {@link #sortMax} matches, sorted on {@code sortAttr} as a directory's
+   * case-insensitive ordering does: by the smallest value ascending and the largest descending,
+   * entries without a value last either way, ties by DN.
+   */
+  private EntryListCache.Sorted sortHere(LdapDirectory ldap, DirectoryDefinition def, SearchScope scope, Filter filter, String sortAttr, boolean desc) {
+    record Keyed(String dn, String key, String tie) {}
+    boolean byDn = "dn".equals(sortAttr);
+    // Only a subtree search can return its base.
+    boolean subtree = scope != SearchScope.ONE;
+    List<Keyed> keyed = new ArrayList<>();
+    // The scan may call back on the connection's reader thread.
+    boolean truncated = ldap.scan(def.baseDn(), scope, filter, List.of(byDn ? "1.1" : sortAttr), sortMax, e -> {
+      if (subtree && Dns.equal(e.dn(), def.baseDn())) return;
+      String tie = e.dn().toLowerCase(Locale.ROOT);
+      Keyed k = new Keyed(e.dn(), byDn ? tie : sortKey(e.values(sortAttr), desc), tie);
+      synchronized (keyed) {
+        keyed.add(k);
+      }
+    }).truncated();
+    List<Keyed> all;
+    synchronized (keyed) {
+      all = new ArrayList<>(keyed);
+    }
+    Comparator<String> values = desc ? Comparator.reverseOrder() : Comparator.naturalOrder();
+    all.sort(Comparator.comparing(Keyed::key, Comparator.nullsLast(values)).thenComparing(Keyed::tie));
+    return new EntryListCache.Sorted(all.stream().map(Keyed::dn).toList(), truncated, System.nanoTime(), directoryId(def));
+  }
+
+  /** The value an entry sorts by: its smallest (ascending) or largest (descending), case and spacing ignored; null without one. */
+  static String sortKey(List<String> values, boolean desc) {
+    String best = null;
+    for (String v : values) {
+      String k = SPACES.matcher(v.strip()).replaceAll(" ").toLowerCase(Locale.ROOT);
+      if (best == null || (desc ? k.compareTo(best) > 0 : k.compareTo(best) < 0)) best = k;
+    }
+    return best;
   }
 
   /**

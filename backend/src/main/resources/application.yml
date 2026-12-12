@@ -121,6 +121,12 @@ portal:
     tls-reject-unauthorized: ${LDAP_TLS_REJECT_UNAUTHORIZED:true}
     timeout-ms: ${LDAP_TIMEOUT_MS:10000}
     pool-size: ${LDAP_POOL_SIZE:10}
+  # The list view of a directory: a directory that offers server-side sort and the virtual list
+  # view (Active Directory, 389 Directory Server, OpenLDAP with the sssvlv overlay) sorts and pages
+  # it; otherwise the portal sorts up to sort-max-entries matches itself.
+  entries:
+    server-sort: ${LIST_SERVER_SORT:true}
+    sort-max-entries: ${LIST_SORT_MAX_ENTRIES:10000}
   base-dn: ${LDAP_BASE_DN:dc=example,dc=com}
   user-search-base: ${LDAP_USER_SEARCH_BASE:}
   user-filter: ${LDAP_USER_FILTER:(&(objectClass=inetOrgPerson)(uid={{username}}))}

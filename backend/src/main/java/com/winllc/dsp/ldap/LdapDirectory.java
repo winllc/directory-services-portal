@@ -489,8 +489,11 @@ public class LdapDirectory implements AutoCloseable {
       ASN1OctetString cookie = null;
       while (true) {
         SearchRequest request = new SearchRequest(listener, base, scope, filter, attrs);
-        // One more than still wanted, so "exactly max" and "more than max" can be told apart.
-        request.setSizeLimit(Math.max(1, max - seen[0] + 1));
+        // One more than wanted, so "exactly max" and "more than max" can be told apart. The same on
+        // every page: some directories (OpenLDAP) count it over the whole paged search, others per
+        // request; the listener stops at max either way. (A limit lowered by what earlier pages
+        // returned made OpenLDAP stop at about half of max.)
+        request.setSizeLimit(max == Integer.MAX_VALUE ? 0 : max + 1);
         request.setTimeLimitSeconds(timeLimit);
         // The server's own time limit answers first.
         request.setResponseTimeoutMillis(timeLimit * 1000L + 2000L);
@@ -765,6 +768,191 @@ public class LdapDirectory implements AutoCloseable {
     } catch (LDAPException e) {
       // Not known now: keep the last answer, or write without the control.
       return known != null && known.supported();
+    }
+  }
+
+  /** RFC 2891: the server sorts the results. */
+  static final String SORT_CONTROL = "1.2.840.113556.1.4.473";
+  /** draft-ietf-ldapext-ldapv3-vlv: the server returns one window of the sorted results. */
+  static final String VIEW_CONTROL = "2.16.840.1.113730.3.4.9";
+
+  private volatile Support sortedPageSupport;
+
+  /**
+   * Whether the directory advertises both server-side sort and the virtual list view, so that
+   * {@link #sortedPage} can be tried (its root DSE, read at most every 10 minutes).
+   */
+  public boolean supportsSortedPages() {
+    Support known = sortedPageSupport;
+    long now = System.nanoTime();
+    if (known != null && now - known.checkedAt() < SUPPORT_TTL_NANOS) return known.supported();
+    try {
+      com.unboundid.ldap.sdk.RootDSE dse = pool().getRootDSE();
+      boolean supported = dse != null && dse.supportsControl(SORT_CONTROL) && dse.supportsControl(VIEW_CONTROL);
+      sortedPageSupport = new Support(supported, now);
+      return supported;
+    } catch (LDAPException e) {
+      return known != null && known.supported();
+    }
+  }
+
+  /** One window of a search sorted by the directory, and how many entries the whole search matched. */
+  public record SortedPage(List<DirectoryEntry> entries, int total) {}
+
+  /** Searches whose sorted window the directory refused lately (attribute and filter), until when. */
+  private final Map<String, Long> refusedSorts = new LinkedHashMap<>();
+
+  private static final int MAX_REFUSED_SORTS = 1_000;
+
+  /**
+   * The entries at positions {@code from + 1} to {@code from + count} of the search, sorted on
+   * {@code attribute} by the directory (server-side sort, RFC 2891) and cut by it (virtual list
+   * view), with the number of entries the search matches (the directory's count). Both controls
+   * are critical, so a directory never answers with an unsorted list. Entries without the attribute
+   * are placed by the directory's own rule. Null when the directory refused the sort or
+   * the window for this search, for instance for an attribute it has no ordering for, a search
+   * larger than it sorts, or an account it doesn't let use the controls: the caller sorts instead.
+   * The refusal is remembered for 10 minutes: for the attribute when it has no ordering rule
+   * (inappropriate matching), otherwise for the attribute, direction and filter; a busy directory
+   * (OpenLDAP holding as many sorted lists as it allows) for a minute. A window past the end is an
+   * empty page with the count, also from a directory that answers it with a view error (OpenLDAP).
+   * The connection is closed after a page whose answer carries a context ID, since the directory
+   * may keep the sorted list for it until it closes. A directory that is unreachable, times out or
+   * doesn't hold the base still fails with a {@link DirectoryException}.
+   */
+  public SortedPage sortedPage(String base, SearchScope scope, Filter filter, String attribute, boolean reverse, int from, int count,
+      List<String> attributes) {
+    String attributeKey = attribute.toLowerCase(Locale.ROOT);
+    String refusal = attributeKey + (reverse ? " desc " : " asc ") + filter;
+    synchronized (refusedSorts) {
+      // Refused for this search, or for the attribute whatever the search (no ordering rule).
+      for (String key : new String[] {refusal, attributeKey}) {
+        Long until = refusedSorts.get(key);
+        if (until != null && System.nanoTime() - until < 0) return null;
+        if (until != null) refusedSorts.remove(key);
+      }
+    }
+    return timed("search", () -> {
+      String[] attrs = attributes == null || attributes.isEmpty() ? new String[0] : attributes.toArray(String[]::new);
+      SearchRequest request = new SearchRequest(base, scope, filter, attrs);
+      request.setTimeLimitSeconds(Math.max(1, settings.timeoutMs() / 1000));
+      request.addControl(new com.unboundid.ldap.sdk.controls.ServerSideSortRequestControl(true,
+          new com.unboundid.ldap.sdk.controls.SortKey(attribute, reverse)));
+      // The window starts at the target (offset from + 1; a content count of 0 means "use yours").
+      request.addControl(new com.unboundid.ldap.sdk.controls.VirtualListViewRequestControl(from + 1, 0, Math.max(0, count - 1), 0, null, true));
+      SearchResult result;
+      com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl view;
+      // A connection the server closed while it sat idle fails on first use: tried once more on a
+      // new one, as pooled operations are.
+      for (int attempt = 1; ; attempt++) {
+        LDAPConnection connection;
+        try {
+          connection = pool().getConnection();
+        } catch (LDAPException e) {
+          throw wrap(e);
+        }
+        boolean keep = false;
+        try {
+          result = connection.search(request);
+          view = com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl.get(result);
+          // A directory that answers with a context ID may keep the sorted list for this connection
+          // until the connection closes. OpenLDAP does, and holds only a few such lists at a time
+          // for all its clients (sssvlv-max, half its threads by default); when they are all held
+          // it refuses every new sorted window as busy. So the connection is closed (the pool opens
+          // another) instead of going back to the pool with the list held.
+          keep = view == null || view.getContextID() == null;
+          com.unboundid.ldap.sdk.controls.ServerSideSortResponseControl sorted =
+              com.unboundid.ldap.sdk.controls.ServerSideSortResponseControl.get(result);
+          if (view == null || view.getResultCode() != ResultCode.SUCCESS || (sorted != null && sorted.getResultCode() != ResultCode.SUCCESS)) {
+            refuseSort(refusal, view == null ? "no view in the answer" : "view " + view.getResultCode()
+                + (sorted == null ? "" : ", sort " + sorted.getResultCode()), SUPPORT_TTL_NANOS);
+            return null;
+          }
+          break;
+        } catch (LDAPException e) {
+          ResultCode rc = e.getResultCode();
+          if (rc == ResultCode.BUSY) {
+            // Too many sorted lists held already (OpenLDAP), or a directory too busy to sort now:
+            // the portal sorts this search for a minute. This connection is closed, which lets go
+            // of any list the directory still held for it.
+            refuseSort(refusal, rc + ": " + e.getMessage(), BUSY_REFUSAL_NANOS);
+            return null;
+          }
+          keep = ResultCode.isConnectionUsable(rc);
+          if (rc == ResultCode.VIRTUAL_LIST_VIEW_ERROR && e instanceof LDAPSearchException failed) {
+            // OpenLDAP answers a window past the end with this error and the count: an empty page
+            // (a page number from before entries went away), not a refusal.
+            com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl past = null;
+            try {
+              past = com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl.get(failed.getSearchResult());
+            } catch (LDAPException undecodable) {
+              // No count to go by: a refusal as any other.
+            }
+            if (past != null && past.getContentCount() > 0 && from >= past.getContentCount()) {
+              keep = past.getContextID() == null;
+              return new SortedPage(List.of(), past.getContentCount());
+            }
+          }
+          if (attempt == 1 && !keep && rc != ResultCode.TIMEOUT) {
+            log.debug("Sorted page of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
+            continue;
+          }
+          if (!refusedView(rc)) throw wrap(e);
+          // The attribute has no ordering rule (OpenLDAP's core schema gives none to cn, sn, uid,
+          // mail, title...): no search will sort on it.
+          refuseSort(rc == ResultCode.INAPPROPRIATE_MATCHING ? attributeKey : refusal, rc + ": " + e.getMessage(), SUPPORT_TTL_NANOS);
+          return null;
+        } finally {
+          if (keep) pool().releaseConnection(connection);
+          else pool().releaseDefunctConnection(connection);
+        }
+      }
+      int total = Math.max(0, view.getContentCount());
+      int position = view.getTargetPosition();
+      if (!result.getSearchEntries().isEmpty() && (total == 0 || position <= 0)) {
+        // Entries without a usable count or position: their place in the list is unknown.
+        refuseSort(refusal, "count " + view.getContentCount() + ", position " + position, SUPPORT_TTL_NANOS);
+        return null;
+      }
+      List<DirectoryEntry> entries = new ArrayList<>();
+      for (SearchResultEntry e : result.getSearchEntries()) {
+        // A directory asked for a window past the end may answer with the last entries instead.
+        if (position > from && position <= total && entries.size() < count) entries.add(toEntry(e));
+        position++;
+      }
+      return new SortedPage(entries, total);
+    });
+  }
+
+  /**
+   * Whether a sorted window failed because of the request (the controls, the attribute, a limit of
+   * the directory, its access rules) rather than the directory or the base: worth sorting otherwise.
+   */
+  private static boolean refusedView(ResultCode rc) {
+    if (!ResultCode.isConnectionUsable(rc)) return false;
+    return rc != ResultCode.TIMEOUT && rc != ResultCode.TIME_LIMIT_EXCEEDED && rc != ResultCode.NO_SUCH_OBJECT
+        && rc != ResultCode.INVALID_CREDENTIALS && rc != ResultCode.UNAVAILABLE && rc != ResultCode.CANCELED;
+  }
+
+  private volatile long lastRefusalLogged = System.nanoTime() - TimeUnit.MINUTES.toNanos(2);
+
+  /** How long a busy refusal is remembered: the lists the directory held may be let go soon. */
+  private static final long BUSY_REFUSAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+
+  private void refuseSort(String key, String why, long forNanos) {
+    long now = System.nanoTime();
+    long minutes = Math.max(1, TimeUnit.NANOSECONDS.toMinutes(forNanos));
+    // At most one line a minute at INFO: every search text is a search of its own.
+    if (now - lastRefusalLogged > TimeUnit.MINUTES.toNanos(1)) {
+      lastRefusalLogged = now;
+      log.info("Directory {} refused a sorted page ({}); the portal sorts such searches itself for {} minute{}", settings.id(), why,
+          minutes, minutes == 1 ? "" : "s");
+    } else {
+      log.debug("Directory {} refused a sorted page ({})", settings.id(), why);
+    }
+    synchronized (refusedSorts) {
+      if (refusedSorts.size() >= MAX_REFUSED_SORTS) refusedSorts.clear();
+      refusedSorts.put(key, now + forNanos);
     }
   }
 

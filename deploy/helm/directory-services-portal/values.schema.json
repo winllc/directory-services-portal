@@ -475,6 +475,13 @@
         "poolSize": {
           "type": "integer"
         },
+        "listServerSort": {
+          "type": "boolean"
+        },
+        "listSortMaxEntries": {
+          "type": "integer",
+          "minimum": 1
+        },
         "bindDn": {
           "type": "string"
         },

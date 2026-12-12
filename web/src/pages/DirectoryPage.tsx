@@ -119,6 +119,8 @@ function DirectoryView({ slug }: { slug: string }) {
   if (def.error || !definition || !form) return <DirectoryNotFound slug={slug} error={def.error} />;
 
   const total = entries.data?.total ?? 0;
+  // More entries matched than the portal sorts (a directory that doesn't sort): total is how many it read.
+  const truncated = entries.data?.truncated ?? false;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const entryLink = (dn: string) => `/d/${definition.slug}/entry?dn=${encodeURIComponent(dn)}`;
   const activeSort = (sort ?? definition.titleAttribute).toLowerCase();
@@ -184,11 +186,20 @@ function DirectoryView({ slug }: { slug: string }) {
           />
         </div>
         <div className="toolbar-meta muted">
-          {entries.isFetching ? <span className="spinner spinner-sm" /> : `${total} ${total === 1 ? 'entry' : 'entries'}`}
+          {entries.isFetching ? (
+            <span className="spinner spinner-sm" />
+          ) : (
+            `${total.toLocaleString()}${truncated ? '+' : ''} ${total === 1 && !truncated ? 'entry' : 'entries'}`
+          )}
         </div>
       </div>
 
-      {entries.data?.truncated && <Alert tone="warning">Only the first 1000 matches are shown. Refine your search to narrow the results.</Alert>}
+      {truncated && (
+        <Alert tone="warning">
+          More than {total.toLocaleString()} entries match, so the list holds the first {total.toLocaleString()} the directory returned, sorted
+          among themselves. Refine your search to narrow the results.
+        </Alert>
+      )}
       <ErrorAlert error={entries.error} />
 
       <div className="table-wrap">

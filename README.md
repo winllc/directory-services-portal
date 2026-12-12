@@ -495,6 +495,8 @@ why at ERROR.
 | `LDAP_URL` | `ldap://` or `ldaps://` URL; `LDAP_STARTTLS=true` upgrades plain connections. Certificates are verified against the JVM trust store unless `LDAP_TLS_REJECT_UNAUTHORIZED=false`. Several servers of the same directory (replicas), separated by commas or spaces, are tried in order: the first that answers is used, and the pool returns to the first once it answers again |
 | `LDAP_SERVER_SELECTION` | `failover` (default: the servers of `LDAP_URL` in order) or `round-robin` (in turn; every URL must then use the same scheme) |
 | `LDAP_POOL_SIZE` | Connections the service account keeps open to the directory (default `10`). It is a limit: when all are in use, a request waits for one (at most `LDAP_TIMEOUT_MS`, default 10 s) rather than opening another. Long reads (exports, analyses, dashboards) use at most all but two of them, so page views and saves still get one. Idle connections are checked every minute and replaced after 10 minutes. Size it to the concurrent requests one API instance serves; `ens_dsp_ldap_pool_checkouts_waited_total` rising steadily means it is too small |
+| `LIST_SERVER_SORT` | `true` (default): a directory whose root DSE offers server-side sort and the virtual list view (Active Directory, 389 Directory Server and Red Hat Directory Server, OpenLDAP with the `sssvlv` overlay) sorts each list view search and returns only the page shown, with its count of every match. `false`: the portal always sorts (below) |
+| `LIST_SORT_MAX_ENTRIES` | Most matches the portal reads and sorts itself for a list view, when the directory doesn't sort or refuses to for a search (default `10000`). It reads only the sort attribute of each match, keeps their order for a minute, and reads the entries of each page; with more matches the list says so ("10,000+ entries") |
 | `DIRECTORY_NAME` | the directory's display name (default `Directory`); its id is `default` |
 | `LDAP_BIND_DN` / `LDAP_BIND_PASSWORD` | service account used for every read and write. `LDAP_BIND_PASSWORD_FILE` names a file holding the password instead (it wins when set and not empty; the Helm chart mounts it from a Secret, the native package uses `/etc/directory-services-portal/ldap-bind-password`) |
 | `LDAP_BASE_DN` | default suffix (used by the DN browser) |
@@ -1225,14 +1227,31 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   memberUid by their difference (value-level adds and deletes), and refuse (409 `ranged_values`)
   to edit a member list the directory returned in ranges, which only the bulk change can add to
   or remove from. Reading and exporting the members of such a group reads every range.
-- **Paging the list view.** Page 1 always asks the directory (at most 1,000 entries, sorted by
-  the portal). The pages after it reuse that answer for up to 60 seconds, per user and per search
-  and sort. A change made through the portal is shown on the next page at once. A change made
-  elsewhere (another API instance, another tool) shows on page 1 straight away, and on later pages
-  within the minute.
+- **Sorting and paging the list view.** A directory that offers server-side sort and the virtual
+  list view (`LIST_SERVER_SORT`) sorts the whole search and returns only the page shown, so every
+  page of a large directory can be reached and the count covers every match. Otherwise, or when the
+  directory refuses to sort a search (an attribute it has no ordering for, a search larger than it
+  sorts, an account it doesn't let use the controls; the refusal is remembered for 10 minutes), the
+  portal reads the sort attribute of up to `LIST_SORT_MAX_ENTRIES` matches (10,000), sorts them,
+  and reads the entries of the page. Pages after the first keep that order for up to 60 seconds,
+  per user and per search and sort, and show their entries as they are now; a change made through
+  the portal to that directory, or page 1, reads the order again. With more matches the list shows
+  "10,000+ entries" and says that it holds the first 10,000 the directory returned, sorted among
+  themselves. When the portal sorts, values are compared without regard to case and spacing, and
+  entries without a value come last in both directions; a directory that sorts uses the
+  attribute's ordering rule and places such entries by its own rule. A list sorts only on an
+  attribute it shows or its form holds (any other sorts by the title attribute). A search whose
+  base entry matches it too (a subtree definition whose base is itself such an entry) is always
+  sorted by the portal. `ens_dsp_entry_list_pages_total{sorted}` counts pages sorted by the
+  `directory` and by the `portal`. OpenLDAP (with the `sssvlv` overlay) has no ordering rule for
+  `cn`, `sn`, `uid`, `mail`, `title` and the other usual person attributes in its standard schema,
+  so it sorts only on such attributes as timestamps and `entryUUID`, and the portal sorts the rest.
+  OpenLDAP also keeps each sorted list on its connection until the connection closes and holds only
+  a few at a time for all its clients (`sssvlv-max`, half its threads by default): the portal closes
+  a connection after a directory-sorted page whose answer carries a context ID, so it holds none,
+  and when the directory answers that it is busy, the portal sorts that search itself for a minute.
 - Not yet (Wave 4): import as an unattended scheduled job, LDIF modify and delete records,
-  multi-select bulk edit and delete in the list, clearing attributes by import, and lifting the
-  1,000-entry cap of the list view.
+  multi-select bulk edit and delete in the list, and clearing attributes by import.
 
 ### Accessibility
 The web client is checked against WCAG 2.1 A and AA with axe-core in CI (`accessibility` job:
@@ -1785,6 +1804,7 @@ Tomcat's:
 | `ens_dsp_ldap_pool_max` | the pool's size (`LDAP_POOL_SIZE`) |
 | `ens_dsp_ldap_pool_connections_opened_total`, `..._closed_defunct_total`, `..._closed_expired_total` | connections the pool opened, closed as broken, and replaced for their age |
 | `ens_dsp_ldap_pool_checkouts_waited_total`, `ens_dsp_ldap_pool_checkouts_failed_total` | times a request waited for a pooled connection, and times none came in time |
+| `ens_dsp_entry_list_pages_total{sorted}` | list view pages, sorted by the `directory` (server-side sort and virtual list view) or by the `portal` |
 | `ens_dsp_entry_writes_total{operation,outcome}` | entry `create`, `update` and `delete` through the portal (`success`, `failure`, `denied`) |
 
 **Logs**: `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` (Spring Boot's setting) writes log lines as JSON

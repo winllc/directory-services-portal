@@ -472,7 +472,10 @@ export interface EntryListResponse {
   total: number;
   page: number;
   pageSize: number;
-  /** True when the directory size limit was hit and results are incomplete. */
+  /**
+   * True when more entries matched than the portal sorts itself (a directory without server-side
+   * sort and virtual list view): total is then how many were read and sorted.
+   */
   truncated: boolean;
 }
 

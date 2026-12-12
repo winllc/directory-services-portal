@@ -528,6 +528,8 @@ Existing claims (`existingClaim`) are never touched.
 | `ldap.tlsRejectUnauthorized` | `LDAP_TLS_REJECT_UNAUTHORIZED` | `true` |
 | `ldap.timeoutMs` | `LDAP_TIMEOUT_MS` | `10000` |
 | `ldap.poolSize` | `LDAP_POOL_SIZE` | `10` |
+| `ldap.listServerSort` | `LIST_SERVER_SORT` | `true`: a directory that offers server-side sort and the virtual list view sorts and pages the list view |
+| `ldap.listSortMaxEntries` | `LIST_SORT_MAX_ENTRIES` | `10000`: most matches the portal sorts itself otherwise |
 | `ldap.bindDn` | `LDAP_BIND_DN` | `cn=portal,ou=system,dc=example,dc=com` |
 | `ldap.bindPassword.value` / `.existingSecret` / `.existingSecretKey` | `LDAP_BIND_PASSWORD_FILE` (the Secret mounted at `/etc/dsp/ldap/bind-password`) | `""` / `""` / `ldap-bind-password` |
 | `ldap.baseDn` | `LDAP_BASE_DN` | `dc=example,dc=com` |

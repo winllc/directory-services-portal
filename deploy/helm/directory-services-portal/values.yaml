@@ -357,6 +357,11 @@ ldap:
   tlsRejectUnauthorized: true
   timeoutMs: 10000
   poolSize: 10
+  # The list view of a directory: sorted and paged by a directory that offers server-side sort and
+  # the virtual list view (LIST_SERVER_SORT); otherwise the portal sorts up to listSortMaxEntries
+  # matches itself (LIST_SORT_MAX_ENTRIES).
+  listServerSort: true
+  listSortMaxEntries: 10000
   # Service account used for all directory operations (the portal enforces its own permissions).
   bindDn: cn=portal,ou=system,dc=example,dc=com
   # The bind password: inline (rendered into the chart's Secret) or from an existing Secret,

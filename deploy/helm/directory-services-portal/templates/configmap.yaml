@@ -39,6 +39,8 @@ data:
   LDAP_TLS_REJECT_UNAUTHORIZED: {{ include "dsp.str" $v.ldap.tlsRejectUnauthorized | quote }}
   LDAP_TIMEOUT_MS: {{ include "dsp.str" $v.ldap.timeoutMs | quote }}
   LDAP_POOL_SIZE: {{ include "dsp.str" $v.ldap.poolSize | quote }}
+  LIST_SERVER_SORT: {{ include "dsp.str" $v.ldap.listServerSort | quote }}
+  LIST_SORT_MAX_ENTRIES: {{ include "dsp.str" $v.ldap.listSortMaxEntries | quote }}
   LDAP_BIND_DN: {{ include "dsp.str" $v.ldap.bindDn | quote }}
   {{- if include "dsp.secretSet" (dict "v" $v.ldap.bindPassword) }}
   # The bind password, mounted from its Secret (ldap.bindPassword).
