@@ -2,6 +2,8 @@
 
 Audit date: 2026-12-12, revision `5792c26`. Scope: `web/` (React SPA), `shared/src` (shared TypeScript helpers), the nginx templates and the Vite build.
 
+**Remediation status:** the findings below describe the audited revision. Batch A fixed FE-01. Batch D fixed FE-02, FE-03, FE-05, FE-06 and FE-13, and FE-08's session and license handling (downloads are still buffered with `blob()`). Each fix has regression tests except FE-13; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
+
 ## 1. Summary
 
 **The application uses none of the plugin families the audit brief lists.**
