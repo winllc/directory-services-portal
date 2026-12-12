@@ -11,7 +11,7 @@ Audit date: 2026-12-12. Repository `winllc/directory-services-portal`, revision 
 - browser checks;
 - targeted reproductions of the most severe findings.
 
-Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified. Remediation is waiting for approval (§7).
+Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batch A of the remediation plan (items 1.2, 1.5, 1.7, 1.9, 1.10 and 2.1) was then approved and implemented; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The other items, including the Critical (1.1), still await approval.
 
 ## 1. Overall health
 

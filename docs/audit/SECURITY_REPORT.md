@@ -196,7 +196,7 @@ This was a defensive review.
 3. **Category:** Availability (security impact: an attacker or outage affecting one secondary directory takes the whole portal out of service)
 4. **Severity:** High
 5. **Confidence:** High confidence (code + configuration verified by the lead)
-6. **Location:** `config/Observability.java:40-75` (sequential loop 53-66; `enabled.get(0)` at 45 throws when the single directory is disabled); `backend/src/main/resources/application.yml:66-67` (`readiness: include: readinessState,ldap,auditLog,diskSpace`); `LDAP_TIMEOUT_MS` default 10000; `deploy/helm/directory-services-portal/values.yaml` (readiness `timeoutSeconds: 5`, `failureThreshold: 3`)
+6. **Location:** `config/Observability.java:40-75` (sequential loop 53-66); `backend/src/main/resources/application.yml:66-67` (`readiness: include: readinessState,ldap,auditLog,diskSpace`); `LDAP_TIMEOUT_MS` default 10000; `deploy/helm/directory-services-portal/values.yaml` (readiness `timeoutSeconds: 5`, `failureThreshold: 3`)
 7. **Component:** Readiness health group
 8. **Description:** The indicator is designed to report UP while at least one directory is UP ("degraded"). With a directory that accepts TCP but never answers, each ping takes about 10 s, so the probe times out at 5 s and all replicas are marked unready together.
 9. **Root cause:** Synchronous, sequential dependency checks on the probe path, with timeouts longer than the probe's.
@@ -214,12 +214,13 @@ This was a defensive review.
 15. **Remediation:**
     - Ping all directories in parallel with a total deadline (for example 2 s), and cache the result for about 10 s.
     - Report readiness DOWN only when the *primary* directory, or every directory, is unreachable.
-    - Fix `enabled.get(0)` when no directory is enabled.
 16. **Proposed change:** `CompletableFuture.allOf(...).get(2, SECONDS)` over `supplyAsync(() -> ping(d), healthPool)`. Directories that do not answer in time count as DOWN.
 17. **Effort:** S
 18. **Regression risk:** Low
 19. **Validation:** Test with a directory URL pointing at a non-answering socket server: `/readyz` answers within 2.5 s with UP plus `degraded: true`.
 20. **Evidence:** Code and configuration excerpts (lead re-read).
+
+    *Correction (during remediation):* an earlier version of this entry also said that `enabled.get(0)` throws when the single directory is disabled. That is wrong: `Directories.enabled()` always contains the primary directory, so the list is never empty.
 
 ### ENT-02: Self-service match takeover via a normal WRITE grant
 

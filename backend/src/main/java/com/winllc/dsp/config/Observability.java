@@ -3,6 +3,8 @@ package com.winllc.dsp.config;
 import com.enssolutions.license.LicenseState;
 import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.ldap.Directories;
+import com.winllc.dsp.ldap.DirectoryReachability;
+import java.time.Duration;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -29,39 +31,46 @@ import org.springframework.core.env.Environment;
 @Configuration(proxyBeanMethods = false)
 public class Observability {
 
+  /** How long the readiness check waits for the directories, well within the probe's timeout. */
+  static final Duration PROBE_WAIT = Duration.ofSeconds(2);
+  /** How long a directory that did not answer is reported down without asking it again. */
+  static final Duration PROBE_REUSE_DOWN = Duration.ofSeconds(10);
+
   /**
    * The directory answers (a root DSE read through the service account's pool). With several
    * enabled directories: UP while at least one answers, with each one's status in
    * {@code details.directories} and {@code details.degraded} true while some don't, so one directory
    * being down doesn't take the portal out of service; DOWN when none answers. Directories the
    * license leaves disabled are listed as DISABLED and not checked.
+   *
+   * <p>The directories are pinged in parallel and the check answers within {@link #PROBE_WAIT}
+   * whatever they do ({@link DirectoryReachability}): a directory that accepts connections but never
+   * answers is reported DOWN instead of holding the probe past its timeout.
    */
   @Bean
-  HealthIndicator ldapHealthIndicator(Directories directories) {
+  HealthIndicator ldapHealthIndicator(Directories directories, DirectoryReachability reachability) {
     return () -> {
       List<Directories.Directory> enabled = directories.enabled();
+      Map<Directories.Directory, DirectoryReachability.Result> results =
+          reachability.check(enabled, PROBE_WAIT, Duration.ZERO, PROBE_REUSE_DOWN);
       if (directories.all().size() == 1) {
-        try {
-          enabled.get(0).ldap().ping();
-          return Health.up().build();
-        } catch (RuntimeException e) {
-          return Health.down().withDetail("error", e.getMessage()).build();
-        }
+        DirectoryReachability.Result r = results.get(directories.primary());
+        return r.up() ? Health.up().build() : Health.down().withDetail("error", r.error()).build();
       }
       Map<String, Object> details = new LinkedHashMap<>();
       int up = 0;
       for (Directories.Directory d : directories.all()) {
         Map<String, Object> one = new LinkedHashMap<>();
-        if (!directories.enabled(d)) {
+        DirectoryReachability.Result r = results.get(d);
+        if (r == null) {
           one.put("status", "DISABLED");
         } else {
-          try {
-            d.ldap().ping();
+          if (r.up()) {
             one.put("status", "UP");
             up++;
-          } catch (RuntimeException e) {
+          } else {
             one.put("status", "DOWN");
-            one.put("error", e.getMessage());
+            one.put("error", r.error());
           }
           if (d.ldap().currentServer() != null) one.put("server", d.ldap().currentServer());
         }

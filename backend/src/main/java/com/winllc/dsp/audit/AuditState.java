@@ -95,6 +95,9 @@ public class AuditState {
   }
 
   public synchronized void setCursor(String output, long seq, String time) throws IOException {
+    // Only forward: a delivery thread from before a restart, finishing late, can't move it back.
+    Cursor current = cursors.get(output);
+    if (current != null && current.seq() > seq) return;
     cursors.put(output, new Cursor(seq, time));
     if (shared != null) {
       // Only forward: a replica that lost the leadership without noticing can't move it back.

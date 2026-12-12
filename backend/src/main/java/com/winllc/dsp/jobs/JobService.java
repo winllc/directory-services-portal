@@ -5,6 +5,7 @@ import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.config.PortalProperties;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.web.ApiException;
+import jakarta.annotation.PostConstruct;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -16,6 +17,7 @@ import java.util.Objects;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -24,7 +26,6 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.DisposableBean;
 import org.springframework.http.HttpStatus;
-import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -71,6 +72,11 @@ public class JobService implements DisposableBean {
   private final int maxJobs;
   /** The shared copy (null alone). */
   private final JobMirror mirror;
+  /**
+   * Runs {@link #syncShared} with the shared database, on a thread of its own: other replicas fail
+   * this replica's jobs when its heartbeat stops, so it must not wait behind a long scheduled task.
+   */
+  private ScheduledExecutorService heartbeat;
 
   public JobService(PortalProperties props, Cluster cluster, JsonMapper mapper) {
     this.mirror = cluster.shared() ? new JobMirror(cluster, mapper) : null;
@@ -80,6 +86,24 @@ public class JobService implements DisposableBean {
     this.maxActivePerUser = Math.max(1, cfg.getMaxActivePerUser());
     this.retain = Duration.ofMinutes(Math.max(1, cfg.getRetainMinutes()));
     this.maxJobs = Math.max(50, cfg.getMaxJobs());
+  }
+
+  @PostConstruct
+  void startHeartbeat() {
+    if (mirror == null || heartbeat != null) return;
+    heartbeat = Executors.newSingleThreadScheduledExecutor(r -> {
+      Thread t = new Thread(r, "jobs-heartbeat");
+      t.setDaemon(true);
+      return t;
+    });
+    // An uncaught throwable would cancel the task for good: log it and go on, as @Scheduled did.
+    heartbeat.scheduleWithFixedDelay(() -> {
+      try {
+        syncShared();
+      } catch (Throwable e) {
+        log.error("Shared jobs heartbeat failed", e);
+      }
+    }, 2, 2, TimeUnit.SECONDS);
   }
 
   private static ExecutorService pool(String name, int threads) {
@@ -361,11 +385,10 @@ public class JobService implements DisposableBean {
   }
 
   /**
-   * With the shared database, every 2 seconds: writes the progress of this replica's jobs (and
-   * the heartbeat of the unfinished ones), acts on cancel requests made on other replicas, fails
-   * the jobs of replicas that stopped, and drops expired jobs.
+   * With the shared database, every 2 seconds (on the {@link #heartbeat} thread): writes the
+   * progress of this replica's jobs (and the heartbeat of the unfinished ones), acts on cancel
+   * requests made on other replicas, fails the jobs of replicas that stopped, and drops expired jobs.
    */
-  @Scheduled(fixedDelay = 2_000, initialDelay = 2_000)
   void syncShared() {
     if (mirror == null) return;
     try {
@@ -398,6 +421,7 @@ public class JobService implements DisposableBean {
 
   @Override
   public void destroy() {
+    if (heartbeat != null) heartbeat.shutdownNow();
     // Unfinished jobs end with this process: say so in the shared copy before the threads stop.
     List<Job> local;
     synchronized (this) {

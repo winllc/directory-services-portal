@@ -68,14 +68,56 @@ class SyslogForwarderTest {
     }
   }
 
+  /** AUD-05: a peer that accepts the connection but never answers the TLS handshake used to block the forwarder for good. */
+  @Test
+  void aTlsPeerThatNeverAnswersTheHandshakeFailsWithinTheTimeout() throws Exception {
+    try (ServerSocket server = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+      SyslogForwarder f = forwarder(server.getLocalPort(), "tls", new FileAuditStore(dir));
+      f.timeoutMillis = 500;
+      try {
+        long start = System.nanoTime();
+        assertTimeoutPreemptively(Duration.ofSeconds(10),
+            () -> assertThatThrownBy(() -> f.send(List.of(event(1, "one")))).isInstanceOf(IOException.class));
+        assertThat((System.nanoTime() - start) / 1_000_000).isLessThan(5_000);
+      } finally {
+        f.close();
+      }
+    }
+  }
+
+  /** AUD-05: stop() (shutdown, leader hand-over) used to wait for good on a send stuck in the handshake. */
+  @Test
+  void stopReturnsWhileASendIsStuckInTheHandshake() throws Exception {
+    AuditLog log = AuditChainTest.newLog(dir.resolve("store"));
+    log.event("auth.login").system().success();
+    try (ServerSocket server = new ServerSocket(0, 5, InetAddress.getLoopbackAddress())) {
+      server.setSoTimeout(5000);
+      SyslogForwarder f = forwarder(server.getLocalPort(), "tls", log.store());
+      f.timeoutMillis = 60_000; // the handshake would wait a minute
+      f.start();
+      try (Socket accepted = server.accept()) {
+        accepted.setSoTimeout(5000);
+        assertThat(accepted.getInputStream().read()).as("the client hello arrives").isNotNegative();
+        Thread.sleep(100);
+        assertTimeoutPreemptively(Duration.ofSeconds(5), f::stop);
+      }
+      assertThat(f.cursor()).isZero();
+    }
+  }
+
   SyslogForwarder forwarder(int port) throws IOException {
+    return forwarder(port, "tcp", new FileAuditStore(dir));
+  }
+
+  SyslogForwarder forwarder(int port, String protocol, AuditStore store) throws IOException {
     AuditProperties.Syslog cfg = new AuditProperties.Syslog();
     cfg.setHost("127.0.0.1");
     cfg.setPort(port);
-    cfg.setProtocol("tcp");
+    cfg.setProtocol(protocol);
     cfg.setFacility("local0");
-    return new SyslogForwarder(cfg, "portal-1", "directory-portal", new FileAuditStore(dir),
-        new AuditState(dir, AuditOutputsTest.MAPPER), null);
+    java.nio.file.Files.createDirectories(dir.resolve("state"));
+    return new SyslogForwarder(cfg, "portal-1", "directory-portal", store,
+        new AuditState(dir.resolve("state"), AuditOutputsTest.MAPPER), null);
   }
 
   static String line(long seq, String note) {

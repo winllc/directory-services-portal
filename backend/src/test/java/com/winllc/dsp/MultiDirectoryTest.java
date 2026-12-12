@@ -42,12 +42,14 @@ class MultiDirectoryTest extends ApiTestSupport {
   }
 
   @Autowired Directories directories;
+  @Autowired com.winllc.dsp.ldap.DirectoryReachability reachability;
 
   private String since;
 
   @BeforeEach
   void lab() throws InterruptedException {
     directories.find(LAB).orElseThrow().embedded().reset();
+    reachability.forget();
     // The staff definition again, in the lab directory.
     store.update(d -> {
       DirectoryDefinition staff = d.definitions.stream().filter(x -> x.id().equals("def-staff")).findFirst().orElseThrow();
@@ -254,6 +256,31 @@ class MultiDirectoryTest extends ApiTestSupport {
     assertThat(down.get("reachable").asBoolean()).isFalse();
     // Users of the default directory carry on.
     assertThat(status(login("alice").get("/api/directories/staff/entries"))).isEqualTo(200);
+  }
+
+  /** SEC-02: a second directory that never answers leaves the portal ready (degraded), answered within the probe's timeout. */
+  @Test
+  void aSecondDirectoryThatNeverAnswersLeavesThePortalReadyWithinTheProbeTimeout() throws Exception {
+    Client admin = login("admin");
+    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    directories.find(LAB).orElseThrow().embedded().intercept(ObservabilityTest.silentUntil(release));
+    try {
+      long start = System.nanoTime();
+      MvcResult ready = admin.get("/actuator/health/readiness");
+      long tookMs = (System.nanoTime() - start) / 1_000_000;
+      assertThat(status(ready)).isEqualTo(200);
+      assertThat(tookMs).as("readiness answered in %d ms", tookMs).isLessThan(4_000);
+      JsonNode ldap = body(ready).get("components").get("ldap");
+      assertThat(ldap.get("status").asString()).isEqualTo("UP");
+      assertThat(ldap.get("details").get("degraded").asBoolean()).isTrue();
+      assertThat(ldap.get("details").get("directories").get(LAB).get("status").asString()).isEqualTo("DOWN");
+      assertThat(ldap.get("details").get("directories").get(LAB).get("error").asString()).contains("No answer");
+      assertThat(ldap.get("details").get("directories").get("default").get("status").asString()).isEqualTo("UP");
+      assertThat(status(anonymous(get("/readyz")))).isEqualTo(200);
+    } finally {
+      directories.find(LAB).orElseThrow().embedded().intercept(null);
+      release.countDown();
+    }
   }
 
   @Test

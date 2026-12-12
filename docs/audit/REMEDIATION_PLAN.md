@@ -2,7 +2,7 @@
 
 Audit date: 2026-12-12, revision `5792c26`.
 
-**Status: proposed, awaiting approval.** No application source code has been changed during the audit (audit rule: get approval before modifying source).
+**Status:** Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10 and 2.1) was approved and implemented on 2026-12-12; see [Implementation log](#implementation-log) at the end. All other items are still proposals awaiting approval. No source code was changed during the audit itself.
 
 **Batching:** Each item below is meant as a small, independently testable batch that adds regression tests, and is benchmarked where relevant (benchmark IDs B-n are in [TESTING_AND_BENCHMARK_PLAN.md](TESTING_AND_BENCHMARK_PLAN.md)).
 
@@ -87,3 +87,45 @@ Each batch ends with the same checks that CI runs:
 - `cd backend && ./mvnw -B test`, with Docker available so that the 40 PostgreSQL Testcontainers tests run;
 - `npm run typecheck`, `npm test -w web` and `npm run build -w web` from the repository root;
 - `npm run test:a11y -w web`. Benchmarks are compared against the baselines in PERFORMANCE_REPORT §2.
+
+## Implementation log
+
+### Batch A (2026-12-12)
+
+Each item was implemented with regression tests. Where a test could run against the code before the fix, it was run there first and shown to fail.
+
+| Item | What changed | Deviations from the plan |
+|---|---|---|
+| 1.2 (AUD-04) | `AccessDenials`: anonymous denials are collapsed per network block (`util/AddressBlocks`: /24 or /64) and reason, whatever the path. The closing event carries `network`, `paths` (up to 5 samples) and `distinctPaths`. With the window map full, new anonymous blocks share one window per reason (`anyAddress`), and refused pull-API tokens share `token\|*`. Path and User-Agent are cut to 512 characters. Signed-in users keep one window per path | `distinctPaths` is exact up to 64 and then flagged `distinctPathsCapped`, so each window stays small (the plan's example said 500). The per-address limiter and nginx `limit_req` are part of 1.3 (Batch B) |
+| 1.5 (SEC-02, SEC-04) | New `ldap/DirectoryReachability`: parallel pings, at most one in flight per directory, a 2 s wait per caller, and no new wait for a ping already running longer than that. The readiness indicator rechecks UP results each time and reuses DOWN results for 10 s. `/api/info` reuses any result for 10 s, counted from when the ping ended | Readiness keeps its documented rule, DOWN only when **no** directory answers (the plan said "primary or all"), to preserve behaviour. The `enabled.get(0)` part of SEC-02 was wrong and needed no change (see the correction in SECURITY_REPORT). `/api/admin/directories` (admin only) still pings sequentially |
+| 1.7 (FE-01) | `Modal` keeps `onClose` and `dismissible` in refs; the focus effect depends on `open` only | Dedicated tests cover MembersCard and DecisionDialog plus the shared `Modal`; the other dialogs share the same fix |
+| 1.9 (BUILD-01) | `web/package.json`: `react-router-dom` `^7.18.5` (locked at 7.18.5, the first fixed release). Lockfile: `ws` 8.23.2 (dev-only, via jsdom) | npm now installs react-router(-dom) under `web/node_modules` instead of the root |
+| 1.10 (AUD-05, AUD-07) | `SyslogForwarder`: `SO_TIMEOUT` and keepalive before connecting and before the TLS handshake, and an unsynchronized `abort()`. `AuditForwarder`: a volatile delivery thread checked by the loop (`thread == self`), `stop()` aborts the send in progress and does not wait on `close()` if the thread outlives it. `AuditState.setCursor` only moves forward | Found while testing: `stop()` synchronized on the forwarder, which `SyslogForwarder.send` also locks, so `stop()` could not even begin while a send was stuck. Start and stop now use a separate lock. No watchdog was added: the socket timeouts bound every blocking call |
+| 2.1 (JOB-07) | `spring.task.scheduling.pool.size: 4` and `thread-name-prefix: scheduling-` in `application.yml` (override with `SPRING_TASK_SCHEDULING_POOL_SIZE`). The shared-jobs heartbeat (`JobService.syncShared`) runs on its own `jobs-heartbeat` thread, which logs and carries on after any error, as `@Scheduled` did | Scheduled tasks can now run at the same time as each other. They already ran alongside request threads and other replicas, and they use cluster locks |
+
+**Verification** (2026-12-12, in this container; no Docker, so the 40 PostgreSQL Testcontainers tests were skipped and are left to CI):
+
+- **Tests first run against the old code.**
+  - `modal-focus.test.tsx`: 4 of 5 failed. The non-dismissible test passes either way.
+  - `AuditForwarderTest`: both tests failed.
+  - `SyslogForwarderTest.stopReturnsWhileASendIsStuckInTheHandshake`: hung in `stop()` until the 600 s guard ended the run. This is the deadlock described above.
+  - The AUD-04 reproduction (500 anonymous POSTs to distinct paths) wrote 500 audit lines (380,390 bytes) before the fix.
+- **Backend** (`./mvnw -B -o test`): 495 tests, 0 failures, 0 errors, 40 skipped (Docker only), BUILD SUCCESS. That is 19 more tests than before, and the run used the final code, including the heartbeat error guard. The baseline before Batch A was 476 tests, 0 failures, 40 skipped.
+- **Frontend.**
+  - `npm run typecheck`: passes.
+  - `npm test -w web`: 19 files, 116 tests pass (baseline 111).
+  - `npm run build -w web`: passes; the `index` chunk is 665.33 kB (188.20 kB gzip).
+- **Dependency gate.** `npm audit --omit=dev --audit-level=high` exits 0. A full `npm audit` reports 0 vulnerabilities.
+- **Accessibility e2e** (`web/e2e/a11y.spec.ts`): 66 of 66 pass, light and dark, against the demo server and `vite preview`. The repository pins `@playwright/test` 1.56.1, whose browser build is not installed here, so the run used a scratch copy of `playwright.config.ts` that changes only the Chromium executable path, the output folders and traces (off). The repository config was not changed.
+- **Runtime, AUD-04** (demo server, 500 anonymous `POST /api/x<i>` to distinct paths, all 403 `csrf`): 1 audit line (780 bytes) at once, then 1 collapsed event when the window closed: `count` 499, `network` `127.0.0.0/24`, 5 sample paths, `distinctPaths` 64, `distinctPathsCapped` true. Before: 500 lines.
+- **Runtime, readiness.** `/readyz` answered 200 in 75 ms with the directory healthy. With a directory that accepts connections and never answers, the new tests assert:
+  - single directory: `/readyz` returns 503 in under 4 s, and `/api/info` returns `connected: false` in under 1 s;
+  - a second directory that never answers: the portal stays 200 UP with `degraded`, and that directory is DOWN with "No answer within 2000 ms", in under 4 s.
+
+  These are the assertion bounds, inside the 5 s probe timeout. Exact latencies were not recorded, so the plan's 2.5 s and p99 criteria are not shown here.
+- **Not verified here.**
+  - The shared-database heartbeat thread (`jobs-heartbeat`) under PostgreSQL. `SharedStoreTest` needs Docker, and it calls `syncShared` directly, so the 2 s timing on the new thread is still to be observed (thread dump or job-mirror timestamps on a shared-database deployment).
+  - A 60 s task alongside the heartbeat. `SchedulingTest` shows that a blocked scheduled task does not hold up another on the 4-thread pool.
+  - Real syslog/TLS collectors.
+  - A real Active Directory or OpenLDAP that black-holes traffic. The tests block the in-memory server's root DSE reads instead.
+

@@ -51,8 +51,8 @@ public class SyslogForwarder extends AuditForwarder {
 
   int timeoutMillis = 10_000;
   private Socket socket;
-  /** The TCP socket under {@link #socket} (the same one without tls). */
-  private Socket raw;
+  /** The TCP socket under {@link #socket} (the same one without tls); volatile for {@link #abort}. */
+  private volatile Socket raw;
   private OutputStream out;
   private DatagramSocket udp;
   private long lastUsed;
@@ -205,8 +205,13 @@ public class SyslogForwarder extends AuditForwarder {
     if (protocol.equals("tls")) {
       Socket plain = new Socket();
       raw = plain;
+      // Before the handshake: a peer that accepts the connection but never answers it (a plain-TCP
+      // port, a stuck load balancer) would otherwise block this thread for good.
+      plain.setSoTimeout(timeoutMillis);
+      plain.setKeepAlive(true);
       plain.connect(new InetSocketAddress(host, port), timeoutMillis);
       SSLSocket tls = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault()).createSocket(plain, host, port, true);
+      tls.setSoTimeout(timeoutMillis);
       var params = tls.getSSLParameters();
       params.setEndpointIdentificationAlgorithm("HTTPS");
       tls.setSSLParameters(params);
@@ -215,11 +220,18 @@ public class SyslogForwarder extends AuditForwarder {
     } else {
       s = new Socket();
       raw = s;
+      s.setKeepAlive(true);
       s.connect(new InetSocketAddress(host, port), timeoutMillis);
     }
     s.setSoTimeout(timeoutMillis);
     socket = s;
     out = s.getOutputStream();
+  }
+
+  /** Closes the TCP socket without waiting for a send in progress, which then fails at once. */
+  @Override
+  protected void abort() {
+    closeQuietly(raw);
   }
 
   @Override

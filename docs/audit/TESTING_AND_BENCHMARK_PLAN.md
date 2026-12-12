@@ -24,18 +24,18 @@ No test failures existed before the audit's (proposed) changes. Any failure afte
 |---|---|---|
 | MET-01 | `SafeRegexTest.pathologicalPatternsAreRefusedOrBounded` | `(?:(?:\z){2147483647}){2147483647}` and a corpus (`(a*)*b`, `(?:){999999}`, nested `{n}` > 999) are refused at compile time, or finish within `assertTimeoutPreemptively(1 s)` |
 | MET-01/02 | `MetricsJobBudgetTest` (MockMvc) | 4 hostile evaluate requests from one user do not block a benign evaluate from another user; per-user running limit lower than the pool size |
-| AUD-04 | `AccessDenialsTest.anonymousDistinctPathsCollapse` | 500 anonymous CSRF denials on distinct paths produce at most 2 audit events with `distinctPaths=500` |
+| AUD-04 | **Added (Batch A):** `AccessDenialsTest.anonymousDenialsAreCollapsedPerNetworkBlockWhateverThePath` and four more `AccessDenialsTest` cases; `AddressBlocksTest` | 500 anonymous CSRF denials on distinct paths from one /24 produce exactly 2 audit events (`count` 1, then 499), with `distinctPaths` 64 and `distinctPathsCapped` (the count is bounded to keep memory per window small). Full map: one window per reason; long paths and User-Agents cut to 512 |
 | SEC-01 | `AuthServiceThrottleTest` | 10k distinct usernames from one address: map size ≤ cap, 429 after N, at most 1 audit event per key per window |
 | ENT-01 | `EntryChangesTest.binaryAttributeRoundTripsByteForByte` | Create, update, LDIF import and LDIF export of `jpegPhoto` and `userCertificate;binary` keep exact bytes (read raw with the SDK) |
-| FE-01 | `web/src/components/MembersCard.test.tsx`, `GroupParts.test.tsx`, `ImportDialog.test.tsx` | Type into a non-first field; the value and `document.activeElement` are unchanged after each keystroke. The audit's scratch tests are reproduced at the end of this section |
+| FE-01 | **Added (Batch A):** `web/src/components/__tests__/modal-focus.test.tsx` (Modal harness, MembersCard, DecisionDialog) | Type into a non-first field; the value and `document.activeElement` are unchanged after each keystroke; Escape calls the latest `onClose` and restores focus. 4 of the 5 tests fail on the code before the fix |
 | ENT-04 | `EntryExpiryServiceTest.pagedAndIsolated` | Server `setSizeLimit(100)` with 250 dated entries: all 250 notified; one throwing sponsor lookup does not stop the others |
 | ENT-08 | `EntryListTest.globalSortBeyond1000` | 3000 entries: page N sorted by `sn` equals the global slice (after SSS/VLV); the cache serves page 2 without an LDAP search (interceptor count) |
 | LIC-01 | `LicenseManagerClockTest` | A forward jump of 2 years and back: evaluation returns to wall time (bounded raise); the admin reset is audited |
-| SEC-02 | `ObservabilityHealthTest` | A non-answering socket as the second directory: readiness answers within 2.5 s, UP + degraded |
+| SEC-02 / SEC-04 | **Added (Batch A):** `DirectoryReachabilityTest`, `ObservabilityTest.aDirectoryThatNeverAnswersDoesNotHoldTheProbesOrInfo`, `MultiDirectoryTest.aSecondDirectoryThatNeverAnswersLeavesThePortalReadyWithinTheProbeTimeout` | A directory that accepts the root DSE read but never answers: readiness answers within the 2 s wait (asserted under 4 s), UP + degraded with two directories and 503 with one; `/api/info` then answers at once; one ping per directory in flight |
 | ENT-02 | `SelfServiceMatchTest.writeGrantOnOwnEntryCannotClaimAnother` | The scenario from SECURITY_REPORT gives 403 |
 | AUD-01 | `FileAuditStoreConcurrencyTest` | Appends every 5 ms during prune + scan: maximum append latency under 100 ms; `verify()` intact |
 | AUD-10 | `AuditVerifyTest.concurrentAppendsDoNotBreakChain` | Verify during appends reports intact |
-| AUD-05 | `SyslogForwarderTest.silentPeerTimesOut` | A `ServerSocket` that accepts and never writes: `connect()` fails within the timeout and `stop()` returns within 5 s |
+| AUD-05 / AUD-07 | **Added (Batch A):** `SyslogForwarderTest.aTlsPeerThatNeverAnswersTheHandshakeFailsWithinTheTimeout`, `SyslogForwarderTest.stopReturnsWhileASendIsStuckInTheHandshake`, `AuditForwarderTest` | A `ServerSocket` that accepts and never answers the TLS handshake: `send()` fails within the timeout and `stop()` returns within 5 s. A delivery thread that outlives `stop()` sends once more at most and cannot move the cursor back. On the code before the fix, the stop test hangs and both `AuditForwarderTest` cases fail |
 | MET-07 | `AggregatorTest.numericHistogramHugeRange` | Values {0, 9223372036854775807} render; a failing widget does not fail the others |
 | HOOK-01 | `WebhookServiceTest.diffIsLinear` | 10k vs 10k members in under 200 ms; output identical to the current implementation on random input |
 | ENT-03 | `DirectoryOptionsTest.batchedLookup` | At most 10 searches for 1000 DN values (operation interceptor) |
@@ -45,9 +45,10 @@ No test failures existed before the audit's (proposed) changes. Any failure afte
 | FE-03/05/13 | Component tests | Controls disabled while pending; Enter ignored for stale results |
 | FE-04 | `shared/src/validation.parity.test.ts` + `FormValidatorParityTest` | Same fixture, same verdicts in both engines |
 | FE-12 | `shared/src/dn.test.ts` | Multi-valued RDN, `#hex`, quoted escape and escaped-space cases |
-| BUILD-01 | CI | `npm audit --omit=dev --audit-level=high` exits 0 |
+| BUILD-01 | CI | `npm audit --omit=dev --audit-level=high` exits 0 (**done in Batch A**) |
+| JOB-07 | **Added (Batch A):** `SchedulingTest` | The task scheduler has 4 threads named `scheduling-*`, and a task blocked for 30 s does not stop another from running |
 
-Scratch reproduction used for FE-01 (MembersCard). It fails today, which demonstrates the bug:
+Scratch reproduction used for FE-01 (MembersCard) during the audit. It failed before the fix (now covered by `modal-focus.test.tsx`):
 
 ```tsx
 await user.click(screen.getByRole('button', { name: /change members in bulk/i }));

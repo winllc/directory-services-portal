@@ -3,11 +3,17 @@ package com.winllc.dsp;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 
+import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest;
+import com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor;
 import com.winllc.dsp.audit.AuditLog;
+import com.winllc.dsp.ldap.Directories;
+import com.winllc.dsp.ldap.DirectoryReachability;
 import io.micrometer.core.instrument.MeterRegistry;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.test.web.servlet.MvcResult;
@@ -20,6 +26,57 @@ import tools.jackson.databind.JsonNode;
 class ObservabilityTest extends ApiTestSupport {
   @Autowired MeterRegistry meters;
   @Autowired AuditLog audit;
+  @Autowired Directories directories;
+  @Autowired DirectoryReachability reachability;
+
+  /** The directory accepts the root DSE read but does not answer until {@code release}. */
+  static InMemoryOperationInterceptor silentUntil(CountDownLatch release) {
+    return new InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(InMemoryInterceptedSearchRequest request) {
+        if (!request.getRequest().getBaseDN().isEmpty()) return;
+        try {
+          release.await(20, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+    };
+  }
+
+  /** SEC-02 / SEC-04: a directory that never answers no longer holds the probe or /api/info past its timeout. */
+  @Test
+  void aDirectoryThatNeverAnswersDoesNotHoldTheProbesOrInfo() throws Exception {
+    CountDownLatch release = new CountDownLatch(1);
+    reachability.forget();
+    directories.primary().embedded().intercept(silentUntil(release));
+    try {
+      long start = System.nanoTime();
+      MvcResult readiness = anonymous(get("/readyz"));
+      long readinessMs = (System.nanoTime() - start) / 1_000_000;
+      assertThat(status(readiness)).isEqualTo(503);
+      assertThat(readinessMs).as("readiness answered in %d ms", readinessMs).isLessThan(4_000);
+      assertThat(status(anonymous(get("/livez")))).isEqualTo(200);
+
+      // The ping is still running: /api/info answers at once, saying the directory isn't reachable.
+      start = System.nanoTime();
+      JsonNode info = body(anonymous(get("/api/info")));
+      long infoMs = (System.nanoTime() - start) / 1_000_000;
+      assertThat(info.get("connected").asBoolean()).isFalse();
+      assertThat(infoMs).as("/api/info answered in %d ms", infoMs).isLessThan(1_000);
+    } finally {
+      directories.primary().embedded().intercept(null);
+      release.countDown();
+      // Let the background ping finish, then forget it so later tests see the directory as it is.
+      for (int i = 0; i < 100 && !reachability.check(directories.primary(), java.time.Duration.ofSeconds(1), java.time.Duration.ZERO,
+          java.time.Duration.ZERO).up(); i++) {
+        Thread.sleep(50);
+      }
+      reachability.forget();
+    }
+    assertThat(status(anonymous(get("/readyz")))).isEqualTo(200);
+    assertThat(body(anonymous(get("/api/info"))).get("connected").asBoolean()).isTrue();
+  }
 
   private double count(String name, String... tags) {
     var counter = meters.find(name).tags(tags).counter();

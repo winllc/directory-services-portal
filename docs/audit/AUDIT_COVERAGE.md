@@ -34,9 +34,9 @@ Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision
 | 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
 | 6 Reporting | Done (this directory) |
-| 7 Remediation approval | **Pending: REMEDIATION_PLAN presented for approval** |
-| 8 Implementation | Not started (awaiting approval) |
-| 9 Final verification | Not started |
+| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1) approved on 2026-12-12; all other items await approval |
+| 8 Implementation | Batch A done (REMEDIATION_PLAN, Implementation log) |
+| 9 Final verification | Done for Batch A (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
 
 ## 3. Modules and files reviewed
 

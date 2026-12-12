@@ -41,6 +41,14 @@ spring:
   jackson:
     deserialization:
       fail-on-unknown-properties: false
+  # The @Scheduled tasks (expiry notices, audit retention, group access jobs, clean-ups): with
+  # Boot's default of one thread, one long task (mail to many sponsors, a large retention run)
+  # would delay all the others. SPRING_TASK_SCHEDULING_POOL_SIZE overrides it.
+  task:
+    scheduling:
+      pool:
+        size: 4
+      thread-name-prefix: scheduling-
 
 # Health probes and metrics. On the main port: /actuator/health with its liveness and readiness
 # groups (also /livez and /readyz), details for administrators only. MANAGEMENT_SERVER_PORT (Boot's

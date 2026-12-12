@@ -47,7 +47,15 @@ public abstract class AuditForwarder {
   private volatile Instant failingSince;
   private volatile boolean alerted;
   private volatile boolean running;
-  private Thread thread;
+  /** The delivery thread of the current start; one from an earlier start that is still running ends at its next check. */
+  private volatile Thread thread;
+  /** How long {@link #stop} waits for the delivery thread. */
+  long stopWaitMillis = 5_000;
+  /**
+   * Guards {@link #running} and {@link #thread}. Not {@code this}: outputs synchronize their sends on
+   * themselves, and stop() must not wait for a send in progress.
+   */
+  private final Object lifecycle = new Object();
 
   protected AuditForwarder(String name, AuditStore store, AuditState state, Listener listener) {
     this.name = name;
@@ -69,51 +77,78 @@ public abstract class AuditForwarder {
   /** Releases connections (on failure and at shutdown). */
   protected void close() {}
 
-  public synchronized void start() {
-    if (running) return;
-    running = true;
-    thread = new Thread(this::loop, "audit-" + name);
-    thread.setDaemon(true);
-    thread.start();
+  /**
+   * Unblocks a send in progress (closes its socket) without waiting for it; called by {@link #stop}
+   * from another thread, so it must not take a lock the sending thread holds.
+   */
+  protected void abort() {}
+
+  public void start() {
+    synchronized (lifecycle) {
+      if (running) return;
+      running = true;
+      Thread t = new Thread(this::loop, "audit-" + name);
+      t.setDaemon(true);
+      thread = t;
+      t.start();
+    }
   }
 
+  /**
+   * Stops delivering: interrupts the delivery thread, aborts a send in progress and waits up to
+   * {@link #stopWaitMillis} for the thread to end. A thread that has not ended by then (stuck in a
+   * call that neither the interrupt nor the abort reaches) ends at its next check and cannot loop
+   * again, even after a new {@link #start}; its connection is then released when it ends.
+   */
   public void stop() {
     Thread t;
-    synchronized (this) {
+    synchronized (lifecycle) {
       running = false;
       t = thread;
       thread = null;
     }
     if (t != null) {
       t.interrupt();
+      abort();
       try {
-        t.join(5_000);
+        t.join(stopWaitMillis);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
+      }
+      if (t.isAlive()) {
+        // close() may wait for the send that thread is in: don't hold up shutdown or the leader hand-over.
+        log.warn("Audit output {}: the delivery thread did not stop within {} ms; it ends after its current send", name, stopWaitMillis);
+        return;
       }
     }
     close();
   }
 
   private void loop() {
+    Thread self = Thread.currentThread();
     long backoff = initialBackoffMillis;
-    while (running) {
-      try {
-        if (deliverOnce()) {
-          backoff = initialBackoffMillis;
-        } else {
-          store.awaitAfter(state.cursor(name).seq(), 1_000);
-        }
-      } catch (InterruptedException e) {
-        return;
-      } catch (IOException | RuntimeException e) {
+    try {
+      while (running && thread == self) {
         try {
-          Thread.sleep(backoff);
-        } catch (InterruptedException ie) {
+          if (deliverOnce()) {
+            backoff = initialBackoffMillis;
+          } else {
+            store.awaitAfter(state.cursor(name).seq(), 1_000);
+          }
+        } catch (InterruptedException e) {
           return;
+        } catch (IOException | RuntimeException e) {
+          try {
+            Thread.sleep(backoff);
+          } catch (InterruptedException ie) {
+            return;
+          }
+          backoff = Math.min(backoff * 2, maxBackoffMillis);
         }
-        backoff = Math.min(backoff * 2, maxBackoffMillis);
       }
+    } finally {
+      // Outlived stop(), which then left the connection to this thread; unless delivering has started again.
+      if (!running) close();
     }
   }
 

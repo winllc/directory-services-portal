@@ -604,7 +604,10 @@ directories. `/api/admin/subjects`, `/api/admin/browse`, `/api/admin/preview`,
 **Health.** With one directory, `ldap` is UP or DOWN as before. With several it is UP while at least
 one enabled directory answers, with `details.directories.<id>.status` (`UP`, `DOWN` with `error`,
 or `DISABLED` when not licensed) and `details.degraded: true` while some don't: one directory down
-doesn't take the portal out of service. It is DOWN when none answers.
+doesn't take the portal out of service. It is DOWN when none answers. Directories are checked in
+parallel and the check answers within 2 seconds: a directory that accepts connections but does not
+answer by then is reported `DOWN` ("No answer within 2000 ms"), and is not asked again for 10
+seconds after its check ends, so a hung directory never holds the probe past its timeout.
 
 ## Features
 
@@ -1169,7 +1172,7 @@ Splunk or any SIEM.
 | Category | Actions |
 |---|---|
 | authentication | `auth.login` (success or failure; `details.method` `password` or `x509`, the attempted user name or certificate subject, serial and issuer, and the reason on failure), `auth.logout`, `auth.lockout` (`LOGIN_MAX_FAILURES` failures within `LOGIN_LOCKOUT_WINDOW`, by default 8 in 15 minutes; severity alert), `auth.session-expired` (reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`, see [Sessions](#sessions)), `auth.consent-acknowledged` (see [Notice and consent banner](#notice-and-consent-banner)), `auth.password-changed` / `auth.password-reset` (a password attribute changed through *My profile* / by an administrator) |
-| authorization | `access.denied` for every 403: role refused, `license_required`, `license_read_only`, `feature_not_licensed`, CSRF header missing, the portal's own permission checks (method, path, reason code). Identical denials (same actor, path, reason) within 60 s are folded into one more event with `details.count` |
+| authorization | `access.denied` for every 403: role refused, `license_required`, `license_read_only`, `feature_not_licensed`, CSRF header missing, the portal's own permission checks (method, path, reason code). Identical denials within 60 s are folded into one more event with `details.count`: for a signed-in user, the same path and reason; for anonymous requests, the same reason from the same network block (`details.network`, the /24 or /64) whatever the path, with a sample in `details.paths` and `details.distinctPaths` |
 | account | `grant.save`, `grant.revoke`: permissions on directories for users and groups |
 | data | `entry.create`, `entry.update`, `entry.self_update`, `entry.delete` (each changed attribute as `<attribute>.old` / `.new`; a delete keeps every attribute the entry held, on its form or not, with secrets as `[redacted]` and binary values such as `jpegPhoto` in base64; a rename records `previousDn`; an update whose rename the directory refused after its other changes were made is recorded as what was done, with `partial`; like every detail, each attribute's values are cut at 1,000 characters), `form.*`, `definition.*`, `schema.import`, `schema.attribute_type.*`, `schema.object_class.*`, `analysis.export` and `data.exported` (findings CSV, schema export) |
 | configuration | `dashboard.*`, `analysis.create` / `update` / `delete` |
