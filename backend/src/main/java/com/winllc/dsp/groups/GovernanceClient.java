@@ -142,9 +142,10 @@ public class GovernanceClient {
     return new ApiException(HttpStatus.BAD_GATEWAY, "The governance console can't be reached" + (why == null || why.isBlank() ? "" : ": " + why));
   }
 
-  private HttpRequest request(String method, String path, Object body, Duration timeout) {
+  private HttpRequest request(String method, String path, Object body, Duration timeout, String idempotencyKey) {
     HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(props.base() + path)).timeout(timeout)
         .header("Authorization", "Bearer " + props.token()).header("Accept", "application/json");
+    if (idempotencyKey != null) b.header("Idempotency-Key", idempotencyKey);
     if (body == null) {
       b.method(method, HttpRequest.BodyPublishers.noBody());
     } else {
@@ -158,15 +159,23 @@ public class GovernanceClient {
   }
 
   private JsonNode call(String method, String path, Object body, Duration timeout) {
+    return call(method, path, body, timeout, null);
+  }
+
+  private JsonNode call(String method, String path, Object body, Duration timeout, String idempotencyKey) {
     if (!admitted()) throw refused();
-    return send(method, path, body, timeout);
+    return send(method, path, body, timeout, idempotencyKey);
   }
 
   /** {@link #call} once admitted. */
   private JsonNode send(String method, String path, Object body, Duration timeout) {
+    return send(method, path, body, timeout, null);
+  }
+
+  private JsonNode send(String method, String path, Object body, Duration timeout, String idempotencyKey) {
     HttpResponse<String> res;
     try {
-      res = http.send(request(method, path, body, timeout), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      res = http.send(request(method, path, body, timeout, idempotencyKey), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
     } catch (IOException e) {
       failed();
       throw unreachable(e.getMessage());
@@ -308,7 +317,7 @@ public class GovernanceClient {
       return null;
     }
     try {
-      http.sendAsync(request("GET", lookupPath(system, dn), null, LOOKUP_TIMEOUT), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+      http.sendAsync(request("GET", lookupPath(system, dn), null, LOOKUP_TIMEOUT, null), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
           .whenComplete((res, err) -> {
             pending.remove(key, f);
             inFlight.release();
@@ -345,6 +354,14 @@ public class GovernanceClient {
    * no end asked): the item ends at the start of the next day.
    */
   public Remote submit(String login, String entitlement, String reason, String until) {
+    return submit(login, entitlement, reason, until, null);
+  }
+
+  /**
+   * As above, with {@code key} (the portal's id for the request) sent as {@code Idempotency-Key},
+   * so a console that honours it makes one request of a submission sent twice.
+   */
+  public Remote submit(String login, String entitlement, String reason, String until, String key) {
     Map<String, Object> body = new LinkedHashMap<>();
     body.put("on_behalf_of", login);
     body.put("source", "dsp");
@@ -353,7 +370,7 @@ public class GovernanceClient {
     item.put("entitlement_id", entitlement);
     if (until != null) item.put("ends_at", java.time.LocalDate.parse(until).plusDays(1) + "T00:00:00Z");
     body.put("items", List.of(item));
-    JsonNode j = call("POST", "/api/v1/governance/requests", body, TIMEOUT);
+    JsonNode j = call("POST", "/api/v1/governance/requests", body, TIMEOUT, key);
     return new Remote(j.get("id").asString(), j.path("state").asString(""), "");
   }
 

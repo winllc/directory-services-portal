@@ -131,7 +131,13 @@ function server(opts: { who: ReturnType<typeof user>; staffAccess: 'read' | 'wri
         }
         if (method === 'PUT' && state.partialSave) return json({ error: state.partialSave, code: 'partially_saved' }, 400);
         if (method === 'PUT') {
-          const values = (body as { values: Record<string, string[]> }).values;
+          const { values, expected = {} } = body as { values: Record<string, string[]>; expected?: Record<string, string[]> };
+          // As the portal does: a field changed since the form opened is not saved over.
+          const changed = Object.keys(expected).filter((k) => JSON.stringify(current.attributes[k] ?? []) !== JSON.stringify(expected[k]));
+          if (changed.length) {
+            const details = Object.fromEntries(changed.map((k) => [k, 'Changed by someone else after you opened the entry']));
+            return json({ error: `Someone else changed ${changed.join(', ')} after you opened this entry, so your changes were not saved.`, code: 'entry_changed', details }, 412);
+          }
           const attributes = { ...current.attributes };
           for (const [k, v] of Object.entries(values)) {
             if (v.length) attributes[k] = v;
@@ -204,7 +210,7 @@ describe('editing a directory entry', () => {
       {
         method: 'PUT',
         url: `/api/directories/def-staff/entry?dn=${encodeURIComponent(ALICE)}`,
-        body: { values: { title: ['Staff Engineer'] } },
+        body: { values: { title: ['Staff Engineer'] }, expected: { title: ['Senior Software Engineer'] } },
         csrf: '1',
       },
     ]);
@@ -226,7 +232,7 @@ describe('editing a directory entry', () => {
 
     expect(await screen.findByText('Changes saved')).toBeInTheDocument();
     expect(api.sent.map((s) => [s.method, s.url, s.body])).toEqual([
-      ['PUT', `/api/directories/def-staff/entry?dn=${encodeURIComponent(BOB)}`, { values: { uid: ['bob.brown'] } }],
+      ['PUT', `/api/directories/def-staff/entry?dn=${encodeURIComponent(BOB)}`, { values: { uid: ['bob.brown'] }, expected: { uid: ['bob'] } }],
     ]);
     const renamed = `uid=bob.brown,ou=people,${B}`;
     await waitFor(() => expect(where()).toBe(`/d/staff/entry?dn=${renamed}`));
@@ -253,8 +259,36 @@ describe('editing a directory entry', () => {
 
     await u.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(await screen.findByText('Changes saved')).toBeInTheDocument();
-    expect(api.sent.map((s) => s.body)).toEqual([{ values: { title: ['Head of Partners'] } }]);
+    expect(api.sent.map((s) => s.body)).toEqual([{ values: { title: ['Head of Partners'] }, expected: { title: ['Partner Manager'] } }]);
     expect(api.entries.get(BOB)?.attributes.cn).toEqual(['Robert Brown']);
+  });
+
+  it('refuses a save over a field someone else changed meanwhile, says so, and offers the current entry', async () => {
+    const u = userEvent.setup();
+    const api = server({ who: user('erin', `uid=erin,ou=people,${B}`, 'Erin Evans'), staffAccess: 'write' });
+    renderAt(entryUrl('staff', BOB) + '&edit=1');
+
+    await u.clear(await screen.findByLabelText('Title'));
+    await u.type(screen.getByLabelText('Title'), 'Head of Partners');
+    // Another administrator changes the same field meanwhile.
+    api.entries.get(BOB)!.attributes.title = ['VP Partners'];
+    await u.click(screen.getByRole('button', { name: 'Save changes' }));
+
+    expect(await screen.findByText(/Someone else changed title/)).toBeInTheDocument();
+    expect(screen.getByText('Changed by someone else after you opened the entry')).toBeInTheDocument();
+    expect(api.entries.get(BOB)?.attributes.title).toEqual(['VP Partners']);
+    // The entry is read again, so the form offers it; the change is then made from the current value.
+    await u.click(await screen.findByRole('button', { name: 'Discard my changes and load the current entry' }));
+    expect(screen.getByLabelText('Title')).toHaveValue('VP Partners');
+    await u.clear(screen.getByLabelText('Title'));
+    await u.type(screen.getByLabelText('Title'), 'Head of Partners');
+    await u.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('Changes saved')).toBeInTheDocument();
+    expect(api.sent.map((s) => s.body)).toEqual([
+      { values: { title: ['Head of Partners'] }, expected: { title: ['Partner Manager'] } },
+      { values: { title: ['Head of Partners'] }, expected: { title: ['VP Partners'] } },
+    ]);
+    expect(api.entries.get(BOB)?.attributes.title).toEqual(['Head of Partners']);
   });
 
   it('shows why an update was only partly saved', async () => {
@@ -343,7 +377,7 @@ describe('My profile', () => {
 
     expect(await screen.findByText('Your details were updated')).toBeInTheDocument();
     expect(api.sent).toEqual([
-      { method: 'PUT', url: `/api/me/def-staff/entry?dn=${encodeURIComponent(ALICE)}`, body: { values: { mobile: ['+1 555 9999'] } }, csrf: '1' },
+      { method: 'PUT', url: `/api/me/def-staff/entry?dn=${encodeURIComponent(ALICE)}`, body: { values: { mobile: ['+1 555 9999'] }, expected: { mobile: ['+1 555 0101'] } }, csrf: '1' },
     ]);
     expect(await screen.findByText('+1 555 9999')).toBeInTheDocument();
     expect(api.entries.get(ALICE)?.attributes.title).toEqual(['Senior Software Engineer']);

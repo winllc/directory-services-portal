@@ -17,16 +17,17 @@ public class ApiException extends RuntimeException {
   }
 
   public ApiException(HttpStatus status, String message, Map<String, String> details) {
-    super(message);
-    this.status = status;
-    this.details = details;
-    this.code = null;
+    this(status, message, details, null);
   }
 
   public ApiException(HttpStatus status, String message, String code) {
+    this(status, message, null, code);
+  }
+
+  public ApiException(HttpStatus status, String message, Map<String, String> details, String code) {
     super(message);
     this.status = status;
-    this.details = null;
+    this.details = details;
     this.code = code;
   }
 

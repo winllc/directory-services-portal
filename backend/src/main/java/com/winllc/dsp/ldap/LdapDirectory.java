@@ -706,16 +706,66 @@ public class LdapDirectory implements AutoCloseable {
    * retrieval) or one racing another change never fails on them, and never replaces the attribute.
    */
   public void modifyValues(String dn, List<Modification> changes) {
+    modifyValues(dn, changes, null);
+  }
+
+  /**
+   * As {@link #modifyValues(String, List)}, applied only if the entry still matches
+   * {@code assertion} when the directory makes the change (RFC 4528 assertion control, critical):
+   * otherwise nothing changes and this throws {@link DirectoryException.Code#CHANGED}. This closes
+   * the gap between reading an entry and writing it back (ENT-11). A directory that doesn't offer
+   * the control gets the change without it.
+   */
+  public void modifyValues(String dn, List<Modification> changes, Filter assertion) {
     timed("modify", () -> {
       if (changes.isEmpty()) return;
+      boolean asserted = assertion != null && supportsAssertions();
       try {
-        com.unboundid.ldap.sdk.ModifyRequest request = new com.unboundid.ldap.sdk.ModifyRequest(dn, changes);
-        request.addControl(new com.unboundid.ldap.sdk.controls.PermissiveModifyRequestControl(false));
-        pool().modify(request);
+        pool().modify(modifyRequest(dn, changes, asserted ? assertion : null));
       } catch (LDAPException e) {
-        throw wrap(e);
+        if (!asserted || e.getResultCode() != ResultCode.UNAVAILABLE_CRITICAL_EXTENSION) throw wrap(e);
+        // One server of a failover set that doesn't know the control after all: the change was
+        // refused whole, so it is made again without it.
+        assertionSupport = new Support(false, System.nanoTime());
+        try {
+          pool().modify(modifyRequest(dn, changes, null));
+        } catch (LDAPException again) {
+          throw wrap(again);
+        }
       }
     });
+  }
+
+  private static com.unboundid.ldap.sdk.ModifyRequest modifyRequest(String dn, List<Modification> changes, Filter assertion) {
+    com.unboundid.ldap.sdk.ModifyRequest request = new com.unboundid.ldap.sdk.ModifyRequest(dn, changes);
+    request.addControl(new com.unboundid.ldap.sdk.controls.PermissiveModifyRequestControl(false));
+    if (assertion != null) request.addControl(new com.unboundid.ldap.sdk.controls.AssertionRequestControl(assertion, true));
+    return request;
+  }
+
+  /** RFC 4528: apply an operation only if the entry matches a filter. */
+  static final String ASSERTION_CONTROL = "1.3.6.1.1.12";
+  /** How long the root DSE's answer on the assertion control is trusted. */
+  private static final long SUPPORT_TTL_NANOS = TimeUnit.MINUTES.toNanos(10);
+
+  private record Support(boolean supported, long checkedAt) {}
+
+  private volatile Support assertionSupport;
+
+  /** Whether the directory advertises the assertion control (its root DSE, read at most every 10 minutes). */
+  public boolean supportsAssertions() {
+    Support known = assertionSupport;
+    long now = System.nanoTime();
+    if (known != null && now - known.checkedAt() < SUPPORT_TTL_NANOS) return known.supported();
+    try {
+      com.unboundid.ldap.sdk.RootDSE dse = pool().getRootDSE();
+      boolean supported = dse != null && dse.supportsControl(ASSERTION_CONTROL);
+      assertionSupport = new Support(supported, now);
+      return supported;
+    } catch (LDAPException e) {
+      // Not known now: keep the last answer, or write without the control.
+      return known != null && known.supported();
+    }
   }
 
   /** Change the entry's RDN (keeping its parent). Returns the new DN. */

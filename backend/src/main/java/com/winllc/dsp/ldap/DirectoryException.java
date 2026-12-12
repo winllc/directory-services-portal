@@ -17,6 +17,8 @@ public class DirectoryException extends RuntimeException {
     INVALID_DN(HttpStatus.BAD_REQUEST),
     INVALID_FILTER(HttpStatus.BAD_REQUEST),
     UNAVAILABLE(HttpStatus.SERVICE_UNAVAILABLE),
+    /** The entry no longer matched what the change asserted about it (RFC 4528): changed meanwhile. */
+    CHANGED(HttpStatus.CONFLICT),
     OTHER(HttpStatus.BAD_GATEWAY);
 
     final HttpStatus status;
@@ -62,6 +64,9 @@ public class DirectoryException extends RuntimeException {
         return new DirectoryException(Code.INVALID_DN, "Invalid distinguished name");
       case 87:
         return new DirectoryException(Code.INVALID_FILTER, "Invalid search filter");
+      case 122:
+        return new DirectoryException(Code.CHANGED, "The entry was changed by someone else while this change was being saved, so it was not saved. "
+            + "Reload the entry and make the change again.");
       case 51, 52, 80, 81, 85, 91:
         return new DirectoryException(Code.UNAVAILABLE, "Directory server unavailable: " + e.getMessage());
       default:

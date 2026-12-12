@@ -726,9 +726,9 @@ class GroupsTest extends ApiTestSupport {
     Client admin = login("admin");
     List<String> without = List.of(ALICE, "uid=carol,ou=people," + B, "uid=fatima,ou=people," + B);
     assertThat(status(admin.put("/api/directories/groups/entry" + q(ENGINEERING), Map.of("values", Map.of("member", without))))).isEqualTo(200);
-    assertThat(expiries.all()).hasSize(1);
-    assertThat(jobs.expireMemberships(Instant.now().plus(1, ChronoUnit.HOURS))).isZero();
+    // At once, not at the next daily run (GRP-07).
     assertThat(expiries.all()).isEmpty();
+    assertThat(jobs.expireMemberships(Instant.now().plus(1, ChronoUnit.HOURS))).isZero();
     List<String> with = new ArrayList<>(without);
     with.add(george);
     assertThat(status(admin.put("/api/directories/groups/entry" + q(ENGINEERING), Map.of("values", Map.of("member", with))))).isEqualTo(200);

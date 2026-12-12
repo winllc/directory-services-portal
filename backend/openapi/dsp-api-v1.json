@@ -459,7 +459,7 @@
         "tags" : [ "Entries" ]
       },
       "get" : {
-        "description" : "Scope entries:read.",
+        "description" : "Scope entries:read. The entry's version is its `version` and the response's `ETag`: send it as `If-Match` when changing the entry to refuse overwriting a change made after you read it.",
         "operationId" : "read",
         "parameters" : [ {
           "in" : "path",
@@ -546,7 +546,7 @@
         "tags" : [ "Entries" ]
       },
       "patch" : {
-        "description" : "Scope entries:write. Only the attributes given change; an empty list clears one.",
+        "description" : "Scope entries:write. Only the attributes given change; an empty list clears one. With `If-Match` (the version or `ETag` read), the change is refused with 412 if the entry has changed since.",
         "operationId" : "update",
         "parameters" : [ {
           "in" : "path",
@@ -560,6 +560,13 @@
           "in" : "query",
           "name" : "dn",
           "required" : true,
+          "schema" : {
+            "type" : "string"
+          }
+        }, {
+          "in" : "header",
+          "name" : "If-Match",
+          "required" : false,
           "schema" : {
             "type" : "string"
           }
@@ -945,6 +952,9 @@
             }
           },
           "dn" : {
+            "type" : "string"
+          },
+          "version" : {
             "type" : "string"
           }
         }

@@ -111,9 +111,9 @@ export function EntryPage() {
               update.reset();
               setEditing(false);
             }}
-            onSubmit={(values) =>
+            onSubmit={(values, expected) =>
               update.mutate(
-                { dn: e.dn, values },
+                { dn: e.dn, values, expected },
                 {
                   onSuccess: (updated) => {
                     toast.success('Changes saved');

@@ -675,7 +675,17 @@ seconds after its check ends, so a hung directory never holds the probe past its
 - Directory list with search, sorting and paging. Entries can be viewed, created, edited
   (only changed attributes are sent, and changing the naming attribute renames the entry, after
   the other changes were made) and deleted. A create or change after which the entry would no
-  longer match the definition's filter is refused (400).
+  longer match the definition's filter is refused (400), and so is a change of a group's members
+  or owners, a sponsor's renewal or an approval that would.
+- **Two people editing one entry.** A save over a field someone else changed after the form was
+  opened is refused (412, `code` `entry_changed`) and names the field; the form then offers the
+  current entry. Fields the other person didn't touch save as usual and keep their change. In a
+  member list, members someone else added or removed meanwhile stay as they left them: only the
+  editor's own additions and removals are made. Where the directory supports the LDAP assertion
+  control (RFC 4528: its root DSE lists `1.3.6.1.1.12` under `supportedControl`), each write
+  also carries the values it was computed from, so a change made between the portal's read and
+  its write is refused (409, `code` `CHANGED`) rather than overwritten, and two owners removing
+  each other at once leave the group one owner. Without it, a write is made as before.
 - **My profile** shows every definition that can locate the user, and lets them edit their own
   self-service fields. A definition locates the user's entry by its DN, or by an attribute
   (*entry attribute equals the user's attribute*). Matching by an attribute is refused while users
@@ -736,7 +746,18 @@ seconds after its check ends, so a hung directory never holds the probe past its
     without a date gets the longest, and an end date can be moved but not removed.
   - The portal keeps only the end dates it granted. Members added elsewhere have none. A record
     whose member is no longer in the group is dropped, and adding the person again without a
-    date clears it.
+    date clears it. A member removed anywhere in the portal (the directory editor, the bulk tool,
+    the integration API, an import) loses the end date at once, so being added again later
+    doesn't bring it back. Renaming a group or a member in the portal keeps the end dates with
+    them; deleting a group drops its end dates.
+  - A group the directory definition no longer shows (its filter or base changed) keeps its end
+    dates until it is back; they are dropped, and recorded as `group.membership-end-date` by the
+    system with `details.why`, only when the group is gone from the directory, or when the
+    directory or its group access is removed.
+  - When the directory's answer to an approval or a member change is lost, the portal reads the
+    group again: if the change is there, the end date stays and the request is approved.
+  - One group or record the hourly job can't read or act on is logged and skipped; the others are
+    handled.
   - A member the directory won't let go (for example the last member of a group whose form
     requires one) stays: `group.membership-expired` is recorded as failed, and the portal tries
     again a day later.
@@ -762,6 +783,11 @@ seconds after its check ends, so a hung directory never holds the probe past its
     that names the group. The directory is asked who owns the unit at that moment. Owning a
     unit gives nothing over the groups of the units below it. Open requests to join the group
     are closed as rejected with the note *The group was deleted.*, and its end dates dropped.
+    A group deleted in the directory editor, the bulk tool or the integration API has its open
+    requests closed the same way, by the portal (`group.access-rejected` by the system,
+    `details.via` `group-change`); a group renamed there keeps them, under its new name.
+    Approving a request for a group deleted outside the portal closes it (409, *The group no
+    longer exists.*) instead of leaving it open.
   - Owning a unit gives nothing else: no access to the directory's other pages, and no say over
     the members of groups one doesn't own. Those who may edit the definition keep creating and
     deleting in the directory editor, as before. Like that, both need the directory editor's
@@ -830,7 +856,12 @@ What changes for a governed directory:
 - **Requesting** a group asks the console, on the user's behalf (`on_behalf_of`, their login
   name, which must be their login in the console's identity source). The portal keeps its own
   record with the console's request id, and the `group.access-requested` audit event says
-  `governed: true` and `governanceRequest`.
+  `governed: true` and `governanceRequest`. The record is made first, so a second click or a
+  request over the limit of open requests is refused (409) before the console hears of it, and
+  one the console refuses is removed again. The record's id goes with it as the
+  `Idempotency-Key` header, for a console that makes one request of a submission sent twice. A
+  request still not confirmed by the console 10 minutes after it was made (the portal stopped
+  in between) is cancelled so the user can ask again.
 - **Owners don't decide**: approve and reject answer 409 with a link to the governance portal,
   and such requests don't appear under *To review*. The console's workflow decides.
 - **Groups governance closes** (not requestable there, or computed by a syncd rule) show as
@@ -843,6 +874,12 @@ What changes for a governed directory:
 - **My requests** reads each open governed request's state from the console and mirrors it:
   completed becomes approved, rejected and failed become rejected, cancelled becomes cancelled;
   the link opens it in the governance portal. A governed request is withdrawn there, not here.
+  Every 15 minutes a job (one instance runs it; it pauses with the license like other scheduled
+  work) does the same for up to 200 open governed requests, taking turns, so decisions are
+  followed even when nobody opens the page. A request the console answers "not found" for is
+  cancelled with the note *The governance console no longer has this request.*, but only once
+  the console has answered for another request in that run or knows the request's group: a
+  wrong `GOVERNANCE_URL` doesn't close them all.
 - **End dates**: a request's *until* goes to the console as the item's end (`ends_at`, the
   start of the day after); the console's workflow, not the portal, sets the membership's end.
   The portal's `requestExpiryDays` doesn't expire governed requests: the console's timeouts
@@ -1018,6 +1055,11 @@ public, its server is `PORTAL_PUBLIC_URL`). CI generates it with the tests and k
 curl -H "Authorization: Bearer $DSP_TOKEN" "https://portal.example.com/api/v1/directories/staff/entries?q=smith"
 ```
 
+- **Versions**: `GET …/entry` answers with an `ETag`, the entry's version (also its `version`
+  field). A `PATCH` with `If-Match: "<version>"` is refused with 412 (`code` `entry_changed`) when
+  the entry has changed since; without `If-Match` it is made as before. Either way, a change that
+  lands on values changed meanwhile is refused with 409 (`code` `CHANGED`) where the directory
+  supports the assertion control ([End users](#end-users)).
 - **API tokens**: an administrator creates one with a name, scopes, an expiry (at most
   `API_TOKEN_MAX_DAYS`, default 365), optionally a list of directories and its own rate limit. The
   value (`dspat_…`) is shown once; only its SHA-256 is kept. Tokens can be revoked at once; the

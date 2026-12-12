@@ -100,6 +100,7 @@ describe('EntryForm', () => {
     await user.clear(screen.getByLabelText('E-mail'));
     await user.type(screen.getByLabelText('E-mail'), 'x@y.co');
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
-    expect(onSubmit).toHaveBeenCalledWith({ mail: ['x@y.co'] });
+    // With what the changed field held when the form opened, so a save over someone else's change is refused.
+    expect(onSubmit).toHaveBeenCalledWith({ mail: ['x@y.co'] }, { mail: ['a@b.co'] });
   });
 });

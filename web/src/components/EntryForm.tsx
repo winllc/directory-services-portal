@@ -98,7 +98,11 @@ export interface EntryFormProps {
   submitLabel?: string;
   submitting?: boolean;
   error?: unknown;
-  onSubmit: (values: Values) => void;
+  /**
+   * The values to save; on update, also what each of them held when the form opened, so the
+   * server can refuse a save over a field someone else changed meanwhile (ENT-11).
+   */
+  onSubmit: (values: Values, expected?: Values) => void;
   onCancel?: () => void;
   /** Extra controls rendered above the fields (e.g. container picker). */
   header?: ReactNode;
@@ -136,16 +140,20 @@ export function EntryForm({ definitionId, form, mode, entry, submitLabel, submit
     setTouched(true);
     // Only send what changed on update so untouched legacy values are never rewritten.
     const payload: Values = {};
+    const expected: Values = {};
     for (const f of form.fields) {
       if (!isFieldWritable(form, f, mode)) continue;
       const key = f.attribute.toLowerCase();
       const v = normalizeValues(values[key]);
-      if (mode === 'create' || !sameValues(v, initial[key] ?? [])) payload[key] = v;
+      if (mode === 'create' || !sameValues(v, initial[key] ?? [])) {
+        payload[key] = v;
+        expected[key] = initial[key] ?? [];
+      }
     }
     const { errors: errs } = validateFormValues(form, payload, { mode });
     setClientErrors(errs);
     if (Object.keys(errs).length) return;
-    onSubmit(payload);
+    onSubmit(payload, mode === 'create' ? undefined : expected);
   };
 
   const groups = groupBySection(visible);

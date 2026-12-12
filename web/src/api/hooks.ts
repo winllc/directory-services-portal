@@ -290,9 +290,11 @@ export function useEntryMutations(definitionId: string) {
       onSuccess: invalidate,
     }),
     update: useMutation({
-      mutationFn: (input: { dn: string; values: Values }) =>
-        api.put<DirectoryEntry>(`${base}/entry?${dnParam(input.dn)}`, { values: input.values }),
+      mutationFn: (input: { dn: string; values: Values; expected?: Values }) =>
+        api.put<DirectoryEntry>(`${base}/entry?${dnParam(input.dn)}`, { values: input.values, expected: input.expected }),
       onSuccess: invalidate,
+      // Changed by someone else meanwhile: show the entry as it is now once the form is closed.
+      onError: (e) => changedMeanwhile(e) && invalidate(),
     }),
     remove: useMutation({
       mutationFn: (dn: string) => api.del(`${base}/entry?${dnParam(dn)}`),
@@ -301,18 +303,29 @@ export function useEntryMutations(definitionId: string) {
   };
 }
 
+/**
+ * A save refused because a field it changes was changed by someone else after the form opened
+ * (412), or while the save was written (409). `expected`, sent with a save, is what each changed
+ * field held when the form opened (ENT-11).
+ */
+export const changedMeanwhile = (e: unknown) =>
+  e instanceof ApiError && ((e.status === 412 && e.code === 'entry_changed') || (e.status === 409 && e.code === 'CHANGED'));
+
 export function useSelfUpdate() {
   const qc = useQueryClient();
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: keys.me });
+    qc.invalidateQueries({ queryKey: ['entries'] });
+    qc.invalidateQueries({ queryKey: ['entry'] });
+  };
   return useMutation({
-    mutationFn: (input: { definitionId: string; dn: string; values: Values }) =>
+    mutationFn: (input: { definitionId: string; dn: string; values: Values; expected?: Values }) =>
       api.put<DirectoryEntry>(`/api/me/${encodeURIComponent(input.definitionId)}/entry?${dnParam(input.dn)}`, {
         values: input.values,
+        expected: input.expected,
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: keys.me });
-      qc.invalidateQueries({ queryKey: ['entries'] });
-      qc.invalidateQueries({ queryKey: ['entry'] });
-    },
+    onSuccess: invalidate,
+    onError: (e) => changedMeanwhile(e) && invalidate(),
   });
 }
 

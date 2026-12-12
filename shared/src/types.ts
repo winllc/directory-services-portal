@@ -460,6 +460,11 @@ export type EntryAttributes = Record<string, string[]>;
 export interface DirectoryEntry {
   dn: string;
   attributes: EntryAttributes;
+  /**
+   * The version of the values, on an entry read whole (an ETag of the same value is sent too).
+   * An API client sends it back as If-Match so a save made from an older read is refused.
+   */
+  version?: string;
 }
 
 export interface EntryListResponse {

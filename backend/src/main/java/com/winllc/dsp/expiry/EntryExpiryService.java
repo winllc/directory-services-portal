@@ -5,6 +5,7 @@ import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.ldap.Directories;
 import com.winllc.dsp.ldap.DirectoryException;
+import com.winllc.dsp.ldap.LdapDirectory;
 import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.DirectoryEntry;
@@ -23,6 +24,7 @@ import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -44,15 +46,23 @@ import org.springframework.stereotype.Service;
 public class EntryExpiryService {
   private static final Logger log = LoggerFactory.getLogger(EntryExpiryService.class);
   public static final String VIA_SPONSOR = "sponsor-renewal";
-  /** Most entries read per definition in one run. */
+  /** Most entries a sponsor is shown. */
   static final int SCAN_LIMIT = 5_000;
+  /**
+   * Most entries with an end date read per definition in one run: read in pages and only those
+   * ending soon kept, so this bounds the time a run takes, not its memory. Past it a run warns.
+   */
+  static final int RUN_SCAN_LIMIT = 500_000;
 
   /** An entry the user sponsors, with its end date and how far it may be moved. */
   public record Sponsored(String definitionId, String definitionName, String dn, String name, String endDate, long daysLeft,
       String latestDate) {}
 
-  /** What one run did. */
-  public record Run(int entries, int notified, int mailed) {}
+  /**
+   * What one run did: entries with an end date read, those ending soon, sponsors mailed, notices
+   * that failed (each tried again the next day), and definitions not read whole.
+   */
+  public record Run(int entries, int notified, int mailed, int failed, int incomplete) {}
 
   private final ConfigStore store;
   private final EntryService entries;
@@ -93,36 +103,60 @@ public class EntryExpiryService {
     cluster.runLocked("entry-expiry", Duration.ofMinutes(30), Duration.ofMinutes(1), () -> {
       Run r = run();
       if (r.notified() > 0) log.info("Entry expiry: {} entries ending soon, {} sponsors mailed", r.notified(), r.mailed());
+      if (r.failed() > 0 || r.incomplete() > 0) {
+        log.warn("Entry expiry: {} notices failed, {} directories not read whole (see the warnings above)", r.failed(), r.incomplete());
+      }
     });
   }
 
-  /** One run, now: every entry ending within its warning days. */
+  /**
+   * One run, now: every entry ending within its warning days. The entries are read in pages (a
+   * directory's size limit no longer cuts the run short) and the dates checked here, since the
+   * attribute may hold dates in a form the directory can't compare; each notice is sent on its
+   * own, so one that fails doesn't stop the others (ENT-04).
+   */
   public Run run() {
     int seen = 0;
     int notified = 0;
     int mailed = 0;
+    int failed = 0;
+    int incomplete = 0;
     LocalDate today = today();
     for (DirectoryDefinition def : definitions()) {
       EntryExpiry x = def.expiry();
-      List<DirectoryEntry> found;
+      record Due(DirectoryEntry entry, LocalDate end, long left) {}
+      List<Due> due = new ArrayList<>();
       try {
-        found = entries.searchInNamespace(def, null, Filter.createPresenceFilter(x.dateAttribute()), SCAN_LIMIT,
-            List.of(def.titleAttribute(), x.dateAttribute(), x.sponsorAttribute())).entries();
+        LdapDirectory.ScanResult r = entries.scanInNamespace(def, Filter.createPresenceFilter(x.dateAttribute()), RUN_SCAN_LIMIT,
+            List.of(def.titleAttribute(), x.dateAttribute(), x.sponsorAttribute()), e -> {
+              LocalDate end = Dates.parse(e.first(x.dateAttribute()));
+              if (end == null) return;
+              long left = ChronoUnit.DAYS.between(today, end);
+              if (left >= 0 && left <= x.warnDaysOrDefault()) due.add(new Due(e, end, left));
+            });
+        seen += r.entries();
+        if (r.truncated()) {
+          incomplete++;
+          log.warn("Entry expiry: {} has more than {} entries with an end date; the rest were not checked", def.name(), RUN_SCAN_LIMIT);
+        }
       } catch (RuntimeException e) {
+        incomplete++;
         log.warn("Entry expiry: could not read {}: {}", def.name(), e.getMessage());
         continue;
       }
-      for (DirectoryEntry e : found) {
-        seen++;
-        LocalDate end = Dates.parse(e.first(x.dateAttribute()));
-        if (end == null) continue;
-        long left = ChronoUnit.DAYS.between(today, end);
-        if (left < 0 || left > x.warnDaysOrDefault()) continue;
-        notified++;
-        if (notify(def, e, end, left)) mailed++;
+      Map<String, String> mailOf = new HashMap<>();
+      for (Due d : due) {
+        try {
+          boolean sent = notify(def, d.entry(), d.end(), d.left(), mailOf);
+          notified++;
+          if (sent) mailed++;
+        } catch (RuntimeException e) {
+          failed++;
+          log.warn("Entry expiry: could not send the notice for {} in {}: {}", d.entry().dn(), def.name(), e.toString());
+        }
       }
     }
-    return new Run(seen, notified, mailed);
+    return new Run(seen, notified, mailed, failed, incomplete);
   }
 
   private static String title(DirectoryDefinition def, DirectoryEntry e) {
@@ -131,18 +165,23 @@ public class EntryExpiryService {
   }
 
   /** Mails the entry's sponsors, sends the webhook event and audits the notice. True when mail went out. */
-  private boolean notify(DirectoryDefinition def, DirectoryEntry e, LocalDate end, long left) {
+  private boolean notify(DirectoryDefinition def, DirectoryEntry e, LocalDate end, long left, Map<String, String> mailOf) {
     EntryExpiry x = def.expiry();
     List<String> sponsors = e.values(x.sponsorAttribute());
     List<String> to = new ArrayList<>();
     for (String s : sponsors) {
       if (!Dns.isValid(s)) continue;
-      try {
-        DirectoryEntry p = directories.forDefinition(def).ldap().get(s, List.of("mail"));
-        if (p != null && p.first("mail") != null) to.add(p.first("mail"));
-      } catch (DirectoryException ignored) {
-        // A sponsor the portal can't read is named in the event and the audit, not mailed.
-      }
+      // A sponsor of many entries is read once per run ("" when they have no address).
+      String mail = mailOf.computeIfAbsent(Dns.parse(s).toNormalizedString(), k -> {
+        try {
+          DirectoryEntry p = directories.forDefinition(def).ldap().get(s, List.of("mail"));
+          return p == null || p.first("mail") == null ? "" : p.first("mail");
+        } catch (DirectoryException ignored) {
+          // A sponsor the portal can't read is named in the event and the audit, not mailed.
+          return "";
+        }
+      });
+      if (!mail.isEmpty() && !to.contains(mail)) to.add(mail);
     }
     String name = title(def, e);
     String when = left == 0 ? "today" : "in " + left + (left == 1 ? " day" : " days");
@@ -183,13 +222,12 @@ public class EntryExpiryService {
       // Only entries that end: a sponsor attribute alone (a manager) is not a sponsorship.
       Filter mine = Filter.createANDFilter(Filter.createEqualityFilter(x.sponsorAttribute(), user.dn()),
           Filter.createPresenceFilter(x.dateAttribute()));
-      List<DirectoryEntry> found = entries.searchInNamespace(def, null, mine, SCAN_LIMIT,
-          List.of(def.titleAttribute(), x.dateAttribute())).entries();
-      for (DirectoryEntry e : found) {
+      // In pages, as the daily run reads them, so a directory's size limit doesn't hide some.
+      entries.scanInNamespace(def, mine, SCAN_LIMIT, List.of(def.titleAttribute(), x.dateAttribute()), e -> {
         LocalDate end = Dates.parse(e.first(x.dateAttribute()));
         out.add(new Sponsored(def.id(), def.name(), e.dn(), title(def, e), end == null ? null : end.toString(),
             end == null ? 0 : ChronoUnit.DAYS.between(today, end), today.plusDays(x.maxExtensionDaysOrDefault()).toString()));
-      }
+      });
     }
     out.sort(java.util.Comparator.comparing(Sponsored::daysLeft));
     return out;

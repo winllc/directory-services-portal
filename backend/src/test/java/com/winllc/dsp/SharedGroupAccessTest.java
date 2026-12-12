@@ -181,6 +181,37 @@ class SharedGroupAccessTest extends ApiTestSupport {
     assertThat(members.get("total").asInt()).isEqualTo(3);
   }
 
+  /**
+   * What follows a change in the directory editor is done once the change's audit event has
+   * committed, and commits itself (GRP-07, GRP-25): deleting a group there drops its end dates
+   * and closes its open requests, as read back through other connections.
+   */
+  @Test
+  void whatFollowsAChangeInTheEditorCommitsAfterItsAuditEvent() throws Exception {
+    setGroups(Map.of());
+    LocalDate last = LocalDate.now(ZoneOffset.UTC).plusDays(5);
+    MvcResult added = send(json(post(java.net.URI.create("/api/groups/def-groups/members" + q(SALES))),
+        Map.of("add", List.of(GEORGE), "remove", List.of(), "until", last.toString())));
+    assertThat(status(added)).as(added.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_group_membership_expiry", Long.class)).isEqualTo(1);
+    String open = requests.add("def-groups", SALES, "sales", "dave", DAVE, "Dave", DAVE, null, 25).id();
+
+    MvcResult deleted = send(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(
+        java.net.URI.create("/api/directories/groups/entry" + q(SALES))).header("X-DSP-Request", "1"));
+    assertThat(status(deleted)).as(deleted.getResponse().getContentAsString()).isEqualTo(204);
+
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_group_membership_expiry", Long.class)).isZero();
+    AccessRequests.Request closed = new AccessRequests(props, mapper, otherReplica()).find(open);
+    assertThat(closed.status()).isEqualTo(AccessRequests.REJECTED);
+    assertThat(closed.note()).isEqualTo("The group was deleted.");
+    assertThat(auditEvents("group.access-rejected", open)).isEqualTo(1);
+    // Nothing was left holding the audit trail: the next change is recorded too.
+    MvcResult next = send(json(post(java.net.URI.create("/api/groups/def-groups/members" + q(ENGINEERING))),
+        Map.of("add", List.of(GEORGE), "remove", List.of())));
+    assertThat(status(next)).as(next.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(auditEvents("entry.update", GEORGE)).isPositive();
+  }
+
   @Test
   void aMemberThatCannotBeRemovedIsTriedAgainADayLater() throws Exception {
     setGroups(Map.of());

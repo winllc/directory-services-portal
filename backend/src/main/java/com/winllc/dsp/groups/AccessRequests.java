@@ -40,6 +40,12 @@ public class AccessRequests {
   public static final String CANCELLED = "cancelled";
   /** Nobody answered within the definition's {@code requestExpiryDays}. */
   public static final String EXPIRED = "expired";
+  /**
+   * The {@code governanceState} of a governed request recorded here before it is sent to the
+   * console (its {@code governanceId} still empty), so the duplicate and open-request checks come
+   * first (GRP-04).
+   */
+  public static final String SUBMITTING = "submitting";
 
   /**
    * A request by {@code requester} (their {@code SessionUser.key()}; {@code requesterDn},
@@ -91,9 +97,24 @@ public class AccessRequests {
           decidedAt, decidedBy, decidedByName, note, expiredAfterDays, until, grantedUntil, governanceId, state);
     }
 
+    Request governedAs(String id2, String state) {
+      return new Request(id, definitionId, groupDn, groupName, requester, requesterDn, requesterName, member, reason, status, createdAt,
+          decidedAt, decidedBy, decidedByName, note, expiredAfterDays, until, grantedUntil, id2, state);
+    }
+
+    Request inGroup(String dn, String name) {
+      return new Request(id, definitionId, dn, name, requester, requesterDn, requesterName, member, reason, status, createdAt, decidedAt,
+          decidedBy, decidedByName, note, expiredAfterDays, until, grantedUntil, governanceId, governanceState);
+    }
+
     /** Decided in the governance console rather than by the group's owners. */
     public boolean governed() {
       return governanceId != null;
+    }
+
+    /** Governed, and recorded here but not (yet) in the console. */
+    public boolean submitting() {
+      return governed() && SUBMITTING.equals(governanceState);
     }
   }
 
@@ -206,6 +227,42 @@ public class AccessRequests {
       }
     });
     return out[0];
+  }
+
+  /** Records the console's id and state for a request {@linkplain #SUBMITTING being submitted}; null when it went meanwhile. */
+  public Request attach(String id, String governanceId, String state) {
+    Request[] out = new Request[1];
+    store(list -> {
+      for (int i = 0; i < list.size(); i++) {
+        Request r = list.get(i);
+        if (r.id().equals(id) && r.pending()) {
+          out[0] = r.governedAs(governanceId, state);
+          list.set(i, out[0]);
+          return;
+        }
+      }
+    });
+    return out[0];
+  }
+
+  /** Forgets a request {@linkplain #SUBMITTING being submitted} that the console refused: it never was one. */
+  public void discard(String id) {
+    store(list -> list.removeIf(r -> r.id().equals(id) && r.submitting() && r.pending()));
+  }
+
+  /** Moves the open requests for a group to its new DN (and name) after a rename; returns how many. */
+  public int regroup(String definitionId, String groupDn, String newDn, String newName) {
+    int[] moved = {0};
+    store(list -> {
+      for (int i = 0; i < list.size(); i++) {
+        Request r = list.get(i);
+        if (r.pending() && r.definitionId().equals(definitionId) && com.winllc.dsp.ldap.Dns.equal(r.groupDn(), groupDn)) {
+          list.set(i, r.inGroup(newDn, newName != null ? newName : r.groupName()));
+          moved[0]++;
+        }
+      }
+    });
+    return moved[0];
   }
 
   /**
