@@ -2,7 +2,7 @@
 
 Audit date: 2026-12-12, revision `5792c26`.
 
-**Status:** Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10 and 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6 and 1.8), Batch C (items 2.2, 2.3, 2.7, 2.9 and 2.10), Batch D (items 2.5, 2.6, 2.8 and 3.10), Batch E (items 3.4, 3.5 and 3.9) and Batch F (items 3.3, 3.6 and 3.7) were approved and implemented on 2026-12-12; see [Implementation log](#implementation-log) at the end. Phase 1 is complete; in Phase 2, only item 2.4 remains. In Phase 3, items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 are done. All other items are still proposals awaiting approval. No source code was changed during the audit itself.
+**Status:** Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10 and 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6 and 1.8), Batch C (items 2.2, 2.3, 2.7, 2.9 and 2.10), Batch D (items 2.5, 2.6, 2.8 and 3.10), Batch E (items 3.4, 3.5 and 3.9), Batch F (items 3.3, 3.6 and 3.7) and Batch G (item 2.4) were approved and implemented on 2026-12-12; see [Implementation log](#implementation-log) at the end. Phases 1 and 2 are complete. In Phase 3, items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 are done. All other items are still proposals awaiting approval. No source code was changed during the audit itself.
 
 **Batching:** Each item below is meant as a small, independently testable batch that adds regression tests, and is benchmarked where relevant (benchmark IDs B-n are in [TESTING_AND_BENCHMARK_PLAN.md](TESTING_AND_BENCHMARK_PLAN.md)).
 
@@ -85,6 +85,7 @@ Audit date: 2026-12-12, revision `5792c26`.
 4. **Batch D (rest of Phase 2 except 2.4, plus frontend reliability):** 2.5, 2.6, 2.8 and 3.10, with B-4 and B-5 measured through tests. Item 2.4 (ordering past 1000 entries) is large enough to be a batch of its own.
 5. **Batch E (Phase 3, failures nobody notices when they happen):** 3.4, 3.5 and 3.9, each with fault-injection tests against the embedded directory and a console stub.
 6. **Batch F (Phase 3, items testable without PostgreSQL):** 3.3, 3.6 and 3.7, with B-7b and B-8 measured. Item 3.3 was done without 3.2 (its stated dependency), whose locking changes it doesn't need.
+7. **Batch G (item 2.4 on its own):** server-side sort and the virtual list view where the directory offers them, the portal's own bounded sort otherwise, with B-1 repeated on the embedded directory and on a local OpenLDAP 2.6. Testing on OpenLDAP also found a scan bug that predates the audit (paged scans stopped at about half their limit there), fixed in the same batch.
 
 Each batch ends with the same checks that CI runs:
 - `cd backend && ./mvnw -B test`, with Docker available so that the 40 PostgreSQL Testcontainers tests run;

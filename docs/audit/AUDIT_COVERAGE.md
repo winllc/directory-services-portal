@@ -34,9 +34,9 @@ Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision
 | 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
 | 6 Reporting | Done (this directory) |
-| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9) and Batch F (items 3.3, 3.6, 3.7) approved on 2026-12-12; all other items await approval |
-| 8 Implementation | Batches A, B, C, D, E and F done: all of Phase 1, all of Phase 2 except item 2.4, and items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3 (REMEDIATION_PLAN, Implementation log) |
-| 9 Final verification | Done for Batches A, B, C, D, E and F (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
+| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9), Batch F (items 3.3, 3.6, 3.7) and Batch G (item 2.4) approved on 2026-12-12; all other items await approval |
+| 8 Implementation | Batches A to G done: all of Phases 1 and 2, and items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3 (REMEDIATION_PLAN, Implementation log) |
+| 9 Final verification | Done for Batches A to G (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
 
 ## 3. Modules and files reviewed
 
@@ -111,6 +111,8 @@ The test suites were executed (§4). Test sources were read only to find coverag
 
 Added for remediation (Batch F): the same `git worktree` comparison against the previous commit, with new methods the tests call stubbed out; multi-threaded local HTTPS webhook receivers that count requests at once per path; `WeakReference` checks that a cancelled job's payload is collected; a heap benchmark in a temporary test class (not committed) that samples the heap after a full GC every 20 ms while an analysis runs, and after 30 runs.
 
+Added for remediation (Batch G): OpenLDAP 2.6.10 (`slapd`, `ldap-utils`) installed in the container from the distribution's package mirror and run on the loopback interface only, with the `sssvlv` overlay at its defaults and 20,028 synthetic entries, then stopped; small Java probes against it with the LDAP SDK (sorted windows on one and on many connections, what frees a sorted list, answers past the end, scan counts, 4/8/32-thread sorted pages); the B-1 driver against it and against the embedded directory, for the code before the batch (a temporary `git worktree` of `dec8d85`) and after.
+
 Added for remediation (Batch E): the same `git worktree` comparison against the previous commit, with calls to methods the old code lacks stubbed out; UnboundID operation interceptors that cap search and page sizes, lose a modify's answer after the directory made the change, or refuse a modify; a Mockito mail sender that fails for one entry; a governance console stub that can answer 404 for one request or for every path; the old web form files swapped in for one run and restored (checked with `cmp`).
 
 Added for remediation (Batch D): a `git worktree` of the previous commit again, running the new backend tests against the old code; a JDK `HttpServer` stub of the governance console; UnboundID operation interceptors counting searches and entries read; for the web tests, the previous file swapped in for one run and restored (checked with `cmp`).
@@ -181,6 +183,7 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
 | GRP-04, GRP-05 | A real governance console: whether it honours `Idempotency-Key`, and what it answers for a request it no longer has |
 | MET-04, ANA-01, ANA-02, JOB-02 | Heap measurement at 100k-entry scale. Batch F measured B-8 at 1,000 entries of 500 values per source on the embedded server (REMEDIATION_PLAN, Batch F) |
 | CLU-06, CLU-07, HOOK-03, JOB-04, JOB-05, JOB-06 | Batch F changes compiled only: they need the PostgreSQL Testcontainers run in CI, and new PostgreSQL tests for the job mirror (TESTING_AND_BENCHMARK_PLAN §2) |
+| ENT-08 (Batch G) | Server-side sort and VLV on Active Directory and 389 Directory Server (count accuracy, refusals for large searches, whether a context ID is returned, and so the cost of a reconnect per directory-sorted page); OpenLDAP 2.6 with `sssvlv` was tested locally, a tuned OpenLDAP with ordering rules added to its schema was not |
 | FE-18 | `curl -sI -H 'Accept-Encoding: gzip'` against the real nginx image |
 | FE-11 | React Profiler with an AD-sized schema |
 | SEC-12, GRP-19 | Marked Potential; need specific inputs or configurations |
@@ -193,11 +196,12 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
   - one entry `uid=binprobe` was imported;
   - 27.5k synthetic people were imported.
 - **Cleanup:** the demo server was stopped, and its data directory (`backend/data`, created by the run because of INF-06) was deleted. `vite preview` was also stopped.
+- **Batch G measurements:** five demo-server sessions (two against the local OpenLDAP, three against the embedded directory with 20,000 synthetic people; one from a temporary `git worktree` of the previous commit), and one more for the accessibility suite. The OpenLDAP server, its data and the worktree were removed afterwards, and `backend/data` deleted.
 - **Batch F measurements:** all in tests against the embedded directory and local receivers, and one temporary heap benchmark class run on both versions and then deleted; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
 - **Batch E measurements:** all in tests against the embedded directory and a loopback console stub; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
 - **Batch D measurements:** all in tests against the embedded directory and a loopback console stub; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
 - **Batch C measurements:** four demo-server sessions with 20,000 synthetic people each, and one more for the accessibility suite (one from a temporary `git worktree` of the previous commit, removed afterwards). For one session a temporary flag in `LdapDirectory` turned the paging release off; it was removed, and the committed code never had it. `backend/data` was deleted again afterwards.
-- **External systems:** no external system was contacted except npm advisories through `npm audit`.
+- **External systems:** no external system was contacted except npm advisories through `npm audit`, and, in Batch G, the distribution's package mirror to install OpenLDAP (no application data was sent).
 - **Repository and secrets:**
   - no repository source, configuration or test file was modified;
   - no secrets were read, printed or included in these reports;

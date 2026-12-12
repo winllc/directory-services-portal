@@ -11,7 +11,7 @@ Audit date: 2026-12-12. Repository `winllc/directory-services-portal`, revision 
 - browser checks;
 - targeted reproductions of the most severe findings.
 
-Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A, B, C, D, E and F of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2 except item 2.4, and items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3. See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). Item 2.4 and the rest of Phases 3–5 still await approval. The findings below describe the audited revision.
+Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to G of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, and items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3. See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The rest of Phases 3–5 still awaits approval. The findings below describe the audited revision.
 
 ## 1. Overall health
 
@@ -123,7 +123,7 @@ Ranked by value ÷ risk. Details, dependencies and acceptance criteria are in [R
 ## 7. Requires further investigation
 
 - **Shared-database behaviour:** needs Docker and PostgreSQL. Covers CLU-*, DB-*, AUD-03/08/15, JOB-01/04, LIC-03, and the 40 skipped Testcontainers tests.
-- **Real AD and OpenLDAP:** ENT-04 and MET-12 (size limits and ranged retrieval), ENT-06 (LDAPS handshake cost of churn), and SSS/VLV support for 2.4.
+- **Real AD and OpenLDAP:** ENT-04 and MET-12 (size limits and ranged retrieval), ENT-06 (LDAPS handshake cost of churn), and server-side sort on Active Directory for 2.4. (Batch G tested 2.4 against a local OpenLDAP 2.6 with its sort overlay: see the Implementation log.)
 - **Configuration-dependent access issues:** ENT-02 and GRP-02 need the production definitions to tell whether they are exposed today.
 - **Heap at 100k-entry scale:** MET-04, ANA-01/02, JOB-02.
 - **Core Web Vitals:** LCP and INP on a throttled device, and nginx compression in the real image (FE-18).
