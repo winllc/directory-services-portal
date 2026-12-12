@@ -1,0 +1,170 @@
+# Testing and Benchmark Plan
+
+Audit date: 2026-12-12, revision `5792c26`.
+
+All load and fault tests must run in an isolated environment on synthetic data: the embedded demo directory, a disposable OpenLDAP or AD lab, and a throwaway PostgreSQL. **Never run them against production.**
+
+## 1. Baseline test results (this audit)
+
+| Suite | Command | Result |
+|---|---|---|
+| Backend unit and integration (JUnit 5, MockMvc, embedded LDAP) | `cd backend && ./mvnw -B test` | **476 tests, 0 failures, 0 errors, 40 skipped**; BUILD SUCCESS in 2:10 min |
+| ↳ skipped | — | All 40 are PostgreSQL Testcontainers suites, skipped because the container has **no Docker daemon**: SharedGroupAccessTest (4), SharedStoreTest (15), SharedSessionSerializationTest (4), SharedImportTest (1), SharedRateLimitTest (5), LicenseDatabaseTest (7), SharedWebhookOutboxTest (4). Shared-DB behaviour is therefore **untested in this audit** |
+| Frontend typecheck | `npm run typecheck` | Pass |
+| Frontend unit (Vitest + jsdom) | `npm test -w web` | 18 files, 111 tests pass (jsdom "navigation not implemented" messages are noise) |
+| Frontend build | `npm run build -w web` | Pass; single 665.23 kB chunk warning |
+| Dependency audit (CI gate) | `npm audit --omit=dev --audit-level=high` | **Fails (exit 1)**: react-router 7.18.4 (BUILD-01) |
+| a11y e2e (Playwright + axe) | `npm run test:a11y -w web` | Not run as a suite. The same demo server and Playwright were used for the browser checks in PERFORMANCE_REPORT §2.5 |
+
+No test failures existed before the audit's (proposed) changes. Any failure after a remediation batch is therefore introduced by that batch, apart from the Docker-dependent skips.
+
+## 2. Regression tests to add (one per confirmed or high-confidence bug)
+
+| Finding | Test (class or file) | What it asserts |
+|---|---|---|
+| MET-01 | `SafeRegexTest.pathologicalPatternsAreRefusedOrBounded` | `(?:(?:\z){2147483647}){2147483647}` and a corpus (`(a*)*b`, `(?:){999999}`, nested `{n}` > 999) are refused at compile time, or finish within `assertTimeoutPreemptively(1 s)` |
+| MET-01/02 | `MetricsJobBudgetTest` (MockMvc) | 4 hostile evaluate requests from one user do not block a benign evaluate from another user; per-user running limit lower than the pool size |
+| AUD-04 | `AccessDenialsTest.anonymousDistinctPathsCollapse` | 500 anonymous CSRF denials on distinct paths produce at most 2 audit events with `distinctPaths=500` |
+| SEC-01 | `AuthServiceThrottleTest` | 10k distinct usernames from one address: map size ≤ cap, 429 after N, at most 1 audit event per key per window |
+| ENT-01 | `EntryChangesTest.binaryAttributeRoundTripsByteForByte` | Create, update, LDIF import and LDIF export of `jpegPhoto` and `userCertificate;binary` keep exact bytes (read raw with the SDK) |
+| FE-01 | `web/src/components/MembersCard.test.tsx`, `GroupParts.test.tsx`, `ImportDialog.test.tsx` | Type into a non-first field; the value and `document.activeElement` are unchanged after each keystroke. The audit's scratch tests are reproduced at the end of this section |
+| ENT-04 | `EntryExpiryServiceTest.pagedAndIsolated` | Server `setSizeLimit(100)` with 250 dated entries: all 250 notified; one throwing sponsor lookup does not stop the others |
+| ENT-08 | `EntryListTest.globalSortBeyond1000` | 3000 entries: page N sorted by `sn` equals the global slice (after SSS/VLV); the cache serves page 2 without an LDAP search (interceptor count) |
+| LIC-01 | `LicenseManagerClockTest` | A forward jump of 2 years and back: evaluation returns to wall time (bounded raise); the admin reset is audited |
+| SEC-02 | `ObservabilityHealthTest` | A non-answering socket as the second directory: readiness answers within 2.5 s, UP + degraded |
+| ENT-02 | `SelfServiceMatchTest.writeGrantOnOwnEntryCannotClaimAnother` | The scenario from SECURITY_REPORT gives 403 |
+| AUD-01 | `FileAuditStoreConcurrencyTest` | Appends every 5 ms during prune + scan: maximum append latency under 100 ms; `verify()` intact |
+| AUD-10 | `AuditVerifyTest.concurrentAppendsDoNotBreakChain` | Verify during appends reports intact |
+| AUD-05 | `SyslogForwarderTest.silentPeerTimesOut` | A `ServerSocket` that accepts and never writes: `connect()` fails within the timeout and `stop()` returns within 5 s |
+| MET-07 | `AggregatorTest.numericHistogramHugeRange` | Values {0, 9223372036854775807} render; a failing widget does not fail the others |
+| HOOK-01 | `WebhookServiceTest.diffIsLinear` | 10k vs 10k members in under 200 ms; output identical to the current implementation on random input |
+| ENT-03 | `DirectoryOptionsTest.batchedLookup` | At most 10 searches for 1000 DN values (operation interceptor) |
+| GRP-01 | `GroupServiceGovernanceTest.slowConsoleDoesNotBlockSearch` | Console stub sleeping 15 s: `GET /api/groups?q=a` in under 3 s |
+| JOB-05/06 | `JobMirrorTest` | Cap eviction forgets mirror entries; a failed publish is retried |
+| FE-02 | `hooks.test.tsx` | A 404 job stops polling (fake timers) |
+| FE-03/05/13 | Component tests | Controls disabled while pending; Enter ignored for stale results |
+| FE-04 | `shared/src/validation.parity.test.ts` + `FormValidatorParityTest` | Same fixture, same verdicts in both engines |
+| FE-12 | `shared/src/dn.test.ts` | Multi-valued RDN, `#hex`, quoted escape and escaped-space cases |
+| BUILD-01 | CI | `npm audit --omit=dev --audit-level=high` exits 0 |
+
+Scratch reproduction used for FE-01 (MembersCard). It fails today, which demonstrates the bug:
+
+```tsx
+await user.click(screen.getByRole('button', { name: /change members in bulk/i }));
+const remove = screen.getByLabelText('Remove');
+await user.click(remove);
+await user.keyboard('abc');
+expect(document.activeElement).toBe(remove);           // fails: focus moved to "Add"
+expect((remove as HTMLTextAreaElement).value).toBe('abc'); // fails: "a"
+```
+
+## 3. Benchmark harness (reproducible)
+
+### 3.1 Start the demo server with profiling
+
+```bash
+cd backend
+./mvnw -B -q spring-boot:test-run -Dspring-boot.run.main-class=com.winllc.dsp.A11yDemoServer \
+  "-Dspring-boot.run.jvmArguments=-Xmx1g -XX:StartFlightRecording=filename=/tmp/dsp.jfr,settings=profile,dumponexit=true -Xlog:gc*:file=/tmp/gc.log:time,uptime"
+# Listens on :3001. Demo users and their password are listed in ldap/EmbeddedDirectory.java.
+# NOTE: spring-boot:test-run adds -XX:TieredStopAtLevel=1 (C1 only). For steady-state numbers, package
+# the jar and run `java -jar` with the production JAVA_OPTS instead.
+# NOTE (INF-06): this run writes to backend/data (DATA_DIR default) - delete it afterwards.
+```
+
+### 3.2 Client and load scripts (Python 3, standard library only)
+
+`client.py`: signs in through consent and login and keeps the session cookie.
+
+```python
+import http.client, json, os, time
+H='localhost'; P=3001
+class S:
+    def __init__(s, user='admin', pw=os.environ['DEMO_PASSWORD']):
+        s.cookie=None; s.req('POST','/api/auth/consent',{})
+        st,b,_=s.req('POST','/api/auth/login',{'username':user,'password':pw}); assert st==200,(st,b)
+    def req(s, method, path, body=None, ctype='application/json', raw=False):
+        c=http.client.HTTPConnection(H,P,timeout=300); h={'X-DSP-Request':'1'}
+        if s.cookie: h['Cookie']=s.cookie
+        if body is not None:
+            if ctype=='application/json' and not isinstance(body,(bytes,str)): body=json.dumps(body)
+            if isinstance(body,str): body=body.encode()
+            h['Content-Type']=ctype
+        t=time.perf_counter(); c.request(method,path,body=body,headers=h); r=c.getresponse(); data=r.read(); dt=time.perf_counter()-t
+        sc=r.getheader('Set-Cookie')
+        if sc and 'DSP_SESSION=' in sc: s.cookie=sc.split(';')[0]
+        c.close()
+        if raw: return r.status, data, dt, r
+        try: return r.status, (json.loads(data) if data else None), dt
+        except Exception: return r.status, data[:300], dt
+```
+
+`populate.py N`: imports N synthetic people into `def-staff` in 5,000-row CSV batches through `POST /api/directories/def-staff/import?format=csv&mode=create`, then polls `/api/jobs/{id}`. Use only departments the demo form allows (Engineering, Sales, IT).
+
+`load.py PATH USERS SECONDS [USER]`: closed-loop GET load, one session per virtual user.
+
+```python
+import sys, time, threading; from client import S
+path=sys.argv[1]; users=int(sys.argv[2]); dur=float(sys.argv[3]); who=sys.argv[4] if len(sys.argv)>4 else 'admin'
+sessions=[S(who) for _ in range(users)]; lat=[]; errs=[0]; lock=threading.Lock(); stop=time.time()+dur
+def worker(s):
+    while time.time()<stop:
+        st,_,dt,_r=s.req('GET',path,raw=True)
+        with lock:
+            lat.append(dt*1000); errs[0]+= st!=200
+t0=time.time(); th=[threading.Thread(target=worker,args=(s,)) for s in sessions]; [t.start() for t in th]; [t.join() for t in th]
+lat.sort(); el=time.time()-t0; p=lambda q: lat[min(len(lat)-1,int(q*len(lat)))]
+print(f'{path} users={users} reqs={len(lat)} rps={len(lat)/el:.1f} p50={p(.5):.0f}ms p95={p(.95):.0f}ms p99={p(.99):.0f}ms errors={errs[0]}')
+```
+
+For production-like runs, use k6 or Gatling with the same request mix. The scripts above exist because no load tool was installed in the audit container.
+
+### 3.3 Benchmark scenarios
+
+| ID | Scenario | Command or method | Baseline (this audit) | Acceptance criterion after the fix |
+|---|---|---|---|---|
+| B-1 | Directory list, 20k entries | `python3 populate.py 20000`, then `load.py '/api/directories/def-staff/entries?page=1&pageSize=50' {1,8,32} 30`. Also page 2..5 and sort by `sn`. Record the LDAP connection-id delta (server log or pool statistics) | 1 user p50 144–183 ms; 8 users 27.9 rps, p50 280 ms; 32 users 25.3 rps, p50 1,251 ms, p99 2,011 ms; ≈195 extra LDAP connections per 10 s at 32 users | No extra connections beyond the pool (2.2). Page 2+ served without a 1000-entry read (2.3). p95 at 32 users no worse than the baseline on the same hardware |
+| B-2 | Audited write throughput | 16 threads of `PUT /api/directories/def-staff/entry?dn=…` toggling `title` for 60 s; sign-in latency sampled in parallel | Not measured (time) | Throughput at least the baseline after 4.2; sign-in p95 under load recorded before and after |
+| B-3 | Audit search vs history size | Generate 30k, 300k and 1M events (CSV import, or a synthetic JSONL generator that respects the hash chain); `GET /api/admin/audit?page=1&pageSize=50` and `q=` | 792 ms at 12.6k; 1,708 ms at 27.7k (linear) | Newest-page p95 under 300 ms at 1M events (2.9) |
+| B-4 | Large group save | Group with 5,000 DN members, change one member, time the PUT; count searches with an operation interceptor | Not measured | At most 10 LDAP searches per 1000 DNs; latency recorded before and after |
+| B-5 | Group search with a slow console | Governance stub (`python3 -m http.server` subclass that sleeps 15 s); `GET /api/groups?q=a` | Not measured | Under 3 s |
+| B-6 | Membership end dates (file mode) | Seed 20k end-date records; add 1,000 members with end dates | Not measured | Under 1 s, with identical stored results |
+| B-7 | Webhook fan-out | One enabled webhook to a local receiver; bulk-change 2,500 adds + 2,500 removes on a 5k group; measure the audit append hold time (JFR `jdk.JavaMonitorWait` / lock events) and sign-in latency on a second session | Not measured | Diff under 200 ms; sign-in p95 unaffected |
+| B-7b | Webhook drain | 10k pending deliveries to a local receiver | Not measured | Drain time recorded; no file-outbox drops |
+| B-8 | Analysis memory | 30 consecutive quality or compare runs on 100k entries; heap after GC (`jcmd <pid> GC.heap_info`) | Not measured | Post-GC heap bounded (does not grow with run count) |
+| B-9 | Frontend load | Playwright: cold load of `/` and `/admin/audit`, network throttled to "Fast 3G" and CPU 4×; record `PerformanceNavigationTiming`, LCP (`PerformanceObserver`) and JS transfer size. Lighthouse if available: `npx lighthouse http://localhost:8080 --preset=desktop --output=json` | Single 188 kB gzip JS chunk; 10–12 API GETs per load; `/admin/audit` network idle 2.2 s | Non-admin initial JS reduced (measure); no duplicate `/api/info` or `/api/license` |
+| B-10 | Metrics hostile input | Section 2 MET-01 test via API (4 hostile + 1 benign) | Benign job stays `queued` for over 15 s; 4 threads at about 90–100% CPU | Benign job completes; hostile requests refused or bounded |
+| B-11 | Anonymous flood | 500 anonymous `POST /api/x<i>` without `X-DSP-Request`; count new audit lines | +500 lines (380,390 bytes) in 1.21 s | At most 2 lines |
+| B-12 | Sign-in flood | 300 distinct-username logins, then 200 for one username; count audit lines and throttle map size | +300 and +201 audit lines | Limited by the token bucket; audit lines bounded per key per window |
+
+## 4. Profiling instructions
+
+- **JFR:** start with `-XX:StartFlightRecording=settings=profile,filename=…` or `jcmd <pid> JFR.start settings=profile`; `jcmd <pid> JFR.dump filename=x.jfr`.
+  - Hot methods: `jfr print --events jdk.ExecutionSample --stack-depth 64 x.jfr`, then aggregate top frames (`jfr summary` for counts). The audit used a small Python aggregator over `jfr print --json`.
+  - Locks: `jdk.JavaMonitorEnter`, `jdk.JavaMonitorWait`, `jdk.ThreadPark` with a threshold of 10 ms.
+  - Allocation: `jdk.ObjectAllocationSample`.
+- **Thread dumps:** `jcmd <pid> Thread.print`. Look for `scheduling-1`, `jobs-metrics-*` stuck in `java.util.regex`, and threads blocked on `FileAuditStore` or `JobService` monitors.
+- **Heap:** `jcmd <pid> GC.class_histogram | head -40`; `jcmd <pid> GC.heap_dump /tmp/h.hprof` (open in Eclipse MAT).
+- **GC:** `-Xlog:gc*:file=gc.log:time,uptime`. Summarize pause counts and maximums.
+- **LDAP:** UnboundID `LDAPConnectionPool.getConnectionPoolStatistics()` (expose as gauges per 2.2). On OpenLDAP, `olcLogLevel: stats` to count operations per request.
+- **Database:** `EXPLAIN (ANALYZE, BUFFERS)` for the `dsp_job`, `dsp_audit_event`, `dsp_webhook_delivery` and `dsp_login_failure` queries listed in DB-02 and AUD-03, on a populated throwaway database; `pg_stat_statements` during B-2 and B-3.
+- **Browser:** Chrome DevTools Performance and Memory panels (heap snapshots before and after 50 navigations); React Profiler for SchemaPage (FE-11) with an AD-sized schema.
+
+## 5. Environments needed for measurements this audit could not take
+
+| Need | Why | How |
+|---|---|---|
+| Docker / Testcontainers | 40 skipped PostgreSQL tests; shared-mode findings (DB-01, DB-02, CLU-*, AUD-03, AUD-08, AUD-15, JOB-01/04, LIC-03) | Run `./mvnw -B test` on a CI runner with Docker. For fault tests, use Toxiproxy (`ghcr.io/shopify/toxiproxy`) between the app and PostgreSQL |
+| Real directory servers | Size limits (ENT-04), ranged retrieval (MET-12), LDAPS handshake cost (ENT-06), SSS/VLV (ENT-08) | `deploy/openldap` image (in the repository); an AD lab VM |
+| C2 JIT, production heap flags | Realistic throughput | Run the packaged jar with the Helm `JAVA_OPTS` |
+| k6 / Gatling, Lighthouse | Sustained load, p99, LCP/INP | Install in CI or on a perf host |
+
+## 6. Before-and-after comparison methodology
+
+1. Pin hardware, JVM flags, dataset (seeded with a fixed random seed) and the directory server. Record `git rev-parse HEAD`.
+2. Warm up: 60 s of the scenario, discarded.
+3. Run each scenario 3 times for at least 60 s each. Report the median of the three runs for p50, p95, p99 and throughput, with the min–max spread.
+4. Collect JFR and GC logs for one run of each configuration.
+5. Apply one remediation batch, rebuild, and repeat steps 2–4 on identical data. Treat changes within the observed run-to-run spread as "no change".
+6. Record results in a table next to the baseline in PERFORMANCE_REPORT, with the commit hashes.
+7. Functional gate: the full test suite (backend with Docker, frontend unit, a11y e2e) must be green before a benchmark result is accepted.

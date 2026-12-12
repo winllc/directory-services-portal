@@ -1,0 +1,183 @@
+# Audit Coverage
+
+Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision `5792c26` (merge of PR #78), branch `claude/hopeful-curie-57fx5r`. The working tree was clean at the start and no pre-existing uncommitted changes existed. The only repository change made by the audit is this `docs/audit/` directory.
+
+## 1. Method
+
+1. **Discovery and baseline (lead auditor):**
+   - Read the build files, configuration, deployment artifacts, CI workflows, README and package structure.
+   - Built and tested the backend and frontend, and ran the dependency tree and `npm audit`.
+2. **Static review in seven parallel slices.** Each slice was read in full by a dedicated reviewer, who also read the callers and callees involved:
+   1. security and authentication;
+   2. LDAP and entries;
+   3. groups;
+   4. audit and licensing;
+   5. webhooks, jobs, cluster and database;
+   6. metrics and analysis;
+   7. frontend.
+3. **Runtime analysis (lead):**
+   - Demo server with JFR and GC logging; synthetic data (about 27.5k people).
+   - Latency and throughput runs, thread dumps, LDAP pool observation.
+   - Playwright browser session.
+4. **Verification (lead):**
+   - Every Critical and High finding was re-checked against the code by the lead. Where practical it was also reproduced at runtime (see §5).
+   - Findings that could not be verified keep the reviewer's confidence label and are listed in §8.
+5. **Reporting:** the nine deliverables in this directory.
+
+## 2. Progress checklist
+
+| Stage | Status |
+|---|---|
+| 1 Discovery: inventory, architecture, critical paths | Done (ARCHITECTURE_REVIEW) |
+| 2 Baseline: build, tests, dependency audit, initial measurements | Done (§4) |
+| 3 Static analysis: backend, frontend, DB, config, dependencies, security | Done (all packages; §3) |
+| 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
+| 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
+| 6 Reporting | Done (this directory) |
+| 7 Remediation approval | **Pending: REMEDIATION_PLAN presented for approval** |
+| 8 Implementation | Not started (awaiting approval) |
+| 9 Final verification | Not started |
+
+## 3. Modules and files reviewed
+
+### Backend (`backend/src/main/java`, 206 Java files)
+
+| Package (file count) | Slice | Depth |
+|---|---|---|
+| `config` (10) | Security | All files read in full |
+| `service` (15) | Security (AuthService, SessionService, LoginThrottle, PermissionService, ConsentService); LDAP/entries (EntryService, DirectoryOptions, FormValidator, DataSources, EntryValues, Dates) | All files read in full |
+| `web` (27 incl. `dto`, `validation`) | Split by controller: Auth, Info, ApiErrorHandler, AuditEvents and AdminAudit (security/audit); Directory, Transfer and AdminPermissions (entries); Metrics, AdminAnalysis, AdminDashboards and Jobs (metrics); License (audit); remaining Admin* controllers (entries/security) | All controllers read in full |
+| `ldap` (7) | LDAP/entries | All files read in full; `LdapDirectory` also by the metrics and security slices |
+| `schema` (4), `transfer` (2), `store` (3), `expiry` (2), `model` (23) | LDAP/entries | All files read in full (`model` records skimmed) |
+| `groups` (7) | Groups | All files read in full |
+| `audit` (21) | Audit | All 21 files read in full |
+| `license` (9) and `com.enssolutions.license` (12) | Audit | All files read in full; license schemas for H2, MySQL and PostgreSQL |
+| `webhooks` (8), `jobs` (5), `cluster` (7) | Webhooks/jobs/cluster | All files read in full |
+| `metrics` (7), `analysis` (5), `util` (2) | Metrics/analysis | All files read in full |
+| `sso` (8), `x509` (9), `integration` (10), `secrets` (2) | Security | All files read in full |
+| `PortalApplication` | Lead | Read |
+
+### Database
+
+Flyway migrations `V1`, `V2`, `V3`, `V4`, `V12` and `V13` were read in full. The V5–V11 gap was checked against git history: those versions never existed.
+
+### Frontend (`web/src`, `shared/src`)
+
+- **Read in full:**
+  - app shell, API layer and `lib/`: `main.tsx`, `App.tsx`, `api/client.ts`, `api/hooks.ts`, `lib/*`;
+  - components: `ui`, `Layout`, `MembersCard`, `ImportDialog`, `FieldInput`, `DirectorySearchSelect`, `EntryForm`, `EntryDetails`, `DnBrowser`, `SiteBanners`, `ConsentNotice`, `TagSelect`, `groups/GroupParts`;
+  - component folders: `jobs/*`, `charts` (format, frame, Bar, Line, index), `metrics/*`;
+  - top-level pages: Directory, Entry, Groups, Group, Sponsored, Login, Home, MyProfile, NotLicensed, NewGroup;
+  - metrics pages: MetricsHome, Overview, Dashboard, DashboardEditor, Explorer;
+  - admin pages: Audit, Schema, FormEditor, DefinitionEditor, Integrations, AnalysisResults, AnalysisList, LdapDirectories;
+  - shared: `shared/src/dn.ts`, `validation.ts`, `index.ts`, and the lint and index code in `schema.ts`.
+- **Skimmed:** WidgetEditor; StackedBar, Donut and Column charts; QualityResults, CompareResults, `analysis/common`, DirectorySearchConfig; admin AnalysisEditor, Permissions, License, Forms and Definitions; `shared/src/types.ts`; `app.css` (grep).
+- **Build and serving:** `vite.config.ts`, `package.json` files, `package-lock.json`, `web/nginx/templates/*`, `web/nginx/entrypoint.sh`, `web/Dockerfile`.
+
+### Deployment and CI
+
+- **Read:**
+  - `backend/Dockerfile`, `web/Dockerfile`;
+  - `docker-compose.yml`, `docker-compose.demo.yml`, `docker-compose.mtls.yml`;
+  - Helm chart: `values.yaml` (probes, resources, cookies, trustedProxies, audit persistence), `_helpers.tpl` and the configmap;
+  - the native systemd unit;
+  - `.github/workflows/ci.yml` and `codeql.yml`, `.trivyignore`;
+  - `backend/src/main/resources/application.yml`.
+- **Skimmed:** `deploy/package/docker/*` (install and upgrade scripts), `scripts/package.sh`.
+
+### Tests
+
+The test suites were executed (§4). Test sources were read only to find coverage gaps around specific findings. No test-quality review was done for every test.
+
+## 4. Tests and tools executed
+
+| Tool | Command | Result |
+|---|---|---|
+| Maven tests | `./mvnw -B test` | 476 run, 0 failures, 0 errors, 40 skipped (Testcontainers, no Docker) |
+| Maven dependency tree | `./mvnw -B dependency:tree` | Inventory in ARCHITECTURE_REVIEW §2 |
+| TypeScript | `npm run typecheck` | Pass |
+| Vitest | `npm test -w web` | 18 files, 111 tests pass |
+| Vite build | `npm run build -w web` and a module-size analysis build | One 665.23 kB chunk (188.16 kB gzip) |
+| npm audit | `npm audit --json`; `npm audit --omit=dev --audit-level=high` | 3 high (2 react-router, 1 ws dev); the CI gate fails (BUILD-01) |
+| Demo server + JFR + GC log | `spring-boot:test-run` with `A11yDemoServer` | Profiles and GC summary in PERFORMANCE_REPORT §2 |
+| `jfr print` / summary | Hot-method aggregation, `--stack-depth 64` | CPU attribution |
+| `jcmd Thread.print` | Thread inventory; stack of the stuck metrics threads | JOB-07, MET-01 evidence |
+| Python load scripts | `load.py`, `populate.py`, `flood.py`, `met01*.py`, `ent01b.py` (TESTING plan §3) | Measurements and reproductions |
+| UnboundID paged-search probe | Standalone Java (`Probe.java`) | Identified the embedded-server paging artifact |
+| SafeRegex probe | Standalone Java against `target/classes` | MET-01 standalone confirmation |
+| Playwright Chromium | Scripted navigation (150 SPA navigations), request logging, heap sampling | No leaks or console errors; request counts |
+| Vitest scratch tests | Real components with user-event | FE-01 confirmation |
+| `javap` (reviewers) | JDK `Pattern$GroupCurly`, UnboundID pool defaults, Spring Boot scheduler default | Supporting evidence for MET-01, ENT-06, JOB-07 |
+
+Not available: OWASP Dependency-Check, Trivy/Grype for the filesystem (offline databases), k6/JMeter/Gatling, Lighthouse, async-profiler, Docker.
+
+## 5. Findings verified by the lead auditor
+
+| Finding | How verified |
+|---|---|
+| MET-01 | Runtime: standalone probe (> 10 s against a 50 ms budget); API as the non-admin `alice` (4 threads pinned, cancel ineffective, benign job queued); stack captured |
+| ENT-01 | Runtime: LDIF import of `jpegPhoto` stored ASCII base64 instead of bytes |
+| AUD-04 | Runtime: 500 distinct-path anonymous POSTs gave +500 audit lines; same path gave +1 |
+| SEC-01 | Runtime (partial): +300 audit lines for 300 distinct-name logins; +201 for 200 same-name attempts (192 were 429). The consent-audit claim was **not** reproduced |
+| FE-01 | Component tests with the real components (both dialogs fail as described) |
+| ENT-06 | Runtime: connection ids 78 → 273 in 10 s at 32 users with pool size 10 |
+| ENT-08 | Runtime: `total=1000`, `truncated=true`, empty pages past 20; latency series |
+| AUD-02 | Runtime: linear latency growth with history size |
+| JOB-07 | Runtime thread dump: one `scheduling-1` thread for 11 `@Scheduled` methods |
+| BUILD-01 | The exact CI command exits 1 |
+| SEC-02, SEC-04, AUD-01, AUD-03, AUD-05, LIC-01, CLU-01, DB-01, JOB-01, JOB-05, HOOK-01, MET-03, MET-07, MET-08, ENT-02, ENT-03, ENT-04, GRP-01 | Code re-read by the lead (excerpts in the reports) |
+
+Every other finding carries the confidence assigned by its reviewer, who traced it in the code. None of them was dropped as false, but one reviewer claim was corrected:
+
+- "Each consent call writes an audit record" (SEC-01) was not reproduced, and the report says so.
+
+## 6. Environmental limitations
+
+1. **No Docker daemon.** The 40 PostgreSQL Testcontainers tests were skipped, and no shared-database (multi-replica) runtime behaviour was exercised. CLU, DB, AUD-03/08/15, JOB-01/04 and LIC-03 are code-based only.
+2. **Embedded directory in the same JVM.** Absolute latencies include directory CPU (64.8% of samples), and the in-memory server's paged-results implementation is pathologically slow (13.6 s for 27.5k entries at page size 500), which distorts metrics recount times. No real OpenLDAP or AD was available, so server size limits, ranged retrieval and the LDAPS handshake cost are unmeasured.
+3. **C1-only JIT** (`spring-boot:test-run` adds `-XX:TieredStopAtLevel=1`) and a 4-vCPU container: throughput numbers are lower bounds.
+4. **No k6, JMeter, Gatling, Lighthouse or async-profiler.** Python closed-loop scripts and JFR were used instead. Core Web Vitals (LCP, INP) were not measured.
+5. **No offline vulnerability databases for Java dependencies.** Only npm advisories were checked. CI's Trivy image scan is the existing control.
+6. **No clock manipulation.** LIC-01 was verified by code only.
+7. **No real IdP, governance console, SMTP or SIEM endpoints.** SSO, governance, mail and forwarding paths were verified by code only.
+
+## 7. Components not reviewed or only partly reviewed
+
+| Component | Status | Reason |
+|---|---|---|
+| `deploy/openldap/*` (demo OpenLDAP image, schema, LDIF) | Skimmed | Demo and test asset, not part of the product runtime |
+| `docs/accessibility` and the README prose | Not reviewed for correctness | Documentation, except where cited |
+| `scripts/generate-dev-certs.sh`, `scripts/release-bundle.sh` | Not reviewed | Developer and release tooling |
+| `backend/src/test` | Executed; read only around findings | Out of scope for code-quality review |
+| `web/e2e` (Playwright a11y specs) | Not executed as a suite | Same tooling exercised manually; CI runs it |
+| Accessibility audit (axe) | Not repeated | Covered by the existing CI job |
+
+## 8. Findings requiring further validation
+
+| Finding | What is needed |
+|---|---|
+| ENT-02 | A multi-definition test configuration (People with WRITE plus HR matched by mail) to demonstrate the takeover end to end |
+| GRP-02 | Depends on configuration: check whether any production group-access definition's open or request filter matches a configured admin group |
+| LIC-01 | A clock-jump test in an isolated environment |
+| SEC-02 | A black-holed second directory against a real Kubernetes probe |
+| DB-01, CLU-03 | Toxiproxy fault tests against PostgreSQL |
+| AUD-03, AUD-15, DB-02 | `EXPLAIN ANALYZE` on a populated PostgreSQL before adding indexes |
+| ENT-04, MET-12 | Real AD and OpenLDAP size limits and ranged retrieval |
+| MET-04, ANA-01, ANA-02, JOB-02 | Heap measurement at 100k-entry scale (B-8) |
+| FE-18 | `curl -sI -H 'Accept-Encoding: gzip'` against the real nginx image |
+| FE-11 | React Profiler with an AD-sized schema |
+| SEC-12, AUD-17, GRP-19 | Marked Potential; need specific inputs or configurations |
+| All "High confidence" items | Regression tests in TESTING_AND_BENCHMARK_PLAN §2 will confirm or refute them during implementation |
+
+## 9. Side effects of the audit
+
+- **Reproductions on the local demo server:** the demo server ran locally with synthetic data, and some reproductions changed its (throwaway) state:
+  - a `jpegPhoto` field was added to the demo `form-partner`;
+  - one entry `uid=binprobe` was imported;
+  - 27.5k synthetic people were imported.
+- **Cleanup:** the demo server was stopped, and its data directory (`backend/data`, created by the run because of INF-06) was deleted. `vite preview` was also stopped.
+- **External systems:** no external system was contacted except npm advisories through `npm audit`.
+- **Repository and secrets:**
+  - no repository source, configuration or test file was modified;
+  - no secrets were read, printed or included in these reports;
+  - demo credentials are referenced by file location only.
