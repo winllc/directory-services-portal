@@ -318,6 +318,8 @@ function EventsTab() {
   const audit = useAudit({ ...filters, page, pageSize: PAGE_SIZE });
   const data = audit.data;
   const pages = data ? Math.max(Math.ceil(data.total / data.pageSize), 1) : 1;
+  // The server stopped counting a few pages ahead: there are at least this many.
+  const more = data?.totalExact === false ? '+' : '';
   const actionChoices = (actions.data?.actions ?? []).filter((a) => !category || a.category === category);
   const filtered = Object.entries(filters).some(([, v]) => v);
 
@@ -474,7 +476,7 @@ function EventsTab() {
             Previous
           </Button>
           <span className="muted">
-            {data.total.toLocaleString()} event{data.total === 1 ? '' : 's'} · page {page} of {pages}
+            {`${data.total.toLocaleString()}${more} event${data.total === 1 && !more ? '' : 's'} · page ${page} of ${pages}${more}`}
           </span>
           <Button size="sm" disabled={page >= pages} onClick={() => setParam({ page: String(page + 1) })}>
             Next <ChevronRight size={14} />

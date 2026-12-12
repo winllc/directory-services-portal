@@ -46,12 +46,16 @@ public class JdbcDeliveries implements Deliveries {
 
   @Override
   public int enqueue(List<Delivery> deliveries) {
+    if (deliveries.isEmpty()) return 0;
+    // One batch, inside the audit event's transaction: a round trip per delivery held the audit lock longer.
+    List<Object[]> rows = new ArrayList<>(deliveries.size());
     for (Delivery d : deliveries) {
-      // A delivery queued again after a failure part-way (the database went away) is not doubled.
-      jdbc.update("INSERT INTO dsp_webhook_delivery (" + COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
-          d.id(), d.webhookId(), d.eventId(), d.eventType(), d.payload(), d.status(), d.attempts(), ts(d.nextAttemptAt()),
-          ts(d.createdAt()), ts(d.lastAttemptAt()), d.lastStatus(), d.lastError(), ts(d.deliveredAt()));
+      rows.add(new Object[] {d.id(), d.webhookId(), d.eventId(), d.eventType(), d.payload(), d.status(), d.attempts(), ts(d.nextAttemptAt()),
+          ts(d.createdAt()), ts(d.lastAttemptAt()), d.lastStatus(), d.lastError(), ts(d.deliveredAt())});
     }
+    // A delivery queued again after a failure part-way (the database went away) is not doubled.
+    jdbc.batchUpdate("INSERT INTO dsp_webhook_delivery (" + COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING",
+        rows);
     return deliveries.size();
   }
 

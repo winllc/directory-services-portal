@@ -477,7 +477,9 @@ export interface AuditQuery extends AuditFilters {
 export const useAudit = (params: AuditQuery) =>
   useQuery({
     queryKey: keys.audit(params),
-    queryFn: () => api.get<AuditPage>(`/api/admin/audit${qs({ ...params })}`),
+    // The page needs only to know there are more pages, so the server may stop counting a few
+    // pages ahead instead of reading the whole history for an exact total (AUD-02).
+    queryFn: () => api.get<AuditPage>(`/api/admin/audit${qs({ ...params, exactTotal: 'false' })}`),
     placeholderData: (prev) => prev,
   });
 

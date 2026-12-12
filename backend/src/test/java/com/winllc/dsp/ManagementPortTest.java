@@ -53,7 +53,9 @@ class ManagementPortTest {
     HttpResponse<String> scrape = get(managementPort, "/actuator/prometheus");
     assertThat(scrape.statusCode()).isEqualTo(200);
     assertThat(scrape.body()).contains("ens_license_mode{", "ens_license_days_remaining", "ens_dsp_ldap_pool_available",
-        "ens_dsp_ldap_operation_seconds_count{", "ens_audit_events_total{");
+        "ens_dsp_ldap_operation_seconds_count{", "ens_audit_events_total{", "ens_dsp_ldap_pool_max{",
+        "ens_dsp_ldap_pool_connections_opened_total{", "ens_dsp_ldap_pool_checkouts_waited_total{", "ens_dsp_ldap_pool_checkouts_failed_total{",
+        "ens_dsp_ldap_pool_connections_closed_defunct_total{", "ens_dsp_ldap_pool_connections_closed_expired_total{");
 
     assertThat(get(port, "/actuator/prometheus").statusCode()).isEqualTo(404);
     assertThat(get(port, "/actuator/health").statusCode()).isEqualTo(404);

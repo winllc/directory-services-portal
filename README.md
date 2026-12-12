@@ -494,6 +494,7 @@ why at ERROR.
 |---|---|
 | `LDAP_URL` | `ldap://` or `ldaps://` URL; `LDAP_STARTTLS=true` upgrades plain connections. Certificates are verified against the JVM trust store unless `LDAP_TLS_REJECT_UNAUTHORIZED=false`. Several servers of the same directory (replicas), separated by commas or spaces, are tried in order: the first that answers is used, and the pool returns to the first once it answers again |
 | `LDAP_SERVER_SELECTION` | `failover` (default: the servers of `LDAP_URL` in order) or `round-robin` (in turn; every URL must then use the same scheme) |
+| `LDAP_POOL_SIZE` | Connections the service account keeps open to the directory (default `10`). It is a limit: when all are in use, a request waits for one (at most `LDAP_TIMEOUT_MS`, default 10 s) rather than opening another. Long reads (exports, analyses, dashboards) use at most all but two of them, so page views and saves still get one. Idle connections are checked every minute and replaced after 10 minutes. Size it to the concurrent requests one API instance serves; `ens_dsp_ldap_pool_checkouts_waited_total` rising steadily means it is too small |
 | `DIRECTORY_NAME` | the directory's display name (default `Directory`); its id is `default` |
 | `LDAP_BIND_DN` / `LDAP_BIND_PASSWORD` | service account used for every read and write. `LDAP_BIND_PASSWORD_FILE` names a file holding the password instead (it wins when set and not empty; the Helm chart mounts it from a Secret, the native package uses `/etc/directory-services-portal/ldap-bind-password`) |
 | `LDAP_BASE_DN` | default suffix (used by the DN browser) |
@@ -1164,6 +1165,11 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   memberUid by their difference (value-level adds and deletes), and refuse (409 `ranged_values`)
   to edit a member list the directory returned in ranges, which only the bulk change can add to
   or remove from. Reading and exporting the members of such a group reads every range.
+- **Paging the list view.** Page 1 always asks the directory (at most 1,000 entries, sorted by
+  the portal). The pages after it reuse that answer for up to 60 seconds, per user and per search
+  and sort. A change made through the portal is shown on the next page at once. A change made
+  elsewhere (another API instance, another tool) shows on page 1 straight away, and on later pages
+  within the minute.
 - Not yet (Wave 4): import as an unattended scheduled job, LDIF modify and delete records,
   multi-select bulk edit and delete in the list, clearing attributes by import, and lifting the
   1,000-entry cap of the list view.
@@ -1224,7 +1230,13 @@ nor is a save that changes nothing.
   new seq numbers and hashes and `details.migrated=true`; `audit/legacy/MIGRATED` records it.
 - **The page** searches all retained history, newest first and paged, by time range, category,
   action, outcome, severity, actor, target, source IP and free text (over the JSON); a search
-  reads at most `ENS_AUDIT_QUERY_MAX_SCAN` events (default 2,000,000) and says when it stopped.
+  reads at most `ENS_AUDIT_QUERY_MAX_SCAN` events (default 2,000,000) or for 20 seconds, and
+  says when it stopped. The page counts matches only up to ten pages past the one shown ("550+
+  events"); API clients get that with `exactTotal=false` on `GET /api/admin/audit` (the page then
+  has `totalExact: false`), and an exact count without it, as before. Two searches or exports
+  run at once per instance; a third waits up to 5 seconds, then gets 429. One integrity check
+  runs at a time (409 while one runs). Retention pruning no longer holds up audited actions:
+  they wait only for the moment the pruned files are swapped in.
   A row opens every field, the JSON, seq and hash. An entry's **History** button opens the page
   filtered to that entry, including events from before a rename. **Export** writes the current
   filter (up to 100,000 events) as CSV or NDJSON (`audit.exported`). **Verify integrity**
@@ -1710,6 +1722,9 @@ Tomcat's:
 | `ens_auth_attempts_total{method,outcome}` | sign-ins (`password`, `x509`) by outcome (`success`, `failure`, `denied`) |
 | `ens_dsp_ldap_operation_seconds{operation,outcome}` | LDAP operations (`search`, `scan`, `get`, `add`, `modify`, `rename`, `delete`, `bind`, `schema`, `ping`), timed; `failure` when one failed |
 | `ens_dsp_ldap_pool_available` | idle connections in the service account's pool |
+| `ens_dsp_ldap_pool_max` | the pool's size (`LDAP_POOL_SIZE`) |
+| `ens_dsp_ldap_pool_connections_opened_total`, `..._closed_defunct_total`, `..._closed_expired_total` | connections the pool opened, closed as broken, and replaced for their age |
+| `ens_dsp_ldap_pool_checkouts_waited_total`, `ens_dsp_ldap_pool_checkouts_failed_total` | times a request waited for a pooled connection, and times none came in time |
 | `ens_dsp_entry_writes_total{operation,outcome}` | entry `create`, `update` and `delete` through the portal (`success`, `failure`, `denied`) |
 
 **Logs**: `LOGGING_STRUCTURED_FORMAT_CONSOLE=ecs` (Spring Boot's setting) writes log lines as JSON

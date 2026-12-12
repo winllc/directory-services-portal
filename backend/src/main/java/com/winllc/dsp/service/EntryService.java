@@ -66,6 +66,8 @@ public class EntryService {
   private static final Set<String> HIDDEN = Set.of("userpassword", "unicodepwd", "sambantpassword", "sambalmpassword", "krbprincipalkey",
       "2.5.4.35", "1.2.840.113556.1.4.90", "1.3.6.1.4.1.7165.2.1.25", "1.3.6.1.4.1.7165.2.1.24", "2.16.840.1.113719.1.301.4.9.1");
   private static final int LIST_LIMIT = 1000;
+  /** Sorted list results, so paging through them doesn't search again. */
+  private final EntryListCache lists;
   /** Most new values of one directory-backed drop down a save looks up (each may be a directory search). */
   static final int MAX_NEW_VALUES = 5_000;
   /** Group member attributes: changed value by value, never replaced as a whole (see {@link #changeValues}). */
@@ -84,7 +86,8 @@ public class EntryService {
   public record ListQuery(String q, Integer page, Integer pageSize, String sort, String order) {}
 
   public EntryService(Directories directories, ConfigStore store, SchemaService schema, AuditLog audit, DirectoryOptions options,
-      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events) {
+      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events, EntryListCache lists) {
+    this.lists = lists;
     this.directories = directories;
     this.events = events;
     this.meters = meters;
@@ -383,25 +386,38 @@ public class EntryService {
     require(user, def, AccessLevel.READ);
     FormDefinition form = form(def);
     Filter filter = searchFilter(def, form, query.q());
-    Set<String> attrs = new LinkedHashSet<>(List.of("objectClass", def.titleAttribute()));
-    attrs.addAll(def.listAttributes());
-    LdapDirectory.Result result = ldap(def).search(def.baseDn(), scope(def.scope()), filter, LIST_LIMIT, new ArrayList<>(attrs));
-
     String sortAttr = (query.sort() == null || query.sort().isBlank() ? def.titleAttribute() : query.sort()).toLowerCase();
-    Function<DirectoryEntry, String> key = e -> ("dn".equals(sortAttr) ? e.dn() : e.values(sortAttr).stream().findFirst().orElse("")).toLowerCase();
-    Comparator<DirectoryEntry> cmp = Comparator.comparing(key);
-    if ("desc".equals(query.order())) cmp = cmp.reversed();
-    List<DirectoryEntry> sorted = result.entries().stream()
-        .filter(e -> !Dns.equal(e.dn(), def.baseDn()))
-        .map(EntryService::sanitize)
-        .sorted(cmp)
-        .toList();
-
+    String order = "desc".equals(query.order()) ? "desc" : "asc";
     int pageSize = Math.min(Math.max(query.pageSize() == null ? 25 : query.pageSize(), 1), 200);
     int page = Math.max(query.page() == null ? 1 : query.page(), 1);
+
+    // Page 1 searches; the pages after it reuse that search while it is fresh (ENT-08).
+    EntryListCache.Key cacheKey = new EntryListCache.Key(user.key(), def, filter.toString(), sortAttr, order);
+    EntryListCache.Sorted kept = page > 1 ? lists.get(cacheKey) : null;
+    List<DirectoryEntry> sorted;
+    boolean truncated;
+    if (kept != null) {
+      sorted = kept.entries();
+      truncated = kept.truncated();
+    } else {
+      Set<String> attrs = new LinkedHashSet<>(List.of("objectClass", def.titleAttribute()));
+      attrs.addAll(def.listAttributes());
+      LdapDirectory.Result result = ldap(def).search(def.baseDn(), scope(def.scope()), filter, LIST_LIMIT, new ArrayList<>(attrs));
+      Function<DirectoryEntry, String> key = e -> ("dn".equals(sortAttr) ? e.dn() : e.values(sortAttr).stream().findFirst().orElse("")).toLowerCase();
+      Comparator<DirectoryEntry> cmp = Comparator.comparing(key);
+      if ("desc".equals(order)) cmp = cmp.reversed();
+      sorted = result.entries().stream()
+          .filter(e -> !Dns.equal(e.dn(), def.baseDn()))
+          .map(EntryService::sanitize)
+          .sorted(cmp)
+          .toList();
+      truncated = result.truncated();
+      lists.put(cacheKey, sorted, truncated, directoryId(def));
+    }
+
     int from = Math.min((page - 1) * pageSize, sorted.size());
     int to = Math.min(from + pageSize, sorted.size());
-    return new EntryListResponse(sorted.subList(from, to), sorted.size(), page, pageSize, result.truncated());
+    return new EntryListResponse(sorted.subList(from, to), sorted.size(), page, pageSize, truncated);
   }
 
   /**

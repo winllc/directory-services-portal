@@ -21,6 +21,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -47,6 +48,7 @@ public class AdminAuditController {
   private final AuditDelivery delivery;
   private final AuditTokens tokens;
   private final AuditProperties props;
+  private final AtomicBoolean verifying = new AtomicBoolean();
 
   public AdminAuditController(AuditLog audit, AuditSearch search, AuditDelivery delivery, AuditTokens tokens, AuditProperties props) {
     this.audit = audit;
@@ -70,11 +72,14 @@ public class AdminAuditController {
       @RequestParam(required = false) String from,
       @RequestParam(required = false) String to,
       @RequestParam(required = false) Integer page,
-      @RequestParam(required = false) Integer pageSize) {
+      @RequestParam(required = false) Integer pageSize,
+      @RequestParam(required = false) Boolean exactTotal) {
     AuditSearch.Query query = query(q, category, action, outcome, severity, actor, target, ip, definitionId, from, to);
     if (page != null && (page < 1 || page > 100_000)) throw ApiException.badRequest("Invalid page");
     if (pageSize != null && (pageSize < 1 || pageSize > 200)) throw ApiException.badRequest("Invalid page size");
-    return search.page(query, page == null ? 1 : page, pageSize == null ? 50 : pageSize);
+    // exactTotal=false lets the count stop a few pages past the one asked for (the page says
+    // totalExact=false); without it the whole history is counted, as before.
+    return search.page(query, page == null ? 1 : page, pageSize == null ? 50 : pageSize, exactTotal == null || exactTotal);
   }
 
   /** The filter choices: categories, outcomes, severities and the known actions. */
@@ -165,7 +170,17 @@ public class AdminAuditController {
   /** Walks the chain and records audit.verified (severity alert when it is broken). */
   @PostMapping("/verify")
   public Map<String, Object> verify() {
-    AuditStore.Verification v = audit.store().verify();
+    // One walk of the whole log at a time: a second request while one runs gets 409 rather than
+    // reading every file again alongside it.
+    if (!verifying.compareAndSet(false, true)) {
+      throw ApiException.conflict("The audit log is already being checked; wait for that check to finish");
+    }
+    AuditStore.Verification v;
+    try {
+      v = audit.store().verify();
+    } finally {
+      verifying.set(false);
+    }
     Map<String, Object> body = new LinkedHashMap<>();
     body.put("intact", v.intact());
     body.put("brokenSeq", v.brokenSeq());

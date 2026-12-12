@@ -58,8 +58,15 @@ public class FileAuditStore extends AuditStore {
   static final int INDEX_EVERY = 1_000;
 
   private final Path dir;
-  /** Shared by appends and reads; exclusive for pruning, which rewrites files. */
+  /**
+   * Shared by reads; exclusive only for the last, short step of pruning, which deletes and replaces
+   * files (AUD-01). Appends don't take it: the store's monitor keeps them apart from that step.
+   */
   private final ReentrantReadWriteLock lock = new ReentrantReadWriteLock();
+  /** One prune at a time. */
+  private final Object pruning = new Object();
+  /** How long pruning waits for reads to pause before it queues for the exclusive lock. */
+  static final java.time.Duration SWAP_WAIT = java.time.Duration.ofMinutes(5);
   private final Deque<Stored> tail = new ArrayDeque<>();
   /** Per file, seq to the byte offset of its line, filled in as files are read; cleared when files are rewritten. */
   private final Map<Path, TreeMap<Long, Long>> offsets = new HashMap<>();
@@ -184,41 +191,36 @@ public class FileAuditStore extends AuditStore {
   }
 
   private Stored write(AuditEvent event, Consumer<Stored> afterCommit) throws IOException {
-    lock.readLock().lock();
-    try {
-      synchronized (this) {
-        long seq = headSeq + 1;
-        AuditEvent chained = event.chained(seq, headHash);
-        String body = AuditJson.body(chained);
-        String hash = AuditJson.hash(headHash, body);
-        String line = AuditJson.line(body, hash);
-        YearMonth month = monthFor(event.time());
-        Path file = fileFor(month);
-        long before = -1;
-        try {
-          Files.createDirectories(dir);
-          // A failed append may have left part of its line in a file: end it before writing on.
-          if (lastWriteFailure != null && Files.exists(file)) repairTrailingNewline(file);
-          before = Files.exists(file) ? Files.size(file) : 0;
-          writeLine(file, line + "\n");
-        } catch (IOException | RuntimeException e) {
-          lastWriteFailure = Instant.now();
-          if (before >= 0) truncate(file, before);
-          throw e instanceof IOException io ? io : new IOException(e.getMessage(), e);
-        }
-        lastWriteFailure = null;
-        headSeq = seq;
-        headHash = hash;
-        headMonth = month;
-        Stored stored = new Stored(seq, line);
-        tail.addLast(stored);
-        while (tail.size() > TAIL_CAPACITY) tail.removeFirst();
-        if (afterCommit != null) afterCommit.accept(stored);
-        notifyAll();
-        return stored;
+    synchronized (this) {
+      long seq = headSeq + 1;
+      AuditEvent chained = event.chained(seq, headHash);
+      String body = AuditJson.body(chained);
+      String hash = AuditJson.hash(headHash, body);
+      String line = AuditJson.line(body, hash);
+      YearMonth month = monthFor(event.time());
+      Path file = fileFor(month);
+      long before = -1;
+      try {
+        Files.createDirectories(dir);
+        // A failed append may have left part of its line in a file: end it before writing on.
+        if (lastWriteFailure != null && Files.exists(file)) repairTrailingNewline(file);
+        before = Files.exists(file) ? Files.size(file) : 0;
+        writeLine(file, line + "\n");
+      } catch (IOException | RuntimeException e) {
+        lastWriteFailure = Instant.now();
+        if (before >= 0) truncate(file, before);
+        throw e instanceof IOException io ? io : new IOException(e.getMessage(), e);
       }
-    } finally {
-      lock.readLock().unlock();
+      lastWriteFailure = null;
+      headSeq = seq;
+      headHash = hash;
+      headMonth = month;
+      Stored stored = new Stored(seq, line);
+      tail.addLast(stored);
+      while (tail.size() > TAIL_CAPACITY) tail.removeFirst();
+      if (afterCommit != null) afterCommit.accept(stored);
+      notifyAll();
+      return stored;
     }
   }
 
@@ -580,18 +582,26 @@ public class FileAuditStore extends AuditStore {
   /**
    * Deletes the oldest events while {@code prunable} holds, never the newest (the chain head).
    * The only path that removes events.
+   *
+   * <p>Appends and searches go on while it works (AUD-01): it finds what to delete and copies what
+   * a partly expired file keeps under the shared lock, then takes the exclusive lock (waiting for
+   * reads to pause rather than queueing ahead of them) only to delete the expired files, add to the
+   * copy what was appended meanwhile and put it in place.
    */
   @Override
   public Pruned prune(Predicate<Stored> prunable) throws IOException {
-    lock.writeLock().lock();
-    try {
+    synchronized (pruning) {
       long head = headSeq();
       // Only the first and last prunable events and how many: never the whole range in memory.
       Stored[] first = {null};
       Stored[] last = {null};
       long[] count = {0};
+      boolean[] unreadable = {false};
       scanOldestFirst(s -> {
-        if (s.seq() < 0) return true;
+        if (s.seq() < 0) {
+          unreadable[0] = true;
+          return true;
+        }
         if (s.seq() >= head || !prunable.test(s)) return false;
         if (first[0] == null) first[0] = s;
         last[0] = s;
@@ -603,53 +613,131 @@ public class FileAuditStore extends AuditStore {
       // Recorded first: an interrupted prune leaves events retention chose to delete, never a gap
       // verification cannot account for.
       recordPrunedThrough(new PrunedThrough(upTo, AuditJson.hashOf(last[0].line())));
-      synchronized (offsets) {
-        offsets.clear();
-      }
-      for (Path f : storeFiles()) {
-        Stored firstInFile = firstOf(f);
-        if (firstInFile == null || firstInFile.seq() > upTo) continue; // nothing to remove here
-        Path tmp = f.resolveSibling(f.getFileName() + ".prune.tmp");
-        boolean[] changed = {false};
-        long[] kept = {0};
-        try (BufferedWriter w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
-          readLines(f, 0, (l, offset) -> {
-            Stored s = parse(l);
-            if (s != null && s.seq() <= upTo) {
-              changed[0] = true;
-            } else if (!l.isBlank()) {
-              try {
-                w.write(l);
-                w.write('\n');
-              } catch (IOException e) {
-                throw new java.io.UncheckedIOException(e);
-              }
-              kept[0]++;
-            }
-            return true;
-          });
-        } catch (IOException | java.io.UncheckedIOException e) {
-          Files.deleteIfExists(tmp);
-          throw e instanceof java.io.UncheckedIOException u ? u.getCause() : (IOException) e;
-        }
-        if (!changed[0]) {
-          Files.delete(tmp);
-        } else if (kept[0] == 0) {
-          Files.delete(tmp);
-          Files.delete(f);
-        } else {
-          try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
-            ch.force(true);
+
+      // What to change. Only pruning deletes or replaces files and appends go to the newest file
+      // only, so this needs no lock. Seqs grow from file to file: a file is wholly pruned when the
+      // next one starts at or before upTo + 1. A file with unreadable lines is copied, not deleted,
+      // so they are kept as before.
+      List<Swap> swaps = new ArrayList<>();
+      try {
+        List<Path> files = storeFiles();
+        for (int i = 0; i < files.size(); i++) {
+          Path f = files.get(i);
+          Stored firstInFile = firstOf(f);
+          if (firstInFile == null) continue;
+          if (firstInFile.seq() > upTo) break; // this file and the newer ones keep everything
+          Stored next = i + 1 < files.size() ? firstOf(files.get(i + 1)) : null;
+          if (!unreadable[0] && next != null && next.seq() <= upTo + 1) {
+            swaps.add(new Swap(f, null, 0, 0));
+          } else {
+            swaps.add(copyKept(f, upTo));
           }
-          Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
         }
-      }
-      synchronized (this) {
-        tail.removeIf(s -> s.seq() <= upTo);
+        swap(swaps, upTo);
+      } finally {
+        for (Swap w : swaps) {
+          if (w.copy() != null) Files.deleteIfExists(w.copy());
+        }
       }
       return new Pruned(count[0], first[0].seq(), last[0].seq(), first[0].time(), last[0].time());
+    }
+  }
+
+  /** A file to delete ({@code copy} null) or to replace by its copy of the first {@code copied} bytes. */
+  private record Swap(Path file, Path copy, long copied, long kept) {}
+
+  /**
+   * Copies the events of {@code f} after {@code upTo} (and lines that can't be read) as it is now;
+   * what is appended to it meanwhile is added when the copy is put in place.
+   */
+  private Swap copyKept(Path f, long upTo) throws IOException {
+    long size;
+    synchronized (this) { // between appends: the file ends with a whole line
+      size = Files.exists(f) ? Files.size(f) : 0;
+    }
+    Path tmp = f.resolveSibling(f.getFileName() + ".prune.tmp");
+    long[] kept = {0};
+    try (BufferedWriter w = Files.newBufferedWriter(tmp, StandardCharsets.UTF_8)) {
+      readLines(f, 0, (l, offset) -> {
+        if (offset >= size) return false;
+        Stored s = parse(l);
+        if ((s == null || s.seq() > upTo) && !l.isBlank()) {
+          try {
+            w.write(l);
+            w.write('\n');
+          } catch (IOException e) {
+            throw new java.io.UncheckedIOException(e);
+          }
+          kept[0]++;
+        }
+        return true;
+      });
+    } catch (IOException | java.io.UncheckedIOException e) {
+      Files.deleteIfExists(tmp);
+      throw e instanceof java.io.UncheckedIOException u ? u.getCause() : (IOException) e;
+    }
+    return new Swap(f, tmp, size, kept[0]);
+  }
+
+  /**
+   * The exclusive step: deletes the wholly pruned files, oldest first, and puts each copy in place
+   * with what was appended to its file since it was copied. Appends wait only for this step.
+   */
+  private void swap(List<Swap> swaps, long upTo) throws IOException {
+    lockExclusively();
+    try {
+      synchronized (this) {
+        synchronized (offsets) {
+          offsets.clear();
+        }
+        for (Swap w : swaps) {
+          if (w.copy() == null) {
+            Files.deleteIfExists(w.file());
+            continue;
+          }
+          long size = Files.exists(w.file()) ? Files.size(w.file()) : 0;
+          if (size > w.copied()) {
+            try (FileChannel from = FileChannel.open(w.file(), StandardOpenOption.READ);
+                FileChannel to = FileChannel.open(w.copy(), StandardOpenOption.WRITE, StandardOpenOption.APPEND)) {
+              long at = w.copied();
+              while (at < size) at += from.transferTo(at, size - at, to);
+            }
+          }
+          if (w.kept() == 0 && size <= w.copied()) {
+            Files.delete(w.copy());
+            Files.deleteIfExists(w.file());
+          } else {
+            try (FileChannel ch = FileChannel.open(w.copy(), StandardOpenOption.WRITE)) {
+              ch.force(true);
+            }
+            Files.move(w.copy(), w.file(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+          }
+        }
+        tail.removeIf(s -> s.seq() <= upTo);
+      }
     } finally {
       lock.writeLock().unlock();
+    }
+  }
+
+  /**
+   * Takes the exclusive lock when no read holds the shared one. It doesn't queue for it at first:
+   * a queued writer would hold up every new read behind a long search. After {@link #SWAP_WAIT}
+   * it queues.
+   */
+  private void lockExclusively() throws IOException {
+    long until = System.nanoTime() + SWAP_WAIT.toNanos();
+    while (!lock.writeLock().tryLock()) {
+      if (System.nanoTime() > until) {
+        lock.writeLock().lock();
+        return;
+      }
+      try {
+        Thread.sleep(10);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new java.io.InterruptedIOException("Interrupted while waiting to prune the audit files");
+      }
     }
   }
 

@@ -45,6 +45,7 @@ abstract class ApiTestSupport {
   @Autowired JsonMapper mapper;
   @Autowired ConfigStore store;
   @Autowired EmbeddedDirectory embedded;
+  @Autowired com.winllc.dsp.service.EntryListCache entryLists;
 
   @DynamicPropertySource
   static void props(DynamicPropertyRegistry registry) throws IOException {
@@ -68,6 +69,8 @@ abstract class ApiTestSupport {
   void resetState() throws IOException {
     TestLicensing.use(TestLicenses.full());
     embedded.reset();
+    // Lists kept from before the reset are of another directory.
+    entryLists.clear();
     DemoConfigSeeder.DemoConfig demo = DemoConfigSeeder.load(mapper);
     store.update(d -> {
       DemoConfigSeeder.apply(demo, d);

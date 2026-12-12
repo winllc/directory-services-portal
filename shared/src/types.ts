@@ -723,6 +723,12 @@ export interface AuditPage {
   headSeq: number;
   oldestSeq: number | null;
   oldestTime: string | null;
+  /**
+   * False when the server stopped counting a few pages past this one (asked with
+   * `exactTotal=false`): `total` is then a lower bound. Missing from older servers, whose total
+   * is always exact.
+   */
+  totalExact?: boolean;
 }
 
 export interface AuditActions {

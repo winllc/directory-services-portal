@@ -5,7 +5,6 @@ import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.config.PortalProperties;
 import com.winllc.dsp.integration.IntegrationProperties;
-import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.service.EntryChanged;
 import com.winllc.dsp.service.Memberships;
 import com.winllc.dsp.util.LogSafe;
@@ -426,8 +425,8 @@ public class WebhookService {
         String attr = ch.attribute().toLowerCase(Locale.ROOT);
         if (!Memberships.MEMBER_ATTRIBUTES.contains(attr)) continue;
         boolean dn = !attr.equals("memberuid");
-        List<String> added = ch.after().stream().filter(v -> ch.before().stream().noneMatch(b -> same(b, v, dn))).toList();
-        List<String> removed = ch.before().stream().filter(v -> ch.after().stream().noneMatch(a -> same(a, v, dn))).toList();
+        List<String> added = notIn(ch.after(), ch.before(), dn);
+        List<String> removed = notIn(ch.before(), ch.after(), dn);
         if (added.isEmpty() && removed.isEmpty()) continue;
         Map<String, Object> m = new LinkedHashMap<>();
         m.put("definitionId", c.definitionId());
@@ -452,8 +451,42 @@ public class WebhookService {
     return out;
   }
 
-  private static boolean same(String a, String b, boolean dn) {
-    return dn ? Dns.equal(a, b) || a.equalsIgnoreCase(b) : a.equalsIgnoreCase(b);
+  /**
+   * The values of {@code values} that are not among {@code others}, in order: the same value is the
+   * same text in any case or, for DN-valued attributes, the same DN however it is written. Linear
+   * in the values (HOOK-01): each was compared with every other before, parsing both DNs each
+   * time, which for a large group took minutes inside the audit transaction.
+   */
+  static List<String> notIn(List<String> values, List<String> others, boolean dn) {
+    // Case-insensitive as String.equalsIgnoreCase is.
+    Set<String> text = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+    text.addAll(others);
+    Set<com.unboundid.ldap.sdk.DN> dns = new java.util.HashSet<>();
+    if (dn) {
+      for (String o : others) {
+        com.unboundid.ldap.sdk.DN parsed = parseDn(o);
+        if (parsed != null) dns.add(parsed);
+      }
+    }
+    List<String> out = new ArrayList<>();
+    for (String v : values) {
+      if (text.contains(v)) continue;
+      if (dn && !dns.isEmpty()) {
+        com.unboundid.ldap.sdk.DN parsed = parseDn(v);
+        if (parsed != null && dns.contains(parsed)) continue;
+      }
+      out.add(v);
+    }
+    return out;
+  }
+
+  private static com.unboundid.ldap.sdk.DN parseDn(String value) {
+    if (value == null) return null;
+    try {
+      return new com.unboundid.ldap.sdk.DN(value);
+    } catch (com.unboundid.ldap.sdk.LDAPException e) {
+      return null;
+    }
   }
 
   private String payload(String eventId, String type, Map<String, Object> actor, Map<String, Object> data, Instant createdAt) {

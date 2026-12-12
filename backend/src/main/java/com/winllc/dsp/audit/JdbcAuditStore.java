@@ -32,6 +32,8 @@ public class JdbcAuditStore extends AuditStore {
   private static final Logger log = LoggerFactory.getLogger(JdbcAuditStore.class);
   static final String LOCK = "dsp-audit-append";
   private static final int PAGE = 1_000;
+  /** Events deleted per statement (and transaction) when pruning (AUD-15). */
+  static final int PRUNE_CHUNK = 10_000;
   private static final RowMapper<Stored> ROW = (rs, i) -> new Stored(rs.getLong(1), rs.getString(2));
 
   private final Cluster cluster;
@@ -183,6 +185,11 @@ public class JdbcAuditStore extends AuditStore {
   @Override
   public void scanNewestFirst(Predicate<YearMonth> monthFilter, Visitor visitor) {
     long before = Long.MAX_VALUE;
+    // Rows come newest seq first and their months only go back as seq falls (apart from a few
+    // events written around a month boundary by replicas whose clocks differ). So once a whole
+    // page of rows in a row has failed the month filter, everything older fails it too: stop
+    // there instead of reading the rest of the table (AUD-03).
+    int skippedInARow = 0;
     while (true) {
       List<Object[]> rows = jdbc.query("SELECT seq, line, event_month FROM dsp_audit_event WHERE seq < ? ORDER BY seq DESC LIMIT ?",
           (rs, i) -> new Object[] {new Stored(rs.getLong(1), rs.getString(2)), rs.getString(3)}, before, PAGE);
@@ -190,7 +197,11 @@ public class JdbcAuditStore extends AuditStore {
       for (Object[] r : rows) {
         Stored s = (Stored) r[0];
         before = s.seq();
-        if (monthFilter != null && !monthFilter.test(YearMonth.parse((String) r[1]))) continue;
+        if (monthFilter != null && !monthFilter.test(YearMonth.parse((String) r[1]))) {
+          if (++skippedInARow >= PAGE) return;
+          continue;
+        }
+        skippedInARow = 0;
         if (!visitor.visit(s)) return;
       }
     }
@@ -235,10 +246,16 @@ public class JdbcAuditStore extends AuditStore {
       if (count[0] == 0) return new Pruned(0, null, null, null, null);
       long upTo = last[0].seq();
       PrunedThrough through = new PrunedThrough(upTo, AuditJson.hashOf(last[0].line()));
-      tx.executeWithoutResult(status -> {
-        jdbc.update("DELETE FROM dsp_audit_event WHERE seq <= ? AND seq < ?", upTo, head);
-        recordPrunedThrough(through);
-      });
+      // Recorded first, then deleted oldest first a chunk at a time, each in its own transaction:
+      // one statement deleting millions of rows held its locks and write-ahead log until the end
+      // and could outlast the job's lock (AUD-15). An interrupted prune leaves only events
+      // retention chose to delete, which verification accepts (as the file store does).
+      tx.executeWithoutResult(status -> recordPrunedThrough(through));
+      for (long to = Math.min(upTo, first[0].seq() + PRUNE_CHUNK - 1); ; to = Math.min(upTo, to + PRUNE_CHUNK)) {
+        long chunkEnd = to;
+        tx.executeWithoutResult(status -> jdbc.update("DELETE FROM dsp_audit_event WHERE seq <= ? AND seq < ?", chunkEnd, head));
+        if (to >= upTo) break;
+      }
       return new Pruned(count[0], first[0].seq(), last[0].seq(), first[0].time(), last[0].time());
     } catch (DataAccessException e) {
       throw new IOException(e.getMessage(), e);

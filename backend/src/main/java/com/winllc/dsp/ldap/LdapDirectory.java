@@ -122,6 +122,21 @@ public class LdapDirectory implements AutoCloseable {
   /** After a failed attempt to connect, calls fail at once for this long instead of each trying again. */
   static final java.time.Duration RETRY_AFTER = java.time.Duration.ofSeconds(5);
 
+  /**
+   * Pooled connections are replaced after this long: below Active Directory's default idle limit
+   * (MaxConnIdleTime, 900 s), and so that a round-robin pool spreads out again after a restart.
+   */
+  static final long MAX_CONNECTION_AGE_MILLIS = 600_000L;
+  /** How often idle pooled connections are checked (a root DSE read), which also keeps them open. */
+  static final long HEALTH_CHECK_INTERVAL_MILLIS = 60_000L;
+
+  /**
+   * Scans hold a pooled connection for as long as they read, which can be minutes: they may take all
+   * but two of the pool's connections (one, with a pool of two; all, with a pool of one), so that
+   * page views and saves still get one. The others wait their turn.
+   */
+  private final java.util.concurrent.Semaphore scanPermits;
+
   private record Failure(long at, DirectoryException error) {
     boolean recent() {
       return System.nanoTime() - at < RETRY_AFTER.toNanos();
@@ -139,9 +154,21 @@ public class LdapDirectory implements AutoCloseable {
   public LdapDirectory(Settings settings, MeterRegistry meters) {
     this.settings = settings;
     this.meters = meters;
+    this.scanPermits = new java.util.concurrent.Semaphore(scanPermits(settings.poolSize()), true);
     if (meters != null) {
       Gauge.builder("ens.dsp.ldap.pool.available", this, d -> d.pool == null ? 0 : Math.max(0, d.pool.getCurrentAvailableConnections()))
           .description("Idle connections in the LDAP connection pool").tag("directory", settings.id()).register(meters);
+      Gauge.builder("ens.dsp.ldap.pool.max", this, d -> Math.max(1, d.settings.poolSize()))
+          .description("Most connections the LDAP connection pool opens").tag("directory", settings.id()).register(meters);
+      poolCounter(meters, "ens.dsp.ldap.pool.connections.opened", "Connections the pool opened", s -> s.getNumSuccessfulConnectionAttempts());
+      poolCounter(meters, "ens.dsp.ldap.pool.connections.closed.defunct", "Pooled connections closed as broken",
+          s -> s.getNumConnectionsClosedDefunct());
+      poolCounter(meters, "ens.dsp.ldap.pool.connections.closed.expired", "Pooled connections closed for their age",
+          s -> s.getNumConnectionsClosedExpired());
+      poolCounter(meters, "ens.dsp.ldap.pool.checkouts.waited", "Times a caller waited for a pooled connection",
+          s -> s.getNumSuccessfulCheckoutsAfterWaiting());
+      poolCounter(meters, "ens.dsp.ldap.pool.checkouts.failed", "Times no pooled connection could be had in time",
+          s -> s.getNumFailedCheckouts());
     }
     if (settings.urls() == null || settings.urls().isEmpty()) throw new IllegalArgumentException("No LDAP server URL for directory " + settings.id());
     try {
@@ -151,6 +178,8 @@ public class LdapDirectory implements AutoCloseable {
       LDAPConnectionOptions options = new LDAPConnectionOptions();
       options.setConnectTimeoutMillis(settings.timeoutMs());
       options.setResponseTimeoutMillis(settings.timeoutMs());
+      // A request that times out is abandoned, so the server stops working on it.
+      options.setAbandonOnTimeout(true);
       boolean anyLdaps = urls.stream().anyMatch(u -> "ldaps".equalsIgnoreCase(u.getScheme()));
       if ((anyLdaps || settings.startTls()) && settings.tlsRejectUnauthorized()) {
         options.setSSLSocketVerifier(new HostNameSSLSocketVerifier(true));
@@ -198,6 +227,20 @@ public class LdapDirectory implements AutoCloseable {
       if (tm instanceof X509TrustManager x509) return x509;
     }
     throw new GeneralSecurityException("The JVM has no X.509 trust manager");
+  }
+
+  /** Scans that may hold pooled connections at once (see {@link #scanPermits}). */
+  static int scanPermits(int poolSize) {
+    int size = Math.max(1, poolSize);
+    return size <= 2 ? 1 : size - 2;
+  }
+
+  private void poolCounter(MeterRegistry registry, String name, String description,
+      java.util.function.ToLongFunction<com.unboundid.ldap.sdk.LDAPConnectionPoolStatistics> value) {
+    io.micrometer.core.instrument.FunctionCounter.builder(name, this, d -> {
+      LDAPConnectionPool p = d.pool;
+      return p == null ? 0 : value.applyAsLong(p.getConnectionPoolStatistics());
+    }).description(description).tag("directory", settings.id()).register(registry);
   }
 
   public String id() {
@@ -264,6 +307,16 @@ public class LdapDirectory implements AutoCloseable {
         LDAPConnectionPool created = new LDAPConnectionPool(serverSet, bind, 1, Math.max(1, settings.poolSize()), track);
         created.setRetryFailedOperationsDueToInvalidConnections(true);
         created.setConnectionPoolName("portal-" + settings.id());
+        // The pool size is a real limit: with every connection in use a caller waits (at most the
+        // timeout) for one to come back, instead of opening, binding and closing an extra one.
+        created.setCreateIfNecessary(false);
+        created.setMaxWaitTimeMillis(Math.max(1, settings.timeoutMs()));
+        created.setMaxConnectionAgeMillis(MAX_CONNECTION_AGE_MILLIS);
+        // Idle connections are checked in the background, and a connection an operation failed on
+        // is checked before it goes back: servers and load balancers close idle ones unannounced.
+        created.setHealthCheck(new com.unboundid.ldap.sdk.GetEntryLDAPConnectionPoolHealthCheck("", Math.max(1, settings.timeoutMs()),
+            false, false, false, false, true, true));
+        created.setHealthCheckIntervalMillis(HEALTH_CHECK_INTERVAL_MILLIS);
         pool = created;
         lastFailure = null;
         return created;
@@ -383,46 +436,98 @@ public class LdapDirectory implements AutoCloseable {
         @Override
         public void searchReferenceReturned(SearchResultReference reference) {}
       };
-      LDAPConnection connection;
+      int timeLimit = Math.max(1, settings.timeoutMs() / 1000) * 6;
+      boolean permitted;
       try {
-        connection = pool().getConnection();
-      } catch (LDAPException e) {
-        throw wrap(e);
+        permitted = scanPermits.tryAcquire(timeLimit, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "Interrupted while waiting for the directory");
       }
-      boolean healthy = false;
+      if (!permitted) {
+        throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "The directory is busy with other long reads; try again shortly");
+      }
       try {
-        ASN1OctetString cookie = null;
-        while (true) {
-          SearchRequest request = new SearchRequest(listener, base, scope, filter, attrs);
-          // One more than still wanted, so "exactly max" and "more than max" can be told apart.
-          request.setSizeLimit(Math.max(1, max - seen[0] + 1));
-          request.setTimeLimitSeconds(Math.max(1, settings.timeoutMs() / 1000) * 6);
-          request.addControl(new SimplePagedResultsControl(SCAN_PAGE_SIZE, cookie, false));
-          SearchResult result;
+        // A connection the server closed while it sat idle fails on first use: tried once more on a
+        // new one, as pooled operations are, while nothing has been passed on yet.
+        for (int attempt = 1; ; attempt++) {
+          LDAPConnection connection;
           try {
-            result = connection.search(request);
-          } catch (LDAPSearchException e) {
-            if (e.getResultCode() != ResultCode.SIZE_LIMIT_EXCEEDED) throw e;
-            over[0] = true;
-            healthy = true;
-            break;
+            connection = pool().getConnection();
+          } catch (LDAPException e) {
+            // None to be had within the wait: not worth waiting again.
+            throw wrap(e);
           }
-          SimplePagedResultsControl paged = SimplePagedResultsControl.get(result);
-          if (failure[0] != null || over[0] || paged == null || !paged.moreResultsToReturn()) {
-            healthy = true;
+          try {
+            scanOnce(connection, base, scope, filter, attrs, listener, max, timeLimit, seen, over, failure);
             break;
+          } catch (LDAPException e) {
+            if (attempt == 1 && seen[0] == 0 && !ResultCode.isConnectionUsable(e.getResultCode())) {
+              log.debug("Scan of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
+              continue;
+            }
+            throw wrap(e);
           }
-          cookie = paged.getCookie();
         }
-      } catch (LDAPException e) {
-        throw wrap(e);
       } finally {
-        if (healthy) pool().releaseConnection(connection);
-        else pool().releaseDefunctConnection(connection);
+        scanPermits.release();
       }
       if (failure[0] != null) throw failure[0];
       return new ScanResult(seen[0], over[0]);
     });
+  }
+
+  /**
+   * One paged search on a pooled connection, which it gives back. When the scan stops before the server has sent
+   * everything (enough entries, or the consumer failed), the server's paging state is released with
+   * a last request of size 0 (RFC 2696), instead of staying on the pooled connection.
+   */
+  private void scanOnce(LDAPConnection connection, String base, SearchScope scope, Filter filter, String[] attrs, SearchResultListener listener,
+      int max, int timeLimit, int[] seen, boolean[] over, RuntimeException[] failure) throws LDAPException {
+    boolean healthy = false;
+    try {
+      ASN1OctetString cookie = null;
+      while (true) {
+        SearchRequest request = new SearchRequest(listener, base, scope, filter, attrs);
+        // One more than still wanted, so "exactly max" and "more than max" can be told apart.
+        request.setSizeLimit(Math.max(1, max - seen[0] + 1));
+        request.setTimeLimitSeconds(timeLimit);
+        // The server's own time limit answers first.
+        request.setResponseTimeoutMillis(timeLimit * 1000L + 2000L);
+        request.addControl(new SimplePagedResultsControl(SCAN_PAGE_SIZE, cookie, false));
+        SearchResult result;
+        try {
+          result = connection.search(request);
+        } catch (LDAPSearchException e) {
+          if (e.getResultCode() != ResultCode.SIZE_LIMIT_EXCEEDED) throw e;
+          over[0] = true;
+          healthy = true;
+          return;
+        }
+        SimplePagedResultsControl paged = SimplePagedResultsControl.get(result);
+        boolean more = paged != null && paged.moreResultsToReturn();
+        if (failure[0] != null || over[0] || !more) {
+          if (more) releasePaging(connection, base, scope, filter, paged.getCookie());
+          healthy = true;
+          return;
+        }
+        cookie = paged.getCookie();
+      }
+    } finally {
+      if (healthy) pool().releaseConnection(connection);
+      else pool().releaseDefunctConnection(connection);
+    }
+  }
+
+  /** Ends a paged search early: a request of size 0 with its cookie. A failure is only logged. */
+  private void releasePaging(LDAPConnection connection, String base, SearchScope scope, Filter filter, ASN1OctetString cookie) {
+    try {
+      SearchRequest done = new SearchRequest(base, scope, filter, "1.1");
+      done.addControl(new SimplePagedResultsControl(0, cookie, false));
+      connection.search(done);
+    } catch (LDAPException e) {
+      log.debug("Could not end a paged search on {}: {}", settings.id(), e.getMessage());
+    }
   }
 
   /** Base-scope read; null when the entry does not exist. */

@@ -183,6 +183,19 @@ describe('audit log page', () => {
     expect(auditCalls(fetchMock).at(-1)!.searchParams.get('pageSize')).toBe('50');
   });
 
+  it('asks for an estimated total and says when there are at least that many events', async () => {
+    const fetchMock = mockApi(admin, {
+      '/api/admin/audit': (url: URL) =>
+        new Response(JSON.stringify({ ...page([event(Number(url.searchParams.get('page') ?? 1))], 551), totalExact: false })),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/audit');
+    expect(await screen.findByText('551+ events · page 1 of 12+')).toBeInTheDocument();
+    expect(auditCalls(fetchMock).at(-1)!.searchParams.get('exactTotal')).toBe('false');
+    await user.click(screen.getByRole('button', { name: /Next/ }));
+    expect(await screen.findByText('551+ events · page 2 of 12+')).toBeInTheDocument();
+  });
+
   it('opens every field of an event, with its JSON, seq and hash', async () => {
     mockApi(admin, {
       '/api/admin/audit': page([event(7, { action: 'entry.update', category: 'data', details: { 'mail.old': 'a@x', 'mail.new': 'b@x', definitionId: 'def-staff' } })]),
