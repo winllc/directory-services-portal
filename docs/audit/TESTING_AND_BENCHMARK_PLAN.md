@@ -18,7 +18,7 @@ All load and fault tests must run in an isolated environment on synthetic data: 
 
 No test failures existed before the audit's (proposed) changes. Any failure after a remediation batch is therefore introduced by that batch, apart from the Docker-dependent skips.
 
-After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B, 526 tests; Batch C, 544 tests; Batch D, 573 tests; Batch E, 598 tests; Batch F, 632 tests. All had 0 failures and 0 errors. The 40 Docker-only skips of Batches A to D became 41 in Batch E, with one new PostgreSQL case, and stayed 41 in Batch F. After Batch F the web suite has 21 files and 126 tests, and the a11y e2e suite passes 66 of 66. Details are in the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
+After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B, 526 tests; Batch C, 544 tests; Batch D, 573 tests; Batch E, 598 tests; Batch F, 632 tests; Batch G, 646 tests. All had 0 failures and 0 errors. The 40 Docker-only skips of Batches A to D became 41 in Batch E, with one new PostgreSQL case, and stayed 41 in Batches F and G. After Batch G the web suite has 21 files and 127 tests, and the a11y e2e suite passes 66 of 66. Details are in the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
 
 ## 2. Regression tests to add (one per confirmed or high-confidence bug)
 
