@@ -231,32 +231,22 @@ public class JdbcAuditStore extends AuditStore {
   public Pruned prune(Predicate<Stored> prunable) throws IOException {
     try {
       long head = headSeq();
-      // Only the first and last prunable events and how many: never the whole range in memory.
-      Stored[] first = {null};
-      Stored[] last = {null};
-      long[] count = {0};
-      scanOldestFirst(s -> {
-        if (s.seq() < 0) return true;
-        if (s.seq() >= head || !prunable.test(s)) return false;
-        if (first[0] == null) first[0] = s;
-        last[0] = s;
-        count[0]++;
-        return true;
-      });
-      if (count[0] == 0) return new Pruned(0, null, null, null, null);
-      long upTo = last[0].seq();
-      PrunedThrough through = new PrunedThrough(upTo, AuditJson.hashOf(last[0].line()));
+      // Only the first and last events to prune and how many: never the whole range in memory.
+      PruneRange range = prunableRange(prunable, head, new boolean[1]);
+      if (range == null) return new Pruned(0, null, null, null, null);
+      long upTo = range.last().seq();
+      PrunedThrough through = new PrunedThrough(upTo, AuditJson.hashOf(range.last().line()));
       // Recorded first, then deleted oldest first a chunk at a time, each in its own transaction:
       // one statement deleting millions of rows held its locks and write-ahead log until the end
       // and could outlast the job's lock (AUD-15). An interrupted prune leaves only events
       // retention chose to delete, which verification accepts (as the file store does).
       tx.executeWithoutResult(status -> recordPrunedThrough(through));
-      for (long to = Math.min(upTo, first[0].seq() + PRUNE_CHUNK - 1); ; to = Math.min(upTo, to + PRUNE_CHUNK)) {
+      for (long to = Math.min(upTo, range.first().seq() + PRUNE_CHUNK - 1); ; to = Math.min(upTo, to + PRUNE_CHUNK)) {
         long chunkEnd = to;
         tx.executeWithoutResult(status -> jdbc.update("DELETE FROM dsp_audit_event WHERE seq <= ? AND seq < ?", chunkEnd, head));
         if (to >= upTo) break;
       }
-      return new Pruned(count[0], first[0].seq(), last[0].seq(), first[0].time(), last[0].time());
+      return new Pruned(range.count(), range.first().seq(), upTo, range.first().time(), range.last().time());
     } catch (DataAccessException e) {
       throw new IOException(e.getMessage(), e);
     }

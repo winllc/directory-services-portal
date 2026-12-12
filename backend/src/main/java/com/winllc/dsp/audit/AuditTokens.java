@@ -1,13 +1,13 @@
 package com.winllc.dsp.audit;
 
-import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.cluster.SharedDocuments;
+import com.winllc.dsp.util.DurableFiles;
+import com.winllc.dsp.util.LogSafe;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -128,10 +128,8 @@ public class AuditTokens {
   }
 
   private void save() throws IOException {
-    Files.createDirectories(file.getParent());
-    Path tmp = file.resolveSibling(FILE + ".tmp");
-    Files.writeString(tmp, mapper.writeValueAsString(tokens), StandardCharsets.UTF_8);
-    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    // Forced to disk before and after the move: a crash can't leave the token list empty.
+    DurableFiles.write(file, mapper.writeValueAsString(tokens).getBytes(StandardCharsets.UTF_8));
   }
 
   public synchronized List<View> list() {

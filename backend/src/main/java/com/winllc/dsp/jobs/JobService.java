@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -17,9 +18,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -57,7 +60,21 @@ public class JobService implements DisposableBean {
    * What to run. {@code dedupeKey}: a second request with the same key (from the same user) joins
    * the job already running, and within {@code reuseFor} after it finished gets its result.
    */
-  public record Spec(String kind, String title, Job.Target target, String link, String dedupeKey, Pool pool, Duration reuseFor) {}
+  public record Spec(String kind, String title, Job.Target target, String link, String dedupeKey, Pool pool, Duration reuseFor,
+      boolean latestOnly) {
+    public Spec(String kind, String title, Job.Target target, String link, String dedupeKey, Pool pool, Duration reuseFor) {
+      this(kind, title, target, link, dedupeKey, pool, reuseFor, false);
+    }
+
+    /**
+     * The same work whose result replaces the user's earlier ones about the same target: once a run
+     * succeeded, the user's finished runs about that target started before it are dropped, results
+     * and all (an unsaved analysis run: each one can hold tens of megabytes of findings).
+     */
+    public Spec latest() {
+      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, true);
+    }
+  }
 
   /** A finished value, or the job still working on it. */
   public record Outcome(Object value, Job job) {
@@ -67,8 +84,8 @@ public class JobService implements DisposableBean {
   }
 
   private final Map<String, Job> jobs = new LinkedHashMap<>();
-  private final ExecutorService metrics;
-  private final ExecutorService analysis;
+  private final ThreadPoolExecutor metrics;
+  private final ThreadPoolExecutor analysis;
   private final int maxActivePerUser;
   /**
    * Metrics jobs one user may have on the pool at once: at most half its threads, so one user
@@ -93,13 +110,16 @@ public class JobService implements DisposableBean {
   public JobService(PortalProperties props, Cluster cluster, JsonMapper mapper) {
     this.mirror = cluster.shared() ? new JobMirror(cluster, mapper) : null;
     PortalProperties.Jobs cfg = props.getJobs();
-    this.metrics = pool("metrics", cfg.getMetricsThreads());
-    this.analysis = pool("analysis", cfg.getAnalysisThreads());
     this.maxActivePerUser = Math.max(1, cfg.getMaxActivePerUser());
     this.maxMetricsPerUser = Math.max(1, Math.max(1, cfg.getMetricsThreads()) / 2);
     this.metricsTimeout = Duration.ofMinutes(Math.max(1, cfg.getMetricsTimeoutMinutes()));
     this.retain = Duration.ofMinutes(Math.max(1, cfg.getRetainMinutes()));
     this.maxJobs = Math.max(50, cfg.getMaxJobs());
+    // Metrics jobs reach their pool at most maxMetricsPerUser per user (the rest wait in
+    // metricsWaiting), so its queue is bounded by the users. Analysis and import jobs go straight
+    // to theirs: at most as many wait as the server keeps jobs, and the next one is refused (429).
+    this.metrics = pool("metrics", cfg.getMetricsThreads(), Integer.MAX_VALUE);
+    this.analysis = pool("analysis", cfg.getAnalysisThreads(), maxJobs);
   }
 
   @PostConstruct
@@ -120,9 +140,10 @@ public class JobService implements DisposableBean {
     }, 2, 2, TimeUnit.SECONDS);
   }
 
-  private static ExecutorService pool(String name, int threads) {
+  private static ThreadPoolExecutor pool(String name, int threads, int queue) {
     AtomicInteger n = new AtomicInteger();
-    return Executors.newFixedThreadPool(Math.max(1, threads), r -> {
+    int size = Math.max(1, threads);
+    return new ThreadPoolExecutor(size, size, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<>(queue), r -> {
       Thread t = new Thread(r, "jobs-" + name + "-" + n.incrementAndGet());
       t.setDaemon(true);
       return t;
@@ -209,13 +230,25 @@ public class JobService implements DisposableBean {
         throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
             "You already have " + active + " computations running. Wait for one to finish, or cancel one.");
       }
-      job = new Job("job-" + UUID.randomUUID(), spec.kind(), spec.title(), user.key(), spec.target(), spec.link(), spec.dedupeKey());
+      job = new Job("job-" + UUID.randomUUID(), spec.kind(), spec.title(), user.key(), spec.target(), spec.link(), spec.dedupeKey(),
+          spec.latestOnly());
       jobs.put(job.id, job);
     }
     publish(job);
     Job running = job;
     if (spec.pool() == Pool.ANALYSIS) {
-      running.future = analysis.submit(() -> execute(running, work, null));
+      try {
+        running.future = analysis.submit(() -> execute(running, work, null));
+      } catch (RejectedExecutionException e) {
+        synchronized (this) {
+          jobs.remove(running.id);
+        }
+        running.fail("Refused: too many computations are waiting", null);
+        running.done.complete(null);
+        if (analysis.isShutdown()) throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "The server is shutting down");
+        throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+            "The server has too many computations waiting. Try again in a few minutes.");
+      }
     } else {
       toMetricsPool(new Waiting(running, work));
     }
@@ -248,7 +281,7 @@ public class JobService implements DisposableBean {
           metricsFinished(w.job().owner);
         }
       });
-    } catch (java.util.concurrent.RejectedExecutionException e) {
+    } catch (RejectedExecutionException e) {
       // Shutting down: destroy() fails the job.
       metricsFinished(w.job().owner);
     }
@@ -319,7 +352,10 @@ public class JobService implements DisposableBean {
     return seconds + (seconds == 1 ? " second" : " seconds");
   }
 
-  /** Drop finished jobs past their retention, and the oldest finished ones beyond the cap. */
+  /**
+   * Drop finished jobs past their retention, the runs replaced by a later successful one of the
+   * same user and target ({@link Spec#latest()}), and the oldest finished jobs beyond the cap.
+   */
   private void housekeeping() {
     Instant cutoff = Instant.now().minus(retain);
     jobs.values().removeIf(j -> {
@@ -327,11 +363,41 @@ public class JobService implements DisposableBean {
       if (old && mirror != null) mirror.forget(j.id);
       return old;
     });
+    // A user's latest successful run of a target replaces their finished runs of it started
+    // before; a run still going, failed or cancelled replaces none.
+    Map<List<Object>, Job> latest = new HashMap<>();
+    for (Job j : jobs.values()) {
+      if (j.latestOnly && j.status() == Job.Status.SUCCEEDED) {
+        latest.merge(Arrays.asList(j.owner, j.target), j, (a, b) -> a.createdAt.isAfter(b.createdAt) ? a : b);
+      }
+    }
+    List<Job> replaced = new ArrayList<>();
+    for (Job j : jobs.values()) {
+      if (!j.latestOnly || !j.status().finished()) continue;
+      Job newest = latest.get(Arrays.asList(j.owner, j.target));
+      if (newest != null && j.createdAt.isBefore(newest.createdAt)) replaced.add(j);
+    }
+    for (Job j : replaced) {
+      jobs.remove(j.id);
+      if (mirror != null) deleteShared(j.id);
+    }
     if (jobs.size() <= maxJobs) return;
     List<Job> finished = jobs.values().stream().filter(j -> j.status().finished()).sorted(Comparator.comparing(Job::finishedAt)).toList();
     for (Job j : finished) {
       if (jobs.size() <= maxJobs) break;
       jobs.remove(j.id);
+      // JOB-05: its last written revision is not needed any more.
+      if (mirror != null) mirror.forget(j.id);
+    }
+  }
+
+  private void deleteShared(String id) {
+    try {
+      mirror.delete(id);
+    } catch (RuntimeException e) {
+      // The shared copy then expires with the others.
+      mirror.forget(id);
+      log.warn("Could not remove replaced shared job {}: {}", LogSafe.of(id), LogSafe.of(e.getMessage()));
     }
   }
 
@@ -419,9 +485,38 @@ public class JobService implements DisposableBean {
       if (!j.status().finished()) mirror.requestCancel(id);
       return j.view();
     }
-    j.cancel();
+    cancelLocal(j);
     publish(j);
     return j.view();
+  }
+
+  /**
+   * Cancels a job of this replica. One that hasn't started yet also leaves its queue now, with its
+   * work and whatever that holds (an import's uploaded file): before, it stayed queued, holding
+   * them, until a thread got to it (JOB-03).
+   */
+  private void cancelLocal(Job j) {
+    if (!j.cancel() || j.status() != Job.Status.CANCELLED) return;
+    boolean dropped = false;
+    synchronized (this) {
+      ArrayDeque<Waiting> queue = metricsWaiting.get(j.owner);
+      if (queue != null && queue.removeIf(w -> w.job() == j)) {
+        dropped = true;
+        if (queue.isEmpty()) metricsWaiting.remove(j.owner);
+      }
+    }
+    // The pool's own task: removed only if no thread took it yet (then execute() sees the
+    // cancellation and ends it). A metrics task held one of its owner's places on the pool.
+    if (!dropped && j.future instanceof Runnable task) {
+      if (analysis.remove(task)) {
+        dropped = true;
+      } else if (metrics.remove(task)) {
+        dropped = true;
+        metricsFinished(j.owner);
+      }
+      if (dropped) j.future.cancel(false);
+    }
+    if (dropped) j.done.complete(null);
   }
 
   public void markSeen(SessionUser user, List<String> ids) {
@@ -454,7 +549,7 @@ public class JobService implements DisposableBean {
       else if (!mirror.deleteStopped(id)) mirror.requestCancel(id);
       return;
     }
-    j.cancel();
+    cancelLocal(j);
     synchronized (this) {
       if (j.status().finished()) {
         jobs.remove(id);
@@ -463,8 +558,12 @@ public class JobService implements DisposableBean {
     }
   }
 
+  /**
+   * Writes the shared copy of a background job. A job that is not (yet) in the background is not
+   * shown in any job list: a quick metrics job answered within its request is never written (JOB-04).
+   */
   private void publish(Job job) {
-    if (mirror != null && !job.isRemote()) mirror.publish(job);
+    if (mirror != null && !job.isRemote() && job.background()) mirror.publish(job);
   }
 
   /**
@@ -487,7 +586,7 @@ public class JobService implements DisposableBean {
           j = jobs.get(id);
         }
         if (j != null) {
-          j.cancel();
+          cancelLocal(j);
           publish(j);
         }
       }

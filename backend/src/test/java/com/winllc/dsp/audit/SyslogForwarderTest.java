@@ -109,6 +109,36 @@ class SyslogForwarderTest {
     return forwarder(port, "tcp", new FileAuditStore(dir));
   }
 
+  @Test
+  void anEventTooLargeForOneDatagramIsSentCutInsteadOfFailingForEver() throws Exception {
+    try (java.net.DatagramSocket collector = new java.net.DatagramSocket(0, InetAddress.getLoopbackAddress())) {
+      collector.setSoTimeout(5_000);
+      collector.setReceiveBufferSize(1 << 20);
+      SyslogForwarder f = forwarder(collector.getLocalPort(), "udp", null);
+      String big = "é".repeat(40_000); // 80,000 bytes: two bytes each, so a cut could land inside one
+      f.send(List.of(event(1, big), event(2, "small")));
+
+      byte[] buf = new byte[70_000];
+      java.net.DatagramPacket first = new java.net.DatagramPacket(buf, buf.length);
+      collector.receive(first);
+      assertThat(first.getLength()).isLessThanOrEqualTo(SyslogForwarder.MAX_UDP_BYTES);
+      String text = new String(buf, 0, first.getLength(), StandardCharsets.UTF_8);
+      assertThat(text).endsWith(SyslogForwarder.TRUNCATED).doesNotContain("\uFFFD").contains("\"seq\":1,");
+
+      java.net.DatagramPacket second = new java.net.DatagramPacket(new byte[70_000], 70_000);
+      collector.receive(second);
+      assertThat(new String(second.getData(), 0, second.getLength(), StandardCharsets.UTF_8)).endsWith(line(2, "small"));
+    }
+  }
+
+  @Test
+  void aMessageThatFitsIsSentWhole() {
+    byte[] b = "x".repeat(SyslogForwarder.MAX_UDP_BYTES).getBytes(StandardCharsets.UTF_8);
+    assertThat(SyslogForwarder.datagram(b)).isSameAs(b);
+    byte[] cut = SyslogForwarder.datagram("x".repeat(SyslogForwarder.MAX_UDP_BYTES + 1).getBytes(StandardCharsets.UTF_8));
+    assertThat(cut).hasSize(SyslogForwarder.MAX_UDP_BYTES);
+  }
+
   SyslogForwarder forwarder(int port, String protocol, AuditStore store) throws IOException {
     AuditProperties.Syslog cfg = new AuditProperties.Syslog();
     cfg.setHost("127.0.0.1");

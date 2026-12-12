@@ -112,6 +112,16 @@ public class AuditDelivery implements AuditForwarder.Listener {
     return min;
   }
 
+  /** The enabled background outputs that have not delivered {@code seq} yet. */
+  public List<String> behind(long seq) {
+    if (cluster.shared() && !leader.isLeader()) state.refresh();
+    List<String> out = new ArrayList<>();
+    for (AuditForwarder f : forwarders) {
+      if (f.cursor() < seq) out.add(f.name());
+    }
+    return out;
+  }
+
   public List<OutputStatus> status() {
     if (cluster.shared() && !leader.isLeader()) state.refresh();
     long head = audit.store().headSeq();

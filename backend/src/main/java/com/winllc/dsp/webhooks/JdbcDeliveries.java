@@ -15,6 +15,12 @@ import org.springframework.jdbc.core.JdbcTemplate;
 /**
  * The outbox and delivery log in the shared database ({@code dsp_webhook_delivery}). Replicas claim
  * due deliveries with {@code FOR UPDATE SKIP LOCKED}, so each attempt is made by one replica.
+ *
+ * <p>When a delivery is due and how long a claim lasts are reckoned by the database's clock, not
+ * the replica's (HOOK-03): a replica whose clock was behind used to claim deliveries before they
+ * were due and lease them for less than an attempt takes, so another replica sent them too. And an
+ * outcome is only recorded by the claim it belongs to: one that arrives after the lease ran out
+ * and another replica claimed the delivery again (or after it was cancelled) is dropped.
  */
 public class JdbcDeliveries implements Deliveries {
   private static final String COLUMNS = "id, webhook_id, event_id, event_type, payload, status, attempts, next_attempt_at, created_at, "
@@ -25,6 +31,9 @@ public class JdbcDeliveries implements Deliveries {
   public JdbcDeliveries(Cluster cluster) {
     this.jdbc = cluster.jdbc();
   }
+
+  /** {@code now() + ?}, a number of milliseconds, in SQL. */
+  private static final String NOW_PLUS = "now() + CAST(? AS double precision) * interval '1 millisecond'";
 
   private static Timestamp ts(Instant i) {
     return i == null ? null : Timestamp.from(i);
@@ -63,26 +72,33 @@ public class JdbcDeliveries implements Deliveries {
   public List<Delivery> claim(Instant now, int limit, Duration lease, Set<String> skip) {
     // Ties (a webhook's deliveries postponed to one time) go to the oldest, so it is the one
     // retried, and its backoff grows.
-    List<Object> args = new ArrayList<>(List.of(ts(now.plus(lease)), ts(now)));
+    // The database's clock: {@code now} only says how far ahead of the present the caller looks
+    // (nothing, but in tests that let time pass).
+    long ahead = Duration.between(Instant.now(), now).toMillis();
+    List<Object> args = new ArrayList<>(List.of(ahead + lease.toMillis(), ahead));
     args.addAll(skip);
     args.add(limit);
     String skipped = skip.isEmpty() ? "" : "AND webhook_id NOT IN (" + String.join(", ", Collections.nCopies(skip.size(), "?")) + ") ";
-    return jdbc.query("UPDATE dsp_webhook_delivery SET attempts = attempts + 1, next_attempt_at = ? WHERE id IN ("
-        + "SELECT id FROM dsp_webhook_delivery WHERE status = 'pending' AND next_attempt_at <= ? " + skipped
+    return jdbc.query("UPDATE dsp_webhook_delivery SET attempts = attempts + 1, next_attempt_at = " + NOW_PLUS + " WHERE id IN ("
+        + "SELECT id FROM dsp_webhook_delivery WHERE status = 'pending' AND next_attempt_at <= " + NOW_PLUS + " " + skipped
         + "ORDER BY next_attempt_at, created_at, id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING " + COLUMNS, JdbcDeliveries::row, args.toArray());
   }
 
   @Override
   public int postpone(String webhookId, Instant until) {
-    return jdbc.update("UPDATE dsp_webhook_delivery SET next_attempt_at = ? WHERE webhook_id = ? AND status = 'pending' AND next_attempt_at < ?",
-        ts(until), webhookId, ts(until));
+    long in = Math.max(0, Duration.between(Instant.now(), until).toMillis());
+    return jdbc.update("UPDATE dsp_webhook_delivery SET next_attempt_at = " + NOW_PLUS + " WHERE webhook_id = ? AND status = 'pending'"
+        + " AND next_attempt_at < " + NOW_PLUS, in, webhookId, in);
   }
 
   @Override
   public void record(Delivery d) {
-    jdbc.update("UPDATE dsp_webhook_delivery SET status = ?, next_attempt_at = ?, last_attempt_at = ?, last_status = ?, last_error = ?, "
-        + "delivered_at = ? WHERE id = ?", d.status(), ts(d.nextAttemptAt()), ts(d.lastAttemptAt()), d.lastStatus(), d.lastError(),
-        ts(d.deliveredAt()), d.id());
+    // A retry waits as long after this attempt as the attempt says, by the database's clock.
+    long wait = d.lastAttemptAt() == null || d.nextAttemptAt() == null ? 0
+        : Math.max(0, Duration.between(d.lastAttemptAt(), d.nextAttemptAt()).toMillis());
+    jdbc.update("UPDATE dsp_webhook_delivery SET status = ?, next_attempt_at = " + NOW_PLUS + ", last_attempt_at = ?, last_status = ?,"
+        + " last_error = ?, delivered_at = ? WHERE id = ? AND status = 'pending' AND attempts = ?", d.status(), wait,
+        ts(d.lastAttemptAt()), d.lastStatus(), d.lastError(), ts(d.deliveredAt()), d.id(), d.attempts());
   }
 
   @Override

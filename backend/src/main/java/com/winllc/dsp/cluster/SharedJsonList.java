@@ -1,13 +1,11 @@
 package com.winllc.dsp.cluster;
 
+import com.winllc.dsp.util.DurableFiles;
 import com.winllc.dsp.util.LogSafe;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.FileSystems;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Consumer;
@@ -117,13 +115,6 @@ public final class SharedJsonList<T> {
   }
 
   private void save(List<T> list) throws IOException {
-    Files.createDirectories(file.getParent());
-    Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-    Files.deleteIfExists(tmp);
-    if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
-      Files.createFile(tmp, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rw-------")));
-    }
-    Files.writeString(tmp, mapper.writeValueAsString(list), StandardCharsets.UTF_8);
-    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    DurableFiles.write(file, mapper.writeValueAsString(list).getBytes(StandardCharsets.UTF_8), DurableFiles.Option.OWNER_ONLY);
   }
 }

@@ -298,12 +298,18 @@ public class FileAuditStore extends AuditStore {
   }
 
   private YearMonth monthFor(String time) {
+    YearMonth now = YearMonth.now(ZoneOffset.UTC);
     YearMonth m;
     try {
       m = YearMonth.from(Instant.parse(time).atZone(ZoneOffset.UTC));
     } catch (RuntimeException e) {
-      m = YearMonth.now(ZoneOffset.UTC);
+      m = now;
     }
+    // Never past next month (AUD-11): an event stamped far ahead (a clock set years forward) used
+    // to open that month's file, and as files never go back a month, every later event went into
+    // it until real time caught up, so retention could only ever copy it, never delete it. Such an
+    // event is filed under next month, which searches from a later month don't read.
+    if (m.isAfter(now.plusMonths(1))) m = now.plusMonths(1);
     return headMonth != null && m.isBefore(headMonth) ? headMonth : m;
   }
 
@@ -592,27 +598,14 @@ public class FileAuditStore extends AuditStore {
   public Pruned prune(Predicate<Stored> prunable) throws IOException {
     synchronized (pruning) {
       long head = headSeq();
-      // Only the first and last prunable events and how many: never the whole range in memory.
-      Stored[] first = {null};
-      Stored[] last = {null};
-      long[] count = {0};
+      // Only the first and last events to prune and how many: never the whole range in memory.
       boolean[] unreadable = {false};
-      scanOldestFirst(s -> {
-        if (s.seq() < 0) {
-          unreadable[0] = true;
-          return true;
-        }
-        if (s.seq() >= head || !prunable.test(s)) return false;
-        if (first[0] == null) first[0] = s;
-        last[0] = s;
-        count[0]++;
-        return true;
-      });
-      if (count[0] == 0) return new Pruned(0, null, null, null, null);
-      long upTo = last[0].seq();
+      PruneRange range = prunableRange(prunable, head, unreadable);
+      if (range == null) return new Pruned(0, null, null, null, null);
+      long upTo = range.last().seq();
       // Recorded first: an interrupted prune leaves events retention chose to delete, never a gap
       // verification cannot account for.
-      recordPrunedThrough(new PrunedThrough(upTo, AuditJson.hashOf(last[0].line())));
+      recordPrunedThrough(new PrunedThrough(upTo, AuditJson.hashOf(range.last().line())));
 
       // What to change. Only pruning deletes or replaces files and appends go to the newest file
       // only, so this needs no lock. Seqs grow from file to file: a file is wholly pruned when the
@@ -639,7 +632,7 @@ public class FileAuditStore extends AuditStore {
           if (w.copy() != null) Files.deleteIfExists(w.copy());
         }
       }
-      return new Pruned(count[0], first[0].seq(), last[0].seq(), first[0].time(), last[0].time());
+      return new Pruned(range.count(), range.first().seq(), upTo, range.first().time(), range.last().time());
     }
   }
 

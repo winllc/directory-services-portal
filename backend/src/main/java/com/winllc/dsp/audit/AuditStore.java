@@ -115,10 +115,55 @@ public abstract class AuditStore {
   public abstract Stored first();
 
   /**
-   * Deletes the oldest events while {@code prunable} holds, never the newest (the chain head).
-   * The only path that removes events; it records how far it pruned ({@link #prunedThrough}).
+   * Deletes the oldest events through the last one {@code prunable} holds for, never the newest
+   * (the chain head). An event it doesn't hold for is deleted too when a later one it holds for
+   * follows within {@link #PRUNE_LOOKAHEAD} events (see {@link #prunableRange}). The only path that
+   * removes events; it records how far it pruned ({@link #prunedThrough}).
    */
   public abstract Pruned prune(Predicate<Stored> prunable) throws IOException;
+
+  /**
+   * How many events past one that may not be pruned retention looks for one that may (AUD-11). The
+   * chain's order is the order events happened in, whatever their clocks said: an event stamped
+   * ahead (a clock that jumped forward and back) happened before the later events that are already
+   * past the cutoff, so it is as old as they are. Before, one such event stopped retention until
+   * its own time passed the cutoff. A predicate that only ever turns false (an output that has not
+   * delivered an event has not delivered the later ones) is unaffected.
+   */
+  static final int PRUNE_LOOKAHEAD = 10_000;
+
+  /** The events a prune removes: the oldest one, the last one {@code prunable} held for, and how many. */
+  record PruneRange(Stored first, Stored last, long count) {}
+
+  /**
+   * The oldest events to prune, or null for none: up to the last event before {@code head} that
+   * {@code prunable} holds for, looking at most {@link #PRUNE_LOOKAHEAD} events past one it
+   * doesn't. Unreadable lines are skipped and reported through {@code unreadable}.
+   */
+  PruneRange prunableRange(Predicate<Stored> prunable, long head, boolean[] unreadable) {
+    Stored[] first = {null};
+    Stored[] last = {null};
+    long[] seen = {0};
+    long[] count = {0};
+    long[] sinceLast = {0};
+    scanOldestFirst(s -> {
+      if (s.seq() < 0) {
+        unreadable[0] = true;
+        return true;
+      }
+      if (s.seq() >= head) return false;
+      if (first[0] == null) first[0] = s;
+      seen[0]++;
+      if (prunable.test(s)) {
+        last[0] = s;
+        count[0] = seen[0];
+        sinceLast[0] = 0;
+        return true;
+      }
+      return ++sinceLast[0] < PRUNE_LOOKAHEAD;
+    });
+    return last[0] == null ? null : new PruneRange(first[0], last[0], count[0]);
+  }
 
   /** How far retention has pruned, or null when it never has (or pruned before this was kept). */
   public abstract PrunedThrough prunedThrough();
@@ -161,7 +206,11 @@ public abstract class AuditStore {
     Problem[] unrecorded = {null};
     boolean[] sawPruned = {false};
     PrunedThrough pruned = prunedThrough();
+    // The head as it is now, before the scan: events appended while the chain is read are left to
+    // the next check, instead of making the chain look cut short (AUD-10).
+    long head = headSeq();
     scanOldestFirst(s -> {
+      if (s.seq() > head) return false;
       if (s.seq() < 0) {
         unreadable[0]++;
         return true;
@@ -213,7 +262,6 @@ public abstract class AuditStore {
       broken[0] = unrecorded[0].seq();
       problem[0] = unrecorded[0].problem();
     }
-    long head = headSeq();
     if (broken[0] == null && anchor[0] != null && last[0] != head) {
       broken[0] = last[0] + 1;
       problem[0] = "the chain ends at seq " + last[0] + " but the head is seq " + head;

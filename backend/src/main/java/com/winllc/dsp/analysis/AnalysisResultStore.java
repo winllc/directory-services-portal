@@ -1,15 +1,14 @@
 package com.winllc.dsp.analysis;
 
-import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.cluster.SharedDocuments;
 import com.winllc.dsp.config.PortalProperties;
+import com.winllc.dsp.util.DurableFiles;
+import com.winllc.dsp.util.LogSafe;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.FileTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
@@ -76,15 +75,9 @@ public class AnalysisResultStore {
       return;
     }
     try {
-      Files.createDirectories(dir);
-      Path target = file(id);
-      Path tmp = target.resolveSibling(target.getFileName() + ".tmp");
-      mapper.writeValue(tmp.toFile(), stored);
-      try {
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-      } catch (AtomicMoveNotSupportedException e) {
-        Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
-      }
+      // A temporary file of its own: two saves of one analysis at once (a run finishing while it
+      // is renamed) used to write the same temporary file and could move a mix of both (ANA-09).
+      DurableFiles.write(file(id), out -> mapper.writeValue(out, stored), DurableFiles.Option.UNIQUE_TEMP);
     } catch (IOException e) {
       throw new UncheckedIOException("Could not store the analysis result", e);
     }

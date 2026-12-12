@@ -1,11 +1,11 @@
 package com.winllc.dsp.audit;
 
 import com.winllc.dsp.cluster.SharedDocuments;
+import com.winllc.dsp.util.DurableFiles;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -131,10 +131,8 @@ public class AuditState {
     ObjectNode c = root.putObject("cursors");
     cursors.forEach((k, v) -> c.putObject(k).put("seq", v.seq()).put("time", v.time()));
     root.put("licenseMode", licenseMode);
-    Files.createDirectories(file.getParent());
-    Path tmp = file.resolveSibling(FILE + ".tmp");
-    Files.writeString(tmp, mapper.writeValueAsString(root), StandardCharsets.UTF_8);
-    Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    // Forced to disk before and after the move: a crash can't leave the forwarders' cursors empty.
+    DurableFiles.write(file, mapper.writeValueAsString(root).getBytes(StandardCharsets.UTF_8));
   }
 
   /** Changes only the given field of the shared document (other replicas may have written others). */

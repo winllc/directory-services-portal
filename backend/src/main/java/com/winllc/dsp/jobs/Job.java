@@ -32,6 +32,8 @@ public final class Job {
   final Target target;
   final String link;
   final String dedupeKey;
+  /** Replaced by the same user's later finished run about the same target ({@code JobService.Spec#latest()}). */
+  final boolean latestOnly;
   final Instant createdAt = Instant.now();
   private Status status = Status.QUEUED;
   private Instant startedAt;
@@ -53,12 +55,14 @@ public final class Job {
   volatile Future<?> future;
   final java.util.concurrent.CompletableFuture<Void> done = new java.util.concurrent.CompletableFuture<>();
 
-  Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey) {
-    this(id, kind, title, owner, target, link, dedupeKey, false);
+  Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey, boolean latestOnly) {
+    this(id, kind, title, owner, target, link, dedupeKey, latestOnly, false);
   }
 
-  private Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey, boolean remote) {
+  private Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey, boolean latestOnly,
+      boolean remote) {
     this.remote = remote;
+    this.latestOnly = latestOnly;
     this.id = id;
     this.kind = kind;
     this.title = title;
@@ -73,7 +77,7 @@ public final class Job {
    * it) and, once it succeeded, its result.
    */
   static Job remote(View v, String owner, Object result, boolean background) {
-    Job j = new Job(v.id(), v.kind(), v.title(), owner, v.target(), v.link(), null, true);
+    Job j = new Job(v.id(), v.kind(), v.title(), owner, v.target(), v.link(), null, false, true);
     j.status = Status.valueOf(v.status().toUpperCase(java.util.Locale.ROOT));
     j.startedAt = v.startedAt() == null ? null : Instant.parse(v.startedAt());
     j.finishedAt = v.finishedAt() == null ? null : Instant.parse(v.finishedAt());

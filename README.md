@@ -502,7 +502,7 @@ why at ERROR.
 | `LDAP_USERNAME_ATTRIBUTE` | login name attribute (`uid`, `sAMAccountName`, …) |
 | `LDAP_GROUP_SEARCH_BASE`, `LDAP_GROUP_FILTER` | group lookup (`{{dn}}`, `{{username}}`); `memberOf` is also used |
 | `ADMIN_USERS`, `ADMIN_GROUPS` | portal administrators, separated by `;` |
-| `DATA_DIR` | where `portal-config.json` (forms, definitions, grants, custom schema) and the audit log are stored |
+| `DATA_DIR` | where `portal-config.json` (forms, definitions, grants, custom schema) and the audit log are stored. Each save keeps the previous version as `portal-config.json.bak`; if `portal-config.json` can't be read at start (a write cut short, a typo in a hand edit), the API starts from the backup, logs a warning and keeps the unreadable file as `portal-config.json.unreadable` |
 | `AUDIT_DIR` | where the audit store goes (default `$DATA_DIR/audit`). `AUDIT_MEMORY_EVENTS` is still accepted but no longer used. Outputs and retention: `ENS_AUDIT_*`, see [Audit logging](#audit-logging) |
 | `PORT`, `ENS_COOKIE_SECURE`, `SERVER_FORWARD_HEADERS_STRATEGY` | HTTP settings (see [Security headers and cookies](#security-headers-and-cookies)); session timeouts and sign-in lockout are under [Sessions](#sessions) |
 
@@ -979,7 +979,9 @@ Saved analyses that run on demand against live data, always as [background tasks
 **Run** returns at once, the page shows progress (and can be left), and the latest result of each
 saved analysis is kept on disk (`<DATA_DIR>/analysis-results/`) to reopen later. It is marked as
 out of date when the analysis settings change afterwards. Running with unsaved changes keeps the
-saved result and shows the draft's result separately. A run's counts cover every entry read;
+saved result and shows the draft's result separately; each user keeps one draft result, which the
+next draft run replaces once it succeeds. A saved analysis's task keeps only the run's
+summary: its findings are the stored result's, until the analysis runs again. A run's counts cover every entry read;
 the list of individual findings is capped at `ANALYSIS_MAX_ISSUES` (default 50,000). The
 server pages, filters and searches the findings, so large results stay fast in the browser. The
 CSV download includes every finding that matches the current filters, not just the page shown.
@@ -1027,7 +1029,10 @@ Analyses, and metrics that take a while, run on the server independently of the 
   shortly after it finished (15 minutes, or `METRICS_CACHE_SECONDS` if longer) shows it without
   computing it again; asking for the same thing while it runs joins the running task.
 - Tasks belong to the user who started them. Each user can have `JOBS_MAX_ACTIVE_PER_USER` tasks
-  running or queued. Metrics and analyses have separate worker pools (`JOBS_METRICS_THREADS`,
+  running or queued. At most 500 analysis and import tasks wait for a thread (as many as the
+  server keeps tasks, `portal.jobs.max-jobs`); past that a new one is refused (429) until some
+  finish. Cancelling a queued task removes it at once,
+  with what it holds (an import's file). Metrics and analyses have separate worker pools (`JOBS_METRICS_THREADS`,
   `JOBS_ANALYSIS_THREADS`), so a long analysis never holds up dashboards. One user's metrics tasks
   use at most half of the metrics threads; their other tasks wait their turn (shown as queued). A
   metrics task stops (fails) after `JOBS_METRICS_TIMEOUT_MINUTES` (10). Finished tasks are kept
@@ -1130,10 +1135,12 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   all of that webhook's due deliveries wait as long as the one just tried, so a dead receiver
   costs one attempt per backoff step however many deliveries wait for it, and doesn't hold up the
   others. A receiver that answers with an error status is retried per delivery, as above.
-  Deliveries go out every couple of seconds, oldest first, at most 20 attempts per run; one
-  webhook gets at most 10 attempts and 20 s of a run (so a slow receiver can't take every run),
-  and no attempt starts after `WEBHOOK_RUN_BUDGET` (40 s), so a run ends within that plus one
-  `WEBHOOK_SEND_TIMEOUT`.
+  Deliveries go out oldest first, in runs of at most 20 attempts: while deliveries are due, one run
+  follows another; otherwise a run starts every couple of seconds. Up to 4 webhooks are sent to at
+  once, each one request at a time. One webhook gets at most 10 attempts and 20 s of a run (so a
+  slow receiver can't take every run), and no attempt starts after `WEBHOOK_RUN_BUDGET` (40 s), so
+  a run ends within that plus one `WEBHOOK_SEND_TIMEOUT`. An unexpected error while recording an
+  attempt counts as a failed attempt of that delivery, and the run goes on.
   Delivery is **at least once**: an attempt whose answer was lost is made again with the same
   `X-DSP-Event-Id`, so receivers should drop events they have already handled. The delivery log
   (per webhook, with each payload) keeps finished deliveries for `WEBHOOK_LOG_RETENTION` (30 days;
@@ -1149,8 +1156,9 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   100.100.100.200, 192.0.0.192) are refused regardless.
 - **Storage**: alone, `DATA_DIR/webhooks.json` and `webhook-deliveries.json` (pending deliveries
   survive a restart; the outbox file is written every couple of seconds, not per change, so a
-  crash loses at most the deliveries queued in those seconds, and it holds at most 10,000 waiting
-  deliveries: beyond that new ones are dropped, logged and audited as `webhook.delivery-dropped`); with the shared database, the `webhooks` document and the
+  crash loses at most the deliveries queued in those seconds, and it holds at most 100,000 waiting
+  deliveries or 32 Mi (33,554,432) characters of their payloads: beyond that new ones are dropped, logged and audited as
+  `webhook.delivery-dropped`); with the shared database, the `webhooks` document and the
   `dsp_webhook_delivery` table, where each due delivery is sent by one replica.
 - **No event lost with the database**: an entry change's deliveries are written in the same
   transaction as its audit event, so both are stored or neither is (then the change is answered
@@ -1254,7 +1262,7 @@ Splunk or any SIEM.
 | configuration | `dashboard.*`, `analysis.create` / `update` / `delete` |
 | license | `license.installed`, `license.rejected` (with the reason), `license.mode-changed` (old and new mode; checked at startup, every minute and after an upload). Older history keeps the original `license.install` |
 | system | `system.started` (version), `system.stopped`, `job.completed` / `job.failed` (the retention job) |
-| audit | `audit.exported`, `audit.verified`, `audit.token-created`, `audit.token-revoked`, `audit.pruned`, `audit.delivery-failed`, `audit.delivery-recovered` |
+| audit | `audit.exported`, `audit.verified`, `audit.token-created`, `audit.token-revoked`, `audit.pruned`, `audit.retention-blocked`, `audit.delivery-failed`, `audit.delivery-recovered` |
 
 Each event says who (`actor`: user name, display name, roles; `details.actorDn` and
 `authMethod`; `anonymous` with the attempted name for a failed sign-in), from where
@@ -1306,7 +1314,7 @@ nor is a save that changes nothing.
 | `ENS_AUDIT_STDOUT` | `true` | each event as one raw JSON line on stdout (logger `ens.audit`, its own appender, no log prefix) |
 | `ENS_AUDIT_FILE` | empty (off) | also a rolling file, e.g. `/var/log/ens/directory-portal/audit.jsonl` (rolled daily and at 100 MB) |
 | `ENS_AUDIT_FILE_KEEP` | `30` | days of rolled files kept |
-| `ENS_AUDIT_RETENTION_DAYS` | `0` (keep forever) | a daily job deletes older events that every enabled output has delivered, never the newest, and records `audit.pruned` |
+| `ENS_AUDIT_RETENTION_DAYS` | `0` (keep forever) | a daily job deletes older events that every enabled output has delivered, never the newest, and records `audit.pruned`. An event stamped later than events recorded after it (a clock that was ahead) is deleted with them. When events older than the period have to stay, because an output has not delivered them or a long run of events carries later times, it records `audit.retention-blocked` |
 | `ENS_AUDIT_SPLUNK_URL` | empty (off) | Splunk HTTP Event Collector, e.g. `https://splunk.example:8088` |
 | `ENS_AUDIT_SPLUNK_TOKEN` / `ENS_AUDIT_SPLUNK_TOKEN_FILE` | | the HEC token, or a file holding it (never logged) |
 | `ENS_AUDIT_SPLUNK_INDEX` | empty | optional index |

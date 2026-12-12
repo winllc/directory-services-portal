@@ -57,7 +57,6 @@ final class JobMirror {
       Object value = snap.result();
       try {
         result = mapper.writeValueAsString(Map.of("type", value instanceof AnalysisResult ? "analysis" : "json", "value", value == null ? "" : value));
-        job.resultPublished = true;
       } catch (RuntimeException e) {
         log.warn("Could not share the result of job {}: {}", LogSafe.of(job.id), LogSafe.of(e.getMessage()));
       }
@@ -71,6 +70,8 @@ final class JobMirror {
           job.id, job.owner, replica, mapper.writeValueAsString(snap.view()), result, snap.status().name(), snap.background(),
           Timestamp.from(job.createdAt), snap.finishedAt() == null ? null : Timestamp.from(snap.finishedAt()));
       published.put(job.id, snap.revision());
+      // Only once it is written (JOB-06): before, a failed write left the shared result empty for good.
+      if (result != null) job.resultPublished = true;
     } catch (RuntimeException e) {
       log.warn("Could not share job {}: {}", LogSafe.of(job.id), LogSafe.of(e.getMessage()));
     }

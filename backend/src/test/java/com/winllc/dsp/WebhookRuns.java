@@ -353,8 +353,9 @@ public final class WebhookRuns {
     assertThat(store.postpone(a, until)).isEqualTo(2);
     Map<String, Deliveries.Delivery> rows = new ConcurrentHashMap<>();
     store.recent(a, 10).forEach(d -> rows.put(d.id(), d));
-    assertThat(rows.get(a1.id()).nextAttemptAt()).isEqualTo(until);
-    assertThat(rows.get(a2.id()).nextAttemptAt()).isEqualTo(until);
+    // With the shared database, by its clock: the same time, give or take the round trip.
+    assertThat(rows.get(a1.id()).nextAttemptAt()).isCloseTo(until, org.assertj.core.api.Assertions.within(5, ChronoUnit.SECONDS));
+    assertThat(rows.get(a2.id()).nextAttemptAt()).isCloseTo(until, org.assertj.core.api.Assertions.within(5, ChronoUnit.SECONDS));
     assertThat(rows.get(a1.id()).attempts()).isZero();
     // Never earlier, and finished deliveries and other webhooks' are left alone.
     assertThat(rows.get(later.id()).nextAttemptAt()).isEqualTo(later.nextAttemptAt());
@@ -363,7 +364,8 @@ public final class WebhookRuns {
     assertThat(store.recent(b, 10).get(0).attempts()).isEqualTo(1);
 
     assertThat(store.claim(now, 10, lease)).extracting(Deliveries.Delivery::webhookId).doesNotContain(a, b);
-    assertThat(store.claim(until, 10, lease)).extracting(Deliveries.Delivery::id).contains(a1.id(), a2.id()).doesNotContain(later.id());
+    assertThat(store.claim(until.plusSeconds(5), 10, lease)).extracting(Deliveries.Delivery::id).contains(a1.id(), a2.id())
+        .doesNotContain(later.id());
     store.cancel(a, "test over");
     store.cancel(b, "test over");
   }

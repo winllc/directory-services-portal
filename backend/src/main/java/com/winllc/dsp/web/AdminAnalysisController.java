@@ -169,19 +169,22 @@ public class AdminAnalysisController {
     return ResponseEntity.noContent().build();
   }
 
-  /** Run an unsaved analysis (the editor's "Run" before saving). Its result is kept with the job. */
+  /**
+   * Run an unsaved analysis (the editor's "Run" before saving). Its result is kept with the job,
+   * until a later unsaved run of the same user finished: that one replaces it.
+   */
   @PostMapping("/run")
   public ResponseEntity<Object> runDraft(@AuthenticationPrincipal SessionUser user, @Valid @RequestBody AnalysisInput in) {
     AnalysisDefinition draft = build(in, null, null, null, null);
     JobService.Spec spec = new JobService.Spec("analysis", draft.name(), new Job.Target("analysis-draft", null), "/admin/analysis/results/{job}",
-        null, JobService.Pool.ANALYSIS, null);
+        null, JobService.Pool.ANALYSIS, null).latest();
     return JobsController.accepted(jobs.submit(user, spec, () -> analysis.run(user, draft)));
   }
 
   /**
    * Run a saved analysis in the background. A run already in progress for it is joined rather
    * than started twice. When it finishes, the result is stored and the analysis remembers when it
-   * ran and what it found.
+   * ran and what it found. The job keeps only the summary: the findings are in the stored result.
    */
   @PostMapping("/{id}/run")
   public ResponseEntity<Object> run(@AuthenticationPrincipal SessionUser user, @PathVariable String id) {
@@ -197,7 +200,7 @@ public class AdminAnalysisController {
         s.analyses.replaceAll(x -> x.id().equals(id) ? x.withLastRun(last) : x);
         return null;
       });
-      return r;
+      return r.withoutFindings();
     }));
   }
 
@@ -227,7 +230,14 @@ public class AdminAnalysisController {
     if (job.status() != Job.Status.SUCCEEDED || !(job.result() instanceof AnalysisResult r)) {
       throw ApiException.notFound("No analysis result for this run");
     }
-    return r;
+    boolean withFindings = r.compare() != null ? r.compare().rows() != null : r.quality() != null && r.quality().issues() != null;
+    if (withFindings || job.target() == null || !"analysis".equals(job.target().type())) return r;
+    // A saved analysis's run: its findings are those of the stored result, while that is this run's.
+    AnalysisResultStore.Stored stored = results.load(job.target().id());
+    if (stored == null || !java.util.Objects.equals(stored.result().ranAt(), r.ranAt())) {
+      throw ApiException.notFound("This run's findings were replaced by a later run of the analysis");
+    }
+    return stored.result();
   }
 
   private static AnalysisFindings.Query query(String q, String rule, String severity, Integer source, String status, Integer page, Integer pageSize) {

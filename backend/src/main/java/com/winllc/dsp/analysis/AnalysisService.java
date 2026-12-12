@@ -29,6 +29,10 @@ import com.winllc.dsp.service.EntryValues;
 import com.winllc.dsp.service.FormValidator;
 import com.winllc.dsp.util.SafeRegex;
 import com.winllc.dsp.web.ApiException;
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -173,8 +177,46 @@ public class AnalysisService {
   // Comparison
   // ---------------------------------------------------------------------------
 
-  /** One entry as seen by a comparison: its DN and the raw values of each compared attribute. */
-  private record Projection(String dn, List<List<String>> values) {}
+  /** One entry as seen by a comparison: its DN and each compared attribute's {@link Values}. */
+  private record Projection(String dn, List<Values> values) {}
+
+  /**
+   * One compared attribute of an entry, as little as the comparison needs (ANA-01): a 128-bit
+   * fingerprint of its normalized values, which decides whether sources agree, and the values as
+   * a finding shows them ({@link #shown}). Before, every raw value was kept until the end, for
+   * every entry of every source: a group's members, for instance, all of them.
+   */
+  private record Values(long hi, long lo, List<String> shown) {
+    boolean sameAs(Values o) {
+      return hi == o.hi && lo == o.lo;
+    }
+  }
+
+  private static final ThreadLocal<MessageDigest> SHA256 = ThreadLocal.withInitial(() -> {
+    try {
+      return MessageDigest.getInstance("SHA-256");
+    } catch (NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  });
+
+  /** The fingerprint of normalized values (SHA-256, the first 128 bits): each value length-prefixed, so lists can't run together. */
+  private static Values values(List<String> raw, CompareOptions o) {
+    MessageDigest md = SHA256.get();
+    md.reset();
+    byte[] length = new byte[4];
+    for (String n : normalized(raw, o)) {
+      byte[] b = n.getBytes(StandardCharsets.UTF_8);
+      length[0] = (byte) (b.length >>> 24);
+      length[1] = (byte) (b.length >>> 16);
+      length[2] = (byte) (b.length >>> 8);
+      length[3] = (byte) b.length;
+      md.update(length);
+      md.update(b);
+    }
+    ByteBuffer d = ByteBuffer.wrap(md.digest());
+    return new Values(d.getLong(), d.getLong(), List.copyOf(shown(raw)));
+  }
 
   private static String normalize(String v, CompareOptions o) {
     String s = v.trim();
@@ -230,8 +272,8 @@ public class AnalysisService {
         String key = keys.get(0).trim();
         if (key.indexOf('=') > 0 && Dns.isValid(key)) key = Dns.parse(key).toNormalizedString();
         else if (o.keyIgnoreCase()) key = key.toLowerCase(Locale.ROOT);
-        List<List<String>> vals = new ArrayList<>();
-        for (String[] row : attrs) vals.add(values.get(e, row[src]));
+        List<Values> vals = new ArrayList<>(attrs.length);
+        for (String[] row : attrs) vals.add(values(values.get(e, row[src]), o));
         keyed.computeIfAbsent(key, k -> new ArrayList<>(1)).add(new Projection(e.dn(), vals));
       });
       long dup = keyed.values().stream().filter(l -> l.size() > 1).count();
@@ -240,7 +282,8 @@ public class AnalysisService {
       byKey.add(keyed);
     }
 
-    JobContext.current().phase("Comparing", null);
+    JobContext comparing = JobContext.current();
+    comparing.phase("Comparing", null);
     TreeMap<String, Boolean> allKeys = new TreeMap<>();
     byKey.forEach(m -> m.keySet().forEach(k -> allKeys.put(k, true)));
     long inAll = 0;
@@ -252,7 +295,9 @@ public class AnalysisService {
     long[] attrDiffs = new long[maps.size()];
     List<CompareRow> rows = new ArrayList<>();
     long rowCount = 0;
+    long compared = 0;
     for (String key : allKeys.keySet()) {
+      if ((++compared & 0xfff) == 0) comparing.checkCancelled();
       List<Boolean> present = new ArrayList<>();
       List<List<String>> dns = new ArrayList<>();
       int count = 0;
@@ -279,15 +324,14 @@ public class AnalysisService {
         inAll++;
         diffs = new ArrayList<>();
         for (int m = 0; m < maps.size(); m++) {
-          List<String> first = null;
+          Values first = null;
           boolean same = true;
           List<List<String>> raw = new ArrayList<>();
           for (int s = 0; s < n; s++) {
-            List<String> v = byKey.get(s).get(key).get(0).values().get(m);
-            raw.add(shown(v));
-            List<String> norm = normalized(v, o);
-            if (first == null) first = norm;
-            else if (!first.equals(norm)) same = false;
+            Values v = byKey.get(s).get(key).get(0).values().get(m);
+            raw.add(v.shown());
+            if (first == null) first = v;
+            else if (!first.sameAs(v)) same = false;
           }
           if (!same) {
             attrDiffs[m]++;
@@ -313,7 +357,7 @@ public class AnalysisService {
             List<List<String>> raw = new ArrayList<>();
             for (int s = 0; s < n; s++) {
               List<Projection> p = byKey.get(s).get(key);
-              raw.add(p == null ? null : shown(p.get(0).values().get(m)));
+              raw.add(p == null ? null : p.get(0).values().get(m).shown());
             }
             String label = maps.get(m).label() != null && !maps.get(m).label().isBlank() ? maps.get(m).label() : attrs[m][0];
             diffs.add(new Difference(label, raw));
@@ -341,8 +385,66 @@ public class AnalysisService {
   private record Check(String id, String label, String attribute, String type, String severity, Integer source, Rule rule,
       FormField field, List<OptionItem> options, SafeRegex regex, Set<String> allowed) {}
 
-  /** An entry that holds a value, remembered for cross-entry rules (unique, dnExists). */
+  /** An entry that holds a value, remembered for the unique rule. */
   private record Holder(int source, String dn, String title, String value) {}
+
+  private static boolean isDnExists(Check c) {
+    return c.field() == null && "dnExists".equals(c.rule().type());
+  }
+
+  /**
+   * dnExists, first pass: the distinct DNs that entries refer to, by directory, at most
+   * {@link #MAX_DN_LOOKUPS} in all, and then which of them don't exist. The entries that refer to
+   * a missing one are found by reading the sources again (ANA-02): before, every reference of
+   * every entry was kept (10,000 groups of 500 members: 5 million), though at most 5,000 DNs were
+   * ever looked up.
+   */
+  private static final class References {
+    private final LdapDirectory[] bySource;
+    final Map<String, LdapDirectory> directories = new LinkedHashMap<>();
+    final Map<String, LinkedHashSet<String>> dns = new LinkedHashMap<>();
+    private final Set<String> missing = new HashSet<>();
+    private int planned;
+    boolean capped;
+
+    References(LdapDirectory[] bySource) {
+      this.bySource = bySource;
+    }
+
+    void add(int source, String dn) {
+      LdapDirectory ldap = bySource[source];
+      LinkedHashSet<String> known = dns.get(ldap.id());
+      if (known != null && known.contains(dn)) return;
+      if (planned >= MAX_DN_LOOKUPS) {
+        capped = true;
+        return;
+      }
+      if (known == null) {
+        known = new LinkedHashSet<>();
+        dns.put(ldap.id(), known);
+        directories.put(ldap.id(), ldap);
+      }
+      known.add(dn);
+      planned++;
+    }
+
+    boolean isEmpty() {
+      return planned == 0;
+    }
+
+    void missing(LdapDirectory ldap, String dn) {
+      missing.add(ldap.id() + "\u0000" + dn);
+    }
+
+    boolean anyMissingIn(int source) {
+      String prefix = bySource[source].id() + "\u0000";
+      return missing.stream().anyMatch(k -> k.startsWith(prefix));
+    }
+
+    boolean isMissing(int source, String dn) {
+      return missing.contains(bySource[source].id() + "\u0000" + dn);
+    }
+  }
 
   private List<Check> checks(AnalysisDefinition a, List<DataSources.Source> resolved, List<String> warnings) {
     List<Check> out = new ArrayList<>();
@@ -409,9 +511,12 @@ public class AnalysisService {
     long[] severityCount = new long[2];
     // Entries with at least one finding, by "source\u0000dn".
     Set<String> flagged = new java.util.HashSet<>();
-    // Cross-entry rules collect holders per normalized value and are decided after all scans.
+    // unique collects holders per normalized value, and is decided after all scans; dnExists, the DNs referred to.
     Map<Integer, Map<String, List<Holder>>> uniques = new HashMap<>();
-    Map<Integer, Map<String, List<Holder>>> references = new HashMap<>();
+    LdapDirectory[] directories = new LdapDirectory[resolved.size()];
+    boolean anyDnExists = checks.stream().anyMatch(AnalysisService::isDnExists);
+    for (int s = 0; anyDnExists && s < resolved.size(); s++) directories[s] = sources.ldap(resolved.get(s));
+    References references = new References(directories);
     List<SourceStats> stats = new ArrayList<>();
     long entriesTotal = 0;
 
@@ -477,52 +582,51 @@ public class AnalysisService {
       }
     }
 
-    // dnExists: look each distinct DN up once, many DNs a search (ANA-03).
+    // dnExists: look each distinct DN up once, many DNs a search (ANA-03); then report the entries
+    // that refer to a missing one, reading their sources again (none when nothing is missing).
     if (!references.isEmpty()) {
       JobContext job = JobContext.current();
       job.phase("Checking referenced entries", null);
       // Looked up in the directory of the entry that refers to it (each source's definition's).
-      Map<String, Boolean> exists = new HashMap<>();
-      Set<String> planned = new HashSet<>();
-      Map<String, LdapDirectory> byId = new LinkedHashMap<>();
-      Map<String, List<String>> dnsById = new LinkedHashMap<>();
-      boolean capped = false;
-      for (Map<String, List<Holder>> m : references.values()) {
-        for (Map.Entry<String, List<Holder>> ref : m.entrySet()) {
-          String dn = ref.getKey();
-          for (Holder h : ref.getValue()) {
-            LdapDirectory ldap = sources.ldap(resolved.get(h.source()));
-            String key = ldap.id() + "\u0000" + dn;
-            if (planned.contains(key)) continue;
-            if (planned.size() >= MAX_DN_LOOKUPS) {
-              capped = true;
-              break;
-            }
-            planned.add(key);
-            byId.putIfAbsent(ldap.id(), ldap);
-            dnsById.computeIfAbsent(ldap.id(), k -> new ArrayList<>()).add(dn);
-          }
-        }
-      }
-      for (Map.Entry<String, List<String>> d : dnsById.entrySet()) {
-        LdapDirectory ldap = byId.get(d.getKey());
-        List<String> dns = d.getValue();
+      for (Map.Entry<String, LinkedHashSet<String>> d : references.dns.entrySet()) {
+        LdapDirectory ldap = references.directories.get(d.getKey());
+        List<String> dns = new ArrayList<>(d.getValue());
         for (int from = 0; from < dns.size(); from += DN_CHECK_CHUNK) {
           List<String> chunk = dns.subList(from, Math.min(dns.size(), from + DN_CHECK_CHUNK));
           Set<String> found = ldap.findByDn(chunk, null, List.of("1.1")).keySet();
-          for (String dn : chunk) exists.put(ldap.id() + "\u0000" + dn, found.contains(LdapDirectory.normalDn(dn)));
+          for (String dn : chunk) {
+            if (!found.contains(LdapDirectory.normalDn(dn))) references.missing(ldap, dn);
+          }
           job.checkCancelled();
         }
       }
-      if (capped) warnings.add("Only the first " + MAX_DN_LOOKUPS + " referenced DNs were checked");
-      for (Map.Entry<Integer, Map<String, List<Holder>>> r : references.entrySet()) {
-        Check c = checks.get(r.getKey());
-        for (Map.Entry<String, List<Holder>> e : r.getValue().entrySet()) {
-          for (Holder h : e.getValue()) {
-            if (!Boolean.FALSE.equals(exists.get(sources.ldap(resolved.get(h.source())).id() + "\u0000" + e.getKey()))) continue;
-            sink.add(c, r.getKey(), h.source(), h.dn(), h.title(), c.attribute(), List.of(h.value()), "\"" + h.value() + "\" does not exist");
-          }
+      if (references.capped) warnings.add("Only the first " + MAX_DN_LOOKUPS + " referenced DNs were checked");
+      for (int s = 0; s < resolved.size(); s++) {
+        if (!references.anyMissingIn(s)) continue;
+        final int sIdx = s;
+        List<Integer> applicable = new ArrayList<>();
+        for (int i = 0; i < checks.size(); i++) {
+          Check c = checks.get(i);
+          if (isDnExists(c) && (c.source() == null || c.source() == s)) applicable.add(i);
         }
+        if (applicable.isEmpty()) continue;
+        DataSources.Source src = resolved.get(s);
+        String titleAttr = src.definition().titleAttribute();
+        Set<String> wanted = new LinkedHashSet<>();
+        wanted.add(titleAttr);
+        for (int i : applicable) wanted.add(checks.get(i).attribute());
+        sources.scan(src, wanted, maxEntries, e -> {
+          String title = null;
+          for (int i : applicable) {
+            Check c = checks.get(i);
+            for (String v : values.get(e, c.attribute())) {
+              String t = v.trim();
+              if (!Dns.isValid(t) || !references.isMissing(sIdx, Dns.parse(t).toNormalizedString())) continue;
+              if (title == null) title = values.get(e, titleAttr).stream().findFirst().orElse(Dns.rdnValue(e.dn()));
+              sink.add(c, i, sIdx, e.dn(), title, c.attribute(), List.of(t), "\"" + t + "\" does not exist");
+            }
+          }
+        });
       }
     }
 
@@ -544,7 +648,7 @@ public class AnalysisService {
   }
 
   private void evaluate(Check c, int idx, int source, DirectoryEntry e, String title, List<String> vals, IssueSink sink,
-      Map<Integer, Map<String, List<Holder>>> uniques, Map<Integer, Map<String, List<Holder>>> references) {
+      Map<Integer, Map<String, List<Holder>>> uniques, References references) {
     if (c.field() != null) {
       String message = FormValidator.validateAgainst(c.field(), FormValidator.normalize(vals), c.allowed());
       if (message != null) sink.add(c, idx, source, e.dn(), title, c.attribute(), vals, message);
@@ -605,8 +709,7 @@ public class AnalysisService {
             sink.add(c, idx, source, e.dn(), title, c.attribute(), List.of(t), "\"" + t + "\" is not a valid DN");
             continue;
           }
-          references.computeIfAbsent(idx, k -> new HashMap<>()).computeIfAbsent(Dns.parse(t).toNormalizedString(), k -> new ArrayList<>(1))
-              .add(new Holder(source, e.dn(), title, t));
+          references.add(source, Dns.parse(t).toNormalizedString());
         }
       }
       default -> {}

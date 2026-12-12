@@ -108,6 +108,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'audit.token-created': 'Created an audit API token',
   'audit.token-revoked': 'Revoked an audit API token',
   'audit.pruned': 'Pruned old audit events',
+  'audit.retention-blocked': 'Audit retention blocked',
   'audit.delivery-failed': 'Audit delivery failing',
   'audit.delivery-recovered': 'Audit delivery recovered',
 };

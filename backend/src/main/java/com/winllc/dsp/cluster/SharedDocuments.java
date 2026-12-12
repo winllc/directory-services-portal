@@ -51,6 +51,22 @@ public class SharedDocuments {
   }
 
   /**
+   * As above, and when this call creates the document it also creates {@code marker} with
+   * {@code markerContent}, in the same transaction: a crash between the two can't leave the
+   * document without its marker (CLU-07).
+   */
+  public Doc createIfAbsent(String name, String content, String marker, String markerContent) {
+    return tx.execute(status -> {
+      Cluster.advisoryXactLock(jdbc, "dsp_document:" + name);
+      int created = jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", name, content);
+      if (created == 1) {
+        jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", marker, markerContent);
+      }
+      return get(name);
+    });
+  }
+
+  /**
    * Changes a document: {@code change} gets the current content (null when there is none) under a
    * row lock and returns the new content (null deletes the document, the same content leaves it
    * unchanged). Returns the document as written. Exceptions from {@code change} roll back.
@@ -80,7 +96,11 @@ public class SharedDocuments {
     update(name, current -> content);
   }
 
+  /**
+   * Deletes a document, under the same lock as {@link #update}: a change running at the same time
+   * either comes before (and is deleted) or after, never writes the document back half way (CLU-06).
+   */
   public void delete(String name) {
-    jdbc.update("DELETE FROM dsp_document WHERE name = ?", name);
+    update(name, current -> null);
   }
 }

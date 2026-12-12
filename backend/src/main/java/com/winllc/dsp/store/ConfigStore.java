@@ -8,9 +8,10 @@ import com.winllc.dsp.config.DirectoryProperties;
 import com.winllc.dsp.model.CustomSchema;
 import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.PermissionGrant;
+import com.winllc.dsp.util.DurableFiles;
+import com.winllc.dsp.util.LogSafe;
 import java.io.IOException;
 import java.io.UncheckedIOException;
-import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -62,13 +63,20 @@ public class ConfigStore {
       if (!doc.exists()) {
         // Created from this instance's file when it has one (the first start of an upgraded
         // single instance), else empty; the marker records that the file was imported.
-        doc = shared.createIfAbsent(DOCUMENT, mapper.writeValueAsString(local));
-        if (hasLocal && doc.version() == 1 && doc.content().equals(mapper.writeValueAsString(local))) {
-          shared.createIfAbsent(IMPORT_MARKER, contentHash(local));
+        String json = mapper.writeValueAsString(local);
+        // The document and the marker that records the import are created together (CLU-07).
+        doc = hasLocal ? shared.createIfAbsent(DOCUMENT, json, IMPORT_MARKER, contentHash(local)) : shared.createIfAbsent(DOCUMENT, json);
+        if (hasLocal && doc.version() == 1 && doc.content().equals(json)) {
           log.info("Imported the portal configuration from {} into the shared database", file);
         }
       }
       SharedDocuments.Doc marker = shared.get(IMPORT_MARKER);
+      if (hasLocal && !marker.exists() && doc.version() == 1 && doc.content().equals(mapper.writeValueAsString(local))) {
+        // An import by an earlier version that stopped between the document and its marker: the
+        // document is still this file's content, unchanged since, so the import is completed.
+        marker = shared.createIfAbsent(IMPORT_MARKER, contentHash(local));
+        log.warn("Completed the import of {} into the shared database (it was interrupted before it was recorded)", file);
+      }
       if (hasLocal && marker.exists() && !marker.content().equals(contentHash(local)) && !marker.content().equals(legacyHash(local))) {
         // The database copy wins; say so, so an operator can tell this file is not in use.
         log.warn("{} differs from the configuration imported into the shared database; this file is not used (the shared"
@@ -90,17 +98,48 @@ public class ConfigStore {
   /** The version of the configuration as last read, before {@link #normalize} upgraded it. */
   private int loadedVersion = StoreData.CURRENT_VERSION;
 
+  /** The previous configuration, kept by each save: what is used when the file can't be read (ENT-12). */
+  private Path backup() {
+    return file.resolveSibling(file.getFileName() + ".bak");
+  }
+
   private StoreData loadFile() {
     if (!Files.exists(file)) return new StoreData();
     try {
-      StoreData raw = mapper.readValue(file.toFile(), StoreData.class);
-      loadedVersion = raw.version;
-      StoreData loaded = normalize(raw);
+      StoreData loaded = read(file);
       log.info("Loaded portal configuration from {}", file);
       return loaded;
     } catch (RuntimeException e) {
-      throw new IllegalStateException("Could not read " + file + ": " + e.getMessage(), e);
+      Path bak = backup();
+      if (!Files.exists(bak)) throw new IllegalStateException("Could not read " + file + ": " + e.getMessage(), e);
+      StoreData restored;
+      try {
+        restored = read(bak);
+      } catch (RuntimeException alsoBad) {
+        throw new IllegalStateException("Could not read " + file + " (" + e.getMessage() + ") nor its backup " + bak + " ("
+            + alsoBad.getMessage() + ")", e);
+      }
+      // A crash while it was written (or a damaged disk) left it unreadable: start from the last
+      // configuration saved before it, and keep the unreadable file for a look.
+      Path aside = file.resolveSibling(file.getFileName() + ".unreadable");
+      log.warn("Could not read {} ({}); using the previous configuration from {}. The unreadable file is kept as {}; the last change"
+          + " before it may be missing.", file, LogSafe.of(e.getMessage()), bak, aside);
+      try {
+        Files.move(file, aside, StandardCopyOption.REPLACE_EXISTING);
+        DurableFiles.write(file, mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(restored));
+      } catch (IOException | RuntimeException notRestored) {
+        log.warn("Could not put the previous configuration back into {}: {}", file, LogSafe.of(notRestored.getMessage()));
+      }
+      return restored;
     }
+  }
+
+  private StoreData read(Path from) {
+    if (Files.isRegularFile(from) && from.toFile().length() == 0) throw new IllegalStateException("the file is empty");
+    StoreData raw = mapper.readValue(from.toFile(), StoreData.class);
+    if (raw == null) throw new IllegalStateException("the file holds no configuration");
+    loadedVersion = raw.version;
+    return normalize(raw);
   }
 
   /** SHA-256 of a configuration as JSON: the import marker, to tell another instance's file from it. */
@@ -234,16 +273,17 @@ public class ConfigStore {
     return result;
   }
 
+  /**
+   * Stores a configuration: the one it replaces is kept as {@code portal-config.json.bak} first,
+   * and both are written so that a crash leaves a whole file (ENT-12).
+   */
   private void persist(StoreData draft) {
     try {
-      Files.createDirectories(file.getParent());
-      Path tmp = file.resolveSibling(file.getFileName() + ".tmp");
-      mapper.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), draft);
-      try {
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-      } catch (AtomicMoveNotSupportedException e) {
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING);
+      StoreData previous = data;
+      if (previous != null && Files.exists(file)) {
+        DurableFiles.write(backup(), mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(previous));
       }
+      DurableFiles.write(file, mapper.writerWithDefaultPrettyPrinter().writeValueAsBytes(draft));
     } catch (IOException e) {
       throw new UncheckedIOException("Could not write " + file, e);
     }
