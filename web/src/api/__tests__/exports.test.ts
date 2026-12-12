@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { ApiError, setLicenseRefusalHandler, setUnauthorizedHandler } from '../client';
 import { downloadEntries, downloadGroupMembers, downloadMembers } from '../hooks';
 
 interface Saved {
@@ -65,5 +66,30 @@ describe('exports', () => {
     const { saved } = setUp(new Response(JSON.stringify({ error: 'You do not have access to this directory' }), { status: 403 }));
     await expect(downloadEntries('def-partners', 'csv')).rejects.toThrow('You do not have access to this directory');
     expect(saved).toEqual([]);
+  });
+
+  it('handles an expired session and a license refusal like every other request', async () => {
+    // Before: a download only showed the message, so an expired session never led to sign-in (FE-08).
+    const unauthorized = vi.fn();
+    const refused = vi.fn();
+    setUnauthorizedHandler(unauthorized);
+    setLicenseRefusalHandler(refused);
+    try {
+      setUp(new Response(JSON.stringify({ error: 'Your session has expired', code: 'session_expired' }), { status: 401 }));
+      const err = await downloadMembers('def-groups', 'cn=eng,dc=x', 'csv', 'member').catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(ApiError);
+      expect((err as ApiError).status).toBe(401);
+      expect(unauthorized).toHaveBeenCalledWith('Your session has expired');
+
+      setUp(new Response(JSON.stringify({ error: 'Read-only license', code: 'license_read_only' }), { status: 403 }));
+      await expect(downloadGroupMembers('def-groups', 'cn=eng,dc=x')).rejects.toThrow('Read-only license');
+      expect(refused).toHaveBeenCalledWith('license_read_only');
+
+      setUp(new Response('<html>Bad gateway</html>', { status: 502 }));
+      await expect(downloadEntries('def-staff', 'csv')).rejects.toThrow('Export failed (502)');
+    } finally {
+      setUnauthorizedHandler(() => undefined);
+      setLicenseRefusalHandler(undefined);
+    }
   });
 });

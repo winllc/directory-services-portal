@@ -322,7 +322,13 @@ function MyRequests() {
               </td>
               <td className="actions-col">
                 {r.status === 'pending' && !r.governanceId && (
-                  <Button size="sm" variant="ghost" onClick={() => cancel.mutate(r.id, { onSuccess: () => toast.success('Request withdrawn.'), onError: (e) => toast.error(e) })}>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    loading={cancel.isPending && cancel.variables === r.id}
+                    disabled={cancel.isPending}
+                    onClick={() => cancel.mutate(r.id, { onSuccess: () => toast.success('Request withdrawn.'), onError: (e) => toast.error(e) })}
+                  >
                     Withdraw
                   </Button>
                 )}

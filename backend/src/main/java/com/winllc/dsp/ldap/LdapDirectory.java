@@ -543,6 +543,93 @@ public class LdapDirectory implements AutoCloseable {
     });
   }
 
+  /** DNs read per search by {@link #findByDn}. */
+  public static final int DN_BATCH = 100;
+
+  /** {@code dn} normalized as {@link #findByDn} keys it (as {@link Dns#equal} compares); null when it isn't a DN. */
+  public static String normalDn(String dn) {
+    if (dn == null) return null;
+    try {
+      return new DN(dn).toNormalizedString();
+    } catch (LDAPException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Those of {@code dns} that exist and match {@code filter} (null: any entry), keyed by
+   * {@link #normalDn}. Instead of one read per DN, the DNs are grouped by parent and each group is
+   * read by one-level searches under the parent for an OR of their RDNs, {@value #DN_BATCH} DNs a
+   * search. Values that aren't DNs, or have no parent, are read one by one; so is a group whose
+   * search the server cuts short or refuses (an access rule on the parent, say).
+   */
+  public Map<String, DirectoryEntry> findByDn(java.util.Collection<String> dns, Filter filter, List<String> attributes) {
+    Map<String, DirectoryEntry> out = new LinkedHashMap<>();
+    // Parent (normalized) -> its DNs, each once.
+    Map<String, Map<String, DN>> byParent = new LinkedHashMap<>();
+    Map<String, DN> parents = new java.util.HashMap<>();
+    for (String s : dns) {
+      DN dn;
+      try {
+        dn = s == null || s.isBlank() ? null : new DN(s);
+      } catch (LDAPException e) {
+        continue;
+      }
+      if (dn == null || dn.isNullDN()) continue;
+      DN parent = dn.getParent();
+      String p = parent == null ? "" : parent.toNormalizedString();
+      if (parent != null && !parent.isNullDN()) parents.putIfAbsent(p, parent);
+      byParent.computeIfAbsent(p, k -> new LinkedHashMap<>()).putIfAbsent(dn.toNormalizedString(), dn);
+    }
+    Filter any = filter == null ? Filter.createPresenceFilter("objectClass") : filter;
+    for (Map.Entry<String, Map<String, DN>> group : byParent.entrySet()) {
+      DN parent = parents.get(group.getKey());
+      List<Map.Entry<String, DN>> all = new ArrayList<>(group.getValue().entrySet());
+      for (int from = 0; from < all.size(); from += DN_BATCH) {
+        List<Map.Entry<String, DN>> chunk = all.subList(from, Math.min(all.size(), from + DN_BATCH));
+        Set<String> left = new java.util.HashSet<>();
+        chunk.forEach(c -> left.add(c.getKey()));
+        if (parent != null) {
+          List<Filter> rdns = new ArrayList<>();
+          for (Map.Entry<String, DN> c : chunk) rdns.add(rdnFilter(c.getValue().getRDN()));
+          Filter f = Filter.createANDFilter(any, rdns.size() == 1 ? rdns.get(0) : Filter.createORFilter(rdns));
+          try {
+            // An RDN's value can also be held by a sibling (a second cn): room for some of those.
+            Result r = search(parent.toString(), SearchScope.ONE, f, chunk.size() * 2 + 10, attributes);
+            for (DirectoryEntry e : r.entries()) {
+              String key = normalDn(e.dn());
+              if (key != null && left.remove(key)) out.put(key, e);
+            }
+            if (!r.truncated()) left.clear();
+          } catch (DirectoryException e) {
+            if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) continue;
+            if (e.code() == DirectoryException.Code.UNAVAILABLE) throw e;
+            log.debug("Reading {} DNs under {} at once failed ({}); reading them one by one", chunk.size(), parent, e.getMessage());
+          }
+        }
+        for (Map.Entry<String, DN> c : chunk) {
+          if (!left.contains(c.getKey())) continue;
+          try {
+            List<DirectoryEntry> hit = search(c.getValue().toString(), SearchScope.BASE, any, 1, attributes).entries();
+            if (!hit.isEmpty()) out.put(c.getKey(), hit.get(0));
+          } catch (DirectoryException e) {
+            if (e.code() != DirectoryException.Code.NO_SUCH_OBJECT) throw e;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private static Filter rdnFilter(RDN rdn) {
+    String[] names = rdn.getAttributeNames();
+    byte[][] values = rdn.getByteArrayAttributeValues();
+    if (names.length == 1) return Filter.createEqualityFilter(names[0], values[0]);
+    List<Filter> parts = new ArrayList<>();
+    for (int i = 0; i < names.length; i++) parts.add(Filter.createEqualityFilter(names[i], values[i]));
+    return Filter.createANDFilter(parts);
+  }
+
   /** Most ranges {@link #withAllValues} reads (Active Directory's are 1,500 values: 15 million). */
   private static final int MAX_RANGES = 10_000;
 

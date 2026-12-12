@@ -2,6 +2,7 @@ package com.winllc.dsp.metrics;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.winllc.dsp.config.PortalProperties;
+import com.winllc.dsp.jobs.JobContext;
 import com.winllc.dsp.ldap.DirectoryException;
 import com.winllc.dsp.ldap.LdapDirectory;
 import com.winllc.dsp.model.DropdownSource;
@@ -22,6 +23,11 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import org.springframework.stereotype.Service;
 
 /**
@@ -45,6 +51,12 @@ public class MetricEngine {
   };
 
   private record Cached(long at, MetricResult result) {}
+
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(MetricEngine.class);
+  /** Longest an evaluation waits for a result another one is computing, before computing it itself. */
+  static final java.time.Duration MAX_WAIT = java.time.Duration.ofMinutes(5);
+  /** Results being computed, by cache key: a second evaluation waits for them instead of scanning again (MET-05). */
+  private final Map<String, CompletableFuture<MetricResult>> inFlight = new ConcurrentHashMap<>();
 
   /** A widget's result, or why it could not be computed. */
   @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -75,6 +87,35 @@ public class MetricEngine {
 
   /** Results keyed by widget id (widgets without one are keyed by position: "0", "1", ...). */
   public Map<String, Outcome> evaluate(SessionUser user, List<MetricWidget> widgets, boolean refresh) {
+    String[] ids = new String[widgets.size()];
+    for (int i = 0; i < widgets.size(); i++) ids[i] = widgets.get(i).id() == null ? String.valueOf(i) : widgets.get(i).id();
+    return evaluate(user, widgets, ids, refresh, false);
+  }
+
+  /**
+   * A result another evaluation was computing, but couldn't finish for reasons of its own (it was
+   * cancelled or ran out of time): the widget is computed again by whoever waited for it.
+   */
+  private static final class NotComputed extends RuntimeException {
+    NotComputed() {
+      super("Not computed", null, false, false);
+    }
+  }
+
+  /** As a widget's error, for a failure that isn't an API error: logged, not shown as it is. */
+  private static RuntimeException unexpected(Throwable t, MetricWidget w) {
+    if (t instanceof ApiException || t instanceof DirectoryException || t instanceof SafeRegex.LimitException) return (RuntimeException) t;
+    log.warn("The metric widget {} ({}) failed: {}", w.id(), w.kind(), t.toString());
+    return new IllegalStateException("This chart couldn't be computed from these entries");
+  }
+
+  private static Outcome outcome(RuntimeException ex) {
+    return ex instanceof SafeRegex.LimitException
+        ? new Outcome(null, ex.getMessage(), Map.of("transformArg", ex.getMessage()), null)
+        : Outcome.failed(ex);
+  }
+
+  private Map<String, Outcome> evaluate(SessionUser user, List<MetricWidget> widgets, String[] ids, boolean refresh, boolean retried) {
     Map<String, Outcome> out = new LinkedHashMap<>();
     Map<String, List<Integer>> groups = new LinkedHashMap<>();
     for (int i = 0; i < widgets.size(); i++) {
@@ -82,9 +123,11 @@ public class MetricEngine {
       String filter = w.filter() == null ? "" : w.filter().trim();
       groups.computeIfAbsent(w.definitionId() + "\u0000" + filter, k -> new ArrayList<>()).add(i);
     }
-    String[] ids = new String[widgets.size()];
-    for (int i = 0; i < widgets.size(); i++) ids[i] = widgets.get(i).id() == null ? String.valueOf(i) : widgets.get(i).id();
     for (int i = 0; i < widgets.size(); i++) out.put(ids[i], null);
+    // Widgets whose result the same scan computes for another (MET-04), and results another
+    // evaluation is computing (MET-05).
+    Map<Integer, Integer> sameAs = new LinkedHashMap<>();
+    Map<Integer, CompletableFuture<MetricResult>> awaited = new LinkedHashMap<>();
 
     for (List<Integer> group : groups.values()) {
       MetricWidget first = widgets.get(group.get(0));
@@ -99,6 +142,8 @@ public class MetricEngine {
       EntryValues values = new EntryValues(schema.mergedIndex(source.definition().directory()));
       Map<Integer, Aggregator> pending = new LinkedHashMap<>();
       Map<Integer, String> keys = new HashMap<>();
+      Map<String, Integer> computing = new HashMap<>();
+      Map<String, CompletableFuture<MetricResult>> owned = new HashMap<>();
       for (int i : group) {
         MetricWidget w = widgets.get(i);
         try {
@@ -107,10 +152,22 @@ public class MetricEngine {
           Cached hit = refresh ? null : cached(key);
           if (hit != null) {
             out.put(ids[i], Outcome.ok(hit.result()));
-          } else {
-            pending.put(i, agg);
-            keys.put(i, key);
+            continue;
           }
+          Integer twin = computing.putIfAbsent(key, i);
+          if (twin != null) {
+            sameAs.put(i, twin);
+            continue;
+          }
+          CompletableFuture<MetricResult> mine = new CompletableFuture<>();
+          CompletableFuture<MetricResult> other = inFlight.putIfAbsent(key, mine);
+          if (other != null) {
+            awaited.put(i, other);
+            continue;
+          }
+          owned.put(key, mine);
+          pending.put(i, agg);
+          keys.put(i, key);
         } catch (RuntimeException e) {
           out.put(ids[i], Outcome.failed(e));
         }
@@ -126,33 +183,85 @@ public class MetricEngine {
             if (failed.containsKey(p.getKey())) continue;
             try {
               p.getValue().accept(e);
-            } catch (RuntimeException ex) {
-              failed.put(p.getKey(), ex);
+            } catch (RuntimeException | StackOverflowError ex) {
+              failed.put(p.getKey(), unexpected(ex, widgets.get(p.getKey())));
             }
           }
         });
         for (Map.Entry<Integer, Aggregator> p : pending.entrySet()) {
-          RuntimeException ex = failed.get(p.getKey());
-          if (ex != null) {
-            out.put(ids[p.getKey()], ex instanceof SafeRegex.LimitException
-                ? new Outcome(null, ex.getMessage(), Map.of("transformArg", ex.getMessage()), null)
-                : Outcome.failed(ex));
-            continue;
+          int i = p.getKey();
+          CompletableFuture<MetricResult> mine = owned.get(keys.get(i));
+          RuntimeException ex = failed.get(i);
+          if (ex == null) {
+            // Finishing one widget can fail too (MET-07): it alone fails.
+            try {
+              MetricResult r = relabel(source, widgets.get(i), p.getValue().finish(scan.truncated()));
+              if (scan.truncated()) {
+                List<String> warnings = new ArrayList<>(r.warnings() == null ? List.of() : r.warnings());
+                warnings.add(0, "Only the first " + maxEntries + " entries were analysed");
+                r = new MetricResult(r.kind(), r.total(), true, r.computedAt(), r.rows(), r.series(), r.matrix(), r.distinctValues(), r.stats(), warnings);
+              }
+              store(keys.get(i), r);
+              out.put(ids[i], Outcome.ok(r));
+              mine.complete(r);
+              continue;
+            } catch (RuntimeException | StackOverflowError e) {
+              ex = unexpected(e, widgets.get(i));
+            }
           }
-          MetricResult r = relabel(source, widgets.get(p.getKey()), p.getValue().finish(scan.truncated()));
-          if (scan.truncated()) {
-            List<String> warnings = new ArrayList<>(r.warnings() == null ? List.of() : r.warnings());
-            warnings.add(0, "Only the first " + maxEntries + " entries were analysed");
-            r = new MetricResult(r.kind(), r.total(), true, r.computedAt(), r.rows(), r.series(), r.matrix(), r.distinctValues(), r.stats(), warnings);
-          }
-          store(keys.get(p.getKey()), r);
-          out.put(ids[p.getKey()], Outcome.ok(r));
+          out.put(ids[i], outcome(ex));
+          mine.completeExceptionally(ex);
         }
       } catch (DirectoryException | ApiException e) {
-        for (int i : pending.keySet()) out.put(ids[i], Outcome.failed(e));
+        for (int i : pending.keySet()) {
+          out.put(ids[i], Outcome.failed(e));
+          owned.get(keys.get(i)).completeExceptionally(e);
+        }
+      } finally {
+        // Whatever this scan didn't finish (cancelled, out of time), those waiting compute for themselves.
+        owned.forEach((k, f) -> {
+          f.completeExceptionally(new NotComputed());
+          inFlight.remove(k, f);
+        });
       }
     }
+
+    for (Map.Entry<Integer, CompletableFuture<MetricResult>> a : awaited.entrySet()) {
+      int i = a.getKey();
+      try {
+        out.put(ids[i], Outcome.ok(await(a.getValue())));
+      } catch (NotComputed e) {
+        if (retried) {
+          out.put(ids[i], Outcome.failed(ApiException.conflict("This chart is being computed by another request; try again shortly")));
+        } else {
+          out.put(ids[i], evaluate(user, List.of(widgets.get(i)), new String[] {ids[i]}, false, true).get(ids[i]));
+        }
+      } catch (RuntimeException e) {
+        out.put(ids[i], outcome(e));
+      }
+    }
+    sameAs.forEach((i, twin) -> out.put(ids[i], out.get(ids[twin])));
     return out;
+  }
+
+  /** The result another evaluation is computing, waiting as long as this job may. */
+  private static MetricResult await(CompletableFuture<MetricResult> f) {
+    JobContext job = JobContext.current();
+    long until = System.nanoTime() + MAX_WAIT.toNanos();
+    while (true) {
+      job.checkCancelled();
+      try {
+        return f.get(200, TimeUnit.MILLISECONDS);
+      } catch (TimeoutException e) {
+        if (System.nanoTime() - until > 0) throw new NotComputed();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new NotComputed();
+      } catch (ExecutionException e) {
+        if (e.getCause() instanceof RuntimeException r) throw r;
+        throw new NotComputed();
+      }
+    }
   }
 
   /** Checks the widget against the source and builds its aggregator; throws a 400 naming the bad field. */

@@ -27,6 +27,13 @@ abstract class Aggregator {
   /** Most series a stacked chart shows before folding the rest into "Other" (one categorical palette). */
   static final int MAX_SERIES = 8;
   static final int MAX_TIMELINE_BUCKETS = 1000;
+  /**
+   * Most distinct values (and split values) a distribution keeps apart (MET-04): values first seen
+   * after that are counted together under "Other", so memory doesn't grow with every distinct value.
+   */
+  static final int MAX_DISTINCT = 20_000;
+  /** Where values past {@link #MAX_DISTINCT} are counted: always folded into "Other". */
+  static final String OVERFLOW_KEY = "\u0000overflow";
 
   protected final MetricWidget widget;
   protected final EntryValues values;
@@ -115,20 +122,31 @@ abstract class Aggregator {
       return a;
     }
 
-    private Set<String> buckets(DirectoryEntry entry, String attribute, ValueTransform t, Map<String, String> options, Map<String, String> labelsOut) {
+    /**
+     * The entry's buckets of {@code attribute}, as keys tracked in {@code tracked}: a new key past
+     * {@link #MAX_DISTINCT} is counted as {@link #OVERFLOW_KEY}, and its label isn't kept.
+     */
+    private Set<String> buckets(DirectoryEntry entry, String attribute, ValueTransform t, Map<String, String> options, Map<String, String> labelsOut,
+        Map<String, long[]> tracked) {
       Set<String> keys = new LinkedHashSet<>();
       for (String raw : values.get(entry, attribute)) {
         ValueTransform.Bucket b = t.apply(raw);
         if (b == null) continue;
-        keys.add(b.key());
-        labelsOut.putIfAbsent(b.key(), options.getOrDefault(b.key(), b.label()));
+        String key = b.key();
+        if (!tracked.containsKey(key) && tracked.size() - (tracked.containsKey(OVERFLOW_KEY) ? 1 : 0) - (tracked.containsKey(MISSING_KEY) ? 1 : 0)
+            >= MAX_DISTINCT) {
+          keys.add(OVERFLOW_KEY);
+          continue;
+        }
+        keys.add(key);
+        labelsOut.putIfAbsent(key, options.getOrDefault(key, b.label()));
       }
       return keys;
     }
 
     @Override
     void add(DirectoryEntry entry) {
-      Set<String> keys = buckets(entry, widget.attribute(), transform, optionLabels, labels);
+      Set<String> keys = buckets(entry, widget.attribute(), transform, optionLabels, labels, counts);
       if (keys.isEmpty()) {
         missing++;
         if (!includeMissing) return;
@@ -136,7 +154,7 @@ abstract class Aggregator {
       }
       for (String k : keys) counts.computeIfAbsent(k, x -> new long[1])[0]++;
       if (splitTransform == null) return;
-      Set<String> split = buckets(entry, widget.splitBy(), splitTransform, splitOptionLabels, seriesLabels);
+      Set<String> split = buckets(entry, widget.splitBy(), splitTransform, splitOptionLabels, seriesLabels, seriesTotals);
       if (split.isEmpty()) {
         splitMissing++;
         split = Set.of(MISSING_KEY);
@@ -157,63 +175,69 @@ abstract class Aggregator {
       Comparator<String> byLabel = Comparator.comparing((String k) -> label(k, labels), String.CASE_INSENSITIVE_ORDER);
       Comparator<String> byCount = Comparator.comparingLong((String k) -> -counts.get(k)[0]).thenComparing(byLabel);
       List<String> ordered = counts.keySet().stream()
-          .filter(k -> !MISSING_KEY.equals(k))
+          .filter(k -> !MISSING_KEY.equals(k) && !OVERFLOW_KEY.equals(k))
           .sorted("label".equals(widget.sort()) ? byLabel : byCount)
           .toList();
+      long overflow = counts.containsKey(OVERFLOW_KEY) ? counts.get(OVERFLOW_KEY)[0] : 0;
       int limit = widget.limitOr(10);
       // Folding a single leftover value into "Other" hides its name for nothing.
-      if (ordered.size() == limit + 1) limit++;
+      if (ordered.size() == limit + 1 && overflow == 0) limit++;
       List<String> shown = new ArrayList<>(ordered.subList(0, Math.min(limit, ordered.size())));
       List<String> folded = ordered.subList(shown.size(), ordered.size());
-      if (!folded.isEmpty()) shown.add(OTHER_KEY);
+      if (!folded.isEmpty() || overflow > 0) shown.add(OTHER_KEY);
       if (counts.containsKey(MISSING_KEY)) shown.add(MISSING_KEY);
+      String more = overflow > 0 ? "+" : "";
 
       List<Row> rows = new ArrayList<>();
       for (String k : shown) {
-        long v = OTHER_KEY.equals(k) ? folded.stream().mapToLong(f -> counts.get(f)[0]).sum() : counts.get(k)[0];
+        long v = OTHER_KEY.equals(k) ? folded.stream().mapToLong(f -> counts.get(f)[0]).sum() + overflow : counts.get(k)[0];
         rows.add(new Row(k.startsWith("\u0000") ? k.substring(1) : k,
-            OTHER_KEY.equals(k) ? OTHER_LABEL + " (" + folded.size() + ")" : label(k, labels), v, share(v),
+            OTHER_KEY.equals(k) ? OTHER_LABEL + " (" + folded.size() + more + ")" : label(k, labels), v, share(v),
             OTHER_KEY.equals(k) ? true : null, MISSING_KEY.equals(k) ? true : null));
       }
       if (missing > 0 && !includeMissing) warnings.add(missing + " entries have no value and are not shown");
+      if (overflow > 0) warnings.add("More than " + MAX_DISTINCT + " distinct values: values seen after that are counted under " + OTHER_LABEL);
 
       List<Series> series = null;
       List<List<Long>> matrix = null;
       if (splitTransform != null) {
+        boolean sOverflow = seriesTotals.containsKey(OVERFLOW_KEY);
         List<String> sOrdered = seriesTotals.keySet().stream()
-            .filter(k -> !MISSING_KEY.equals(k))
+            .filter(k -> !MISSING_KEY.equals(k) && !OVERFLOW_KEY.equals(k))
             .sorted(Comparator.comparingLong((String k) -> -seriesTotals.get(k)[0])
                 .thenComparing(k -> label(k, seriesLabels), String.CASE_INSENSITIVE_ORDER))
             .toList();
         int room = MAX_SERIES - (seriesTotals.containsKey(MISSING_KEY) ? 1 : 0);
-        List<String> sShown = new ArrayList<>(sOrdered.size() <= room ? sOrdered : sOrdered.subList(0, room - 1));
+        List<String> sShown = new ArrayList<>(sOrdered.size() <= room && !sOverflow ? sOrdered : sOrdered.subList(0, Math.min(sOrdered.size(), room - 1)));
         Set<String> sFolded = new LinkedHashSet<>(sOrdered.subList(sShown.size(), sOrdered.size()));
-        if (!sFolded.isEmpty()) sShown.add(OTHER_KEY);
+        if (!sFolded.isEmpty() || sOverflow) sShown.add(OTHER_KEY);
         if (seriesTotals.containsKey(MISSING_KEY)) sShown.add(MISSING_KEY);
+        if (sOverflow) warnings.add("More than " + MAX_DISTINCT + " distinct split values: values seen after that are counted under " + OTHER_LABEL);
         series = new ArrayList<>();
         for (String s : sShown) {
           series.add(new Series(s.startsWith("\u0000") ? s.substring(1) : s,
-              OTHER_KEY.equals(s) ? OTHER_LABEL + " (" + sFolded.size() + ")" : label(s, seriesLabels),
+              OTHER_KEY.equals(s) ? OTHER_LABEL + " (" + sFolded.size() + (sOverflow ? "+" : "") + ")" : label(s, seriesLabels),
               OTHER_KEY.equals(s) ? true : null, MISSING_KEY.equals(s) ? true : null));
         }
-        matrix = new ArrayList<>();
-        for (String k : shown) {
-          List<String> rowKeys = OTHER_KEY.equals(k) ? folded : List.of(k);
-          List<Long> line = new ArrayList<>();
-          for (String s : sShown) {
-            long sum = 0;
-            for (String rk : rowKeys) {
-              Map<String, long[]> row = cells.getOrDefault(rk, Map.of());
-              if (OTHER_KEY.equals(s)) {
-                for (String f : sFolded) sum += row.getOrDefault(f, new long[1])[0];
-              } else {
-                sum += row.getOrDefault(s, new long[1])[0];
-              }
-            }
-            line.add(sum);
+        // Each cell present is added once to its row and column (MET-03): folded values and the
+        // overflow go to "Other".
+        Map<String, Integer> rowOf = new HashMap<>();
+        for (int i = 0; i < shown.size(); i++) rowOf.put(shown.get(i), i);
+        Integer otherRow = rowOf.get(OTHER_KEY);
+        Map<String, Integer> colOf = new HashMap<>();
+        for (int j = 0; j < sShown.size(); j++) colOf.put(sShown.get(j), j);
+        Integer otherCol = colOf.get(OTHER_KEY);
+        long[][] sums = new long[shown.size()][sShown.size()];
+        for (Map.Entry<String, Map<String, long[]>> row : cells.entrySet()) {
+          Integer i = rowOf.containsKey(row.getKey()) && !OTHER_KEY.equals(row.getKey()) ? rowOf.get(row.getKey()) : otherRow;
+          if (i == null) continue;
+          for (Map.Entry<String, long[]> cell : row.getValue().entrySet()) {
+            Integer j = colOf.containsKey(cell.getKey()) && !OTHER_KEY.equals(cell.getKey()) ? colOf.get(cell.getKey()) : otherCol;
+            if (j != null) sums[i][j] += cell.getValue()[0];
           }
-          matrix.add(line);
         }
+        matrix = new ArrayList<>();
+        for (long[] line : sums) matrix.add(Arrays.stream(line).boxed().toList());
       }
       return result(truncated, rows, series, matrix, ordered.size(), null);
     }
@@ -298,19 +322,23 @@ abstract class Aggregator {
     MetricResult finish(boolean truncated) {
       List<Row> rows = new ArrayList<>();
       if (!counts.isEmpty()) {
-        List<LocalDate> periods = new ArrayList<>();
-        for (LocalDate d = counts.firstKey(); !d.isAfter(counts.lastKey()); d = unit.next(d)) periods.add(d);
         int keep = Math.min(widget.limitOr(MAX_TIMELINE_BUCKETS), MAX_TIMELINE_BUCKETS);
+        // The last {@code keep} periods only (MET-08): sentinel dates (1601, 9999) a day apart
+        // would otherwise list millions of periods first.
+        LocalDate first = unit.back(counts.lastKey(), keep - 1);
+        if (first.isBefore(counts.firstKey())) first = counts.firstKey();
         long before = 0;
-        if (periods.size() > keep) {
+        if (first.isAfter(counts.firstKey())) {
           if (widget.limit() == null) warnings.add("Only the last " + keep + " periods are shown");
-          for (LocalDate d : periods.subList(0, periods.size() - keep)) before += counts.getOrDefault(d, new long[1])[0];
-          periods = periods.subList(periods.size() - keep, periods.size());
+          for (long[] c : counts.headMap(first, false).values()) before += c[0];
         }
+        List<LocalDate> periods = new ArrayList<>();
+        for (LocalDate d = first; !d.isAfter(counts.lastKey()); d = unit.next(d)) periods.add(d);
         boolean cumulative = Boolean.TRUE.equals(widget.cumulative());
         long running = before;
         for (LocalDate d : periods) {
-          long v = counts.getOrDefault(d, new long[1])[0];
+          long[] c = counts.get(d);
+          long v = c == null ? 0 : c[0];
           running += v;
           double shown = cumulative ? running : v;
           rows.add(new Row(unit.key(d), unit.label(d), shown, share(shown), null, null));
@@ -381,8 +409,9 @@ abstract class Aggregator {
       List<Row> rows = new ArrayList<>();
       boolean integers = Arrays.stream(sorted).allMatch(d -> d == Math.rint(d));
       int bins = widget.bins() != null ? widget.bins() : 10;
-      long span = (long) (max - min) + 1;
-      if (integers && span <= Math.max(bins, widget.bins() == null ? 25 : bins)) {
+      // As a double: max - min can be past Long.MAX_VALUE (AD's accountExpires "never" and 0), MET-07.
+      double span = max - min + 1;
+      if (integers && span >= 1 && span <= Math.max(bins, widget.bins() == null ? 25 : bins)) {
         long[] c = new long[(int) span];
         for (double d : sorted) c[(int) (d - min)]++;
         for (int i = 0; i < span; i++) {

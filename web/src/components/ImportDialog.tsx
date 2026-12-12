@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import type { ImportResult } from '@dsp/shared';
 import { useImportEntries } from '../api/hooks';
 import { Alert, Badge, Button, ErrorAlert, FormRow, Modal } from './ui';
@@ -92,13 +92,20 @@ export function ImportDialog({ open, onClose, definitionId, name }: { open: bool
   const [mode, setMode] = useState<Mode>('upsert');
   const [checked, setChecked] = useState<ImportResult | null>(null);
   const [done, setDone] = useState<ImportResult | null>(null);
+  const [readError, setReadError] = useState<Error | null>(null);
+  // Which file read is the latest: an earlier one that finishes later is dropped.
+  const reading = useRef(0);
+  // While a check or an import runs, nothing may reset it (its result would be lost) or start another (FE-03).
+  const busy = run.isPending;
 
   const reset = () => {
     setChecked(null);
     setDone(null);
+    setReadError(null);
     run.reset();
   };
   const close = () => {
+    if (busy) return;
     reset();
     setText(null);
     setFileName('');
@@ -106,12 +113,14 @@ export function ImportDialog({ open, onClose, definitionId, name }: { open: bool
   };
   const go = (dryRun: boolean) =>
     text !== null &&
+    !busy &&
     run.mutate({ definitionId, format, mode, dryRun, text }, { onSuccess: (r) => (dryRun ? setChecked(r) : setDone(r)) });
 
   return (
     <Modal
       open={open}
       onClose={close}
+      dismissible={!busy}
       wide
       title={`Import into ${name}`}
       footer={
@@ -121,15 +130,17 @@ export function ImportDialog({ open, onClose, definitionId, name }: { open: bool
           </Button>
         ) : (
           <>
-            <Button onClick={close}>Cancel</Button>
-            <Button onClick={() => go(true)} disabled={text === null} loading={run.isPending && !checked}>
+            <Button onClick={close} disabled={busy}>
+              Cancel
+            </Button>
+            <Button onClick={() => go(true)} disabled={text === null || busy} loading={busy && !checked}>
               Check file
             </Button>
             <Button
               variant="primary"
               onClick={() => go(false)}
-              disabled={!checked || checked.created + checked.updated === 0}
-              loading={run.isPending && !!checked}
+              disabled={!checked || checked.created + checked.updated === 0 || busy}
+              loading={busy && !!checked}
             >
               Import {checked ? checked.created + checked.updated : ''} {checked && checked.created + checked.updated === 1 ? 'entry' : 'entries'}
             </Button>
@@ -150,14 +161,22 @@ export function ImportDialog({ open, onClose, definitionId, name }: { open: bool
               className="input"
               type="file"
               accept=".csv,.ldif,.txt,text/csv,text/plain"
+              disabled={busy}
               onChange={async (e) => {
                 const f = e.target.files?.[0];
+                const seq = ++reading.current;
                 reset();
-                if (!f) return setText(null);
+                setText(null);
+                if (!f) return;
                 setFileName(f.name);
                 if (/\.ldif$/i.test(f.name)) setFormat('ldif');
                 else if (/\.csv$/i.test(f.name)) setFormat('csv');
-                setText(await readText(f));
+                try {
+                  const read = await readText(f);
+                  if (seq === reading.current) setText(read);
+                } catch (err) {
+                  if (seq === reading.current) setReadError(err instanceof Error ? err : new Error('The file could not be read'));
+                }
               }}
             />
           </FormRow>
@@ -166,6 +185,7 @@ export function ImportDialog({ open, onClose, definitionId, name }: { open: bool
               id={`${id}-format`}
               className="input"
               value={format}
+              disabled={busy}
               onChange={(e) => {
                 setFormat(e.target.value as Format);
                 reset();
@@ -180,6 +200,7 @@ export function ImportDialog({ open, onClose, definitionId, name }: { open: bool
               id={`${id}-mode`}
               className="input"
               value={mode}
+              disabled={busy}
               onChange={(e) => {
                 setMode(e.target.value as Mode);
                 reset();
@@ -192,7 +213,7 @@ export function ImportDialog({ open, onClose, definitionId, name }: { open: bool
           </FormRow>
         </div>
         {fileName && <div className="muted small">{fileName}</div>}
-        <ErrorAlert error={run.error} />
+        <ErrorAlert error={readError ?? run.error} />
         {done ? (
           <>
             <Alert tone={done.failed ? 'warning' : 'success'}>

@@ -41,6 +41,7 @@ import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Base64;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -441,6 +442,22 @@ public class EntryService {
       if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) return false;
       throw e;
     }
+  }
+
+  /**
+   * Of {@code dns}, those ({@link LdapDirectory#normalDn normalized}) that belong to the definition
+   * and match {@code extra}, as {@link #matchesInNamespace} decides for one, in a few searches
+   * ({@link LdapDirectory#findByDn}). DNs outside the definition, invalid or missing don't match.
+   */
+  public Set<String> matchingInNamespace(DirectoryDefinition def, Collection<String> dns, Filter extra) {
+    List<String> inside = dns.stream().filter(dn -> {
+      if (!Dns.isValid(dn)) return false;
+      int depth = Dns.depthBelow(dn, def.baseDn());
+      return depth >= 1 && !("one".equals(def.scope()) && depth != 1);
+    }).toList();
+    if (inside.isEmpty()) return Set.of();
+    Filter f = extra == null ? baseFilter(def, form(def)) : Filter.createANDFilter(baseFilter(def, form(def)), extra);
+    return ldap(def).findByDn(inside, f, List.of("1.1")).keySet();
   }
 
   /**

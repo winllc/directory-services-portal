@@ -835,7 +835,11 @@ What changes for a governed directory:
   and such requests don't appear under *To review*. The console's workflow decides.
 - **Groups governance closes** (not requestable there, or computed by a syncd rule) show as
   closed to requests. Lookups are cached for five minutes; when the console can't be reached,
-  groups show as closed rather than offering a request that would fail.
+  groups show as closed rather than offering a request that would fail. A group search waits at
+  most 1.5 s for the console: groups it hasn't answered for by then show as closed, and are
+  offered on a later search once its answer has arrived. A lookup times out after 4 s and a
+  failure is remembered for a minute; after five failures in a row the portal stops asking for
+  30 s, then tries one lookup.
 - **My requests** reads each open governed request's state from the console and mirrors it:
   completed becomes approved, rejected and failed become rejected, cancelled becomes cancelled;
   the link opens it in the governance portal. A governed request is withdrawn there, not here.
@@ -909,8 +913,11 @@ dashboard shows them again, with the time they were computed, and does not compu
 **Refresh** (**Refresh counts** on the home page) recomputes them; saving a dashboard recomputes
 that dashboard. After the browser page is reloaded, the server answers from its own cache for
 `METRICS_CACHE_SECONDS` and computes afresh after that. Charts that read the same directory share
-one paged scan of it. Charts that take longer than `METRICS_WAIT_MILLIS` to compute continue in
-the background (see [Background tasks](#background-tasks)).
+one paged scan of it; identical charts on one dashboard are computed once, and when several people
+ask for the same chart at the same time it is computed once for all of them. Charts that take
+longer than `METRICS_WAIT_MILLIS` to compute continue in the background (see
+[Background tasks](#background-tasks)). A chart that can't be computed from the entries shows an
+error on its own; the dashboard's other charts are unaffected.
 
 - Administrators may chart any attribute of a directory's object classes. Everyone else is
   limited to the attributes the directory shows them (form fields, list columns, title) and the
@@ -924,6 +931,9 @@ the background (see [Background tasks](#background-tasks)).
   matched.
 - At most `METRICS_MAX_ENTRIES` entries are read per directory; larger results are marked as
   partial.
+- A breakdown tells apart at most 20,000 distinct values; values first seen after that are
+  counted under "Other" (shown as, say, "Other (19995+)") and the chart says so. An "over time"
+  chart shows at most its last 1000 periods; a running total still includes earlier entries.
 
 ### Data analysis
 *Admin → Data analysis*

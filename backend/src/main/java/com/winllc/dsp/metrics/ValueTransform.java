@@ -153,6 +153,8 @@ public final class ValueTransform {
       }
     }
     if (s.length() >= 10 && Character.isDigit(s.charAt(0))) {
+      LocalDate utc = generalizedUtcDate(s);
+      if (utc != null) return utc;
       try {
         return StaticUtils.decodeGeneralizedTime(s).toInstant().atZone(ZoneOffset.UTC).toLocalDate();
       } catch (ParseException | RuntimeException e) {
@@ -160,6 +162,43 @@ public final class ValueTransform {
       }
     }
     return null;
+  }
+
+  /**
+   * The date of a UTC GeneralizedTime in its usual form ({@code 20260314093000Z},
+   * {@code 20260314093000.0Z}) read from its first eight digits (MET-09): no date-format object
+   * per value, and no JVM-wide time-zone lookup. Null for any other form (and for a date or time
+   * out of range, or before 1600), which the full parser decides.
+   */
+  static LocalDate generalizedUtcDate(String s) {
+    int n = s.length();
+    if (n < 15 || s.charAt(n - 1) != 'Z') return null;
+    for (int i = 0; i < 14; i++) if (!isAsciiDigit(s.charAt(i))) return null;
+    if (n > 15) {
+      if (s.charAt(14) != '.' || n == 16) return null;
+      for (int i = 15; i < n - 1; i++) if (!isAsciiDigit(s.charAt(i))) return null;
+    }
+    // Before 1600 the full parser reads dates on the Julian calendar: left to it.
+    if (num(s, 0, 4) < 1600) return null;
+    int hour = num(s, 8, 10);
+    int minute = num(s, 10, 12);
+    int second = num(s, 12, 14);
+    if (hour > 23 || minute > 59 || second > 59) return null;
+    try {
+      return LocalDate.of(num(s, 0, 4), num(s, 4, 6), num(s, 6, 8));
+    } catch (java.time.DateTimeException e) {
+      return null;
+    }
+  }
+
+  private static boolean isAsciiDigit(char c) {
+    return c >= '0' && c <= '9';
+  }
+
+  private static int num(String s, int from, int to) {
+    int v = 0;
+    for (int i = from; i < to; i++) v = v * 10 + (s.charAt(i) - '0');
+    return v;
   }
 
   /** Calendar periods used by date transforms and timelines. */
@@ -194,6 +233,17 @@ public final class ValueTransform {
         case MONTH -> start.plusMonths(1);
         case QUARTER -> start.plusMonths(3);
         case YEAR -> start.plusYears(1);
+      };
+    }
+
+    /** The start of the period {@code n} periods before the one starting at {@code start}. */
+    public LocalDate back(LocalDate start, int n) {
+      return switch (this) {
+        case DAY -> start.minusDays(n);
+        case WEEK -> start.minusWeeks(n);
+        case MONTH -> start.minusMonths(n);
+        case QUARTER -> start.minusMonths(3L * n);
+        case YEAR -> start.minusYears(n);
       };
     }
 

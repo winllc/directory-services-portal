@@ -194,19 +194,17 @@ public class DirectoryOptions {
     Filter base = baseFilter(src);
     Map<String, OptionItem> found = new LinkedHashMap<>();
     if (src.valueIsDn()) {
-      for (String v : wanted) {
-        if (!Dns.isValid(v)) continue;
+      List<String> inside = wanted.stream().filter(v -> {
+        if (!Dns.isValid(v)) return false;
         int depth = Dns.depthBelow(v, src.baseDn());
-        if (depth < 1 || ("one".equals(src.scope()) && depth != 1)) continue;
-        List<DirectoryEntry> hit;
-        try {
-          hit = directory.search(v, SearchScope.BASE, base, 1, attributes(src)).entries();
-        } catch (DirectoryException e) {
-          if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) continue;
-          throw e;
-        }
-        if (!hit.isEmpty()) {
-          OptionItem o = options(src, hit).get(0);
+        return depth >= 1 && !("one".equals(src.scope()) && depth != 1);
+      }).toList();
+      // A few searches for all of them, not one read per value (ENT-03).
+      Map<String, DirectoryEntry> hits = inside.isEmpty() ? Map.of() : directory.findByDn(inside, base, attributes(src));
+      for (String v : inside) {
+        DirectoryEntry hit = hits.get(LdapDirectory.normalDn(v));
+        if (hit != null) {
+          OptionItem o = options(src, List.of(hit)).get(0);
           found.put(v, new OptionItem(v, o.label(), o.description()));
         }
       }

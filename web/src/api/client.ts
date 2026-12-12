@@ -70,6 +70,22 @@ async function request<T>(method: Method, url: string, body?: unknown, contentTy
   return data as T;
 }
 
+/**
+ * The error a failed response stands for, for callers that fetch themselves (file downloads):
+ * with the same session-expiry and license handling as every other request (FE-08).
+ */
+export async function responseError(res: Response, fallback: string): Promise<ApiError> {
+  let err: { error?: string; details?: Record<string, string>; code?: string } = {};
+  try {
+    err = ((await res.json()) as typeof err | null) ?? {};
+  } catch {
+    // not JSON
+  }
+  if (res.status === 401) onUnauthorized?.(err.code === 'session_expired' ? err.error : undefined);
+  if (res.status === 403 && (err.code === 'license_required' || err.code === 'license_read_only')) onLicenseRefusal?.(err.code);
+  return new ApiError(res.status, err.error ?? `${fallback} (${res.status})`, err.details, err.code);
+}
+
 export const api = {
   get: <T>(url: string, options?: RequestOptions) => request<T>('GET', url, undefined, undefined, options),
   post: <T>(url: string, body?: unknown, options?: RequestOptions) => request<T>('POST', url, body ?? {}, undefined, options),

@@ -32,6 +32,7 @@ import com.winllc.dsp.web.ApiException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -50,6 +51,8 @@ import org.springframework.stereotype.Service;
 public class AnalysisService {
   /** Most distinct DNs looked up by one run's {@code dnExists} rules. */
   static final int MAX_DN_LOOKUPS = 5_000;
+  /** Referenced DNs checked between two looks at whether the job was cancelled. */
+  static final int DN_CHECK_CHUNK = 1_000;
   private static final int MAX_VALUES_SHOWN = 10;
   private static final int MAX_VALUE_LENGTH = 200;
 
@@ -474,12 +477,15 @@ public class AnalysisService {
       }
     }
 
-    // dnExists: look each distinct DN up once.
+    // dnExists: look each distinct DN up once, many DNs a search (ANA-03).
     if (!references.isEmpty()) {
       JobContext job = JobContext.current();
       job.phase("Checking referenced entries", null);
       // Looked up in the directory of the entry that refers to it (each source's definition's).
       Map<String, Boolean> exists = new HashMap<>();
+      Set<String> planned = new HashSet<>();
+      Map<String, LdapDirectory> byId = new LinkedHashMap<>();
+      Map<String, List<String>> dnsById = new LinkedHashMap<>();
       boolean capped = false;
       for (Map<String, List<Holder>> m : references.values()) {
         for (Map.Entry<String, List<Holder>> ref : m.entrySet()) {
@@ -487,14 +493,25 @@ public class AnalysisService {
           for (Holder h : ref.getValue()) {
             LdapDirectory ldap = sources.ldap(resolved.get(h.source()));
             String key = ldap.id() + "\u0000" + dn;
-            if (exists.containsKey(key)) continue;
-            if (exists.size() >= MAX_DN_LOOKUPS) {
+            if (planned.contains(key)) continue;
+            if (planned.size() >= MAX_DN_LOOKUPS) {
               capped = true;
               break;
             }
-            exists.put(key, ldap.get(dn, List.of("1.1")) != null);
-            job.checkCancelled();
+            planned.add(key);
+            byId.putIfAbsent(ldap.id(), ldap);
+            dnsById.computeIfAbsent(ldap.id(), k -> new ArrayList<>()).add(dn);
           }
+        }
+      }
+      for (Map.Entry<String, List<String>> d : dnsById.entrySet()) {
+        LdapDirectory ldap = byId.get(d.getKey());
+        List<String> dns = d.getValue();
+        for (int from = 0; from < dns.size(); from += DN_CHECK_CHUNK) {
+          List<String> chunk = dns.subList(from, Math.min(dns.size(), from + DN_CHECK_CHUNK));
+          Set<String> found = ldap.findByDn(chunk, null, List.of("1.1")).keySet();
+          for (String dn : chunk) exists.put(ldap.id() + "\u0000" + dn, found.contains(LdapDirectory.normalDn(dn)));
+          job.checkCancelled();
         }
       }
       if (capped) warnings.add("Only the first " + MAX_DN_LOOKUPS + " referenced DNs were checked");

@@ -8,6 +8,7 @@ import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.ldap.Directories;
 import com.winllc.dsp.ldap.DirectoryException;
 import com.winllc.dsp.ldap.Dns;
+import com.winllc.dsp.ldap.LdapDirectory;
 import com.winllc.dsp.model.AccessLevel;
 import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.DirectoryEntry;
@@ -81,7 +82,13 @@ public class GroupService {
   private static final Logger log = LoggerFactory.getLogger(GroupService.class);
   /** Most groups a lookup returns. */
   static final int SEARCH_LIMIT = 100;
-  /** Most groups read per definition for one lookup, "my groups" or the groups someone owns. */
+  /**
+   * How long a group list waits for governance to say which groups take requests; groups it hasn't
+   * answered for by then aren't offered (as when it can't be reached), and its later answers are
+   * kept for the next list.
+   */
+  static final java.time.Duration GOVERNANCE_BUDGET = java.time.Duration.ofMillis(1_500);
+  /** Most groups read per definition for the groups someone owns (reviewing requests). */
   static final int SCAN_LIMIT = 1_000;
   static final int MEMBERS_PAGE = 25;
   static final int HISTORY_PAGE = 20;
@@ -525,22 +532,32 @@ public class GroupService {
     boolean truncated = false;
     for (DirectoryDefinition def : defs) {
       FormField member = memberField(def);
-      Set<String> mine = dnsMatching(def, q, memberFilter(user, member));
       Map<String, String> until = new HashMap<>();
       for (MembershipExpiries.Expiry x : expiries.ofMember(def.id(), memberValue(user, member))) until.put(normal(x.groupDn()), x.until());
-      Filter rf = requestFilter(def);
-      Set<String> requestable = rf == null ? null : dnsMatching(def, q, rf);
-      Filter of = openFilter(def);
-      Set<String> open = of == null ? Set.of() : dnsMatching(def, q, of);
       boolean editor = canEdit(user, def);
-      boolean governed = governedSystem(def) != null;
+      String system = governedSystem(def);
+      boolean governed = system != null;
       var found = entries.searchInNamespace(def, q, onlyMine ? memberFilter(user, member) : null, SEARCH_LIMIT, displayAttributes(def));
       truncated |= found.truncated();
+      // Membership and the request and open-group filters, for the groups shown only (GRP-14).
+      List<String> shown = found.entries().stream().map(DirectoryEntry::dn).toList();
+      Set<String> mine = onlyMine ? shown.stream().map(GroupService::normal).collect(java.util.stream.Collectors.toSet())
+          : entries.matchingInNamespace(def, shown, memberFilter(user, member));
+      Filter rf = requestFilter(def);
+      Set<String> requestable = rf == null ? null : entries.matchingInNamespace(def, shown, rf);
+      Filter of = governed ? null : openFilter(def);
+      Set<String> open = of == null ? Set.of() : entries.matchingInNamespace(def, shown, of);
+      // Governance, asked once for the groups that need it, within a time budget (GRP-01).
+      Map<String, GovernanceClient.Lookup> governance = governed ? this.governance.lookupAll(system, shown.stream()
+          .filter(dn -> !mine.contains(normal(dn)) && (requestable == null || requestable.contains(normal(dn)))).toList(), GOVERNANCE_BUDGET)
+          : Map.of();
       for (DirectoryEntry e : found.entries()) {
         String key = normal(e.dn());
         boolean isMember = mine.contains(key);
         boolean owner = names(e.values(def.groups().ownerAttributeOrDefault()), user);
-        boolean takesRequests = (requestable == null || requestable.contains(key)) && (isMember || governanceAllows(def, e.dn()));
+        // A group governance didn't answer for in time isn't offered, as when it can't be reached.
+        boolean allowed = isMember || !governed || (governance.containsKey(e.dn()) && governance.get(e.dn()).requestable());
+        boolean takesRequests = (requestable == null || requestable.contains(key)) && allowed;
         out.add(new GroupSummary(def.id(), def.name(), e.dn(), title(def, e), e.first("description"), isMember, owner, owner || editor,
             takesRequests, takesRequests && !governed && open.contains(key) && !privileged(e.dn()), pending.get(def.id() + "|" + key),
             isMember ? until.get(key) : null));
@@ -743,6 +760,98 @@ public class GroupService {
     return change;
   }
 
+  /** Members' entries by DN value, read {@value LdapDirectory#DN_BATCH} at a time; members that can't be read are left out. */
+  static Map<String, DirectoryEntry> membersByDn(Directories.Directory dir, List<String> values, List<String> attributes) {
+    Map<String, DirectoryEntry> out = new HashMap<>();
+    for (int from = 0; from < values.size(); from += LdapDirectory.DN_BATCH) {
+      List<String> chunk = values.subList(from, Math.min(values.size(), from + LdapDirectory.DN_BATCH));
+      Map<String, DirectoryEntry> found;
+      try {
+        found = dir.ldap().findByDn(chunk, null, attributes);
+      } catch (DirectoryException e) {
+        continue;
+      }
+      for (String v : chunk) {
+        DirectoryEntry p = found.get(LdapDirectory.normalDn(v));
+        if (p != null) out.put(v, p);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Members' entries by login value (memberUid), as the sign-in filter finds them: one search for
+   * an OR of {@value LdapDirectory#DN_BATCH} values' filters, the entries matched back to values
+   * by the filter itself (the first one found for each, as a search for that value alone would).
+   */
+  static Map<String, DirectoryEntry> membersByLogin(Directories.Directory dir, List<String> values, List<String> attributes) {
+    Map<String, DirectoryEntry> out = new HashMap<>();
+    // The entries' attributes the sign-in filter tests, so it can be applied to them here.
+    Set<String> read = new java.util.LinkedHashSet<>(attributes);
+    filterAttributes(People.userFilter(dir.config(), "x"), read);
+    List<String> requested = List.copyOf(read);
+    for (int from = 0; from < values.size(); from += LdapDirectory.DN_BATCH) {
+      List<String> chunk = values.subList(from, Math.min(values.size(), from + LdapDirectory.DN_BATCH));
+      Map<String, Filter> filters = new LinkedHashMap<>();
+      for (String v : chunk) filters.putIfAbsent(v, People.userFilter(dir.config(), Filter.encodeValue(v)));
+      LdapDirectory.Result found;
+      try {
+        found = dir.ldap().search(dir.config().effectiveUserSearchBase(), com.unboundid.ldap.sdk.SearchScope.SUB,
+            Filter.createORFilter(List.copyOf(filters.values())), chunk.size() * 2 + 10, requested);
+      } catch (DirectoryException e) {
+        continue;
+      }
+      List<com.unboundid.ldap.sdk.Entry> entries = found.entries().stream().map(GroupService::sdkEntry).toList();
+      // Read alone below: values the search may have cut short, or whose filter can't be applied here.
+      List<String> unsure = new ArrayList<>();
+      for (Map.Entry<String, Filter> f : filters.entrySet()) {
+        DirectoryEntry p = null;
+        boolean known = !found.truncated();
+        for (int i = 0; i < entries.size(); i++) {
+          try {
+            if (f.getValue().matchesEntry(entries.get(i))) {
+              p = found.entries().get(i);
+              break;
+            }
+          } catch (LDAPException e) {
+            known = false;
+            break;
+          }
+        }
+        if (p != null) out.put(f.getKey(), p);
+        else if (!known) unsure.add(f.getKey());
+      }
+      for (String v : unsure) {
+        try {
+          List<DirectoryEntry> one = dir.ldap().search(dir.config().effectiveUserSearchBase(), com.unboundid.ldap.sdk.SearchScope.SUB,
+              filters.get(v), 1, attributes).entries();
+          if (!one.isEmpty()) out.put(v, one.get(0));
+        } catch (DirectoryException e) {
+          // Exported by its value alone.
+        }
+      }
+    }
+    return out;
+  }
+
+  private static void filterAttributes(Filter f, Set<String> out) {
+    switch (f.getFilterType()) {
+      case Filter.FILTER_TYPE_AND, Filter.FILTER_TYPE_OR -> {
+        for (Filter c : f.getComponents()) filterAttributes(c, out);
+      }
+      case Filter.FILTER_TYPE_NOT -> filterAttributes(f.getNOTComponent(), out);
+      default -> {
+        if (f.getAttributeName() != null) out.add(f.getAttributeName());
+      }
+    }
+  }
+
+  private static com.unboundid.ldap.sdk.Entry sdkEntry(DirectoryEntry e) {
+    com.unboundid.ldap.sdk.Entry out = new com.unboundid.ldap.sdk.Entry(e.dn());
+    e.attributes().forEach((name, values) -> out.addAttribute(name, values.toArray(String[]::new)));
+    return out;
+  }
+
   /**
    * Adds people to and removes values (people or groups) from the group's owners, for those who
    * manage it, when its directory lets owners do so. The group keeps at least one owner.
@@ -807,21 +916,12 @@ public class GroupService {
     for (MembershipExpiries.Expiry x : expiries.ofGroup(def.id(), group.dn())) until.put(normal(x.member()), x.until());
     String login = dir.config().getUsernameAttribute();
     List<String> attributes = List.of("displayName", "cn", login, "mail");
+    // The members' entries, many a search (GRP-12): a member not found, or not readable, is exported by its value alone.
+    Map<String, DirectoryEntry> people = dnValued ? membersByDn(dir, exported, attributes) : membersByLogin(dir, exported, attributes);
     StringBuilder out = new StringBuilder(Csv.BOM);
     Csv.row(out, List.of("name", "login", "mail", "dn", "until"));
     for (String v : exported) {
-      DirectoryEntry p = null;
-      try {
-        if (dnValued) {
-          if (Dns.isValid(v)) p = dir.ldap().get(v, attributes);
-        } else {
-          List<DirectoryEntry> found = dir.ldap().search(dir.config().effectiveUserSearchBase(), com.unboundid.ldap.sdk.SearchScope.SUB,
-              People.userFilter(dir.config(), Filter.encodeValue(v)), 1, attributes).entries();
-          if (!found.isEmpty()) p = found.get(0);
-        }
-      } catch (DirectoryException ignored) {
-        // Not readable or gone: exported by its value alone.
-      }
+      DirectoryEntry p = people.get(v);
       String name = p == null ? null : p.first("displayName") != null ? p.first("displayName") : p.first("cn");
       String uid = p != null && p.first(login) != null ? p.first(login) : dnValued ? "" : v;
       Csv.row(out, List.of(name != null ? name : dnValued ? Dns.rdnValue(v) : v, uid, p == null || p.first("mail") == null ? "" : p.first("mail"),

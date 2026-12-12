@@ -54,6 +54,9 @@ export function DirectorySearchSelect({
 
   const results = useMemo(() => (enough ? (search.data?.options ?? []).filter((o) => !values.includes(o.value)) : []), [enough, search.data, values]);
   const typed = query.trim();
+  // The results answer what is typed only once the debounce has caught up and their search has
+  // answered: until then Enter would pick a match for the previous text (FE-05).
+  const settled = !enough || (q === typed && !search.isPlaceholderData && !search.isFetching);
   const canAddCustom = !!field.allowCustomValues && typed !== '' && !values.includes(typed) && !results.some((o) => o.value === typed);
   const isDn = field.dropdown?.type === 'ldap' && field.dropdown.valueAttribute.toLowerCase() === 'dn';
   const labelOf = (v: string) => seen.get(v)?.label ?? (isDn ? rdnValue(v) : v);
@@ -77,6 +80,7 @@ export function DirectorySearchSelect({
       setActive((a) => Math.max(a - 1, 0));
     } else if (e.key === 'Enter') {
       e.preventDefault();
+      if (!settled) return;
       if (results[active]) pick(results[active].value);
       else if (canAddCustom) pick(typed);
     } else if (e.key === 'Backspace' && query === '' && values.length) {
