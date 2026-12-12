@@ -1074,6 +1074,10 @@
             "crlDir": {
               "type": "string"
             },
+            "allowedHosts": {
+              "description": "ENS_X509_REVOCATION_ALLOWED_HOSTS: hosts of certificates' OCSP responders and CRL distribution points that may be loopback addresses.",
+              "type": ["array", "string"]
+            },
             "fail": {
               "description": "ENS_X509_REVOCATION_FAIL. Empty: open while mode is empty, closed once mode is set.",
               "type": "string",
@@ -1642,6 +1646,9 @@
           "properties": {
             "url": {
               "type": "string"
+            },
+            "allowHttp": {
+              "type": "boolean"
             },
             "portalUrl": {
               "type": "string"

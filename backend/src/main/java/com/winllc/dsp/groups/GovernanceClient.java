@@ -1,12 +1,15 @@
 package com.winllc.dsp.groups;
 
+import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.web.ApiException;
+import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.net.URI;
 import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.time.Clock;
 import java.time.Duration;
@@ -19,8 +22,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.CompletionStage;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.Flow;
 import java.util.concurrent.Semaphore;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -44,6 +49,12 @@ import tools.jackson.databind.json.JsonMapper;
  * {@value #BREAKER_FAILURES} failures in a row every call fails at once for {@link #BREAKER_OPEN}
  * (then one call tries the console again). Group searches use {@link #lookupAll}, which asks for
  * the groups it doesn't know in parallel and waits a bounded time for the answers.
+ *
+ * <p>What the console sends is bounded and not passed on to users (GRP-20): an answer over
+ * {@link #MAX_ANSWER_BYTES} fails the call unread, and an error is shown to people as a fixed
+ * message for its status, its details (the console's own message, a network error) going to the
+ * log. The token is sent only to an https address, or over http where {@link
+ * GovernanceProperties#secureTransport} allows it.
  */
 @Component
 public class GovernanceClient {
@@ -63,6 +74,15 @@ public class GovernanceClient {
   static final Duration BREAKER_OPEN = Duration.ofSeconds(30);
   /** Lookups {@link #lookupAll} has in flight at once, for every search together. */
   static final int MAX_IN_FLIGHT = 16;
+  /** The largest answer read: the console's answers are a few hundred bytes. */
+  static final int MAX_ANSWER_BYTES = 256 * 1024;
+  /** A request id as the portal keeps it and links to: letters, digits and . _ : - (GRP-20). */
+  private static final java.util.regex.Pattern REQUEST_ID = java.util.regex.Pattern.compile("[A-Za-z0-9][A-Za-z0-9._:-]{0,127}");
+  /** The longest state and detail kept from a request's state, shown to its requester. */
+  static final int MAX_STATE_CHARS = 64;
+  static final int MAX_DETAIL_CHARS = 1000;
+  /** What people are told when the console can't be reached; the cause goes to the log. */
+  static final String UNREACHABLE = "The governance console can't be reached; try again later";
 
   /** An entitlement as governance knows it: {@code managedBy} is grant, rule or unmanaged. */
   public record Lookup(String id, boolean known, boolean requestable, String managedBy) {}
@@ -138,11 +158,18 @@ public class GovernanceClient {
     probing.set(false);
   }
 
+  /** The console didn't answer; {@code why} (a network error) is logged, not shown. */
   private static ApiException unreachable(String why) {
-    return new ApiException(HttpStatus.BAD_GATEWAY, "The governance console can't be reached" + (why == null || why.isBlank() ? "" : ": " + why));
+    if (why != null && !why.isBlank()) log.warn("The governance console can't be reached: {}", LogSafe.of(why));
+    return new ApiException(HttpStatus.BAD_GATEWAY, UNREACHABLE);
   }
 
   private HttpRequest request(String method, String path, Object body, Duration timeout, String idempotencyKey) {
+    if (!props.secureTransport()) {
+      // StartupChecks refuses such a setting; this keeps the token off the wire if it changes later.
+      log.error("Not calling the governance console: GOVERNANCE_URL is not https (see GOVERNANCE_ALLOW_HTTP)");
+      throw new ApiException(HttpStatus.BAD_GATEWAY, UNREACHABLE);
+    }
     HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(props.base() + path)).timeout(timeout)
         .header("Authorization", "Bearer " + props.token()).header("Accept", "application/json");
     if (idempotencyKey != null) b.header("Idempotency-Key", idempotencyKey);
@@ -155,7 +182,7 @@ public class GovernanceClient {
   }
 
   private static ApiException refused() {
-    return unreachable("it hasn't been answering; try again in a minute");
+    return new ApiException(HttpStatus.BAD_GATEWAY, "The governance console hasn't been answering; try again in a minute");
   }
 
   private JsonNode call(String method, String path, Object body, Duration timeout) {
@@ -175,7 +202,7 @@ public class GovernanceClient {
   private JsonNode send(String method, String path, Object body, Duration timeout, String idempotencyKey) {
     HttpResponse<String> res;
     try {
-      res = http.send(request(method, path, body, timeout, idempotencyKey), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8));
+      res = http.send(request(method, path, body, timeout, idempotencyKey), CappedBody.handler(MAX_ANSWER_BYTES));
     } catch (IOException e) {
       failed();
       throw unreachable(e.getMessage());
@@ -202,15 +229,18 @@ public class GovernanceClient {
       json = mapper.createObjectNode();
     }
     if (s >= 200 && s < 300) return json;
-    String message = json.has("message") ? json.get("message").asString() : "the governance console answered " + s;
-    HttpStatus status = switch (s) {
-      case 400 -> HttpStatus.BAD_REQUEST;
-      case 403 -> HttpStatus.FORBIDDEN;
-      case 404 -> HttpStatus.NOT_FOUND;
-      case 409 -> HttpStatus.CONFLICT;
-      default -> HttpStatus.BAD_GATEWAY;
+    // The console's own message can hold internal detail (hosts, queries, traces): logged, and
+    // people see a fixed message for the status (GRP-20).
+    String detail = json.path("message").isString() ? json.path("message").asString() : "";
+    if (s == 404) log.debug("The governance console answered 404: {}", LogSafe.of(detail));
+    else log.warn("The governance console answered {}: {}", s, LogSafe.of(detail));
+    throw switch (s) {
+      case 400 -> new ApiException(HttpStatus.BAD_REQUEST, "The governance console refused this request");
+      case 403 -> new ApiException(HttpStatus.FORBIDDEN, "The governance console doesn't allow this request");
+      case 404 -> new ApiException(HttpStatus.NOT_FOUND, "The governance console doesn't know this group or request");
+      case 409 -> new ApiException(HttpStatus.CONFLICT, "The governance console already has a conflicting request or access");
+      default -> new ApiException(HttpStatus.BAD_GATEWAY, "The governance console couldn't handle this; try again later");
     };
-    throw new ApiException(status, "Governance: " + message);
   }
 
   private static String enc(String s) {
@@ -317,7 +347,7 @@ public class GovernanceClient {
       return null;
     }
     try {
-      http.sendAsync(request("GET", lookupPath(system, dn), null, LOOKUP_TIMEOUT, null), HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
+      http.sendAsync(request("GET", lookupPath(system, dn), null, LOOKUP_TIMEOUT, null), CappedBody.handler(MAX_ANSWER_BYTES))
           .whenComplete((res, err) -> {
             pending.remove(key, f);
             inFlight.release();
@@ -371,12 +401,92 @@ public class GovernanceClient {
     if (until != null) item.put("ends_at", java.time.LocalDate.parse(until).plusDays(1) + "T00:00:00Z");
     body.put("items", List.of(item));
     JsonNode j = call("POST", "/api/v1/governance/requests", body, TIMEOUT, key);
-    return new Remote(j.get("id").asString(), j.path("state").asString(""), "");
+    String id = j.path("id").isString() || j.path("id").isNumber() ? j.path("id").asString() : "";
+    if (!REQUEST_ID.matcher(id).matches()) {
+      // Accepted, but with no id the portal can follow or link to (GRP-20): an error, not a crash.
+      log.warn("The governance console accepted a request (Idempotency-Key {}) without a usable request id: {}", LogSafe.of(key),
+          LogSafe.of(id));
+      throw new ApiException(HttpStatus.BAD_GATEWAY, "The governance console's answer had no request id; ask an administrator to check the request in the console");
+    }
+    return new Remote(id, text(j, "state", MAX_STATE_CHARS), "");
   }
 
   /** Where request {@code id} (made through this token) stands. */
   public Remote state(String id) {
     JsonNode j = call("GET", "/api/v1/governance/requests/" + enc(id) + "/state", null, TIMEOUT);
-    return new Remote(id, j.path("state").asString(""), j.path("detail").asString(""));
+    return new Remote(id, text(j, "state", MAX_STATE_CHARS), text(j, "detail", MAX_DETAIL_CHARS));
+  }
+
+  /** A text field of an answer, cut to {@code max} characters; "" when it is missing or not text. */
+  private static String text(JsonNode j, String field, int max) {
+    JsonNode v = j.path(field);
+    String s = v.isString() ? v.asString() : "";
+    return s.length() > max ? s.substring(0, max) : s;
+  }
+
+  /**
+   * An answer of at most {@code max} bytes, as UTF-8 text. A longer one (as declared, or as it
+   * arrives) fails the call with an IOException and is not read further (GRP-20).
+   */
+  static final class CappedBody implements HttpResponse.BodySubscriber<String> {
+    private final int max;
+    private final long declared;
+    private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
+    private final CompletableFuture<String> body = new CompletableFuture<>();
+    private Flow.Subscription subscription;
+
+    private CappedBody(int max, long declared) {
+      this.max = max;
+      this.declared = declared;
+    }
+
+    static HttpResponse.BodyHandler<String> handler(int max) {
+      return info -> new CappedBody(max, info.headers().firstValueAsLong("Content-Length").orElse(-1));
+    }
+
+    @Override
+    public CompletionStage<String> getBody() {
+      return body;
+    }
+
+    @Override
+    public void onSubscribe(Flow.Subscription s) {
+      subscription = s;
+      if (declared > max) {
+        s.cancel();
+        tooLarge();
+      } else {
+        s.request(Long.MAX_VALUE);
+      }
+    }
+
+    @Override
+    public void onNext(List<ByteBuffer> items) {
+      if (body.isDone()) return;
+      for (ByteBuffer b : items) {
+        if (buffer.size() + (long) b.remaining() > max) {
+          subscription.cancel();
+          tooLarge();
+          return;
+        }
+        byte[] bytes = new byte[b.remaining()];
+        b.get(bytes);
+        buffer.write(bytes, 0, bytes.length);
+      }
+    }
+
+    @Override
+    public void onError(Throwable t) {
+      body.completeExceptionally(t);
+    }
+
+    @Override
+    public void onComplete() {
+      body.complete(buffer.toString(StandardCharsets.UTF_8));
+    }
+
+    private void tooLarge() {
+      body.completeExceptionally(new IOException("its answer is larger than " + max + " bytes"));
+    }
   }
 }

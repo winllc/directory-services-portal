@@ -145,9 +145,27 @@ class MemberLookupTest {
         if (e != null) expected.put(v, e.dn());
       }
       searches.set(0);
-      Map<String, DirectoryEntry> found = GroupService.membersByDn(dir, values, ATTRIBUTES);
+      Map<String, DirectoryEntry> found = GroupService.peopleByDn(dir, values, ATTRIBUTES);
       assertThat(dns(found)).isEqualTo(expected).hasSize(300);
       assertThat(searches.get()).isLessThanOrEqualTo(6);
+    }
+  }
+
+  /** GRP-21: only people are read by DN: under the user search base, and matched by the sign-in filter. */
+  @Test
+  void onlyPeopleAreReadByDn() throws Exception {
+    server.add("dn: ou=services," + BASE, "objectClass: top", "objectClass: organizationalUnit", "ou: services");
+    server.add("dn: uid=p1,ou=services," + BASE, "objectClass: inetOrgPerson", "uid: p1", "cn: Not under the people base", "sn: S");
+    Directories.Directory dir = directory(null);
+    try (LdapDirectory ldap = dir.ldap()) {
+      List<String> values = List.of("uid=p1," + PEOPLE, "uid=svc," + PEOPLE, "uid=p1,ou=services," + BASE, PEOPLE, BASE, "not a dn");
+      Map<String, DirectoryEntry> found = GroupService.peopleByDn(dir, values, ATTRIBUTES);
+      assertThat(found.keySet()).containsExactly("uid=p1," + PEOPLE);
+      assertThat(found.get("uid=p1," + PEOPLE).first("cn")).isEqualTo("Person 1");
+      // Nothing under the base: nothing is asked.
+      searches.set(0);
+      assertThat(GroupService.peopleByDn(dir, List.of("uid=p1,ou=services," + BASE, BASE), ATTRIBUTES)).isEmpty();
+      assertThat(searches.get()).isZero();
     }
   }
 }

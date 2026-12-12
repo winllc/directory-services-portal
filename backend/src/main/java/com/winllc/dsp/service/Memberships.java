@@ -74,6 +74,11 @@ public class Memberships {
     return new Members(entry.dn(), f.attribute(), entry.values(f.attribute()));
   }
 
+  /** The most members one change adds and removes together (TRANSFER bulk limit). */
+  public int maxPerChange() {
+    return props.getTransfer().getBulkMaxMembers();
+  }
+
   /** Adds and removes members in one change of the entry (nothing is written when nothing changes). */
   public Change change(SessionUser user, DirectoryDefinition def, String dn, String attribute, List<String> add, List<String> remove) {
     return change(user, def, dn, attribute, add, remove, null);

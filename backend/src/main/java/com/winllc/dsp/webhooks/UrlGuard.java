@@ -15,8 +15,11 @@ import java.util.Locale;
  * must be public: loopback, link-local, private (RFC 1918, unique-local IPv6), carrier-grade NAT,
  * multicast, documentation and other reserved ranges are refused, as are IPv6 forms that embed
  * such an IPv4 address. An administrator may allow-list host names (WEBHOOK_ALLOWED_HOSTS) whose
- * webhooks go to an internal service; cloud metadata endpoints (169.254.169.254, fd00:ec2::254,
- * 169.254.170.2, 100.100.100.200, 192.0.0.192) are refused even then.
+ * webhooks go to an internal service; cloud metadata and credential endpoints are refused even
+ * then: 169.254.169.254, all of 169.254.170.0/24 (ECS task metadata 169.254.170.2, EKS Pod Identity
+ * 169.254.170.23), 100.100.100.200, 192.0.0.192, 168.63.129.16 (Azure platform services), and all
+ * of fd00:ec2::/32 (AWS over IPv6: fd00:ec2::254, fd00:ec2::23) and fd20:ce::/32 (Google Cloud over
+ * IPv6: fd20:ce::254), also when embedded in an IPv6 address.
  *
  * <p>The check runs when a webhook is saved and again, on a fresh resolution, at every delivery;
  * the delivery then connects to exactly the address that was checked, so a DNS answer that changes
@@ -152,8 +155,9 @@ public final class UrlGuard {
 
   private static String classify4(byte[] b) {
     int a0 = u(b[0]), a1 = u(b[1]), a2 = u(b[2]), a3 = u(b[3]);
-    if ((a0 == 169 && a1 == 254 && a2 == 169 && a3 == 254) || (a0 == 169 && a1 == 254 && a2 == 170 && a3 == 2)
-        || (a0 == 100 && a1 == 100 && a2 == 100 && a3 == 200) || (a0 == 192 && a1 == 0 && a2 == 0 && a3 == 192)) {
+    if ((a0 == 169 && a1 == 254 && a2 == 169 && a3 == 254) || (a0 == 169 && a1 == 254 && a2 == 170)
+        || (a0 == 100 && a1 == 100 && a2 == 100 && a3 == 200) || (a0 == 192 && a1 == 0 && a2 == 0 && a3 == 192)
+        || (a0 == 168 && a1 == 63 && a2 == 129 && a3 == 16)) {
       return METADATA;
     }
     if (a0 == 0) return "unspecified";
@@ -170,8 +174,10 @@ public final class UrlGuard {
   }
 
   private static String classify6(byte[] b) {
-    // fd00:ec2::254, the AWS metadata service over IPv6.
-    if (u(b[0]) == 0xfd && u(b[1]) == 0x00 && u(b[2]) == 0x0e && u(b[3]) == 0xc2 && allZero(b, 4, 14) && u(b[14]) == 0x02 && u(b[15]) == 0x54) {
+    // fd00:ec2::/32 (AWS over IPv6: the metadata service fd00:ec2::254, EKS Pod Identity
+    // fd00:ec2::23) and fd20:ce::/32 (Google Cloud's metadata server fd20:ce::254).
+    if ((u(b[0]) == 0xfd && u(b[1]) == 0x00 && u(b[2]) == 0x0e && u(b[3]) == 0xc2)
+        || (u(b[0]) == 0xfd && u(b[1]) == 0x20 && u(b[2]) == 0x00 && u(b[3]) == 0xce)) {
       return METADATA;
     }
     if (allZero(b, 0, 16)) return "unspecified";

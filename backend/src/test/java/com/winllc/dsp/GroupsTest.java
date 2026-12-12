@@ -932,6 +932,60 @@ class GroupsTest extends ApiTestSupport {
     assertThat(status(admin.post("/api/groups/requests/decide", Map.of("ids", List.of(erins), "approve", true, "note", "x".repeat(1001))))).isEqualTo(400);
   }
 
+  /**
+   * GRP-21: a group's owner adds only people as members, and the names (and the export's
+   * attributes) of members are read only for people: a member that isn't a person is shown by its
+   * RDN, not with what the service account could read of it.
+   */
+  @Test
+  void ownersAddOnlyPeopleAndSeeOnlyPeoplesNames() throws Exception {
+    String secret = "cn=dsp-grp21-secret," + B;
+    directory.add(secret, Map.of("objectClass", List.of("top", "applicationProcess", "extensibleObject"), "cn", List.of("dsp-grp21-secret"),
+        "displayName", List.of("Hidden Service Name"), "mail", List.of("hidden-service@example.com")));
+    Client carol = login("carol");
+    String members = "/api/groups/def-groups/members" + q(ENGINEERING);
+    try {
+      // Not people: a group, an entry that isn't a person, a container, the base, one that isn't there.
+      for (String v : List.of(SALES, secret, "ou=people," + B, B, "uid=ghost,ou=people," + B)) {
+        MvcResult r = carol.post(members, Map.of("add", List.of(v), "remove", List.of()));
+        assertThat(status(r)).as(v).isEqualTo(400);
+        assertThat(r.getResponse().getContentAsString()).as(v).contains("is not a person of this directory");
+      }
+      // One of several: nothing is added.
+      MvcResult mixed = carol.post(members, Map.of("add", List.of("uid=george,ou=people," + B, SALES), "remove", List.of()));
+      assertThat(status(mixed)).isEqualTo(400);
+      assertThat(member(login("george"), ENGINEERING)).isFalse();
+      assertThat(body(carol.get(members)).get("total").asInt()).isEqualTo(3);
+      // A member that isn't a person, set by another tool (or by an editor where the member field
+      // takes any DN).
+      directory.modify(ENGINEERING, List.of(new Modification(ModificationType.ADD, "member", secret)));
+
+      // The owner sees it by its RDN, not by the name the service account could read.
+      JsonNode page = body(carol.get(members));
+      assertThat(page.get("total").asInt()).isEqualTo(4);
+      JsonNode item = null;
+      for (JsonNode m : page.get("items")) if (m.get("value").asString().equals(secret)) item = m;
+      assertThat(item).isNotNull();
+      assertThat(item.get("name").asString()).isEqualTo("dsp-grp21-secret");
+      assertThat(page.toString()).doesNotContain("Hidden Service Name").contains("Alice Anderson");
+      // Nor in the export: only people's names, logins and addresses.
+      MvcResult export = carol.post("/api/groups/def-groups/members/export" + q(ENGINEERING), null);
+      assertThat(status(export)).isEqualTo(200);
+      String csv = export.getResponse().getContentAsString(java.nio.charset.StandardCharsets.UTF_8);
+      assertThat(csv).doesNotContain("Hidden Service Name").doesNotContain("hidden-service@example.com").contains("alice@example.com")
+          .contains("dsp-grp21-secret,,,");
+      // The owner can take it out again.
+      assertThat(status(carol.post(members, Map.of("add", List.of(), "remove", List.of(secret))))).isEqualTo(200);
+    } finally {
+      try {
+        directory.modify(ENGINEERING, List.of(new Modification(ModificationType.DELETE, "member", secret)));
+      } catch (RuntimeException e) {
+        // Removed by the test.
+      }
+      directory.delete(secret);
+    }
+  }
+
   @Test
   void ownersExportTheirGroupsMembersAsCsv() throws Exception {
     LocalDate last = LocalDate.now(ZoneOffset.UTC).plusDays(9);

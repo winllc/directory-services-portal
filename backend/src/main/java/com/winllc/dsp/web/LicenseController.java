@@ -12,7 +12,9 @@ import com.winllc.dsp.license.LicensedFeature;
 import com.winllc.dsp.license.Licensing;
 import com.winllc.dsp.model.LicenseStatus;
 import com.winllc.dsp.model.SessionUser;
+import jakarta.servlet.http.HttpServletRequest;
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
@@ -23,7 +25,6 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PostMapping;
-import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.multipart.MultipartFile;
@@ -55,17 +56,37 @@ public class LicenseController {
     return status(licensing.current(), user != null && user.isAdmin());
   }
 
-  /** Upload a license file as the request body (text/plain or application/octet-stream). */
+  /**
+   * Upload a license file as the request body (text/plain or application/octet-stream). At most
+   * {@link #MAX_LICENSE_BYTES} are read (LIC-05): a larger declared length is refused before
+   * reading, and a body without one is read only one byte past the limit.
+   */
   @PostMapping(path = "/api/admin/license", consumes = {MediaType.TEXT_PLAIN_VALUE, MediaType.APPLICATION_OCTET_STREAM_VALUE})
-  public ResponseEntity<Map<String, Object>> uploadText(@RequestBody byte[] body) {
+  public ResponseEntity<Map<String, Object>> uploadText(HttpServletRequest request) throws IOException {
+    if (request.getContentLengthLong() > MAX_LICENSE_BYTES) return tooLarge();
+    byte[] body;
+    try (InputStream in = request.getInputStream()) {
+      body = in.readNBytes(MAX_LICENSE_BYTES + 1);
+    }
     return install(body);
   }
 
   /** Upload a license file as the multipart field {@code file}. */
   @PostMapping(path = "/api/admin/license", consumes = MediaType.MULTIPART_FORM_DATA_VALUE)
   public ResponseEntity<Map<String, Object>> uploadFile(@RequestParam("file") MultipartFile file) throws IOException {
-    if (file.getSize() > MAX_LICENSE_BYTES) return refused("That file is too large to be a license.", null);
+    if (file.getSize() > MAX_LICENSE_BYTES) return tooLarge();
     return install(file.getBytes());
+  }
+
+  private static final String TOO_LARGE = "That file is too large to be a license.";
+
+  /** 413, audited as {@code license.rejected} ({@code too_large}). */
+  private ResponseEntity<Map<String, Object>> tooLarge() {
+    rejected("too_large", TOO_LARGE);
+    Map<String, Object> body = new LinkedHashMap<>();
+    body.put("error", TOO_LARGE);
+    body.put("code", "license_refused");
+    return ResponseEntity.status(HttpStatus.PAYLOAD_TOO_LARGE).body(body);
   }
 
   /**
@@ -77,10 +98,7 @@ public class LicenseController {
       rejected("empty", "The license file is empty.");
       return refused("The license file is empty.", null);
     }
-    if (bytes.length > MAX_LICENSE_BYTES) {
-      rejected("too_large", "That file is too large to be a license.");
-      return refused("That file is too large to be a license.", null);
-    }
+    if (bytes.length > MAX_LICENSE_BYTES) return tooLarge();
     audit.requireWritable();
     String previousMode = licensing.current().mode().name();
     LicenseCheck check;

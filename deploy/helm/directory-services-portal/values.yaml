@@ -606,6 +606,9 @@ x509:
     # a warning. Empty: open while mode is empty, closed once mode is set.
     fail: ""
     cache: 10m
+    # Hosts of certificates' OCSP responders and CRL distribution points that may be loopback
+    # addresses (a list, or ";"-separated). ocspResponderUrl always may.
+    allowedHosts: []
     # Egress for OCSP and CRL fetches, with networkPolicy.enabled and a mode other than off (empty
     # included).
     egress:
@@ -735,8 +738,12 @@ integrations:
   # mode). Off while url or the token is empty. systems maps directory ids to governance system
   # ids ("*" for every directory). The token is a console API token with governance:delegate.
   governance:
-    # GOVERNANCE_URL, e.g. https://syncd.example.com
+    # GOVERNANCE_URL, e.g. https://syncd.example.com. Must be https: the API refuses to start
+    # with an http address other than loopback, unless allowHttp is true.
     url: ""
+    # GOVERNANCE_ALLOW_HTTP: accept an http url, where something else (a service mesh) encrypts
+    # the traffic; the token and requests are otherwise sent unencrypted.
+    allowHttp: false
     # GOVERNANCE_PORTAL_URL: where people follow their requests (default: url).
     portalUrl: ""
     # GOVERNANCE_SYSTEMS, e.g. {"*": "8d2c...-uuid"}

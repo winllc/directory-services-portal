@@ -737,6 +737,9 @@ seconds after its check ends, so a hung directory never holds the probe past its
   why (for example one someone else has answered meanwhile).
 - **Owners manage members** on the group's page: find people by name, login or e-mail to add
   them, and remove members. They don't need write access to the whole definition for this.
+  Owners add only people (entries under the user search base that the sign-in filter matches);
+  adding a group or another entry as a member takes write access to the definition. Members
+  that aren't people are listed and exported by their DN's first value (RDN), not their name.
   **Add from a list** takes pasted logins, e-mail addresses or DNs, one per line (at most 200):
   the owner sees who was found, who was not and which lines several people match, then adds the
   people found in one step, with an end date if they want. **Export CSV** downloads the group's
@@ -851,7 +854,8 @@ groups' owners.
 
 | Setting | What |
 | --- | --- |
-| `GOVERNANCE_URL` | The console's address, e.g. `https://syncd.example.com`. Empty: governed mode off |
+| `GOVERNANCE_URL` | The console's address, e.g. `https://syncd.example.com`. Empty: governed mode off. It must be https, since the token is sent to it: the API refuses to start with an http address other than a loopback one |
+| `GOVERNANCE_ALLOW_HTTP` | `true` accepts an http `GOVERNANCE_URL` where something else (a service mesh, a tunnel) encrypts the traffic; a warning is logged at start-up. Default `false` |
 | `GOVERNANCE_TOKEN` (or `GOVERNANCE_TOKEN_FILE`) | A console API token with the scope `governance:delegate`, made by a governance administrator |
 | `GOVERNANCE_SYSTEMS` | Which directory's groups belong to which governance system: `dir-a=<system id>;dir-b=<system id>`, or `*=<system id>` for every directory. A directory not listed stays ungoverned |
 | `GOVERNANCE_PORTAL_URL` | Where people follow their requests in the console (its *My requests* page); by default `GOVERNANCE_URL` |
@@ -1160,8 +1164,9 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   IPv4 address, are refused, both when the webhook is saved and again at every delivery, which
   then connects to exactly the address it checked (so changing DNS answers can't redirect it).
   `WEBHOOK_ALLOWED_HOSTS` (host names or `*.example.com`, `;`-separated) lets named hosts reach
-  internal addresses; cloud metadata addresses (169.254.169.254, fd00:ec2::254, 169.254.170.2,
-  100.100.100.200, 192.0.0.192) are refused regardless.
+  internal addresses; cloud metadata and credential addresses (169.254.169.254, 169.254.170.0/24,
+  100.100.100.200, 192.0.0.192, 168.63.129.16, fd00:ec2::/32, fd20:ce::/32) are refused regardless.
+  A save waits at most 5 seconds for the host name to resolve.
 - **Storage**: alone, `DATA_DIR/webhooks.json` and `webhook-deliveries.json` (pending deliveries
   survive a restart; the outbox file is written every couple of seconds, not per change, so a
   crash loses at most the deliveries queued in those seconds, and it holds at most 100,000 waiting
@@ -1452,7 +1457,8 @@ certificate sign-in is on with `ENS_X509_REVOCATION=off`):
 | `ENS_X509_OCSP_RESPONDER_URL` | | ask this responder instead of the certificate's AIA one, e.g. a local OCSP relay on an air-gapped network |
 | `ENS_X509_CRL_DIR` | | a directory of CRL files (DER or PEM), read again when they change: the air-gapped option. With it set, CRL distribution points are **not** fetched |
 | `ENS_X509_REVOCATION_FAIL` | `open` while `ENS_X509_REVOCATION` is unset, otherwise `closed` | `closed`: when the status can't be determined, refuse; `open`: allow and log a warning |
-| `ENS_X509_REVOCATION_CACHE` | `10m` | how long a good or revoked answer is kept, per issuer and serial |
+| `ENS_X509_REVOCATION_CACHE` | `10m` | how long a good or revoked answer is kept, per issuer and serial (an undetermined one: 60 s, or this when shorter; `0` keeps none) |
+| `ENS_X509_REVOCATION_ALLOWED_HOSTS` | | host names (or IP addresses) of certificates' OCSP responders and CRL distribution points that may be loopback addresses, separated by `;`. `ENS_X509_OCSP_RESPONDER_URL` always may |
 | `ENS_X509_ALLOWED_ISSUERS` | | issuer DNs separated by `;` (DNs contain commas); certificates from other issuers are refused |
 
 The checks are configured per sign-in (the JDK's PKIX validator with its own revocation checker;
@@ -1460,8 +1466,14 @@ no global JDK security setting is changed). OCSP responses must be signed by the
 responder it delegated to; CRLs by the issuing CA. The API fetches OCSP responses and CRLs itself:
 http or https only (and only https/http redirects, at most 3), 5 s to connect, 10 s to read, OCSP
 responses up to 1 MB and CRLs up to 32 MB, never to link-local, multicast or cloud-metadata
-addresses; LDAP distribution points are skipped. Fetched CRLs are reused until their next update
-(at most a day). A refusal is audited as an `auth.login` failure with the reason
+addresses; LDAP distribution points are skipped. A host name is looked up once and the connection
+goes to the address checked; redirects stay on the same host. A certificate's responder or
+distribution point may be a private address but not a loopback one, unless its host is in
+`ENS_X509_REVOCATION_ALLOWED_HOSTS`. Fetched CRLs are reused until their next update (at most a
+day). A check gives up after 15 s; sign-ins with the same certificate wait for one check, and
+certificates with the same distribution point for one download; at most 4 fetches run at once,
+and a responder or distribution point that did not answer is not asked again for 30 s. A proxy
+the JVM is told about (`-Dhttp.proxyHost`, `-Dhttps.proxyHost` in `JAVA_TOOL_OPTIONS`) is used. A refusal is audited as an `auth.login` failure with the reason
 `certificate revoked` or `revocation unknown` (`details.reasonCode` `certificate_revoked` /
 `revocation_unknown`).
 

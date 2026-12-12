@@ -252,6 +252,9 @@ portal:
     token-file: ${GOVERNANCE_TOKEN_FILE:}
     portal-url: ${GOVERNANCE_PORTAL_URL:}
     systems: ${GOVERNANCE_SYSTEMS:}
+    # GOVERNANCE_URL must be https (the token is sent to it); http is accepted for a loopback
+    # address, or with GOVERNANCE_ALLOW_HTTP=true where something else encrypts the traffic.
+    allow-http: ${GOVERNANCE_ALLOW_HTTP:false}
   # The integration API (/api/v1, API tokens), outbound webhooks, and entry import and export
   # (see README, Integration API).
   integration:
@@ -333,6 +336,9 @@ ens:
     revocation-fail: ${ENS_X509_REVOCATION_FAIL:}
     revocation-cache: ${ENS_X509_REVOCATION_CACHE:10m}
     allowed-issuers: ${ENS_X509_ALLOWED_ISSUERS:}
+    # Hosts of certificates' OCSP responders and CRL distribution points that may be loopback
+    # addresses (";"-separated); ENS_X509_OCSP_RESPONDER_URL always may.
+    revocation-allowed-hosts: ${ENS_X509_REVOCATION_ALLOWED_HOSTS:}
   # Audit outputs and retention: the shared ENS_AUDIT_* variables (see README, Audit logging).
   audit:
     stdout: ${ENS_AUDIT_STDOUT:true}

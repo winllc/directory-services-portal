@@ -92,6 +92,7 @@ data:
   WEBHOOK_MAX_ATTEMPTS: {{ include "dsp.str" $v.integrations.webhooks.maxAttempts | quote }}
   WEBHOOK_RUN_BUDGET: {{ $v.integrations.webhooks.runBudget | quote }}
   GOVERNANCE_URL: {{ $v.integrations.governance.url | quote }}
+  GOVERNANCE_ALLOW_HTTP: {{ $v.integrations.governance.allowHttp | default false | toString | quote }}
   GOVERNANCE_PORTAL_URL: {{ $v.integrations.governance.portalUrl | quote }}
   GOVERNANCE_SYSTEMS: {{ include "dsp.governanceSystems" . | quote }}
   DSP_SECRETS_KEY_FILE: {{ ternary "/etc/dsp/secrets/key" "" (eq (include "dsp.secretsKeySet" .) "true") | quote }}
@@ -195,6 +196,7 @@ data:
   ENS_X509_CRL_DIR: {{ $rev.crlDir | quote }}
   ENS_X509_REVOCATION_FAIL: {{ $rev.fail | quote }}
   ENS_X509_REVOCATION_CACHE: {{ $rev.cache | quote }}
+  ENS_X509_REVOCATION_ALLOWED_HOSTS: {{ include "dsp.joinSemi" ($rev.allowedHosts | default list) | quote }}
   ENS_X509_ALLOWED_ISSUERS: {{ include "dsp.joinSemi" $v.x509.allowedIssuers | quote }}
   X509_MAPPING: {{ $v.x509.mapping | quote }}
   X509_USER_FILTER: {{ $v.x509.userFilter | quote }}

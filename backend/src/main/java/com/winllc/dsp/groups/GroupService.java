@@ -646,27 +646,73 @@ public class GroupService {
   }
 
   /**
-   * Names for DNs (people or groups) read from the definition's directory; values that aren't
-   * DNs (memberUid) keep their value as the name.
+   * Names for DN values read from the definition's directory, {@value LdapDirectory#DN_BATCH} at
+   * a time; values that aren't DNs (memberUid) keep their value as the name. Only people's names
+   * are read (entries under the user search base that the sign-in filter matches): any other DN
+   * (a nested group, an entry an owner named) is shown by its RDN, so a group's owners can't read
+   * the names of arbitrary entries with the portal's service account (GRP-21).
    */
   private List<Person> people(DirectoryDefinition def, List<String> values, boolean dnValued) {
     Directories.Directory dir = directories.forDefinition(def);
+    Map<String, DirectoryEntry> found = dnValued ? peopleByDn(dir, values, List.of("displayName", "cn")) : Map.of();
     List<Person> out = new ArrayList<>();
     for (String v : values) {
       if (!dnValued || !Dns.isValid(v)) {
         out.add(new Person(v, null, v));
         continue;
       }
-      String name = null;
-      try {
-        DirectoryEntry p = dir.ldap().get(v, List.of("displayName", "cn"));
-        if (p != null) name = p.first("displayName") != null ? p.first("displayName") : p.first("cn");
-      } catch (DirectoryException ignored) {
-        // Not readable or gone: shown by its DN.
-      }
+      DirectoryEntry p = found.get(v);
+      String name = p == null ? null : p.first("displayName") != null ? p.first("displayName") : p.first("cn");
       out.add(new Person(v, v, name != null ? name : Dns.rdnValue(v)));
     }
     return out;
+  }
+
+  /**
+   * The people among DN values: entries under the user search base that the sign-in filter
+   * matches, read {@value LdapDirectory#DN_BATCH} at a time (GRP-21). Values that aren't such a
+   * person, or can't be read, are left out.
+   */
+  static Map<String, DirectoryEntry> peopleByDn(Directories.Directory dir, List<String> values, List<String> attributes) {
+    String base = dir.config().effectiveUserSearchBase();
+    List<String> under = values.stream().filter(v -> v != null && Dns.isValid(v) && Dns.isUnder(v, base, false)).distinct().toList();
+    Map<String, DirectoryEntry> out = new HashMap<>();
+    if (under.isEmpty()) return out;
+    Filter person = People.userFilter(dir.config(), "*");
+    for (int from = 0; from < under.size(); from += LdapDirectory.DN_BATCH) {
+      List<String> chunk = under.subList(from, Math.min(under.size(), from + LdapDirectory.DN_BATCH));
+      Map<String, DirectoryEntry> found;
+      try {
+        found = dir.ldap().findByDn(chunk, person, attributes);
+      } catch (DirectoryException e) {
+        continue;
+      }
+      for (String v : chunk) {
+        DirectoryEntry p = found.get(LdapDirectory.normalDn(v));
+        if (p != null) out.put(v, p);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Members a group's owner adds must be people of the directory (GRP-21): a person's DN under the
+   * user search base, or (memberUid) a person's login name. Who may edit the directory's entries
+   * adds any valid value, nested groups included.
+   */
+  private void requirePeople(DirectoryDefinition def, FormField member, List<String> adding) {
+    if (adding.isEmpty()) return;
+    // Over the limit: Memberships refuses it, before any directory is read for it.
+    if (adding.size() > memberships.maxPerChange()) return;
+    Directories.Directory dir = directories.forDefinition(def);
+    Set<String> people = Memberships.dnValued(member)
+        ? peopleByDn(dir, adding, List.of("1.1")).keySet()
+        : membersByLogin(dir, adding, List.of(dir.config().getUsernameAttribute())).keySet();
+    List<String> not = adding.stream().filter(v -> !people.contains(v)).limit(5).toList();
+    if (!not.isEmpty()) {
+      throw ApiException.badRequest(not.stream().map(v -> "\"" + (v.length() > 80 ? v.substring(0, 80) + "..." : v) + "\"")
+          .collect(java.util.stream.Collectors.joining(", ")) + (not.size() == 1 ? " is not a person" : " are not people") + " of this directory");
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -714,9 +760,11 @@ public class GroupService {
   public Memberships.Change changeMembers(SessionUser user, String definitionId, String dn, List<String> add, List<String> remove, String until) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
+    boolean editor = canEdit(user, def);
+    if (!editor) requirePeople(def, memberField(def), distinct(add));
     LocalDate today = today();
     LocalDate ends = distinct(add).isEmpty() ? null : granted(def, endDate(def, until, today), today);
-    return changeWithEndDate(user, def, e.dn(), title(def, e), add, remove, ends, canEdit(user, def) ? null : VIA_OWNER);
+    return changeWithEndDate(user, def, e.dn(), title(def, e), add, remove, ends, editor ? null : VIA_OWNER);
   }
 
   /**
@@ -825,25 +873,6 @@ public class GroupService {
     } catch (RuntimeException e) {
       return null;
     }
-  }
-
-  /** Members' entries by DN value, read {@value LdapDirectory#DN_BATCH} at a time; members that can't be read are left out. */
-  static Map<String, DirectoryEntry> membersByDn(Directories.Directory dir, List<String> values, List<String> attributes) {
-    Map<String, DirectoryEntry> out = new HashMap<>();
-    for (int from = 0; from < values.size(); from += LdapDirectory.DN_BATCH) {
-      List<String> chunk = values.subList(from, Math.min(values.size(), from + LdapDirectory.DN_BATCH));
-      Map<String, DirectoryEntry> found;
-      try {
-        found = dir.ldap().findByDn(chunk, null, attributes);
-      } catch (DirectoryException e) {
-        continue;
-      }
-      for (String v : chunk) {
-        DirectoryEntry p = found.get(LdapDirectory.normalDn(v));
-        if (p != null) out.put(v, p);
-      }
-    }
-    return out;
   }
 
   /**
@@ -985,7 +1014,8 @@ public class GroupService {
     String login = dir.config().getUsernameAttribute();
     List<String> attributes = List.of("displayName", "cn", login, "mail");
     // The members' entries, many a search (GRP-12): a member not found, or not readable, is exported by its value alone.
-    Map<String, DirectoryEntry> people = dnValued ? membersByDn(dir, exported, attributes) : membersByLogin(dir, exported, attributes);
+    // Only people's entries are read (GRP-21): any other DN is exported by its value.
+    Map<String, DirectoryEntry> people = dnValued ? peopleByDn(dir, exported, attributes) : membersByLogin(dir, exported, attributes);
     StringBuilder out = new StringBuilder(Csv.BOM);
     Csv.row(out, List.of("name", "login", "mail", "dn", "until"));
     for (String v : exported) {
