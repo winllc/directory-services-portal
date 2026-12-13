@@ -11,7 +11,7 @@ Audit date: 2026-12-12. Repository `winllc/directory-services-portal`, revision 
 - browser checks;
 - targeted reproductions of the most severe findings.
 
-Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to N of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, all of Phase 3 (3.1–3.11, including all fifteen security-hardening findings and, in Batch K, rolling-upgrade safety), items 4.5–4.7 of Phase 4 in Batch L (a scan of the API's Java libraries on every pull request and weekly, a restart on out-of-memory, and the license clock guard for LIC-01), items 4.2 and 4.4 in Batch M (audit writes that share their syncs to disk and write stdout on a thread of their own, and the browser and the server judging form values alike), and item 4.3 in Batch N (administration and metrics pages fetched on demand, and nginx compression and caching checked and set). See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). Item 4.1 and Phase 5 still await approval. The findings below describe the audited revision.
+Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to O of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, all of Phase 3 (3.1–3.11, including all fifteen security-hardening findings and, in Batch K, rolling-upgrade safety), items 4.5–4.7 of Phase 4 in Batch L (a scan of the API's Java libraries on every pull request and weekly, a restart on out-of-memory, and the license clock guard for LIC-01), items 4.2 and 4.4 in Batch M (audit writes that share their syncs to disk and write stdout on a thread of their own, and the browser and the server judging form values alike), item 4.3 in Batch N (administration and metrics pages fetched on demand, and nginx compression and caching checked and set), and item 4.1 in Batch O (access requests as rows of a table with the shared database, and membership end dates found through an index in a file and written in one transaction in the database). Phase 4 is complete. See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). Phase 5 still awaits approval. The findings below describe the audited revision.
 
 ## 1. Overall health
 
@@ -102,7 +102,7 @@ No SQL injection, LDAP injection, XSS, unsafe deserialization, open redirect or 
   - metrics aggregators hold every distinct value.
 
   Bounded heap needs Phase 3.3.
-- **Whole-document JSON persistence** for growing collections (access requests, end dates, tokens): every change rewrites the whole document, which also causes the rolling-upgrade field loss (AR-7).
+- **Whole-document JSON persistence** for growing collections (access requests, end dates, tokens): every change rewrites the whole document, which also causes the rolling-upgrade field loss (AR-7). *Batch O:* access requests are rows of a table with the shared database, and end dates are rows (as before) written in one transaction; in a file, end dates are found through an index. API tokens and webhooks are still documents: they are small and change rarely.
 - **Multi-replica behaviour** (leader election, shared jobs, PostgreSQL audit, ShedLock) was reviewed in code but **could not be run**, because no Docker was available.
 
 ## 6. Highest-value remediation opportunities

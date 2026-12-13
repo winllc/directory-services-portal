@@ -2,7 +2,7 @@
 
 Audit date: 2026-12-12, revision `5792c26`.
 
-**Status:** Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10 and 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6 and 1.8), Batch C (items 2.2, 2.3, 2.7, 2.9 and 2.10), Batch D (items 2.5, 2.6, 2.8 and 3.10), Batch E (items 3.4, 3.5 and 3.9), Batch F (items 3.3, 3.6 and 3.7) and Batch G (item 2.4) were approved and implemented on 2026-12-12; see [Implementation log](#implementation-log) at the end. Phases 1 and 2 are complete. In Phase 3, items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 are done. All other items are still proposals awaiting approval. No source code was changed during the audit itself.
+**Status:** Batches A to O were approved and implemented on 2026-12-12 and 2026-12-13; see [Suggested first implementation batches](#suggested-first-implementation-batches-after-approval) for what each covered and the [Implementation log](#implementation-log) at the end. Phases 1 to 4 are complete. Phase 5 is still a proposal awaiting approval. No source code was changed during the audit itself.
 
 **Batching:** Each item below is meant as a small, independently testable batch that adds regression tests, and is benchmarked where relevant (benchmark IDs B-n are in [TESTING_AND_BENCHMARK_PLAN.md](TESTING_AND_BENCHMARK_PLAN.md)).
 
@@ -93,9 +93,10 @@ Audit date: 2026-12-12, revision `5792c26`.
 12. **Batch L (items 4.5, 4.6 and 4.7 of Phase 4):** the license clock guard (LIC-01: the recorded time held to the shared database's clock, and an audited administrator reset), a restart on out-of-memory (INF-04) and a scan of the API jar's Java libraries on every pull request and weekly (item 4.5), tested with clocks shifted two years in tests (file mode and two license managers on a local PostgreSQL server), a small JVM program run with and without the flag, and the pinned Trivy on the jar and on a stand-in vulnerable library. Items 4.1–4.4 and Phase 5 remain.
 13. **Batch M (items 4.2 and 4.4 of Phase 4):** the browser and the server judge form values alike (FE-04, FE-12, ENT-22: one fixture of patterns and values run through both, a DN parser that follows UnboundID's, end dates read in UTC and written in the attribute's syntax) and the audit write path (AUD-09, AUD-20, AUD-21: concurrent writers share one sync on the open month file, and stdout and the audit file are written on an ordered thread of their own). B-2 was measured on the store itself, old and new code, on this disk and with a modelled 2 ms sync. Items 4.1, 4.3 and Phase 5 remain.
 14. **Batch N (item 4.3 of Phase 4):** administration and metrics pages fetched on demand with a vendor chunk and a reload after a release (FE-07), and nginx compression and caching checked and set (FE-18), with B-9 measured before and after through a real nginx in a throttled Chromium and two release scenarios (a tab left open, a returning browser). It also fixed the native package, which no longer built after Batch B. Item 4.1 and Phase 5 remain.
+15. **Batch O (item 4.1 of Phase 4):** access requests as rows of a table with the shared database, with the older document imported (GRP-13/CLU-05), end dates in a file found through an index (GRP-03), and end dates in the database written in one batch and transaction (GRP-24), with B-6 and the request store measured before and after on a local PostgreSQL server, and the group access HTTP tests run again on the shared database. Phase 4 is complete; Phase 5 remains.
 
 Each batch ends with the same checks that CI runs:
-- `cd backend && ./mvnw -B test`, with Docker available so that the PostgreSQL tests (65 after Batch M) run with Testcontainers, or with `DSP_TEST_DATABASE_URL` (and `DSP_TEST_DATABASE_USERNAME`, `DSP_TEST_DATABASE_PASSWORD`) pointing at a PostgreSQL server the tests may create databases on;
+- `cd backend && ./mvnw -B test`, with Docker available so that the PostgreSQL tests (120 after Batch O) run with Testcontainers, or with `DSP_TEST_DATABASE_URL` (and `DSP_TEST_DATABASE_USERNAME`, `DSP_TEST_DATABASE_PASSWORD`) pointing at a PostgreSQL server the tests may create databases on;
 - `npm run typecheck`, `npm test -w web` and `npm run build -w web` from the repository root;
 - `npm run test:a11y -w web`. Benchmarks are compared against the baselines in PERFORMANCE_REPORT §2.
 
@@ -648,3 +649,50 @@ Approved as item 4.3 (route-level code splitting, FE-07, and nginx compression, 
   - **The web image's own nginx:** UBI9 `nginx-126` and its MIME table were not run (no Docker); the new CI check covers it.
   - **Real devices and networks:** the throttling is Chromium's emulation of a slow phone, not a phone; other browsers were not run.
   - **Interaction to Next Paint:** not measured; this batch changes what is downloaded, not what runs on a click.
+
+### Batch O (2026-12-13)
+
+Approved as item 4.1 (access requests and end dates as tables: GRP-13/CLU-05, GRP-03, GRP-24). All three were implemented with regression tests. New: Flyway migration `V15__access_requests.sql` (table `dsp_access_request`). No dependency, setting or endpoint was added; the API's answers are unchanged. Code commit: `48a0b85`.
+
+| Item | What changed | Deviations from the plan |
+|---|---|---|
+| GRP-13 / CLU-05 | **With the shared database, each access request is a row** of `dsp_access_request` instead of an element of one JSON document that every change wrote whole (2.37 MB with the 5,000 closed requests kept). Each list the portal shows is a query: the open requests, a requester's, a group's (found by the SHA-256 of its normalized DN, whatever the spelling), the governed ones and the decided ones. A group's past requests are a page and a count, not the whole list sorted. **One open request per requester and group** is a partial unique index. **The limit of open requests** is checked, and the request written, in one transaction under a lock on the requester, so it holds when two replicas are asked at once. **A decision** is one `UPDATE ... WHERE status = 'pending'`, so a request is decided once. Closed requests older than a year, or beyond the newest 5,000, are deleted after each add and decision, as before. **The older releases' document is imported** at the first start, in its order, then deleted in the same transaction. A data-directory file of an installation that ran alone is imported once and renamed `group-access-requests.json.imported` | **Alone, requests stay in the file,** read and written whole as before: it holds at most about 5,050 small records, and there is no other replica. **The old document is deleted, not kept in step.** Keeping it in step would have kept the whole-document writes this item removes. During a rolling upgrade, older replicas therefore list no requests, and deciding one there answers 404. A request an older replica records writes the document again, and upgraded replicas import it the next time they read the requests (at most every `DSP_CONFIG_REFRESH`). After a rollback the requests stay in the table, unseen, until the newer release starts again. **The plan's "summary cache" was not needed:** the summary is one query on a partial index. **Order:** lists are newest first in the order rows were written, so a request imported from an older replica comes after those already in the table. **Two rare cases now behave alike in both stores:** a renamed group's open request isn't moved onto one its requester already has for the new DN, and a decision that couldn't be carried out isn't reopened when its requester has asked again since. Before, the file store could end up with two open requests for one group in these cases; the table's unique index refuses them |
+| GRP-03 | **End dates kept in a file are found through an index** of their normalized DNs: by membership, by group, by member in a definition, and by member in any definition. A lookup is a map read. Before, each lookup or change compared every record with every member and parsed both DNs each time. The index is rebuilt after a change, but records it already had keep their keys, so only the DNs of new records are parsed. Clearing members that have no end date no longer rewrites the file. Following a renamed member reads that member's records, not every record | The file's format is unchanged. The first lookup after a change rebuilds the index's maps: about 25 ms for 21,000 records, against about 22 ms for every lookup before. The plan said "indexed maps"; the index costs memory in proportion to the records (not measured) |
+| GRP-24 | **With the shared database, end dates are written in one batch and one transaction:** when set, cleared or imported. Before, one statement and one commit per record, so a failure part way kept part of a change | — |
+
+**Verification.**
+- **B-6 and the request store, before and after.** A temporary test (not committed) called the stores directly: local disk, and a local PostgreSQL 16 with `fsync` on. The end dates were 20,000 records in 16 groups (one of 5,000 members, fifteen of 1,000). The requests were 5,000 closed and 50 open as the older document, 2.37 MB. One run before (the code of Batch N), three after; the "after" column gives the range.
+
+  | Store | Operation | Before | After |
+  |---|---|---|---|
+  | End dates, file | Add 1,000 records | 37,185 ms | 150–191 ms |
+  | End dates, file | Clear 1,000 members of a 1,000-member group | 45,962 ms | 54–65 ms |
+  | End dates, file | Clear 5,000 members of a 5,000-member group | 156,500 ms | 60–72 ms |
+  | End dates, file | Find one record (the first lookup after a change) | 22 ms | 25–28 ms |
+  | End dates, file | A group's 1,000 records | 21 ms | 0.2–0.5 ms |
+  | End dates, database | Add 1,000 records | 129 ms | 30–41 ms |
+  | End dates, database | Clear 1,000 / 5,000 members | 113 / 601 ms | 12–18 / 42–53 ms |
+  | Requests, database | 20 adds | 1,948 ms | 84–101 ms |
+  | Requests, database | 20 decisions | 1,530 ms | 63–78 ms |
+  | Requests, database | 100 reads of the 50 open requests | 25 ms | 39–76 ms |
+  | Requests, database | First start | 34 ms | 166–173 ms |
+
+  - **B-6's criterion is met:** under 1 s, and 15,000 records were left after the clears both before and after. The random-change tests below compare what is stored with the old scan's results.
+  - **Reads of requests became slower:** each is now a query (0.4–0.8 ms) instead of a copy in memory (0.25 ms). Writes no longer send 2.4 MB to the database, and every replica no longer re-reads it after each change.
+  - **The first start includes the one-time import** of the 5,050 requests; later starts don't import.
+- **Regression tests** (TESTING_AND_BENCHMARK_PLAN §2):
+  - `MembershipExpiriesIndexTest`: 6 cases, including 3,000 random changes in random DN spellings checked against a model of the plain scan.
+  - `SharedAccessRequestsTest`: 12 cases on PostgreSQL. The older release is represented by its own shared-list code writing the document.
+  - Two new cases in `SharedGroupAccessTest`.
+  - `GroupsTest`, `GovernedRequestsTest` and `MembershipEndDatesTest` run again on the shared database, as `SharedGroupsTest`, `SharedGovernedRequestsTest` and `SharedMembershipEndDatesTest`. For this, `ApiTestSupport`'s client now carries Spring Session's cookie, and one governed test reads the session through it. One case is skipped there: it damages a record in the file by hand, which a table's `DATE` column can't hold.
+- **The concurrency tests catch what they guard:** with the lock on the requester removed, the limit test failed, as 8 requests got past a limit of 3. The duplicate-request test still passed without the lock, because the unique index backs it up.
+- **Not run on the old code:** the end-date test that a failed change stores nothing. The old code wrote one statement per record outside a transaction, so it would have stored the first two.
+- **Backend:** `./mvnw -B -o test` with the PostgreSQL tests against a local server: 827 tests (61 new), 0 failures, 0 errors, 1 skipped (the file-only case above). 120 of them ran on PostgreSQL (55 new). The edited older-release test was run again after the full run, and passed.
+- **Frontend:** no web file changed. `npm run typecheck` passes, `npx vitest run` passes 25 files and 205 tests, and `npm run build -w web` passes.
+- **Accessibility:** the a11y e2e suite passes 66 of 66, light and dark, against the demo server (the same scratch Playwright configuration as before; the server was stopped and `backend/data` deleted afterwards). It includes the group access pages, on the file store.
+- **Outbound requests:** none.
+- **Not verified here.**
+  - **A real rolling upgrade and rollback,** with an older build serving at the same time.
+  - **The import of a production-size document** on a remote database.
+  - **The table under hundreds of users' 60 s summary polls.**
+  - **The index's memory** for end-date files larger than 21,000 records.
