@@ -34,8 +34,8 @@ Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision
 | 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
 | 6 Reporting | Done (this directory) |
-| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9), Batch F (items 3.3, 3.6, 3.7), Batch G (item 2.4) Batch H (nine findings of item 3.11: SEC-05, SEC-06, SEC-09, SEC-10, SEC-16, ENT-05, ENT-14, MET-15, GRP-18) and Batch I (the other six of item 3.11: SEC-07, SEC-14, HOOK-05, GRP-20, GRP-21, LIC-05) approved on 2026-12-12; Batch J (items 3.1 and 3.2: DB-01, CLU-03, DB-04, JOB-01, CLU-01, LIC-02, LIC-03, SEC-15/AUD-18, AUD-08) approved on 2026-12-13; Batch K (item 3.8: CLU-02, AUD-13, AUD-14, INF-05) approved on 2026-12-13; all other items await approval |
-| 8 Implementation | Batches A to G done: all of Phases 1 and 2, and items 3.3, 3.4, 3.5, 3.6, 3.7, 3.9 and 3.10 of Phase 3 (REMEDIATION_PLAN, Implementation log) |
+| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9), Batch F (items 3.3, 3.6, 3.7), Batch G (item 2.4) Batch H (nine findings of item 3.11: SEC-05, SEC-06, SEC-09, SEC-10, SEC-16, ENT-05, ENT-14, MET-15, GRP-18) and Batch I (the other six of item 3.11: SEC-07, SEC-14, HOOK-05, GRP-20, GRP-21, LIC-05) approved on 2026-12-12; Batch J (items 3.1 and 3.2: DB-01, CLU-03, DB-04, JOB-01, CLU-01, LIC-02, LIC-03, SEC-15/AUD-18, AUD-08) approved on 2026-12-13; Batch K (item 3.8: CLU-02, AUD-13, AUD-14, INF-05) approved on 2026-12-13; Batch L (items 4.5, 4.6 and 4.7: Java dependency scanning, INF-04, LIC-01) approved on 2026-12-13; all other items await approval |
+| 8 Implementation | Batches A to L done: all of Phases 1, 2 and 3, and items 4.5, 4.6 and 4.7 of Phase 4 (REMEDIATION_PLAN, Implementation log) |
 | 9 Final verification | Done for Batches A to G (REMEDIATION_PLAN, Implementation log, Verification); pending for later batches |
 
 ## 3. Modules and files reviewed
@@ -123,7 +123,9 @@ Added for remediation (Batch C): a `git worktree` of the previous commit to meas
 
 Added for remediation (Batch B): `nginx` 1.24 and `gettext-base` (apt) to render and check the web templates; `shellcheck`; Helm 3.16.4 (in the scratch folder) for `helm lint` and `helm template`; the demo server again for B-10 and B-12.
 
-Not available: OWASP Dependency-Check, Trivy/Grype for the filesystem (offline databases), k6/JMeter/Gatling, Lighthouse, async-profiler, Docker.
+Added for remediation (Batch L): Trivy 0.75.0 (the version CI pins, checksum checked) with its public vulnerability databases, on the API jar and on a stand-in jar; `actionlint` 1.7.7 (checksum checked) with `shellcheck` on the workflows; `systemd-analyze verify` on the unit; a small JVM program for the out-of-memory exit.
+
+Not available: OWASP Dependency-Check, k6/JMeter/Gatling, Lighthouse, async-profiler, Docker. (Trivy was not available during the audit itself; it was run in Batch L.)
 
 ## 5. Findings verified by the lead auditor
 
@@ -151,8 +153,8 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
 2. **Embedded directory in the same JVM.** Absolute latencies include directory CPU (64.8% of samples), and the in-memory server's paged-results implementation is pathologically slow (13.6 s for 27.5k entries at page size 500), which distorts metrics recount times. No real OpenLDAP or AD was available, so server size limits, ranged retrieval and the LDAPS handshake cost are unmeasured.
 3. **C1-only JIT** (`spring-boot:test-run` adds `-XX:TieredStopAtLevel=1`) and a 4-vCPU container: throughput numbers are lower bounds.
 4. **No k6, JMeter, Gatling, Lighthouse or async-profiler.** Python closed-loop scripts and JFR were used instead. Core Web Vitals (LCP, INP) were not measured.
-5. **No offline vulnerability databases for Java dependencies.** Only npm advisories were checked. CI's Trivy image scan is the existing control.
-6. **No clock manipulation.** LIC-01 was verified by code only.
+5. **No offline vulnerability databases for Java dependencies.** Only npm advisories were checked during the audit. CI's Trivy image scan is the existing control, and it does read the libraries in the API image's jar. In Batch L the pinned Trivy was run here, with its public databases, on the jar: no known vulnerability.
+6. **No clock manipulation.** LIC-01 was verified by code only during the audit. Batch L tested it with a shifted `Clock` in tests, not by changing a server's time.
 7. **No real IdP, governance console, SMTP or SIEM endpoints.** SSO, governance, mail and forwarding paths were verified by code only.
 
 ## 7. Components not reviewed or only partly reviewed
@@ -172,7 +174,9 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
 |---|---|
 | ENT-02 | A multi-definition test configuration (People with WRITE plus HR matched by mail) to demonstrate the takeover end to end |
 | GRP-02 | Depends on configuration: check whether any production group-access definition's open or request filter matches a configured admin group |
-| LIC-01 | A clock-jump test in an isolated environment |
+| LIC-01 | Batch L tested two-year jumps with a shifted `Clock` (file mode, and two license managers on one local PostgreSQL). Still to see: a real server's clock changed, an NTP fault or a virtual machine restored from a snapshot |
+| INF-04 (Batch L) | A container reaching its memory limit (no Docker here; the exit and restart were shown on a plain JVM), and whether the JVM reads the systemd unit's `MemoryMax` on a cgroup v2 host (this one has v1) |
+| Item 4.5 (Batch L) | The new `dependencies.yml` workflow running in GitHub Actions: linted and its commands run here, not yet run there |
 | SEC-02 | A black-holed second directory against a real Kubernetes probe |
 | DB-01, CLU-03 (Batch J) | A real primary-to-standby failover, PgBouncer (in transaction mode the per-session settings don't stay with the connection) and a cloud load balancer that drops idle connections. Batch J tested a database that stops answering through an in-test proxy and a vanished host with `iptables` |
 | DB-01 (Batch J) | Whether any legitimate statement (an audit export or verification on a large history, a prune chunk) takes more than the 30 s statement timeout on a loaded production database |
@@ -206,6 +210,7 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
   - one entry `uid=binprobe` was imported;
   - 27.5k synthetic people were imported.
 - **Cleanup:** the demo server was stopped, and its data directory (`backend/data`, created by the run because of INF-06) was deleted. `vite preview` was also stopped.
+- **Batch L:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards), one demo-server session for the accessibility suite (`backend/data` deleted afterwards), and in the scratch directory the Trivy and actionlint downloads, Trivy's databases, a stand-in jar and a small out-of-memory program (deleted afterwards). Trivy downloaded its public databases and the jar build fetched Maven's jar plugin libraries from Maven Central; nothing from the repository was sent anywhere.
 - **Batch K:** one local PostgreSQL cluster for the PostgreSQL tests and the startup measurements (as in Batch H; two extra throwaway databases for the measurements; stopped and deleted afterwards), 2,000,000 synthetic audit events (1.3 GB of files in the scratch directory, deleted afterwards) generated by a temporary test class that was deleted and never committed, one temporary `git worktree` of the previous commit (removed), a local nginx with a stand-in upstream for the stop-signal check (stopped and deleted), and demo-server sessions for the startup measurements and the accessibility suite (`backend/data` deleted afterwards). No external system was contacted.
 - **Batch J:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards), `iptables` rules dropping the packets of two `psql` sessions for the lock-release measurement (removed afterwards; none left), one temporary `git worktree` of the previous commit (removed), and one demo-server session for the accessibility suite (`backend/data` deleted afterwards). On the old code, three tests hung on purpose-blocked connections; they were released by ending their sessions on the local test server (`pg_terminate_backend`).
 - **Batch I:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards), one temporary `git worktree` of the previous commit (removed), and one demo-server session for the accessibility suite (`backend/data` deleted afterwards). To check the new revocation fetcher's TLS and proxy paths, a throwaway program fetched four public resources through this environment's proxy (the Maven Central index page, `wrong.host.badssl.com` to see host-name verification refuse it, and two CA root CRLs from GlobalSign and DigiCert) and one from a local https server with a temporary self-signed certificate; nothing was sent but the requests themselves, and the program and its key stores were deleted.
