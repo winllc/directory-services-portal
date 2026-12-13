@@ -234,7 +234,7 @@ flowchart LR
 
 | # | Risk | Evidence | Related findings |
 |---|---|---|---|
-| AR-1 | **Global serialization points on hot paths.** JVM-wide monitors wrap I/O in several places: the `FileAuditStore` writer; `SharedJsonList.list()` doing a DB call per API-token check; `JobService` methods doing DB calls; `LicenseManager.current()` on every request; `AuditTokens.authenticate()`. Each caps throughput at 1/latency of the I/O inside it, and turns any slow dependency into an app-wide stall. | Code (see IDs) | AUD-01, AUD-09, CLU-01, JOB-01, LIC-02, LIC-03, SEC-15 |
+| AR-1 | **Global serialization points on hot paths.** JVM-wide monitors wrap I/O in several places: the `FileAuditStore` writer; `SharedJsonList.list()` doing a DB call per API-token check; `JobService` methods doing DB calls; `LicenseManager.current()` on every request; `AuditTokens.authenticate()`. Each caps throughput at 1/latency of the I/O inside it, and turns any slow dependency into an app-wide stall. *Remediation:* each finding listed was fixed: AUD-01 in Batch C; CLU-01, JOB-01, LIC-02, LIC-03 and SEC-15 in Batch J; AUD-09 in Batch M, where the audit file is now synced outside the writer's lock. | Code (see IDs) | AUD-01, AUD-09, CLU-01, JOB-01, LIC-02, LIC-03, SEC-15 |
 | AR-2 | **Missing timeouts and budgets on dependencies.** No socket or statement timeout on PostgreSQL. Syslog TLS handshake without SO_TIMEOUT. A regex budget that a zero-width pattern bypasses. No overall job deadline. Health and info pings run sequentially with no deadline. | Code + runtime | DB-01, AUD-05, MET-01, MET-02, SEC-02, SEC-04 |
 | AR-3 | **Unbounded in-memory state keyed by request data.** Login throttle keys, `AccessDenials` windows keyed by path, `DataSources.sizes`, governance lookup cache, job results (24 h × 500 jobs, any size), `JobMirror.published`. | Code | SEC-01, AUD-04, MET-10, GRP-01, JOB-02, JOB-05 |
 | AR-4 | **"Read everything, then page or filter in memory"** as the default access pattern: entry list, audit search, group member pages, analyses (compare, dnExists), exports. | Code + measured | ENT-08, AUD-02, AUD-03, GRP-11, ANA-01, ANA-02, ENT-10, AUD-16 |
@@ -242,7 +242,7 @@ flowchart LR
 | AR-6 | **A single Spring scheduler thread** runs 11 `@Scheduled` tasks, including the 2 s job heartbeat that other replicas use to decide that a job is dead. | Runtime thread dump | JOB-07 |
 | AR-7 | **Whole-document JSON persistence** for growing collections (access requests, membership end dates, API tokens, webhook config) in both file and DB modes; every change rewrites the document, and older replicas drop unknown fields during rolling upgrades. | Code | GRP-13, GRP-03, CLU-02, CLU-06 |
 | AR-8 | **The audit log is fail-closed and also a sink for unauthenticated traffic.** When the audit disk fills, every sign-in and change is refused, yet anonymous requests can each add an fsync'd event. | Runtime (AUD-04) | AUD-04, SEC-01 |
-| AR-9 | **Client and server use different validation engines** (JavaScript `RegExp` and DN helpers vs Java `Pattern` and UnboundID DN). | Measured by reviewer | FE-04, FE-12 |
+| AR-9 | **Client and server use different validation engines** (JavaScript `RegExp` and DN helpers vs Java `Pattern` and UnboundID DN). *Batch M:* the engines stay different, but one fixture now runs through both, and the browser checks a pattern only when it can translate it exactly. | Measured by reviewer | FE-04, FE-12 |
 
 ## 9. Strengths observed
 

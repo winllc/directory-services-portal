@@ -2,7 +2,7 @@
 
 Audit date: 2026-12-12, revision `5792c26`. Scope: `web/` (React SPA), `shared/src` (shared TypeScript helpers), the nginx templates and the Vite build.
 
-**Remediation status:** the findings below describe the audited revision. Batch A fixed FE-01. Batch D fixed FE-02, FE-03, FE-05, FE-06 and FE-13, and FE-08's session and license handling (downloads are still buffered with `blob()`). Each fix has regression tests except FE-13; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
+**Remediation status:** the findings below describe the audited revision. Batch A fixed FE-01. Batch D fixed FE-02, FE-03, FE-05, FE-06 and FE-13, and FE-08's session and license handling (downloads are still buffered with `blob()`). Batch M fixed FE-04 and FE-12: field patterns are translated to JavaScript or left to the server's check, DNs are parsed as the server parses them, and the DN browser's *Up* compares DNs. `@dsp/shared` now has tests (the parity fixture, `dn.test.ts`). Each fix has regression tests except FE-13; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
 
 ## 1. Summary
 
@@ -35,7 +35,7 @@ The plugin-lifecycle questions in the brief therefore apply to those in-house co
 | @tanstack/react-query (+ query-core) | 5.104.2 | ^5 | `web/src/main.tsx` (`QueryClient`: staleTime 15 s, `refetchOnWindowFocus: false`, no retry on 4xx), `web/src/api/hooks.ts` | Server state, polling | Single copy |
 | lucide-react | 1.57.0 | ^1 | named imports in components (92 icons) | Icons | Tree-shaken |
 | scheduler | 0.28.0 | (via react-dom) | — | — | — |
-| @dsp/shared | workspace | — | `shared/src` (`dn.ts`, `validation.ts`, `schema.ts`, `types.ts`) | DN parsing, client validation, form lint | **No tests** (FE-12) |
+| @dsp/shared | workspace | — | `shared/src` (`dn.ts`, `validation.ts`, `schema.ts`, `types.ts`) | DN parsing, client validation, form lint | **No tests** (FE-12); since Batch M, the parity fixture and `dn.test.ts` |
 
 ### Development and test only
 
