@@ -28,8 +28,73 @@ public final class FormValidator {
 
   public record Result(Map<String, List<String>> values, Map<String, String> errors) {}
 
-  private static final Pattern EMAIL = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$");
-  private static final Pattern PHONE = Pattern.compile("^\\+?[0-9 ()./-]{3,}(\\s*(x|ext\\.?)\\s*\\d+)?$", Pattern.CASE_INSENSITIVE);
+  /*
+   * The e-mail and phone formats are scans that accept exactly what these expressions accept:
+   *   e-mail  ^[^\s@]+@[^\s@]+\.[^\s@]+$
+   *   phone   ^\+?[0-9 ()./-]{3,}(\s*(x|ext\.?)\s*\d+)?$   (case-insensitive, ASCII)
+   * The expressions themselves took time quadratic in the length of a value they refused: every
+   * split of a long run between two of their parts was tried (5.8 s of CPU for one 40,000-character
+   * e-mail value). shared/src/validation.ts has the same scans for the browser.
+   */
+
+  /** Java's {@code \s}: the six ASCII whitespace characters. */
+  private static boolean space(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\u000B' || c == '\f' || c == '\r';
+  }
+
+  /** No whitespace, one "@" with something before it, and a "." inside the domain (not its first or last character). */
+  static boolean isEmail(String v) {
+    int at = -1;
+    for (int i = 0; i < v.length(); i++) {
+      char c = v.charAt(i);
+      if (space(c)) return false;
+      if (c == '@') {
+        if (at >= 0) return false;
+        at = i;
+      }
+    }
+    if (at < 1) return false;
+    for (int i = at + 2; i < v.length() - 1; i++) {
+      if (v.charAt(i) == '.') return true;
+    }
+    return false;
+  }
+
+  private static boolean phoneChar(char c) {
+    return (c >= '0' && c <= '9') || c == ' ' || c == '(' || c == ')' || c == '.' || c == '/' || c == '-';
+  }
+
+  /** {@code c} is the ASCII letter {@code lower} in either case (the expression was ASCII case-insensitive). */
+  private static boolean letter(String v, int i, char lower) {
+    return i < v.length() && (v.charAt(i) == lower || v.charAt(i) == (char) (lower - 32));
+  }
+
+  /**
+   * An optional "+", at least three of 0-9, space, ( ) . / -, then optionally whitespace, "x", "ext"
+   * or "ext.", whitespace and digits. The number takes every such character it can: spaces it takes
+   * would otherwise have been the extension's leading whitespace, which may be empty.
+   */
+  static boolean isPhone(String v) {
+    int i = v.startsWith("+") ? 1 : 0;
+    int start = i;
+    while (i < v.length() && phoneChar(v.charAt(i))) i++;
+    if (i - start < 3) return false;
+    if (i == v.length()) return true;
+    while (i < v.length() && space(v.charAt(i))) i++;
+    if (letter(v, i, 'x')) {
+      i++;
+    } else if (letter(v, i, 'e') && letter(v, i + 1, 'x') && letter(v, i + 2, 't')) {
+      i += 3;
+      if (i < v.length() && v.charAt(i) == '.') i++;
+    } else {
+      return false;
+    }
+    while (i < v.length() && space(v.charAt(i))) i++;
+    int digits = i;
+    while (i < v.length() && v.charAt(i) >= '0' && v.charAt(i) <= '9') i++;
+    return i > digits && i == v.length();
+  }
+
   private static final Pattern NUMBER = Pattern.compile("^-?\\d+(\\.\\d+)?$");
   /** Compiled field patterns by pattern text (a field's pattern is checked against every value written). */
   private static final Map<String, SafeRegex> PATTERNS = new ConcurrentHashMap<>();
@@ -87,10 +152,10 @@ public final class FormValidator {
       String format = field.format() == null ? "plain" : field.format();
       switch (format) {
         case "email" -> {
-          if (!EMAIL.matcher(v).matches()) return "\"" + v + "\" is not a valid e-mail address";
+          if (!isEmail(v)) return "\"" + v + "\" is not a valid e-mail address";
         }
         case "phone" -> {
-          if (!PHONE.matcher(v).matches()) return "\"" + v + "\" is not a valid phone number";
+          if (!isPhone(v)) return "\"" + v + "\" is not a valid phone number";
         }
         case "number" -> {
           if (!NUMBER.matcher(v).matches()) return "\"" + v + "\" is not a number";

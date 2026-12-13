@@ -18,10 +18,68 @@ export interface ValidationResult {
   errors: Record<string, string>;
 }
 
-// These mirror FormValidator.java (FE-04). Java's \s is ASCII whitespace only, so it is spelled out.
-const EMAIL = /^[^\t\n\v\f\r @]+@[^\t\n\v\f\r @]+\.[^\t\n\v\f\r @]+$/;
-const PHONE = /^\+?[0-9 ()./-]{3,}([\t\n\v\f\r ]*(x|ext\.?)[\t\n\v\f\r ]*\d+)?$/i;
+// As FormValidator.java checks numbers (FE-04).
 const NUMBER = /^-?\d+(\.\d+)?$/;
+
+/*
+ * The e-mail and phone formats are scans that accept exactly what these expressions accept:
+ *   e-mail  /^[^\t\n\v\f\r @]+@[^\t\n\v\f\r @]+\.[^\t\n\v\f\r @]+$/
+ *   phone   /^\+?[0-9 ()./-]{3,}([\t\n\v\f\r ]*(x|ext\.?)[\t\n\v\f\r ]*\d+)?$/i
+ * The expressions took time quadratic in the length of a value they refused: every split of a long
+ * run between two of their parts was tried. FormValidator.java has the same scans.
+ */
+
+/** Java's \s: the six ASCII whitespace characters. */
+const isSpace = (c: string | undefined) => c === ' ' || c === '\t' || c === '\n' || c === '\v' || c === '\f' || c === '\r';
+
+/** No whitespace, one "@" with something before it, and a "." inside the domain (not its first or last character). */
+function isEmail(v: string): boolean {
+  let at = -1;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i];
+    if (isSpace(c)) return false;
+    if (c === '@') {
+      if (at >= 0) return false;
+      at = i;
+    }
+  }
+  if (at < 1) return false;
+  for (let i = at + 2; i < v.length - 1; i++) {
+    if (v[i] === '.') return true;
+  }
+  return false;
+}
+
+const isPhoneChar = (c: string) => (c >= '0' && c <= '9') || c === ' ' || c === '(' || c === ')' || c === '.' || c === '/' || c === '-';
+const isDigit = (c: string) => c >= '0' && c <= '9';
+/** The ASCII letter `lower` in either case (the expression was case-insensitive). */
+const isLetter = (c: string | undefined, lower: string) => c === lower || c === lower.toUpperCase();
+
+/**
+ * An optional "+", at least three of 0-9, space, ( ) . / -, then optionally whitespace, "x", "ext"
+ * or "ext.", whitespace and digits. The number takes every such character it can: spaces it takes
+ * would otherwise have been the extension's leading whitespace, which may be empty.
+ */
+function isPhone(v: string): boolean {
+  let i = v.startsWith('+') ? 1 : 0;
+  const start = i;
+  while (i < v.length && isPhoneChar(v[i])) i++;
+  if (i - start < 3) return false;
+  if (i === v.length) return true;
+  while (isSpace(v[i])) i++;
+  if (isLetter(v[i], 'x')) {
+    i++;
+  } else if (isLetter(v[i], 'e') && isLetter(v[i + 1], 'x') && isLetter(v[i + 2], 't')) {
+    i += 3;
+    if (v[i] === '.') i++;
+  } else {
+    return false;
+  }
+  while (isSpace(v[i])) i++;
+  const digits = i;
+  while (i < v.length && isDigit(v[i])) i++;
+  return i > digits && i === v.length;
+}
 
 /*
  * A field's pattern is written for the server, which runs it with Java's regular expressions. The
@@ -371,10 +429,10 @@ export function validateFieldValues(
     }
     switch (field.format) {
       case 'email':
-        if (!EMAIL.test(v)) return `"${v}" is not a valid e-mail address`;
+        if (!isEmail(v)) return `"${v}" is not a valid e-mail address`;
         break;
       case 'phone':
-        if (!PHONE.test(v)) return `"${v}" is not a valid phone number`;
+        if (!isPhone(v)) return `"${v}" is not a valid phone number`;
         break;
       case 'number':
         if (!NUMBER.test(v)) return `"${v}" is not a number`;
