@@ -176,7 +176,7 @@ class WebhooksTest extends ApiTestSupport {
     // The secret is shown once: never listed, logged or audited; the URL's key isn't audited either.
     String listed = admin.get("/api/admin/webhooks").getResponse().getContentAsString();
     assertThat(listed).contains(h.id()).doesNotContain(h.secret()).doesNotContain("secret");
-    for (String sink : List.of(Files.readString(AUDIT_FILE), output.getAll())) {
+    for (String sink : List.of(auditOutput(), output.getAll())) {
       assertThat(sink).doesNotContain(h.secret()).doesNotContain("receiver-key");
     }
   }
@@ -545,7 +545,7 @@ class WebhooksTest extends ApiTestSupport {
     List<String> actions = new ArrayList<>();
     body(admin.get("/api/admin/audit?category=configuration&pageSize=50")).get("events").forEach(e -> actions.add(e.get("action").asString()));
     assertThat(actions).contains("webhook.created", "webhook.secret-rotated", "webhook.updated", "webhook.deleted");
-    String auditText = Files.readString(AUDIT_FILE);
+    String auditText = auditOutput();
     assertThat(auditText).doesNotContain(h.secret()).doesNotContain(secret);
     assertThat(service.deliveries().recent(h.id(), 10)).allMatch(d -> !Deliveries.PENDING.equals(d.status()));
   }

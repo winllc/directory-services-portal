@@ -41,6 +41,17 @@ abstract class ApiTestSupport {
   /** The ENS_AUDIT_FILE output of the test context (checked for secrets). */
   static final java.nio.file.Path AUDIT_FILE = java.nio.file.Path.of(tempDir(), "ens", "audit.jsonl");
 
+  @Autowired com.winllc.dsp.audit.AuditLog auditForOutput;
+
+  /**
+   * The ENS_AUDIT_FILE output so far, once the events stored are written to it: the outputs are
+   * written on a thread of their own (AUD-09).
+   */
+  String auditOutput() throws java.io.IOException {
+    org.assertj.core.api.Assertions.assertThat(auditForOutput.flushOutputs(java.time.Duration.ofSeconds(10))).as("audit outputs written").isTrue();
+    return java.nio.file.Files.readString(AUDIT_FILE);
+  }
+
   @Autowired MockMvc mvc;
   @Autowired JsonMapper mapper;
   @Autowired ConfigStore store;

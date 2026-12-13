@@ -18,6 +18,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.transaction.support.TransactionSynchronization;
 import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -332,7 +333,22 @@ public class JdbcAuditStore extends AuditStore {
       throw new IOException(e.getMessage(), e);
     }
     lastWriteFailure = null;
-    if (afterCommit != null) afterCommit.accept(stored);
+    if (afterCommit != null) {
+      if (TransactionSynchronizationManager.isActualTransactionActive() && TransactionSynchronizationManager.isSynchronizationActive()) {
+        // Joined a caller's transaction: the event is stored when that commits, and not if it rolls
+        // back, so it goes to the outputs then (AUD-20), not before.
+        Stored committed = stored;
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+          @Override
+          public void afterCommit() {
+            afterCommit.accept(committed);
+          }
+        });
+      } else {
+        // Still holding the append queue: the outputs get this replica's events in seq order.
+        afterCommit.accept(stored);
+      }
+    }
     synchronized (appended) {
       appended.notifyAll();
     }

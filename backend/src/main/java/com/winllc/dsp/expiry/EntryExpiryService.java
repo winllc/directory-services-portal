@@ -257,7 +257,9 @@ public class EntryExpiryService {
     }
     FormField field = entries.form(def).fields().stream().filter(f -> f.attribute().equalsIgnoreCase(x.dateAttribute())).findFirst()
         .orElseThrow(() -> ApiException.badRequest("The form has no end date field"));
-    String value = Dates.format(want, old);
+    // In the form the attribute holds: a generalized time where the schema says so, even without a
+    // current value (yyyy-mm-dd would be refused there, ENT-22).
+    String value = Dates.format(want, old, entries.isGeneralizedTime(def, x.dateAttribute()));
     entries.changeValues(user, def, e.dn(), field, List.of(value), old == null ? List.of() : List.of(old), false, VIA_SPONSOR);
     return new Sponsored(def.id(), def.name(), e.dn(), title(def, e), want.toString(), ChronoUnit.DAYS.between(today, want), latest.toString());
   }

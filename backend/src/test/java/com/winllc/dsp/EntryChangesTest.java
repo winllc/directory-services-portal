@@ -332,7 +332,7 @@ class EntryChangesTest extends ApiTestSupport {
     // Secrets: recorded as held, never their value.
     assertThat(detail(event, "userpassword.old")).isEqualTo("[redacted]");
     assertThat(event.toString()).doesNotContain("Bobs-Old-Secret-42");
-    assertThat(java.nio.file.Files.readString(AUDIT_FILE)).doesNotContain("Bobs-Old-Secret-42");
+    assertThat(auditOutput()).doesNotContain("Bobs-Old-Secret-42");
   }
 
   /** Puts a jpegPhoto field (a binary attribute, edited as base64 text) on the staff form. */

@@ -156,6 +156,15 @@ public class EntryService {
         .orElseThrow(() -> ApiException.notFound("Directory definition not found"));
   }
 
+  /** Whether the directory's schema gives {@code attribute} the Generalized Time syntax (dates are then written as one). */
+  public boolean isGeneralizedTime(DirectoryDefinition def, String attribute) {
+    try {
+      return Dates.GENERALIZED_TIME_SYNTAX.equals(schema.mergedIndex(def.directory()).syntax(attribute));
+    } catch (RuntimeException e) {
+      return false; // no schema: the current value's form decides
+    }
+  }
+
   public FormDefinition form(DirectoryDefinition def) {
     return store.snapshot().forms.stream()
         .filter(f -> f.id().equals(def.formId()))

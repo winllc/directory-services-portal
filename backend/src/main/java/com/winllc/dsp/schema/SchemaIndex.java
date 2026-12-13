@@ -46,6 +46,24 @@ public class SchemaIndex {
     return a == null ? name : a.primaryName();
   }
 
+  /**
+   * The attribute's syntax OID, inherited through SUP when it has none of its own, without a length
+   * bound ({@code {64}}); null when unknown.
+   */
+  public String syntax(String name) {
+    Set<String> seen = new HashSet<>();
+    AttributeTypeDef a = attribute(name);
+    while (a != null && seen.add(a.oid())) {
+      if (a.syntax() != null && !a.syntax().isBlank()) {
+        String s = a.syntax().trim();
+        int brace = s.indexOf('{');
+        return brace < 0 ? s : s.substring(0, brace).trim();
+      }
+      a = a.sup() == null ? null : attribute(a.sup());
+    }
+    return null;
+  }
+
   /** Follows SUP chains so inherited SINGLE-VALUE is honoured. */
   public boolean isSingleValue(String name) {
     Set<String> seen = new HashSet<>();

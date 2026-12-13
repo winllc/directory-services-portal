@@ -1387,6 +1387,13 @@ output at startup. The rename of the log category from `audit` to `ens.audit` ke
 working: the lines go to stdout (and the file) as before, now without the log prefix; set
 `LOGGING_LEVEL_ENS_AUDIT=OFF` (instead of `LOGGING_LEVEL_AUDIT`) to silence them.
 
+Stdout and `ENS_AUDIT_FILE` are written in event order on their own thread once an event is
+stored, so a slow reader of the container's stdout no longer slows the request that recorded it.
+When 10,000 lines are waiting, further lines are dropped from those two outputs only, counted by
+`ens_audit_output_dropped_total` and logged as an error at most once a minute; the store, and
+Splunk and syslog delivery from it, keep every event. At shutdown the API waits up to 5 seconds for
+the waiting lines.
+
 Syslog over `tcp` and `tls` has no delivery acknowledgement, so it is best effort. Before each
 batch the forwarder checks that the collector has not closed the connection, and it opens a new
 one after 30 seconds unused; when a connection turns out broken, the batch last written on it is
@@ -1869,6 +1876,7 @@ Tomcat's:
 | `ens_license_clock_behind` | 1 while licenses are checked as of a later time than the clock's (see *Clock* under [Licensing](#licensing)); an administrator resets it on the license screen |
 | `ens_audit_events_total{category,outcome}` | audit events stored |
 | `ens_audit_forward_failures_total{output}` | failed deliveries to `splunk` or `syslog` |
+| `ens_audit_output_dropped_total` | audit lines not written to stdout or `ENS_AUDIT_FILE` because those outputs were blocked (the store keeps every event) |
 | `ens_auth_attempts_total{method,outcome}` | sign-ins (`password`, `x509`) by outcome (`success`, `failure`, `denied`) |
 | `ens_dsp_ldap_operation_seconds{operation,outcome}` | LDAP operations (`search`, `scan`, `get`, `add`, `modify`, `rename`, `delete`, `bind`, `schema`, `ping`), timed; `failure` when one failed |
 | `ens_dsp_ldap_pool_available` | idle connections in the service account's pool |

@@ -19,7 +19,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Component;
 
 /**
- * The synchronous outputs, both on the {@code ens.audit} logger, which gets its own appenders and
+ * The local outputs, both on the {@code ens.audit} logger, which gets its own appenders and
  * {@code additivity=false} so the main log format never wraps an event:
  *
  * <ul>

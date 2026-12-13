@@ -4,6 +4,7 @@ import type {
   ObjectClassDef,
   SchemaSnapshot,
 } from './types';
+import { browserPattern } from './validation';
 
 /** Fast, case-insensitive lookups over a schema snapshot. */
 export class SchemaIndex {
@@ -139,12 +140,10 @@ export function lintForm(form: Pick<FormDefinition, 'fields' | 'objectClasses' |
         }
       }
     }
-    if (f.pattern) {
-      try {
-        new RegExp(f.pattern);
-      } catch {
-        errors.push(`Field "${f.label}" has an invalid pattern`);
-      }
+    // Whether the pattern is valid is for the server to say, which runs it (FormLinter); here only
+    // whether the browser can check it as values are typed (FE-04).
+    if (f.pattern && !browserPattern(f.pattern)) {
+      warnings.push(`Field "${f.label}": its pattern is checked when the entry is saved, not as it is typed`);
     }
     if (index) {
       const at = index.attribute(f.attribute);

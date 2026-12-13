@@ -536,7 +536,7 @@ class AuditLogTest extends ApiTestSupport {
 
     String pulled = anonymous(get("/api/audit/events?after=0&limit=1000").header("Authorization", "Bearer " + token))
         .getResponse().getContentAsString();
-    for (String sink : List.of(storeText(), Files.readString(AUDIT_FILE), output.getOut(), output.getAll(), pulled)) {
+    for (String sink : List.of(storeText(), auditOutput(), output.getOut(), output.getAll(), pulled)) {
       assertThat(sink).isNotEmpty().doesNotContain(password).doesNotContain(reset).doesNotContain(wrong).doesNotContain(token);
     }
     // The stdout output is raw JSON lines (no log prefix).

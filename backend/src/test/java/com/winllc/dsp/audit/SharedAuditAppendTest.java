@@ -33,7 +33,8 @@ import org.springframework.transaction.support.TransactionTemplate;
  * Audit events written to the shared database: while the chain's lock is held (another replica
  * writing, or one that stopped answering), this replica's writers wait in turn in memory, holding
  * one database connection between them, not one each; and a lock held too long fails the write in
- * seconds instead of holding the request (AUD-08).
+ * seconds instead of holding the request (AUD-08). An event written in a caller's transaction goes
+ * to the outputs once that commits, and not if it rolls back (AUD-20).
  */
 @SharedDatabaseTest
 class SharedAuditAppendTest {
@@ -42,6 +43,7 @@ class SharedAuditAppendTest {
   @TempDir Path dir;
   HikariDataSource ds;
   JdbcAuditStore store;
+  TransactionTemplate tx;
   ExecutorService pool;
 
   @BeforeEach
@@ -53,7 +55,7 @@ class SharedAuditAppendTest {
     ds.setMaximumPoolSize(POOL);
     Flyway.configure().dataSource(ds).load().migrate();
     JdbcTemplate jdbc = new JdbcTemplate(ds);
-    TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
+    tx = new TransactionTemplate(new DataSourceTransactionManager(ds));
     StaticListableBeanFactory beans = new StaticListableBeanFactory(Map.of("jdbc", jdbc, "tx", tx, "docs", new SharedDocuments(jdbc, tx)));
     Cluster cluster = new Cluster(beans.getBeanProvider(JdbcTemplate.class), beans.getBeanProvider(TransactionTemplate.class),
         beans.getBeanProvider(SharedDocuments.class), beans.getBeanProvider(net.javacrumbs.shedlock.core.LockProvider.class));
@@ -116,5 +118,34 @@ class SharedAuditAppendTest {
     store.append(AuditChainTest.event("system.started", "2026-01-01T00:00:02.000Z"), null);
     assertThat(store.headSeq()).isEqualTo(2);
     assertThat(store.verify().intact()).isTrue();
+  }
+
+  @Test
+  void anEventInACallersTransactionGoesToTheOutputsOnlyOnceItCommits() throws Exception {
+    List<Long> emitted = new java.util.concurrent.CopyOnWriteArrayList<>();
+    tx.executeWithoutResult(status -> {
+      try {
+        store.append(AuditChainTest.event("system.started", "2026-01-01T00:00:00.000Z"), s -> emitted.add(s.seq()));
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      assertThat(emitted).as("not before the transaction commits").isEmpty();
+      status.setRollbackOnly();
+    });
+    assertThat(emitted).as("rolled back: never stored, never sent").isEmpty();
+    assertThat(store.headSeq()).isZero();
+
+    tx.executeWithoutResult(status -> {
+      try {
+        store.append(AuditChainTest.event("system.started", "2026-01-01T00:00:01.000Z"), s -> emitted.add(s.seq()));
+      } catch (IOException e) {
+        throw new java.io.UncheckedIOException(e);
+      }
+      assertThat(emitted).isEmpty();
+    });
+    assertThat(emitted).containsExactly(1L);
+    // Outside a transaction: sent once stored, as before.
+    store.append(AuditChainTest.event("system.started", "2026-01-01T00:00:02.000Z"), s -> emitted.add(s.seq()));
+    assertThat(emitted).containsExactly(1L, 2L);
   }
 }

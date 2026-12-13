@@ -1,0 +1,798 @@
+{
+  "$comment": [
+    "Values that the server (backend FormValidator) and the browser (shared/src/validation.ts) must judge alike.",
+    "Read by backend/src/test/java/com/winllc/dsp/ValidationParityTest.java and web/src/__tests__/validation-parity.test.ts.",
+    "patterns: 'checks' means the browser checks the pattern itself and must agree with the server on every value; 'skips' means the",
+    "browser can't read the pattern the way Java does, accepts every value and leaves the check to the server (which must still judge as listed)."
+  ],
+  "patterns": [
+    {
+      "pattern": "\\p{L}+",
+      "browser": "checks",
+      "accept": [
+        "José",
+        "abc",
+        "Ünïcödé"
+      ],
+      "reject": [
+        "a1",
+        "a b"
+      ],
+      "why": "Unicode letters: the browser needs the u flag to read \\p{L}"
+    },
+    {
+      "pattern": "\\p{Lu}\\p{Ll}+",
+      "browser": "checks",
+      "accept": [
+        "Émile"
+      ],
+      "reject": [
+        "émile"
+      ]
+    },
+    {
+      "pattern": "\\pL+",
+      "browser": "checks",
+      "accept": [
+        "José"
+      ],
+      "reject": [
+        "1"
+      ],
+      "why": "\\pL, written without braces in Java"
+    },
+    {
+      "pattern": "[\\p{L}\\d]+",
+      "browser": "checks",
+      "accept": [
+        "é1"
+      ],
+      "reject": [
+        "é-1"
+      ]
+    },
+    {
+      "pattern": "\\p{Alpha}+",
+      "browser": "skips",
+      "accept": [
+        "abc"
+      ],
+      "reject": [
+        "José"
+      ],
+      "why": "Java's \\p{Alpha} is ASCII letters; the browser's is every alphabetic character"
+    },
+    {
+      "pattern": "\\p{Lower}+",
+      "browser": "skips",
+      "accept": [
+        "abc"
+      ],
+      "reject": [
+        "ABC",
+        "é"
+      ]
+    },
+    {
+      "pattern": "\\p{IsLatin}+",
+      "browser": "skips",
+      "accept": [
+        "abc"
+      ],
+      "reject": [
+        "αβγ"
+      ]
+    },
+    {
+      "pattern": "(?i)abc",
+      "browser": "skips",
+      "accept": [
+        "ABC",
+        "abc"
+      ],
+      "reject": [
+        "abd"
+      ],
+      "why": "inline flags: no browser equivalent"
+    },
+    {
+      "pattern": "\\d++",
+      "browser": "skips",
+      "accept": [
+        "123"
+      ],
+      "reject": [
+        "12a"
+      ],
+      "why": "possessive quantifier"
+    },
+    {
+      "pattern": "(?>a|ab)c",
+      "browser": "skips",
+      "accept": [
+        "ac"
+      ],
+      "reject": [
+        "abc"
+      ],
+      "why": "atomic group"
+    },
+    {
+      "pattern": "[a-z&&[^aeiou]]+",
+      "browser": "skips",
+      "accept": [
+        "bcd"
+      ],
+      "reject": [
+        "abc"
+      ],
+      "why": "class intersection"
+    },
+    {
+      "pattern": "[a[0-9]]+",
+      "browser": "skips",
+      "accept": [
+        "a1"
+      ],
+      "reject": [
+        "b"
+      ],
+      "why": "class union"
+    },
+    {
+      "pattern": "\\Qa.b\\E",
+      "browser": "skips",
+      "accept": [
+        "a.b"
+      ],
+      "reject": [
+        "axb"
+      ]
+    },
+    {
+      "pattern": "\\x{1F600}",
+      "browser": "checks",
+      "accept": [
+        "😀"
+      ],
+      "reject": [
+        "x"
+      ],
+      "why": "Java's braced hex escape, written \\u{...} for JavaScript"
+    },
+    {
+      "pattern": "a\\Rb",
+      "browser": "skips",
+      "accept": [
+        "a\nb",
+        "a\r\nb"
+      ],
+      "reject": [
+        "a b"
+      ]
+    },
+    {
+      "pattern": "[A-Z]{2}\\d{4}",
+      "browser": "checks",
+      "accept": [
+        "AB1234"
+      ],
+      "reject": [
+        "ab1234",
+        "AB123"
+      ]
+    },
+    {
+      "pattern": "[\\w.-]+@example\\.com",
+      "browser": "checks",
+      "accept": [
+        "j.doe@example.com"
+      ],
+      "reject": [
+        "j doe@example.com"
+      ]
+    },
+    {
+      "pattern": "[\\w\\-\\.]+",
+      "browser": "checks",
+      "accept": [
+        "a-b.c"
+      ],
+      "reject": [
+        "a b"
+      ]
+    },
+    {
+      "pattern": "\\@\\w+",
+      "browser": "checks",
+      "accept": [
+        "@abc"
+      ],
+      "reject": [
+        "abc"
+      ],
+      "why": "an escaped character that needs no escaping (Java allows it, the browser's u mode doesn't)"
+    },
+    {
+      "pattern": "a\\sb",
+      "browser": "checks",
+      "accept": [
+        "a b",
+        "a\tb"
+      ],
+      "reject": [
+        "a b"
+      ],
+      "why": "Java's \\s is ASCII whitespace only"
+    },
+    {
+      "pattern": "\\S+",
+      "browser": "checks",
+      "accept": [
+        "a b"
+      ],
+      "reject": [
+        "a b"
+      ]
+    },
+    {
+      "pattern": "[^\\s]+",
+      "browser": "checks",
+      "accept": [
+        "a b"
+      ],
+      "reject": [
+        "a b"
+      ]
+    },
+    {
+      "pattern": ".+",
+      "browser": "checks",
+      "accept": [
+        "abc"
+      ],
+      "reject": [
+        "ab"
+      ],
+      "why": "Java's . doesn't match U+0085"
+    },
+    {
+      "pattern": ".{2}",
+      "browser": "checks",
+      "accept": [
+        "😀😀"
+      ],
+      "reject": [
+        "😀"
+      ],
+      "why": "code points, not UTF-16 units"
+    },
+    {
+      "pattern": "[😀-😂]",
+      "browser": "checks",
+      "accept": [
+        "😁"
+      ],
+      "reject": [
+        "😃"
+      ]
+    },
+    {
+      "pattern": "a\\vb",
+      "browser": "checks",
+      "accept": [
+        "a\nb",
+        "a b"
+      ],
+      "reject": [
+        "a b"
+      ],
+      "why": "Java's \\v is vertical whitespace, the browser's only U+000B"
+    },
+    {
+      "pattern": "x}",
+      "browser": "checks",
+      "accept": [
+        "x}"
+      ],
+      "reject": [
+        "x"
+      ]
+    },
+    {
+      "pattern": "\\x41\\u0042",
+      "browser": "checks",
+      "accept": [
+        "AB"
+      ],
+      "reject": [
+        "ab"
+      ]
+    },
+    {
+      "pattern": "a{2,3}",
+      "browser": "checks",
+      "accept": [
+        "aa",
+        "aaa"
+      ],
+      "reject": [
+        "a",
+        "aaaa"
+      ]
+    },
+    {
+      "pattern": "a+?b",
+      "browser": "checks",
+      "accept": [
+        "aab"
+      ],
+      "reject": [
+        "aa"
+      ]
+    },
+    {
+      "pattern": "(?<year>\\d{4})-\\k<year>",
+      "browser": "skips",
+      "accept": [
+        "2026-2026"
+      ],
+      "reject": [
+        "2026-2027"
+      ],
+      "why": "back-references: a group that took no part matches nothing in Java but the empty string in JavaScript"
+    },
+    {
+      "pattern": "(\\w)\\1",
+      "browser": "skips",
+      "accept": [
+        "aa"
+      ],
+      "reject": [
+        "ab"
+      ],
+      "why": "back-references: a group that took no part matches nothing in Java but the empty string in JavaScript"
+    },
+    {
+      "pattern": "foo$",
+      "browser": "checks",
+      "accept": [
+        "foo"
+      ],
+      "reject": [
+        "foox"
+      ]
+    },
+    {
+      "pattern": "\\b\\w+\\b",
+      "browser": "checks",
+      "accept": [
+        "abc"
+      ],
+      "reject": [
+        "a b"
+      ]
+    },
+    {
+      "pattern": "(?:\\d{3}-){2}\\d{4}",
+      "browser": "checks",
+      "accept": [
+        "555-123-4567"
+      ],
+      "reject": [
+        "555-1234"
+      ]
+    },
+    {
+      "pattern": "[^a-z]+",
+      "browser": "checks",
+      "accept": [
+        "ABC1"
+      ],
+      "reject": [
+        "aB"
+      ]
+    },
+    {
+      "pattern": "a\\tb",
+      "browser": "checks",
+      "accept": [
+        "a\tb"
+      ],
+      "reject": [
+        "a b"
+      ]
+    },
+    {
+      "pattern": "a|b|",
+      "browser": "checks",
+      "accept": [
+        "a",
+        "b"
+      ],
+      "reject": [
+        "c"
+      ]
+    },
+    {
+      "pattern": "(a)?\\1b",
+      "browser": "skips",
+      "accept": [
+        "aab"
+      ],
+      "reject": [
+        "b"
+      ],
+      "why": "back-references: a group that took no part matches nothing in Java but the empty string in JavaScript"
+    },
+    {
+      "pattern": "\\0101\\x{42}\\cC",
+      "browser": "checks",
+      "accept": [
+        "AB\u0003"
+      ],
+      "reject": [
+        "ABC"
+      ],
+      "why": "Java's octal, braced hex and control escapes, rewritten for JavaScript"
+    },
+    {
+      "pattern": "[\\v]+",
+      "browser": "checks",
+      "accept": [
+        " \n",
+        "\u000b"
+      ],
+      "reject": [
+        "v",
+        " "
+      ],
+      "why": "Java's \\v in a class is vertical whitespace, JavaScript's is one character"
+    },
+    {
+      "pattern": "[a\\s]+",
+      "browser": "checks",
+      "accept": [
+        "a a",
+        "\t"
+      ],
+      "reject": [
+        " "
+      ],
+      "why": "Java's \\s in a class is ASCII whitespace"
+    },
+    {
+      "pattern": "[]a]+",
+      "browser": "skips",
+      "accept": [
+        "]a"
+      ],
+      "reject": [
+        "b"
+      ],
+      "why": "Java reads a leading ] as a literal; JavaScript reads [] as an empty class"
+    },
+    {
+      "pattern": "[\\w-z]+",
+      "browser": "skips",
+      "accept": [
+        "a-z"
+      ],
+      "reject": [
+        "!"
+      ],
+      "why": "a range from a class escape is an error in JavaScript's u mode"
+    },
+    {
+      "pattern": "a{2}+",
+      "browser": "skips",
+      "accept": [
+        "aa"
+      ],
+      "reject": [
+        "aaa"
+      ],
+      "why": "possessive quantifier"
+    },
+    {
+      "pattern": "\\-\\@\\#",
+      "browser": "checks",
+      "accept": [
+        "-@#"
+      ],
+      "reject": [
+        "-@"
+      ],
+      "why": "Java allows escaping any symbol; JavaScript's u mode only syntax characters"
+    },
+    {
+      "pattern": "\\x41\\u00e9",
+      "browser": "checks",
+      "accept": [
+        "Aé"
+      ],
+      "reject": [
+        "Ae"
+      ]
+    }
+  ],
+  "formats": {
+    "email": {
+      "accept": [
+        "a@b.co",
+        "j.doe+x@example.com",
+        "a b@x.com"
+      ],
+      "reject": [
+        "a@b",
+        "a b@c.d",
+        "@b.c",
+        "a@@b.c"
+      ]
+    },
+    "phone": {
+      "accept": [
+        "+1 (555) 123-4567",
+        "555.123.4567 x12",
+        "555-1234 ext. 9",
+        "555 X 12"
+      ],
+      "reject": [
+        "12",
+        "abc",
+        "555 x1"
+      ]
+    },
+    "number": {
+      "accept": [
+        "12",
+        "-1.5",
+        "0"
+      ],
+      "reject": [
+        "1e3",
+        "1.",
+        ".5",
+        "١٢",
+        "+1"
+      ]
+    },
+    "url": {
+      "accept": [
+        "https://example.com",
+        "http:example.com",
+        "mailto:a@b.c",
+        "urn:isbn:123",
+        "file:///etc/x",
+        "http://example.com:99999",
+        "http://ex_ample.com",
+        "https://example.com/ä",
+        "http://example.com/%41",
+        "http://example.com/#frag",
+        "http://[::1]/",
+        "ftp://user:pw@host/x",
+        "h+t.p-x://y",
+        "http://ex%41mple.com",
+        "tel:+1-555",
+        "http:///x",
+        "http://a@",
+        "s3://bucket/key",
+        "javascript:alert(1)",
+        "http://example.com/?q=[1]",
+        "http://#f",
+        "http://?q",
+        "http://h:abc/",
+        "http://u@[::1]:80/",
+        "http://é.com/",
+        "http://example.com/#a[1]",
+        "urn:a[1]",
+        "http://[::1]:/"
+      ],
+      "reject": [
+        "http://example.com/a b",
+        "http://exa mple.com",
+        "example.com",
+        "/path",
+        "a:",
+        "http://",
+        "C:\\path",
+        "http://example.com/a|b",
+        "http://example.com/a{b}",
+        "http://example.com/%zz",
+        "http://example.com/a#b#c",
+        "http://[::1/",
+        "http://example.com/a\"b",
+        "http://example.com/<b>",
+        "http://example.com/a^b",
+        "http://example.com/`",
+        "1http://x",
+        "http://example.com/a\\b",
+        "http://example.com?q=a b",
+        "http://example.com/ ",
+        "x://",
+        "http://example.com/[x]",
+        "a:#f",
+        "http://[::1]x/",
+        "mailto:a b",
+        "http://[v1.x]/",
+        "http://u[x]@h/",
+        "http://example.com/ "
+      ]
+    },
+    "dn": {
+      "accept": [
+        "cn=a",
+        "cn=",
+        "cn=a+sn=b",
+        "cn=a;ou=b",
+        "cn=\"quoted\"",
+        "cn=\"a,b\"",
+        "cn=\"a\\2Cb\"",
+        "cn=#0403616263",
+        "cn=#0400",
+        "cn=#3000",
+        "cn=#0403616263,ou=b",
+        "cn=#0403616263+sn=x",
+        "cn=a#b",
+        "cn=a=b",
+        "cn=a<b",
+        "cn=a>b",
+        "cn=a\\x",
+        "cn=a\\,b",
+        "cn=a\\2cb",
+        "cn=\\c3\\a9",
+        "cn=\\ff",
+        "2.5.4.3=a",
+        "cn=a , ou=b",
+        " cn=a",
+        "cn=a\\ ",
+        "cn=\\ a",
+        "1cn=a",
+        "cn-x=a",
+        "cn_x=a",
+        "c!=a",
+        "cn.=a",
+        "cn=a\\\\b",
+        "cn=a,ou=b,dc=example,dc=com",
+        "CN=A+SN=B,O=X",
+        "cn= a ",
+        "cn=\"\"",
+        "x=y;z=w",
+        "o=Acme\\, Inc.",
+        "cn=a b",
+        "cn=   ",
+        "cn=\\23x",
+        "cn=\\#x",
+        "uid=jdoe+cn=John\\+Doe",
+        "cn=\"a\\\"b\"",
+        "cn=\"a\\x\"",
+        "cn=\"a\" ",
+        "cn=\"a\",ou=b",
+        "cn=\"a\"+sn=b",
+        "cn=a\\\"b",
+        "cn=a\\G",
+        "cn==a",
+        "cn=a=",
+        "cn=a\\00",
+        "cn=a\\e9",
+        "cn=\"\\c3\\a9\"",
+        "cn =a",
+        "cn\t=a",
+        "c\"=a",
+        "c\\=a",
+        "ä=a",
+        "cn=#0400 ",
+        "cn=#0400 ,ou=b",
+        "cn=#048100",
+        "cn=#04810161",
+        "cn=#0483000000",
+        "cn=#1f0100",
+        "cn=#30030401ff",
+        "cn= #0400",
+        "cn=a\t",
+        "cn=a\\\t",
+        "cn = a",
+        "cn=a + sn=b",
+        "cn=a\\ ,ou=b",
+        "cn=\"a\";ou=b",
+        "cn=\\20a\\20",
+        "cn=a,ou=b "
+      ],
+      "reject": [
+        "cn=a,",
+        "cn=a+",
+        "=a",
+        "c n=a",
+        "cn=a,,ou=b",
+        "cn=#zz",
+        "cn=#abc",
+        "cn=#04",
+        "cn=#",
+        "cn=#040361",
+        "cn=#0401616263",
+        "cn=#04816161",
+        "cn=#AB",
+        "cn=a\"b",
+        "cn=a\\b",
+        "cn=a\\",
+        "cn=a+ou",
+        "cn=a+=b",
+        "cn=\"a",
+        "cn=a\"\"",
+        "cn=a;",
+        "o=Acme, Inc.",
+        "c;x=a",
+        "cn=\"a\\2\"",
+        "cn=\"a\"b",
+        "cn=x\"",
+        "cn=a\\2",
+        "cn=a\\2g",
+        "cn=\\",
+        "cn=a,ou",
+        "cn=a,=b",
+        "cn=a, ",
+        ",cn=a",
+        "cn=a\\0",
+        "cn=#048000",
+        "cn=#0400x",
+        "cn=#04840000000000",
+        "cn=#0481",
+        "cn=#0401ff00",
+        "cn=#0400#",
+        "cn=# 0400",
+        "cn=\"a\"\t",
+        "cn=\"a\" x",
+        "cn=\"a\"\"",
+        "cn=a,ou=b\\",
+        " ",
+        ""
+      ]
+    },
+    "date": {
+      "accept": [
+        "2026-12-31",
+        "20261231",
+        "20261231000000Z",
+        "20261231230000-0500",
+        "2026123123Z",
+        "202612312359Z",
+        "20261231000000.123Z",
+        "20261231000000+05",
+        "20261231000000",
+        "2026123100",
+        "20261231000000-0000",
+        "20240229000000Z",
+        "20261231000000+2359",
+        "2026123123.5Z",
+        "202612312359.5Z",
+        "00001231",
+        "0000-12-31"
+      ],
+      "reject": [
+        "20261231garbage",
+        "2026-02-30",
+        "20261331000000Z",
+        "20260230000000Z",
+        "20261231240000Z",
+        "2026-12-31T00:00",
+        "31/12/2026",
+        "20261231000000z",
+        "20261231000000,5Z",
+        "2026-1-31",
+        "20261231235960Z",
+        "20261231000000+2400",
+        "20261231000000+0560",
+        "00001231000000Z",
+        "20261231000000+05:00",
+        "20261231000000+123",
+        "20261231000000.Z",
+        "20260229000000Z",
+        "２０２６12310000Z",
+        "202612310Z",
+        "20261231000Z",
+        "2026-00-10",
+        "+002-12-31"
+      ]
+    }
+  }
+}

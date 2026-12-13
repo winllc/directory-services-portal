@@ -7,6 +7,8 @@ import java.io.Closeable;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
+import java.io.InterruptedIOException;
+import java.nio.ByteBuffer;
 import java.nio.channels.Channels;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
@@ -14,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
+import java.nio.file.attribute.BasicFileAttributes;
 import java.time.Instant;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
@@ -24,6 +27,7 @@ import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.TreeMap;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 import java.util.function.Consumer;
@@ -39,9 +43,17 @@ import org.slf4j.LoggerFactory;
  * one {@code ens-audit/1} event with its hash. The files are the source of truth.
  *
  * <p><b>Writers are serialized</b> by one synchronized writer per store (this object): it assigns
- * {@code seq} and {@code prevHash} from the chain head held in memory, appends the line with
- * {@code DSYNC} and only then advances the head. This is correct for a single portal instance per
- * data directory; two instances sharing the directory would fork the chain (see README).
+ * {@code seq} and {@code prevHash} from the chain head held in memory and appends the line to the
+ * month's file, which stays open. This is correct for a single portal instance per data directory;
+ * two instances sharing the directory would fork the chain (see README).
+ *
+ * <p><b>Syncs are shared</b> (group commit, AUD-09): an append returns once its line is synced to
+ * disk, but the sync is not made under the writer's lock, once per event. Whichever waiting writer
+ * finds no sync under way syncs the file for every line written so far, while the others go on
+ * writing for the next sync. Only synced events count: {@link #headSeq()}, reads, the outputs
+ * ({@code afterCommit}, in seq order) and {@link #awaitAfter} see an event once it is synced. A
+ * failed sync removes every line written since the last one and fails their appends, so the file
+ * never holds an event nobody was told was stored, nor a chain with a gap.
  *
  * <p>Events go to the month of their time, but never to a file older than the head's, so the
  * files sorted by name are in seq order. Nothing here updates or deletes a line except
@@ -70,10 +82,32 @@ public class FileAuditStore extends AuditStore {
   private final Deque<Stored> tail = new ArrayDeque<>();
   /** Per file, seq to the byte offset of its line, filled in as files are read; cleared when files are rewritten. */
   private final Map<Path, TreeMap<Long, Long>> offsets = new HashMap<>();
+  /** The chain head as written: what the next event chains onto (it may not be synced yet). */
   private long headSeq;
   private String headHash = AuditJson.GENESIS;
   private YearMonth headMonth;
+  /** The last event synced to disk: the head readers and outputs see. */
+  private long durableSeq;
+  private String durableHash = AuditJson.GENESIS;
+  private YearMonth durableMonth;
+  /** The open month file (AUD-09): appends no longer open, sync and close it for every event. */
+  private FileChannel channel;
+  private Path channelFile;
+  /** The open file's identity, to notice a file deleted or replaced behind the store's back. */
+  private Object channelKey;
+  /** The open file's size up to its last synced line, where a failed sync cuts it back to. */
+  private long durableSize;
+  /** Events written but not yet synced, oldest first. */
+  private final Deque<Pending> pending = new ArrayDeque<>();
+  /** True while a writer syncs the file for the others. */
+  private boolean syncing;
+  /** How many syncs failed: the appends written before one fails get its error. */
+  private long failedSyncs;
+  private IOException syncFailure;
   private volatile Instant lastWriteFailure;
+
+  /** A written event waiting for its sync, and what runs once it is synced. */
+  private record Pending(Stored stored, String hash, YearMonth month, long end, Consumer<Stored> afterCommit) {}
 
   public FileAuditStore(Path dir) {
     this.dir = dir.toAbsolutePath();
@@ -90,14 +124,15 @@ public class FileAuditStore extends AuditStore {
     return dir;
   }
 
+  /** The last event synced to disk. */
   @Override
   public synchronized long headSeq() {
-    return headSeq;
+    return durableSeq;
   }
 
   @Override
   public synchronized String headHash() {
-    return headHash;
+    return durableHash;
   }
 
   /** Whether the last append failed (cleared by the next successful one). */
@@ -113,11 +148,9 @@ public class FileAuditStore extends AuditStore {
   @Override
   public boolean writable() {
     if (!Files.isDirectory(dir) || !Files.isWritable(dir)) return false;
-    try {
-      return enoughSpace(Files.getFileStore(dir).getUsableSpace());
-    } catch (IOException e) {
-      return false;
-    }
+    // The directory's own file system (statvfs): Files.getFileStore read the mount table on every
+    // check and could hang on a stale network mount (AUD-21).
+    return enoughSpace(dir.toFile().getUsableSpace());
   }
 
   // ---------------------------------------------------------------------------
@@ -126,6 +159,11 @@ public class FileAuditStore extends AuditStore {
 
   /** Re-reads the chain head and the in-memory tail from the files. */
   final synchronized void reopen() {
+    try {
+      settle();
+    } catch (IOException e) {
+      log.warn("Could not sync the audit file before reading the store again: {}", e.getMessage());
+    }
     headSeq = 0;
     headHash = AuditJson.GENESIS;
     headMonth = null;
@@ -154,6 +192,18 @@ public class FileAuditStore extends AuditStore {
       tail.addAll(stored);
       break;
     }
+    durableSeq = headSeq;
+    durableHash = headHash;
+    durableMonth = headMonth;
+  }
+
+  /** Syncs what was written and closes the open file (shutdown); the next append opens it again. */
+  public synchronized void close() {
+    try {
+      settle();
+    } catch (IOException e) {
+      log.error("Could not sync the audit file {} on closing it: {}", dir, e.getMessage());
+    }
   }
 
   /** A crash mid-append can leave a partial last line: end it so the next event starts a new line. */
@@ -177,10 +227,10 @@ public class FileAuditStore extends AuditStore {
   // ---------------------------------------------------------------------------
 
   /**
-   * Chains and appends one event, synced to disk before returning. {@code afterCommit} runs with
-   * the writer still held, so outputs see events in seq order.
+   * Chains and appends one event, synced to disk before returning. {@code afterCommit} runs once
+   * the event is synced, in seq order (perhaps on another appender's thread: it must be quick).
    *
-   * @throws IOException when the line could not be written; the head is not advanced
+   * @throws IOException when the line could not be written or synced; the event is not stored
    */
   @Override
   public Stored append(AuditEvent event, Runnable alongside, Consumer<Stored> afterCommit) throws IOException {
@@ -191,43 +241,218 @@ public class FileAuditStore extends AuditStore {
   }
 
   private Stored write(AuditEvent event, Consumer<Stored> afterCommit) throws IOException {
+    Stored stored;
+    long failuresBefore;
     synchronized (this) {
+      // The month's file, open. Opening another one first syncs and closes the open one, which may
+      // wait for a sync under way and so let other appends in: the month is worked out again.
+      YearMonth month;
+      Path file;
+      for (;;) {
+        month = monthFor(event.time());
+        file = fileFor(month);
+        if (isOpen(file)) break;
+        open(file);
+      }
       long seq = headSeq + 1;
       AuditEvent chained = event.chained(seq, headHash);
       String body = AuditJson.body(chained);
       String hash = AuditJson.hash(headHash, body);
       String line = AuditJson.line(body, hash);
-      YearMonth month = monthFor(event.time());
-      Path file = fileFor(month);
       long before = -1;
+      long end;
       try {
-        Files.createDirectories(dir);
-        // A failed append may have left part of its line in a file: end it before writing on.
-        if (lastWriteFailure != null && Files.exists(file)) repairTrailingNewline(file);
-        before = Files.exists(file) ? Files.size(file) : 0;
+        // A failed append may have left part of its line in the file: end it before writing on.
+        if (lastWriteFailure != null) repairTrailingNewline(file);
+        before = channel.size();
         writeLine(file, line + "\n");
+        end = channel.size();
       } catch (IOException | RuntimeException e) {
         lastWriteFailure = Instant.now();
         if (before >= 0) truncate(file, before);
         throw e instanceof IOException io ? io : new IOException(e.getMessage(), e);
       }
-      lastWriteFailure = null;
       headSeq = seq;
       headHash = hash;
       headMonth = month;
-      Stored stored = new Stored(seq, line);
-      tail.addLast(stored);
-      while (tail.size() > TAIL_CAPACITY) tail.removeFirst();
-      if (afterCommit != null) afterCommit.accept(stored);
-      notifyAll();
-      return stored;
+      stored = new Stored(seq, line);
+      pending.addLast(new Pending(stored, hash, month, end, afterCommit));
+      failuresBefore = failedSyncs;
+    }
+    awaitSynced(stored.seq(), failuresBefore);
+    return stored;
+  }
+
+  /** Appends one line to the open file (not synced: {@link #sync} is). */
+  void writeLine(Path file, String line) throws IOException {
+    ByteBuffer bytes = ByteBuffer.wrap(line.getBytes(StandardCharsets.UTF_8));
+    while (bytes.hasRemaining()) channel.write(bytes);
+  }
+
+  /** Syncs the open file's data to disk. */
+  void sync(FileChannel ch) throws IOException {
+    ch.force(false);
+  }
+
+  /** Whether {@code file} is the open file, still the one in the directory. */
+  private boolean isOpen(Path file) {
+    if (channel == null || !file.equals(channelFile)) return false;
+    try {
+      return Objects.equals(Files.readAttributes(file, BasicFileAttributes.class).fileKey(), channelKey);
+    } catch (IOException e) {
+      return false;
     }
   }
 
-  /** Appends one line, synced to disk. */
-  void writeLine(Path file, String line) throws IOException {
-    Files.writeString(file, line, StandardCharsets.UTF_8,
-        StandardOpenOption.CREATE, StandardOpenOption.APPEND, StandardOpenOption.WRITE, StandardOpenOption.DSYNC);
+  /** Opens {@code file} for appending, after syncing and closing the file open before. Holds the monitor. */
+  private void open(Path file) throws IOException {
+    settle();
+    try {
+      Files.createDirectories(dir);
+      channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+      channelFile = file;
+      channelKey = Files.readAttributes(file, BasicFileAttributes.class).fileKey();
+      durableSize = channel.size();
+    } catch (IOException | RuntimeException e) {
+      lastWriteFailure = Instant.now();
+      closeChannel();
+      throw e instanceof IOException io ? io : new IOException(e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Waits until event {@code seq} is synced, syncing the file itself when no other writer is: one
+   * sync covers every line written before it starts.
+   *
+   * @throws IOException when a sync failed before the event was synced (the event was removed)
+   */
+  private void awaitSynced(long seq, long failuresBefore) throws IOException {
+    boolean interrupted = false;
+    try {
+      for (;;) {
+        FileChannel ch;
+        long upTo;
+        synchronized (this) {
+          for (;;) {
+            if (durableSeq >= seq) return;
+            if (failedSyncs != failuresBefore) {
+              throw new IOException("The audit event could not be synced to disk: " + syncFailure.getMessage(), syncFailure);
+            }
+            if (!syncing) break;
+            try {
+              wait();
+            } catch (InterruptedException e) {
+              // The event is written: whether it is stored is known only once it is synced.
+              interrupted = true;
+            }
+          }
+          syncing = true;
+          ch = channel;
+          upTo = headSeq;
+        }
+        IOException failed = null;
+        try {
+          if (ch == null) throw new IOException("The audit file was closed before it was synced");
+          sync(ch);
+        } catch (IOException e) {
+          failed = e;
+        } catch (RuntimeException e) {
+          failed = new IOException(e.getMessage(), e);
+        }
+        synchronized (this) {
+          syncing = false;
+          if (failed == null) synced(upTo);
+          else syncFailed(failed);
+          notifyAll();
+        }
+      }
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
+    }
+  }
+
+  /** The events up to {@code upTo} are on disk: they count from now on, in seq order. Holds the monitor. */
+  private void synced(long upTo) {
+    while (!pending.isEmpty() && pending.peekFirst().stored().seq() <= upTo) {
+      Pending p = pending.removeFirst();
+      durableSeq = p.stored().seq();
+      durableHash = p.hash();
+      durableMonth = p.month();
+      durableSize = p.end();
+      tail.addLast(p.stored());
+      while (tail.size() > TAIL_CAPACITY) tail.removeFirst();
+      if (p.afterCommit() != null) {
+        try {
+          p.afterCommit().accept(p.stored());
+        } catch (RuntimeException e) {
+          log.error("Failed after storing audit event {}: {}", p.stored().seq(), com.winllc.dsp.util.LogSafe.of(e.getMessage()));
+        }
+      }
+    }
+    lastWriteFailure = null;
+  }
+
+  /**
+   * A sync failed: the lines written since the last one may or may not be on disk. They are cut
+   * from the file and their appends fail; the chain goes on from the last synced event. Holds the
+   * monitor.
+   */
+  private void syncFailed(IOException e) {
+    failedSyncs++;
+    syncFailure = e;
+    lastWriteFailure = Instant.now();
+    log.error("Could not sync audit file {}: {}; the {} events written since its last sync are removed", channelFile, e.getMessage(),
+        pending.size());
+    pending.clear();
+    headSeq = durableSeq;
+    headHash = durableHash;
+    headMonth = durableMonth;
+    Path file = channelFile;
+    closeChannel();
+    if (file != null) truncate(file, durableSize);
+  }
+
+  /**
+   * Syncs what was written and closes the open file, so files can be read whole, replaced or
+   * opened anew. Holds the monitor; waits for a sync under way.
+   */
+  private void settle() throws IOException {
+    boolean interrupted = false;
+    while (syncing) {
+      try {
+        wait();
+      } catch (InterruptedException e) {
+        interrupted = true;
+      }
+    }
+    if (interrupted) Thread.currentThread().interrupt();
+    if (channel == null) return;
+    if (!pending.isEmpty()) {
+      try {
+        sync(channel);
+      } catch (IOException | RuntimeException e) {
+        IOException io = e instanceof IOException x ? x : new IOException(e.getMessage(), e);
+        syncFailed(io);
+        notifyAll();
+        throw io;
+      }
+      synced(headSeq);
+      notifyAll();
+    }
+    closeChannel();
+  }
+
+  private void closeChannel() {
+    if (channel != null) {
+      try {
+        channel.close();
+      } catch (IOException e) {
+        log.warn("Could not close audit file {}: {}", channelFile, e.getMessage());
+      }
+    }
+    channel = null;
+    channelFile = null;
+    channelKey = null;
   }
 
   /**
@@ -261,6 +486,7 @@ public class FileAuditStore extends AuditStore {
    * the end, then the head is re-read.
    */
   synchronized void appendAll(List<AuditEvent> events) throws IOException {
+    settle();
     Map<YearMonth, BufferedWriter> writers = new TreeMap<>();
     try {
       for (AuditEvent event : events) {
@@ -294,7 +520,7 @@ public class FileAuditStore extends AuditStore {
   /** Blocks until the head passes {@code seq} or the timeout elapses (forwarders idling). */
   @Override
   public synchronized void awaitAfter(long seq, long timeoutMillis) throws InterruptedException {
-    if (headSeq <= seq && timeoutMillis > 0) wait(timeoutMillis);
+    if (durableSeq <= seq && timeoutMillis > 0) wait(timeoutMillis);
   }
 
   private YearMonth monthFor(String time) {
@@ -331,8 +557,10 @@ public class FileAuditStore extends AuditStore {
   public List<Stored> readAfter(long afterSeq, int limit) {
     lock.readLock().lock();
     try {
+      long head;
       synchronized (this) {
-        if (afterSeq >= headSeq) return List.of();
+        head = durableSeq;
+        if (afterSeq >= head) return List.of();
         if (!tail.isEmpty() && tail.peekFirst().seq() <= afterSeq + 1) {
           List<Stored> out = new ArrayList<>();
           for (Stored s : tail) {
@@ -361,6 +589,7 @@ public class FileAuditStore extends AuditStore {
           if (s == null) return true;
           if (s.seq() % INDEX_EVERY == 0) remember(f, s.seq(), offset);
           if (s.seq() <= afterSeq) return true;
+          if (s.seq() > head) return false; // written, not synced yet
           out.add(s);
           return out.size() < limit;
         });
@@ -645,7 +874,8 @@ public class FileAuditStore extends AuditStore {
    */
   private Swap copyKept(Path f, long upTo) throws IOException {
     long size;
-    synchronized (this) { // between appends: the file ends with a whole line
+    synchronized (this) { // between appends, everything synced: the file ends with a whole line
+      settle();
       size = Files.exists(f) ? Files.size(f) : 0;
     }
     Path tmp = f.resolveSibling(f.getFileName() + ".prune.tmp");
@@ -680,6 +910,7 @@ public class FileAuditStore extends AuditStore {
     lockExclusively();
     try {
       synchronized (this) {
+        settle(); // the open file is about to be replaced
         synchronized (offsets) {
           offsets.clear();
         }

@@ -79,6 +79,8 @@ public class AuditLog {
   private volatile String preparing;
   private final ObjectProvider<Licensing> licensing;
   private final ObjectProvider<MeterRegistry> meters;
+  /** Writes stored events to stdout and the rolling file, in seq order, off the store's writer (AUD-09). */
+  private final AuditEmitter outputs;
   private final String version;
   private final String host;
   private volatile String installationId;
@@ -88,6 +90,7 @@ public class AuditLog {
     this.mapper = mapper;
     this.licensing = licensing;
     this.meters = meters;
+    this.outputs = new AuditEmitter(AuditLog::emit, this::countDropped);
     BuildProperties b = build.getIfAvailable();
     this.version = b != null && b.getVersion() != null ? b.getVersion() : "dev";
     this.host = hostname();
@@ -402,7 +405,7 @@ public class AuditLog {
     boolean required = AuditCatalog.mustBeRecorded(event.category(), event.action());
     try {
       if (!prepared) throw new IOException(unavailable());
-      AuditStore.Stored stored = store.append(event, alongside, s -> emit(s.line()));
+      AuditStore.Stored stored = store.append(event, alongside, s -> outputs.submit(s.line()));
       count(event);
       return stored;
     } catch (IOException e) {
@@ -425,6 +428,31 @@ public class AuditLog {
       }
     } catch (RuntimeException e) {
       log.debug("Could not count audit event {}: {}", event.action(), e.getMessage());
+    }
+  }
+
+  /**
+   * Waits until the events stored so far are written to the outputs (stdout, {@code ENS_AUDIT_FILE}),
+   * which happens on a thread of their own; false when {@code timeout} passes first.
+   */
+  public boolean flushOutputs(java.time.Duration timeout) {
+    return outputs.flush(timeout);
+  }
+
+  /** On shutdown: what is queued for the outputs is written, and the store's open file synced and closed. */
+  @jakarta.annotation.PreDestroy
+  void close() {
+    if (!outputs.flush(java.time.Duration.ofSeconds(5))) {
+      log.warn("Not every audit event was written to the outputs before shutdown; they are all stored");
+    }
+    files.close();
+  }
+
+  private void countDropped() {
+    MeterRegistry registry = meters.getIfAvailable();
+    if (registry != null) {
+      Counter.builder("ens.audit.output.dropped").description("Audit events not written to stdout or ENS_AUDIT_FILE because they were blocked")
+          .register(registry).increment();
     }
   }
 
