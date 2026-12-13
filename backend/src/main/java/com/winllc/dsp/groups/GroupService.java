@@ -878,6 +878,23 @@ public class GroupService {
     return change;
   }
 
+  /**
+   * Whether the group has {@code member} now; false when that can't be told. A DN is matched by
+   * the directory, which reads no values (GRP-11: the whole member list was read, and each value
+   * parsed, for every approval); a login name (memberUid) is compared as before, ignoring case.
+   */
+  private boolean hasMember(DirectoryDefinition def, String groupDn, FormField field, String member) {
+    if (!Memberships.dnValued(field) || !Dns.isValid(member)) {
+      Set<String> present = presentMembers(def, groupDn, field.attribute());
+      return present != null && present.contains(normal(member));
+    }
+    try {
+      return entries.matchesInNamespace(def, groupDn, Filter.createEqualityFilter(field.attribute(), member));
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
   /** The group's members (normalized) as the directory has them now; null when that can't be told. */
   private Set<String> presentMembers(DirectoryDefinition def, String groupDn, String attribute) {
     try {
@@ -1514,8 +1531,12 @@ public class GroupService {
    * longest membership, else never.
    */
   public AccessRequests.Request decide(SessionUser user, String id, boolean approve, String note, String until) {
+    return decide(user, id, approve, note, until, new Reviewer(user));
+  }
+
+  /** As above, with the reviewer's rights worked out once for several decisions ({@link #decideAll}). */
+  private AccessRequests.Request decide(SessionUser user, String id, boolean approve, String note, String until, Reviewer reviewer) {
     AccessRequests.Request r = requests.find(id);
-    Reviewer reviewer = new Reviewer(user);
     if (r == null || (!r.requester().equals(user.key()) && !reviewer.canDecide(r))) throw ApiException.notFound("Request not found");
     if (r.requester().equals(user.key())) throw ApiException.forbidden("You can't decide your own request");
     if (!r.pending()) throw new ApiException(HttpStatus.CONFLICT, "This request was already " + r.status());
@@ -1532,8 +1553,7 @@ public class GroupService {
     // Added to the group since they asked (by an editor or an owner, with or without an end date):
     // the approval leaves that membership as it is, rather than giving it this request's end date
     // or taking its end date away (GRP-16). When the group can't be read, as before.
-    Set<String> present = approve ? presentMembers(def, r.groupDn(), memberField(def).attribute()) : null;
-    boolean alreadyMember = present != null && present.contains(normal(r.member()));
+    boolean alreadyMember = approve && hasMember(def, r.groupDn(), memberField(def), r.member());
     String granted = ends == null || alreadyMember ? null : ends.toString();
     AuditLog.Draft event = audit.event(approve ? "group.access-approved" : "group.access-rejected").by(user).definition(def.id())
         .directory(entries.directoryId(def)).target("group", r.groupDn(), r.groupName()).detail("request", r.id())
@@ -1581,9 +1601,11 @@ public class GroupService {
    */
   public List<DecisionOutcome> decideAll(SessionUser user, List<String> ids, boolean approve, String note) {
     List<DecisionOutcome> out = new ArrayList<>();
+    // One reviewer for them all: each decision read the group's owners again, for up to 50 requests (GRP-22).
+    Reviewer reviewer = new Reviewer(user);
     for (String id : distinct(ids)) {
       try {
-        out.add(new DecisionOutcome(id, true, decide(user, id, approve, note).status(), null, null));
+        out.add(new DecisionOutcome(id, true, decide(user, id, approve, note, null, reviewer).status(), null, null));
       } catch (ApiException e) {
         out.add(new DecisionOutcome(id, false, null, e.getMessage(), e.status().value()));
       } catch (RuntimeException e) {

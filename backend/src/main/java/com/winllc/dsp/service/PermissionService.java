@@ -5,7 +5,13 @@ import com.winllc.dsp.model.AccessLevel;
 import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.PermissionGrant;
 import com.winllc.dsp.model.SessionUser;
+import com.unboundid.ldap.sdk.DN;
+import com.unboundid.ldap.sdk.LDAPException;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.BiPredicate;
 
 /** Computes a user's effective access to a directory definition. */
@@ -26,10 +32,61 @@ public final class PermissionService {
 
   /** Whether the grant's subject is the user or one of their groups, by name and DN alone. */
   public static boolean matches(PermissionGrant grant, SessionUser user) {
+    return matches(grant, user, groupKeys(user));
+  }
+
+  /** As above, with the user's groups as {@link #groupKeys} gives them. */
+  private static boolean matches(PermissionGrant grant, SessionUser user, Set<String> groups) {
+    String subject = dnKey(grant.subject());
     if ("user".equals(grant.subjectType())) {
-      return grant.subject().equalsIgnoreCase(user.username()) || Dns.equal(grant.subject(), user.dn());
+      return grant.subject().equalsIgnoreCase(user.username()) || (subject != null && subject.equals(dnKey(user.dn())));
     }
-    return user.groups().stream().anyMatch(g -> Dns.equal(g, grant.subject()));
+    return subject != null && groups.contains(subject);
+  }
+
+  /*
+   * ENT-17: every access check compared each of the user's groups with each grant by parsing both
+   * DNs (300 groups and 150 grants: some 90,000 parses for one list of directories). A DN's
+   * normalized form is now parsed once and kept (it depends on the string alone, so the cache is
+   * shared by every user), and the user's groups are put in a set once per check. Same result as
+   * Dns.equal: UnboundID compares DNs by their normalized form; a value that isn't a DN matches nothing.
+   */
+  static final int MAX_KEYS = 20_000;
+  private static final ConcurrentHashMap<String, Optional<String>> KEYS = new ConcurrentHashMap<>();
+
+  /** The DN's normalized form (as {@link DN#equals} compares it); null for null or a value that isn't a DN. */
+  static String dnKey(String dn) {
+    if (dn == null) return null;
+    Optional<String> key = KEYS.get(dn);
+    if (key == null) {
+      String normalized;
+      try {
+        normalized = new DN(dn).toNormalizedString();
+      } catch (LDAPException e) {
+        normalized = null;
+      }
+      key = Optional.ofNullable(normalized);
+      // Bounded: emptied when full (the entries are cheap to compute again), so DNs never seen again don't pile up.
+      if (KEYS.size() >= MAX_KEYS) KEYS.clear();
+      KEYS.put(dn, key);
+    }
+    return key.orElse(null);
+  }
+
+  /** How many normalized DNs are kept (for tests). */
+  static int keptKeys() {
+    return KEYS.size();
+  }
+
+  /** The normalized DNs of the user's groups. */
+  private static Set<String> groupKeys(SessionUser user) {
+    List<String> groups = user.groups() == null ? List.of() : user.groups();
+    Set<String> keys = new HashSet<>(groups.size() * 2);
+    for (String g : groups) {
+      String key = dnKey(g);
+      if (key != null) keys.add(key);
+    }
+    return keys;
   }
 
   /**
@@ -48,8 +105,13 @@ public final class PermissionService {
       access = AccessLevel.WRITE;
     } else {
       if (def.everyoneCanRead()) access = AccessLevel.READ;
+      Set<String> groups = null;
       for (PermissionGrant g : grants) {
-        if (g.definitionId().equals(def.id()) && matches(g, user, def.directory(), sameDirectory)) access = AccessLevel.max(access, AccessLevel.parse(g.access()));
+        if (!g.definitionId().equals(def.id())) continue;
+        String subjectDirectory = g.directory() != null ? g.directory() : def.directory();
+        if (!sameDirectory.test(subjectDirectory, user.directory())) continue;
+        if (groups == null) groups = groupKeys(user);
+        if (matches(g, user, groups)) access = AccessLevel.max(access, AccessLevel.parse(g.access()));
       }
     }
     if (def.readOnly() && access == AccessLevel.WRITE) access = AccessLevel.READ;

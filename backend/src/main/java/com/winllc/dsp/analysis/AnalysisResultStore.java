@@ -122,6 +122,13 @@ public class AnalysisResultStore {
 
   private Stored loadShared(String id, Path f) {
     try {
+      // The copy kept here, while it is the current version: the version alone is asked for. Each
+      // page of findings, and each poll, downloaded the whole result before (ANA-05).
+      Cached kept;
+      synchronized (cache) {
+        kept = cache.get(id);
+      }
+      if (kept != null && kept.modified().equals(shared.version(document(id)))) return kept.stored();
       SharedDocuments.Doc doc = shared.get(document(id));
       if (!doc.exists() && Files.exists(f)) {
         // A result saved before the shared database: imported on first read.

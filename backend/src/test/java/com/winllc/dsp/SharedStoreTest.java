@@ -529,6 +529,128 @@ class SharedStoreTest extends ApiTestSupport {
     jdbc.update("DELETE FROM dsp_job WHERE owner = ?", dave.key());
   }
 
+  @Test
+  void theJobQueriesEveryReplicaRunsEveryTwoSecondsUseAnIndex() {
+    // DB-02: each of these (as JobMirror writes them) read the whole job table, results included,
+    // every 2 s on every replica. Seq scans are switched off so that a missing or unusable index
+    // shows on a table this small.
+    List<String> queries = List.of(
+        "UPDATE dsp_job SET updated_at = now() WHERE replica = 'r' AND status IN ('QUEUED', 'RUNNING')",
+        "SELECT id FROM dsp_job WHERE replica = 'r' AND cancel_requested AND status IN ('QUEUED', 'RUNNING')",
+        "SELECT id, view_json FROM dsp_job WHERE status IN ('QUEUED', 'RUNNING') AND updated_at < now() - 60000 * interval '1 millisecond'",
+        "DELETE FROM dsp_job WHERE finished_at IS NOT NULL AND finished_at < now() - interval '1 day'");
+    context.getBean(TransactionTemplate.class).executeWithoutResult(status -> {
+      jdbc.execute("SET LOCAL enable_seqscan = off");
+      for (String q : queries) {
+        String plan = String.join("\n", jdbc.queryForList("EXPLAIN " + q, String.class));
+        assertThat(plan).as(q).containsPattern("(Index (Only )?Scan using|Bitmap Index Scan on) dsp_job_(unfinished|finished)").doesNotContain("Seq Scan");
+      }
+      status.setRollbackOnly();
+    });
+  }
+
+  /**
+   * A user's job limit (5) holds across replicas (JOB-08). Before, each replica compared the larger
+   * of its own count and the table's with the limit: its own foreground jobs and the other
+   * replica's background jobs were not added up, and replicas starting jobs at the same moment
+   * each counted before any had written its row.
+   */
+  @Test
+  void aUsersJobLimitHoldsAcrossReplicas() throws Exception {
+    SessionUser gina = new SessionUser("gina", "uid=gina,ou=people," + B, "Gina", null, List.of(), false, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch release = new CountDownLatch(1);
+    java.util.function.Supplier<Object> blocked = () -> {
+      try {
+        while (!release.await(20, TimeUnit.MILLISECONDS)) JobContext.current().checkCancelled();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return "done";
+    };
+    java.util.function.Function<String, JobService.Spec> spec = title ->
+        new JobService.Spec("metrics", title, null, "/metrics", null, JobService.Pool.METRICS, Duration.ZERO);
+    CountDownLatch foregroundRunning = new CountDownLatch(2);
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+    try {
+      // 2 jobs waited on in the foreground here (not in the table: they're written once they
+      // move to the background), 3 in the background there.
+      for (int i = 0; i < 2; i++) {
+        String title = "Foreground " + i;
+        pool.submit(() -> jobs.runOrWait(gina, spec.apply(title), () -> {
+          foregroundRunning.countDown();
+          return blocked.get();
+        }, Duration.ofSeconds(30), false));
+      }
+      Job b1 = other.submit(gina, spec.apply("Background 1"), blocked);
+      Job b2 = other.submit(gina, spec.apply("Background 2"), blocked);
+      Job b3 = other.submit(gina, spec.apply("Background 3"), blocked);
+      assertThat(foregroundRunning.await(5, TimeUnit.SECONDS)).isTrue();
+      // 2 + 3 = 5: the next one here is refused. Before, the larger count (3) was compared with the limit.
+      try {
+        jobs.submit(gina, spec.apply("Sixth"), blocked);
+        org.assertj.core.api.Assertions.fail("A sixth job was started");
+      } catch (com.winllc.dsp.web.ApiException e) {
+        assertThat(e.status()).isEqualTo(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(e.getMessage()).contains("already have 5");
+      }
+      release.countDown();
+      for (Job b : List.of(b1, b2, b3)) other.await(b, Duration.ofSeconds(5));
+    } finally {
+      release.countDown();
+      pool.shutdown();
+      pool.awaitTermination(10, TimeUnit.SECONDS);
+    }
+
+    // 10 background starts at the same moment, 5 on each replica: at most 5 run.
+    CountDownLatch go = new CountDownLatch(1);
+    CountDownLatch hold = new CountDownLatch(1);
+    java.util.function.Supplier<Object> held = () -> {
+      try {
+        while (!hold.await(20, TimeUnit.MILLISECONDS)) JobContext.current().checkCancelled();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return "done";
+    };
+    var starts = java.util.concurrent.Executors.newFixedThreadPool(10);
+    try {
+      List<java.util.concurrent.Future<Job>> started = new java.util.ArrayList<>();
+      for (int i = 0; i < 10; i++) {
+        JobService replica = i % 2 == 0 ? jobs : other;
+        String title = "Race " + i;
+        started.add(starts.submit(() -> {
+          go.await();
+          return replica.submit(gina, spec.apply(title), held);
+        }));
+      }
+      go.countDown();
+      List<Job> admitted = new java.util.ArrayList<>();
+      int refused = 0;
+      for (var f : started) {
+        try {
+          admitted.add(f.get(10, TimeUnit.SECONDS));
+        } catch (java.util.concurrent.ExecutionException e) {
+          assertThat(e.getCause()).isInstanceOf(com.winllc.dsp.web.ApiException.class);
+          refused++;
+        }
+      }
+      assertThat(admitted.size() + refused).isEqualTo(10);
+      assertThat(admitted).hasSizeBetween(1, 5);
+      // A refused job leaves no row behind.
+      assertThat(jdbc.queryForList("SELECT id FROM dsp_job WHERE owner = ? AND status IN ('QUEUED', 'RUNNING')", String.class, gina.key()))
+          .containsExactlyInAnyOrderElementsOf(admitted.stream().map(Job::id).toList());
+      hold.countDown();
+      for (Job j : admitted) jobs.await(j, Duration.ofSeconds(5));
+    } finally {
+      hold.countDown();
+      starts.shutdown();
+      starts.awaitTermination(10, TimeUnit.SECONDS);
+      other.destroy();
+      jdbc.update("DELETE FROM dsp_job WHERE owner = ?", gina.key());
+    }
+  }
+
   /** A running job of another replica whose last heartbeat was {@code ago} ago. */
   private void orphan(SessionUser owner, String id, String ago) {
     String created = java.time.Instant.now().minusSeconds(120).toString();

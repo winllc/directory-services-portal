@@ -33,6 +33,17 @@ public class SchemaService {
   private final Directories directories;
   private final ConfigStore store;
   private final Map<String, Cached> cached = new ConcurrentHashMap<>();
+  /**
+   * After a failed read, a directory's schema isn't read again for this long, except when an
+   * administrator asks for it ({@link #refresh(String)}): before, every request that needed the
+   * schema tried again, each waiting for the directory to time out (ENT-13).
+   */
+  static final java.time.Duration RETRY_AFTER = java.time.Duration.ofSeconds(60);
+  /** When each directory's schema last failed to be read ({@link #clock}); gone once it is read. */
+  private final Map<String, Long> failedAt = new ConcurrentHashMap<>();
+  /** One read of a directory's schema at a time: callers that need it meanwhile wait for that one. */
+  private final Map<String, Object> reading = new ConcurrentHashMap<>();
+  java.util.function.LongSupplier clock = System::nanoTime;
 
   private record Cached(StoreData stamp, SchemaIndex index) {}
 
@@ -50,6 +61,7 @@ public class SchemaService {
   public SchemaSnapshot refresh(String directoryId) {
     Directories.Directory dir = directories.require(directoryId);
     SchemaSnapshot schema = dir.ldap().readSchema();
+    failedAt.remove(dir.id());
     store.update(d -> {
       if (dir.primary()) {
         d.schemaCache = schema;
@@ -73,14 +85,26 @@ public class SchemaService {
 
   public SchemaSnapshot serverSchema(String directoryId) {
     Directories.Directory dir = directories.find(directoryId).orElse(directories.primary());
-    if (cachedSchema(store.snapshot(), dir) == null && directories.enabled(dir)) {
-      try {
-        refresh(dir.id());
-      } catch (RuntimeException e) {
-        log.warn("Could not read the schema from directory {}: {}", dir.id(), e.getMessage());
+    if (cachedSchema(store.snapshot(), dir) == null && directories.enabled(dir) && !failedRecently(dir.id())) {
+      synchronized (reading.computeIfAbsent(dir.id(), k -> new Object())) {
+        // Read meanwhile by the caller this one waited for, or failed just now.
+        if (cachedSchema(store.snapshot(), dir) == null && !failedRecently(dir.id())) {
+          try {
+            refresh(dir.id());
+          } catch (RuntimeException e) {
+            failedAt.put(dir.id(), clock.getAsLong());
+            log.warn("Could not read the schema from directory {} (not tried again for {} s): {}", dir.id(), RETRY_AFTER.toSeconds(),
+                e.getMessage());
+          }
+        }
       }
     }
     return cachedSchema(store.snapshot(), dir);
+  }
+
+  private boolean failedRecently(String directoryId) {
+    Long at = failedAt.get(directoryId);
+    return at != null && clock.getAsLong() - at < RETRY_AFTER.toNanos();
   }
 
   /** The primary directory's merged (server + custom) schema index. */

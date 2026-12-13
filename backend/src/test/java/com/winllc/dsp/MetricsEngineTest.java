@@ -93,4 +93,43 @@ class MetricsEngineTest extends ApiTestSupport {
     evaluate(admin, widget("dept", "distribution", "attribute", "departmentNumber"));
     assertThat(scans.get()).isEqualTo(2);
   }
+  /** MET-16: once every widget of a scan has failed, the scan stops instead of reading the rest for none. */
+  @Test
+  void aScanStopsOnceEveryWidgetHasFailed() throws Exception {
+    // 1,500 more people (3 pages of 500), each with a value the widget's pattern can't match in time.
+    for (int i = 0; i < 1500; i++) {
+      directory.add("uid=bulk" + i + ",ou=people," + B, Map.of("objectClass", List.of("top", "person", "organizationalPerson", "inetOrgPerson"),
+          "uid", List.of("bulk" + i), "cn", List.of("Bulk " + i), "sn", List.of("Bulk"), "description", List.of("a".repeat(44))));
+    }
+    AtomicInteger sent = new AtomicInteger();
+    embedded.intercept(new InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchEntry(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry entry) {
+        if (entry.getRequest().getControl(SimplePagedResultsControl.PAGED_RESULTS_OID) != null) sent.incrementAndGet();
+      }
+    });
+    JsonNode r = evaluate(login("admin"), widget("slow", "distribution", "attribute", "description", "transform", "regex", "transformArg", "(.*a){12}x"));
+    System.out.printf("MetricsEngineTest: a failed widget's scan sent %d entries%n", sent.get());
+    assertThat(r.get("slow").get("result")).as(r.toString()).isNull();
+    assertThat(r.get("slow").get("error").asString()).isNotBlank();
+    // Before: every one of the 1,508 people was read for a widget that had already failed.
+    assertThat(sent.get()).isLessThanOrEqualTo(1000);
+  }
+  /** MET-10: the sizes kept to show a scan's progress are bounded, however many filters widgets use. */
+  @Test
+  void theSizesKeptForProgressAreBounded(@Autowired com.winllc.dsp.service.DataSources sources, @Autowired com.winllc.dsp.service.EntryService entries)
+      throws Exception {
+    var def = store.snapshot().definitions.stream().filter(d -> d.id().equals("def-staff")).findFirst().orElseThrow();
+    var form = entries.form(def);
+    var field = com.winllc.dsp.service.DataSources.class.getDeclaredField("sizes");
+    field.setAccessible(true);
+    Map<?, ?> sizes = (Map<?, ?>) field.get(sources);
+    int max = 1000; // DataSources.MAX_SIZES
+    for (int i = 0; i <= max + 50; i++) {
+      var filter = com.unboundid.ldap.sdk.Filter.createEqualityFilter("uid", "nobody-" + i);
+      sources.scan(new com.winllc.dsp.service.DataSources.Source(def, form, filter, null), List.of("uid"), 10, e -> {});
+    }
+    // Before: one for every filter, for as long as the server ran.
+    assertThat(sizes.size()).isEqualTo(max);
+  }
 }

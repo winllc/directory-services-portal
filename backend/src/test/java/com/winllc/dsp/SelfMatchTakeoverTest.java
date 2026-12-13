@@ -2,6 +2,8 @@ package com.winllc.dsp;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest;
+import com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor;
 import com.unboundid.ldap.sdk.Modification;
 import com.unboundid.ldap.sdk.ModificationType;
 import com.winllc.dsp.ldap.LdapDirectory;
@@ -9,6 +11,7 @@ import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.FormDefinition;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -85,5 +88,56 @@ class SelfMatchTakeoverTest extends ApiTestSupport {
     assertThat(hr.get("entries")).hasSize(1);
     MvcResult ok = carol.put("/api/me/def-hr/entry" + q(HANA), Map.of("values", Map.of("telephoneNumber", List.of("+1 555 0001"))));
     assertThat(status(ok)).as(ok.getResponse().getContentAsString()).isEqualTo(200);
+  }
+
+  /**
+   * ENT-17: the overview read the user's own entry once for each definition matched by an
+   * attribute; it reads it once, with every attribute they match by.
+   */
+  @Test
+  void theOverviewReadsTheUsersOwnEntryOnce() throws Exception {
+    String carolDn = "uid=carol,ou=people," + B;
+    String carolMail = directory.get(carolDn, List.of("mail")).first("mail");
+    directory.modify(HANA, List.of(new Modification(ModificationType.REPLACE, "mail", carolMail)));
+    // Two more definitions matched by an attribute: one by mail again, one by uid.
+    store.update(d -> {
+      DirectoryDefinition hr = d.definitions.stream().filter(def -> def.id().equals("def-hr")).findFirst().orElseThrow();
+      ObjectNode byMail = mapper.valueToTree(hr);
+      byMail.put("id", "def-hr2").put("name", "HR records 2").put("slug", "hr-records-2");
+      d.definitions.add(mapper.treeToValue(byMail, DirectoryDefinition.class));
+      ObjectNode byUid = mapper.valueToTree(hr);
+      byUid.put("id", "def-hr3").put("name", "HR records 3").put("slug", "hr-records-3");
+      byUid.putObject("selfMatch").put("type", "attribute").put("entryAttribute", "uid").put("userAttribute", "uid");
+      d.definitions.add(mapper.treeToValue(byUid, DirectoryDefinition.class));
+      return null;
+    });
+    Client carol = login("carol");
+    AtomicInteger ownReads = new AtomicInteger();
+    embedded.intercept(new InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(InMemoryInterceptedSearchRequest request) {
+        var r = request.getRequest();
+        // The reads for matching (not the reads of her entry in definitions matched by DN, which ask for the whole form).
+        if (r.getBaseDN().equalsIgnoreCase(carolDn) && r.getAttributeList().stream().noneMatch("objectClass"::equalsIgnoreCase)
+            && r.getAttributeList().stream().anyMatch(a -> a.equalsIgnoreCase("mail") || a.equalsIgnoreCase("uid"))) {
+          ownReads.incrementAndGet();
+        }
+      }
+    });
+    JsonNode overview;
+    try {
+      overview = body(carol.get("/api/me/entries"));
+    } finally {
+      embedded.intercept(null);
+    }
+    // Before: 3 (one per definition).
+    assertThat(ownReads.get()).isEqualTo(1);
+    // Each still finds Hana's record by Carol's mail, or nothing by uid (no partner has hers).
+    for (JsonNode r : overview) {
+      String id = r.get("definition").get("id").asString();
+      if (!id.startsWith("def-hr")) continue;
+      assertThat(r.path("error").isNull() || r.path("error").isMissingNode()).as(r.toString()).isTrue();
+      assertThat(r.get("entries")).as(id).hasSize(id.equals("def-hr3") ? 0 : 1);
+    }
   }
 }

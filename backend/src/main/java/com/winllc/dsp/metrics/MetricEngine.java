@@ -103,6 +103,13 @@ public class MetricEngine {
     }
   }
 
+  /** Stops a scan once none of its widgets is left to read it. */
+  private static final class AllFailed extends RuntimeException {
+    AllFailed() {
+      super(null, null, false, false);
+    }
+  }
+
   /** As a widget's error, for a failure that isn't an API error: logged, not shown as it is. */
   private static RuntimeException unexpected(Throwable t, MetricWidget w) {
     if (t instanceof ApiException || t instanceof DirectoryException || t instanceof SafeRegex.LimitException) return (RuntimeException) t;
@@ -179,16 +186,23 @@ public class MetricEngine {
       // A widget that fails mid-scan (e.g. a regex over its time budget) drops out; the others carry on.
       Map<Integer, RuntimeException> failed = new HashMap<>();
       try {
-        LdapDirectory.ScanResult scan = sources.scan(source, attrs, maxEntries, e -> {
-          for (Map.Entry<Integer, Aggregator> p : pending.entrySet()) {
-            if (failed.containsKey(p.getKey())) continue;
-            try {
-              p.getValue().accept(e);
-            } catch (RuntimeException | StackOverflowError ex) {
-              failed.put(p.getKey(), unexpected(ex, widgets.get(p.getKey())));
+        LdapDirectory.ScanResult scan;
+        try {
+          scan = sources.scan(source, attrs, maxEntries, e -> {
+            for (Map.Entry<Integer, Aggregator> p : pending.entrySet()) {
+              if (failed.containsKey(p.getKey())) continue;
+              try {
+                p.getValue().accept(e);
+              } catch (RuntimeException | StackOverflowError ex) {
+                failed.put(p.getKey(), unexpected(ex, widgets.get(p.getKey())));
+              }
             }
-          }
-        });
+            // Every widget has failed: the rest of the scan would be read for none (MET-16).
+            if (failed.size() == pending.size()) throw new AllFailed();
+          });
+        } catch (AllFailed stop) {
+          scan = null; // each widget's own failure is answered below
+        }
         for (Map.Entry<Integer, Aggregator> p : pending.entrySet()) {
           int i = p.getKey();
           CompletableFuture<MetricResult> mine = owned.get(keys.get(i));

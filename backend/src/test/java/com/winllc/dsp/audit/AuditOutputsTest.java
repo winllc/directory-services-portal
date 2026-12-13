@@ -4,6 +4,9 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.sun.net.httpserver.HttpServer;
+import com.sun.net.httpserver.HttpsConfigurator;
+import com.sun.net.httpserver.HttpsServer;
+import com.winllc.dsp.WebhookRuns;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -16,6 +19,8 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
@@ -131,6 +136,60 @@ class AuditOutputsTest {
     assertThat(restarted.deliverOnce()).isTrue();
     assertThat(got).hasSize(3);
     assertThat(got.get(2).body().split("\n")).hasSize(1);
+  }
+
+  /** A HEC stub answering 200, recording the client port of each request (one per connection). */
+  Set<Integer> connectionsTo(HttpServer server) {
+    Set<Integer> ports = ConcurrentHashMap.newKeySet();
+    server.createContext("/services/collector/event", ex -> {
+      ex.getRequestBody().readAllBytes();
+      ports.add(ex.getRemoteAddress().getPort());
+      byte[] out = "{\"text\":\"Success\",\"code\":0}".getBytes(StandardCharsets.UTF_8);
+      ex.sendResponseHeaders(200, out.length);
+      ex.getResponseBody().write(out);
+      ex.close();
+    });
+    server.start();
+    return ports;
+  }
+
+  /**
+   * AUD-19: batches share one kept-alive connection. Plain and default-trust connections already
+   * did (this guards it); with {@code insecure}, each batch made a new TLS context, so a new
+   * connection and handshake (below).
+   */
+  @Test
+  void hecBatchesShareOneConnection() throws Exception {
+    http = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    Set<Integer> ports = connectionsTo(http);
+    AuditStore store = storeWith(0);
+    for (int i = 0; i < 450; i++) store.append(AuditChainTest.event("entry.update", "2026-10-16T02:10:11.000Z"), null);
+    SplunkHecForwarder f = splunk(store, new AuditState(dir, MAPPER), null);
+    int batches = 0;
+    while (f.deliverOnce()) batches++;
+    assertThat(batches).isEqualTo(5);
+    assertThat(ports).hasSize(1);
+  }
+
+  @Test
+  void insecureTlsBatchesShareOneConnectionToo() throws Exception {
+    HttpsServer https = HttpsServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    https.setHttpsConfigurator(new HttpsConfigurator(WebhookRuns.localhostTls().server()));
+    http = https;
+    Set<Integer> ports = connectionsTo(https);
+    AuditStore store = storeWith(0);
+    for (int i = 0; i < 250; i++) store.append(AuditChainTest.event("entry.update", "2026-10-16T02:10:11.000Z"), null);
+    AuditProperties.Splunk cfg = new AuditProperties.Splunk();
+    // A self-signed certificate for "localhost", reached by address: trusted only with insecure.
+    cfg.setUrl("https://127.0.0.1:" + https.getAddress().getPort());
+    cfg.setToken("hec-token-123");
+    cfg.setInsecure(true);
+    SplunkHecForwarder f = new SplunkHecForwarder(cfg, "portal-1", "directory-portal", store, new AuditState(dir, MAPPER), null);
+    int batches = 0;
+    while (f.deliverOnce()) batches++;
+    assertThat(batches).isEqualTo(3);
+    // Before: 3.
+    assertThat(ports).hasSize(1);
   }
 
   @Test

@@ -2,7 +2,6 @@ package com.winllc.dsp.metrics;
 
 import com.unboundid.ldap.sdk.DN;
 import com.unboundid.util.StaticUtils;
-import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.util.SafeRegex;
 import java.text.ParseException;
 import java.time.DayOfWeek;
@@ -67,6 +66,16 @@ public final class ValueTransform {
     return DateBucket.isDateUnit(type);
   }
 
+  /** {@code v} as a DN that isn't empty; null when it isn't one. */
+  private static DN parsed(String v) {
+    try {
+      DN dn = new DN(v);
+      return dn.isNullDN() ? null : dn;
+    } catch (com.unboundid.ldap.sdk.LDAPException e) {
+      return null;
+    }
+  }
+
   public Bucket apply(String raw) {
     if (raw == null) return null;
     String v = raw.trim();
@@ -79,12 +88,15 @@ public final class ValueTransform {
         if (at < 0 || at == v.length() - 1) return null;
         v = v.substring(at + 1).toLowerCase(Locale.ROOT);
       }
+      // Each value's DN parsed once (MET-16: twice before, to check it and to use it).
       case "dnRdn" -> {
-        if (Dns.isValid(v)) v = Dns.rdnValue(v);
+        DN dn = parsed(v);
+        if (dn != null) v = dn.getRDN().getAttributeValues()[0];
       }
       case "dnParent" -> {
-        if (!Dns.isValid(v)) return null;
-        DN parent = Dns.parse(v).getParent();
+        DN dn = parsed(v);
+        if (dn == null) return null;
+        DN parent = dn.getParent();
         if (parent == null || parent.isNullDN()) return new Bucket("", "(root)");
         return new Bucket(parent.toNormalizedString(), parent.toString());
       }

@@ -1,5 +1,6 @@
 package com.winllc.dsp.service;
 
+import com.unboundid.ldap.sdk.DN;
 import com.unboundid.ldap.sdk.Filter;
 import com.unboundid.ldap.sdk.LDAPException;
 import com.winllc.dsp.jobs.JobContext;
@@ -24,7 +25,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Queue;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 import org.springframework.stereotype.Service;
@@ -48,8 +48,19 @@ public class DataSources {
 
   private final EntryService entries;
   private final SchemaService schema;
-  /** Entries found by the last complete scan of each source, to estimate progress next time. */
-  private final Map<String, Integer> sizes = new ConcurrentHashMap<>();
+  /** Most sources whose size is kept: they're keyed by the widgets' own filters (MET-10). */
+  static final int MAX_SIZES = 1000;
+  /**
+   * Entries found by the last complete scan of each source, to estimate progress next time; the
+   * least recently used are forgotten past {@link #MAX_SIZES} (before, one was kept for every
+   * filter any user's widget ever had, for as long as the server ran).
+   */
+  private final Map<String, Integer> sizes = java.util.Collections.synchronizedMap(new LinkedHashMap<>(64, 0.75f, true) {
+    @Override
+    protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+      return size() > MAX_SIZES;
+    }
+  });
 
   public DataSources(EntryService entries, SchemaService schema) {
     this.entries = entries;
@@ -162,8 +173,10 @@ public class DataSources {
     // in full once the scan is done, not with the first range only (MET-12). Their DNs are kept, not
     // the entries, and they're read outside the scan, whose consumer may run on its reader thread.
     Queue<String> ranged = new ConcurrentLinkedQueue<>();
+    // Parsed once, not with every entry (MET-16).
+    DN base = Dns.parse(def.baseDn());
     LdapDirectory.ScanResult r = ldap.scan(def.baseDn(), EntryService.searchScope(def), source.filter(), requested, max + 1, e -> {
-      if (Dns.equal(e.dn(), def.baseDn())) {
+      if (isBase(e.dn(), base)) {
         skipped[0]++;
         return;
       }
@@ -186,6 +199,14 @@ public class DataSources {
     if (!r.truncated()) sizes.put(sizeKey, delivered);
     // max + 1 was requested to leave room for the base entry; trim back to max.
     return new LdapDirectory.ScanResult(Math.min(delivered, max), r.truncated() || delivered > max);
+  }
+
+  private static boolean isBase(String dn, DN base) {
+    try {
+      return base.equals(new DN(dn));
+    } catch (LDAPException e) {
+      return false;
+    }
   }
 
   /** The attributes of {@code e} given as a range of their values ({@code member;range=0-1499}), by name. */

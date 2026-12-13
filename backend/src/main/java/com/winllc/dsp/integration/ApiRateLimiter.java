@@ -24,7 +24,9 @@ import org.springframework.stereotype.Component;
  *   <li>{@link #acquireShared}: per client address, for failed token attempts ({@code bad-token:}
  *       keys) and single sign-on starts ({@code sso-start:} keys). With the shared database the
  *       buckets are in {@code dsp_rate_limit}, so the limit holds across replicas; alone (or while
- *       the database can't be reached) in memory.
+ *       the database can't be reached) in memory. A key the database refuses is then refused in
+ *       this replica's memory until its bucket has a token again, without asking the database:
+ *       refusals take nothing from a bucket, and a flood of them wrote its row each time (DB-03).
  * </ul>
  */
 @Component
@@ -33,6 +35,8 @@ public class ApiRateLimiter {
   private static final long MINUTE_NANOS = 60_000_000_000L;
   /** Longest key stored in the database (client addresses are far shorter). */
   static final int MAX_KEY = 200;
+  /** Most keys refused in memory at once; past it, refusals are asked of the database again. */
+  static final int MAX_REFUSED = 100_000;
 
   /**
    * Takes one from a key's bucket in one statement: the refill since the last use (by the
@@ -49,6 +53,8 @@ public class ApiRateLimiter {
       + " RETURNING allowed, tokens";
 
   private final Map<String, Bucket> buckets = new ConcurrentHashMap<>();
+  /** Keys the shared database refused, until their bucket has a token again (by this replica's clock). */
+  private final Map<String, Refusal> refused = new ConcurrentHashMap<>();
   private final LongSupplier nanos;
   /** The shared database, or null (alone). */
   private final JdbcTemplate jdbc;
@@ -79,6 +85,8 @@ public class ApiRateLimiter {
       this.limit = limit;
     }
   }
+
+  private record Refusal(long until, int perMinute) {}
 
   /**
    * Takes one request from the token's bucket. Returns 0 when allowed, otherwise the seconds to wait
@@ -113,15 +121,22 @@ public class ApiRateLimiter {
     if (jdbc == null) return acquire(key, limit);
     int perMinute = Math.max(1, limit);
     String bucket = key.length() > MAX_KEY ? key.substring(0, MAX_KEY) : key;
+    long now = nanos.getAsLong();
+    Refusal known = refused.get(bucket);
+    if (known != null) {
+      if (known.perMinute() == perMinute && now - known.until() < 0) return Math.max(1, (long) Math.ceil((known.until() - now) / 1e9));
+      refused.remove(bucket, known);
+    }
     try {
       Object[] row = jdbc.queryForObject(TAKE, (rs, i) -> new Object[] {rs.getBoolean(1), rs.getDouble(2)}, bucket, perMinute - 1.0, perMinute);
       if (row == null || Boolean.TRUE.equals(row[0])) return 0;
-      double missing = 1 - (Double) row[1];
-      return Math.max(1, (long) Math.ceil(missing * 60.0 / perMinute));
+      double seconds = (1 - (Double) row[1]) * 60.0 / perMinute;
+      if (refused.size() < MAX_REFUSED) refused.put(bucket, new Refusal(now + (long) (seconds * 1e9), perMinute));
+      return Math.max(1, (long) Math.ceil(seconds));
     } catch (DataAccessException e) {
-      Instant now = Instant.now();
-      if (Duration.between(lastWarning, now).compareTo(Duration.ofMinutes(1)) >= 0) {
-        lastWarning = now;
+      Instant at = Instant.now();
+      if (Duration.between(lastWarning, at).compareTo(Duration.ofMinutes(1)) >= 0) {
+        lastWarning = at;
         log.warn("Could not count {} in the shared database ({}): counting in this replica's memory meanwhile",
             LogSafe.of(bucket.substring(0, Math.max(0, bucket.indexOf(':')))), LogSafe.of(e.getMessage()));
       }
@@ -138,6 +153,7 @@ public class ApiRateLimiter {
   void sweep() {
     long now = nanos.getAsLong();
     buckets.entrySet().removeIf(e -> now - e.getValue().at > 2 * MINUTE_NANOS);
+    refused.values().removeIf(r -> now - r.until() >= 0);
     if (jdbc == null) return;
     try {
       jdbc.update("DELETE FROM dsp_rate_limit WHERE updated_at < now() - interval '2 minutes'");

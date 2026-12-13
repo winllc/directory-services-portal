@@ -218,11 +218,29 @@ public class AnalysisService {
     return new Values(d.getLong(), d.getLong(), List.copyOf(shown(raw)));
   }
 
+  private static final java.util.regex.Pattern WHITESPACE = java.util.regex.Pattern.compile("\\s+");
+  private static final java.util.regex.Pattern INTEGER = java.util.regex.Pattern.compile("^-?\\d+$");
+
+  /**
+   * {@code s} as a normalized DN, or null when it isn't one (or is the empty DN): parsed once, where
+   * it was parsed to check it and again to normalize it, for every value (ANA-07).
+   */
+  private static String normalDn(String s) {
+    if (s == null || s.isBlank()) return null;
+    try {
+      com.unboundid.ldap.sdk.DN dn = new com.unboundid.ldap.sdk.DN(s);
+      return dn.isNullDN() ? null : dn.toNormalizedString();
+    } catch (com.unboundid.ldap.sdk.LDAPException e) {
+      return null;
+    }
+  }
+
   private static String normalize(String v, CompareOptions o) {
     String s = v.trim();
-    if (o.normalizeWhitespace()) s = s.replaceAll("\\s+", " ");
+    if (o.normalizeWhitespace()) s = WHITESPACE.matcher(s).replaceAll(" ");
     // DNs compare by their normalized form: "uid=Bob, ou=People" equals "uid=bob,ou=people".
-    if (s.indexOf('=') > 0 && Dns.isValid(s)) return Dns.parse(s).toNormalizedString();
+    String dn = s.indexOf('=') > 0 ? normalDn(s) : null;
+    if (dn != null) return dn;
     return o.ignoreCase() ? s.toLowerCase(Locale.ROOT) : s;
   }
 
@@ -270,7 +288,8 @@ public class AnalysisService {
           return;
         }
         String key = keys.get(0).trim();
-        if (key.indexOf('=') > 0 && Dns.isValid(key)) key = Dns.parse(key).toNormalizedString();
+        String dnKey = key.indexOf('=') > 0 ? normalDn(key) : null;
+        if (dnKey != null) key = dnKey;
         else if (o.keyIgnoreCase()) key = key.toLowerCase(Locale.ROOT);
         List<Values> vals = new ArrayList<>(attrs.length);
         for (String[] row : attrs) vals.add(values(values.get(e, row[src]), o));
@@ -536,7 +555,7 @@ public class AnalysisService {
       for (Check c : checks) if (c.source() == null || c.source() == s) wanted.add(c.attribute());
       final int sIdx = s;
       LdapDirectory.ScanResult scan = sources.scan(src, wanted, maxEntries, e -> {
-        String title = values.get(e, titleAttr).stream().findFirst().orElse(Dns.rdnValue(e.dn()));
+        String title = values.get(e, titleAttr).stream().findFirst().orElseGet(() -> Dns.rdnValue(e.dn()));
         for (int i = 0; i < checks.size(); i++) {
           Check c = checks.get(i);
           if (c.source() != null && c.source() != sIdx) continue;
@@ -621,8 +640,9 @@ public class AnalysisService {
             Check c = checks.get(i);
             for (String v : values.get(e, c.attribute())) {
               String t = v.trim();
-              if (!Dns.isValid(t) || !references.isMissing(sIdx, Dns.parse(t).toNormalizedString())) continue;
-              if (title == null) title = values.get(e, titleAttr).stream().findFirst().orElse(Dns.rdnValue(e.dn()));
+              String dn = normalDn(t);
+              if (dn == null || !references.isMissing(sIdx, dn)) continue;
+              if (title == null) title = values.get(e, titleAttr).stream().findFirst().orElseGet(() -> Dns.rdnValue(e.dn()));
               sink.add(c, i, sIdx, e.dn(), title, c.attribute(), List.of(t), "\"" + t + "\" does not exist");
             }
           }
@@ -666,7 +686,8 @@ public class AnalysisService {
         for (String v : new LinkedHashSet<>(vals)) {
           String t = v.trim();
           if (t.isEmpty()) continue;
-          String key = t.indexOf('=') > 0 && Dns.isValid(t) ? Dns.parse(t).toNormalizedString() : r.caseInsensitive() ? t.toLowerCase(Locale.ROOT) : t;
+          String dn = t.indexOf('=') > 0 ? normalDn(t) : null;
+          String key = dn != null ? dn : r.caseInsensitive() ? t.toLowerCase(Locale.ROOT) : t;
           uniques.computeIfAbsent(idx, k -> new HashMap<>()).computeIfAbsent(key, k -> new ArrayList<>(1)).add(new Holder(source, e.dn(), title, t));
         }
       }
@@ -705,11 +726,12 @@ public class AnalysisService {
       case "dnExists" -> {
         for (String v : vals) {
           String t = v.trim();
-          if (!Dns.isValid(t)) {
+          String dn = normalDn(t);
+          if (dn == null) {
             sink.add(c, idx, source, e.dn(), title, c.attribute(), List.of(t), "\"" + t + "\" is not a valid DN");
             continue;
           }
-          references.add(source, Dns.parse(t).toNormalizedString());
+          references.add(source, dn);
         }
       }
       default -> {}
@@ -718,7 +740,7 @@ public class AnalysisService {
 
   private static boolean validFormat(String format, String v) {
     return switch (format) {
-      case "integer" -> v.trim().matches("^-?\\d+$");
+      case "integer" -> INTEGER.matcher(v.trim()).matches();
       case "date" -> ValueTransform.parseDate(v) != null;
       default -> {
         FormField probe = new FormField("probe", "probe", "value", null, "text", true, false, false, false, format, null, null, null, null,

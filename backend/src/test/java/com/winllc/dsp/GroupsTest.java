@@ -942,6 +942,40 @@ class GroupsTest extends ApiTestSupport {
   }
 
   /**
+   * An owner deciding many requests at once reads the group's owners once, not once per request
+   * (GRP-22), and each request is still decided on its own.
+   */
+  @Test
+  void decidingManyRequestsAtOnceReadsTheOwnersOnce() throws Exception {
+    Client carol = login("carol");
+    List<String> ids = new ArrayList<>();
+    for (int i = 0; i < 10; i++) {
+      String dn = "uid=r" + i + ",ou=people," + B;
+      ids.add(requests.add("def-groups", ENGINEERING, "engineering", "r" + i, dn, "R " + i, dn, "Asked", 5).id());
+    }
+    java.util.concurrent.atomic.AtomicInteger ownerReads = new java.util.concurrent.atomic.AtomicInteger();
+    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request) {
+        var r = request.getRequest();
+        if (com.winllc.dsp.ldap.Dns.equal(r.getBaseDN(), ENGINEERING) && r.getAttributeList().stream().anyMatch("owner"::equalsIgnoreCase)) {
+          ownerReads.incrementAndGet();
+        }
+      }
+    });
+    try {
+      MvcResult r = carol.post("/api/groups/requests/decide", Map.of("ids", ids, "approve", false, "note", "Not now"));
+      assertThat(status(r)).as(r.getResponse().getContentAsString()).isEqualTo(200);
+      assertThat(body(r).get("decided").asInt()).isEqualTo(10);
+      // Before: 10, one per request.
+      assertThat(ownerReads.get()).isEqualTo(1);
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(ids).allMatch(id -> "rejected".equals(requests.find(id).status()));
+  }
+
+  /**
    * GRP-21: a group's owner adds only people as members, and the names (and the export's
    * attributes) of members are read only for people: a member that isn't a person is shown by its
    * RDN, not with what the service account could read of it.

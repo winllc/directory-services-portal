@@ -105,9 +105,19 @@ public class SharedDocuments {
     });
   }
 
-  /** Replaces a document whatever its version (for values with one writer, e.g. a result). */
+  /**
+   * Replaces a document whatever its version (for values with one writer, e.g. a result), under
+   * the same lock as {@link #update}. The current content isn't read: for a large result that was
+   * a download of the old one with every save (ANA-05).
+   */
   public void put(String name, String content) {
-    update(name, current -> content);
+    tx.executeWithoutResult(status -> {
+      Cluster.advisoryXactLock(jdbc, "dsp_document:" + name);
+      jdbc.update("""
+          INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?)
+          ON CONFLICT (name) DO UPDATE SET content = EXCLUDED.content, version = dsp_document.version + 1, updated_at = now()""",
+          name, content);
+    });
   }
 
   /**

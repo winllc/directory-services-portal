@@ -161,8 +161,9 @@ public class JobService implements DisposableBean {
 
   /** Start work in the background (or join the same work already running); it shows in the user's job list. */
   public Job submit(SessionUser user, Spec spec, Supplier<Object> work) {
-    Job job = start(user, spec, work, false);
-    job.makeBackground();
+    Job job = start(user, spec, work, false, true);
+    // A joined job may have been started in the foreground.
+    if (!job.background()) job.makeBackground();
     publish(job);
     return job;
   }
@@ -177,7 +178,7 @@ public class JobService implements DisposableBean {
       Job recent = recent(user, spec);
       if (recent != null) return new Outcome(recent.result(), null);
     }
-    Job job = start(user, spec, work, refresh);
+    Job job = start(user, spec, work, refresh, false);
     try {
       job.done.get(wait.toMillis(), TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
@@ -223,7 +224,17 @@ public class JobService implements DisposableBean {
     return best;
   }
 
-  private Job start(SessionUser user, Spec spec, Supplier<Object> work, boolean forceNew) {
+  /**
+   * Starts the work, or joins the same work already running for the user. The user's unfinished
+   * jobs count against {@code maxActivePerUser} on every replica: this one's from memory, the
+   * others' from the shared table (JOB-08; before, the larger of the two counts, so jobs running
+   * on two replicas were not added up). A job started in the background is written to the table
+   * before it runs and the count is taken again: of two replicas starting a user's last allowed
+   * job at the same moment, at least one sees the other's and refuses its own. Other replicas'
+   * foreground jobs (waited on for a few seconds, and written once they move to the background)
+   * are not counted.
+   */
+  private Job start(SessionUser user, Spec spec, Supplier<Object> work, boolean forceNew, boolean background) {
     Job job;
     // Asked before taking the lock: a query to the database under it held up every job request (JOB-01).
     long activeElsewhere = mirror != null ? activeShared(user) : 0;
@@ -239,19 +250,40 @@ public class JobService implements DisposableBean {
           }
         }
       }
-      long active = jobs.values().stream().filter(j -> j.owner.equals(user.key()) && !j.status().finished()).count();
-      active = Math.max(active, activeElsewhere);
+      long active = activeHere(user.key()) + activeElsewhere;
       if (active >= maxActivePerUser) {
         unshare(unshare);
-        throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
-            "You already have " + active + " computations running. Wait for one to finish, or cancel one.");
+        throw tooMany(active);
       }
       job = new Job("job-" + UUID.randomUUID(), spec.kind(), spec.title(), user.key(), spec.target(), spec.link(), spec.dedupeKey(),
           spec.latestOnly(), spec.reads());
+      if (background) job.makeBackground();
       jobs.put(job.id, job);
     }
     unshare(unshare);
     publish(job);
+    if (background && mirror != null) {
+      // Counted again once its own row is written; this replica's count includes the job itself.
+      long elsewhere = activeShared(user);
+      long active;
+      synchronized (this) {
+        active = activeHere(user.key()) + elsewhere;
+      }
+      if (active > maxActivePerUser) {
+        synchronized (this) {
+          jobs.remove(job.id);
+        }
+        try {
+          mirror.delete(job.id);
+        } catch (RuntimeException e) {
+          // Its row no longer has a heartbeat: it stops counting within STOPPED_AFTER, and the next sync fails it.
+          log.warn("Could not remove refused job {}: {}", LogSafe.of(job.id), LogSafe.of(e.getMessage()));
+        }
+        job.fail("Refused: too many computations running", null);
+        job.done.complete(null);
+        throw tooMany(active - 1);
+      }
+    }
     Job running = job;
     if (spec.pool() == Pool.ANALYSIS) {
       try {
@@ -513,9 +545,19 @@ public class JobService implements DisposableBean {
     return out;
   }
 
+  /** The user's unfinished jobs on this replica. Called holding the lock. */
+  private long activeHere(String owner) {
+    return jobs.values().stream().filter(j -> j.owner.equals(owner) && !j.status().finished()).count();
+  }
+
+  private static ApiException tooMany(long active) {
+    return new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+        "You already have " + active + " computations running. Wait for one to finish, or cancel one.");
+  }
+
   private long activeShared(SessionUser user) {
     try {
-      return mirror.activeOf(user.key());
+      return mirror.activeElsewhere(user.key());
     } catch (RuntimeException e) {
       return 0;
     }

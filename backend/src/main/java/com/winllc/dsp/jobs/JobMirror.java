@@ -107,9 +107,13 @@ final class JobMirror {
         .stream().map(this::toJob).toList();
   }
 
-  long activeOf(String owner) {
-    Long n = jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE owner = ? AND status IN ('QUEUED', 'RUNNING') AND updated_at >= now() - ? * interval '1 millisecond'",
-        Long.class, owner, STOPPED_AFTER.toMillis());
+  /**
+   * The user's unfinished jobs on the other replicas (those still running). This replica's own
+   * are counted from memory, foreground ones included, which the table doesn't hold (JOB-08).
+   */
+  long activeElsewhere(String owner) {
+    Long n = jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE owner = ? AND replica <> ? AND status IN ('QUEUED', 'RUNNING') AND updated_at >= now() - ? * interval '1 millisecond'",
+        Long.class, owner, replica, STOPPED_AFTER.toMillis());
     return n == null ? 0 : n;
   }
 

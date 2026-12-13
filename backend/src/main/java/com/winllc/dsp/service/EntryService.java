@@ -1273,12 +1273,23 @@ public class EntryService {
       List<String> removing = binaryValues(field, remove);
       boolean partial = current.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range="));
       List<String> present = current.values(attr);
-      Set<String> presentKeys = valueKeys(present, dnValued);
+      // Each present value's key, worked out once: a DN is parsed for it, and a group's members
+      // were parsed three times on every change (GRP-11).
+      List<String> presentKeyList = present.stream().map(v -> valueKey(v, dnValued)).toList();
+      Set<String> presentKeys = new java.util.HashSet<>(presentKeyList);
       Set<String> removeKeys = valueKeys(removing, dnValued);
       List<String> toAdd = partial ? List.copyOf(adding) : adding.stream().filter(v -> !presentKeys.contains(valueKey(v, dnValued))).toList();
-      List<String> toRemove = partial ? List.copyOf(removing) : present.stream().filter(p -> removeKeys.contains(valueKey(p, dnValued))).toList();
       Set<String> addKeys = valueKeys(toAdd, dnValued);
-      toRemove = toRemove.stream().filter(v -> !addKeys.contains(valueKey(v, dnValued))).toList();
+      List<String> toRemove;
+      if (partial) {
+        toRemove = removing.stream().filter(v -> !addKeys.contains(valueKey(v, dnValued))).toList();
+      } else {
+        toRemove = new ArrayList<>();
+        for (int i = 0; i < present.size(); i++) {
+          String k = presentKeyList.get(i);
+          if (removeKeys.contains(k) && !addKeys.contains(k)) toRemove.add(present.get(i));
+        }
+      }
       if (!toAdd.isEmpty()) {
         List<OptionItem> resolved = field.dropdownWidget() && field.dropdown() instanceof DropdownSource.Ldap src && !field.allowsCustomValues()
             ? options.lookup(ldap(def), src, toAdd) : null;
@@ -1293,7 +1304,8 @@ public class EntryService {
       // The values after the change, checked against the definition's filter as an update is (ENT-23).
       // A ranged read doesn't give them all, so it is left to the directory.
       Set<String> removedKeys = valueKeys(toRemove, dnValued);
-      List<String> kept = present.stream().filter(p -> !removedKeys.contains(valueKey(p, dnValued))).toList();
+      List<String> kept = new ArrayList<>();
+      for (int i = 0; i < present.size(); i++) if (!removedKeys.contains(presentKeyList.get(i))) kept.add(present.get(i));
       if (!partial) {
         List<String> after = new ArrayList<>(kept);
         after.addAll(toAdd);
@@ -1470,6 +1482,12 @@ public class EntryService {
    * one entry: several mean the value doesn't identify the user.
    */
   public List<DirectoryEntry> findSelf(SessionUser user, DirectoryDefinition def, FormDefinition form) {
+    return findSelf(user, def, form, attribute -> userAttributeValues(user, attribute));
+  }
+
+  /** As above, with the user's own values of an attribute from {@code ownValues}. */
+  private List<DirectoryEntry> findSelf(SessionUser user, DirectoryDefinition def, FormDefinition form,
+      java.util.function.Function<String, List<String>> ownValues) {
     SelfMatch match = def.selfMatch();
     if (match == null || match instanceof SelfMatch.None) return List.of();
     // A user's own entries are in the directory they signed in to: a definition of another directory
@@ -1502,7 +1520,7 @@ public class EntryService {
             + " administrator to match by an attribute users can't change, such as the DN or entryUUID.");
       }
     }
-    List<String> values = userAttributeValues(user, am.userAttribute());
+    List<String> values = ownValues.apply(am.userAttribute());
     if (values.isEmpty()) return List.of();
     Filter filter = Filter.createANDFilter(
         baseFilter(def, form),
@@ -1557,6 +1575,7 @@ public class EntryService {
 
   public List<SelfEntryResult> selfOverview(SessionUser user) {
     List<SelfEntryResult> results = new ArrayList<>();
+    OwnValues own = new OwnValues(user, store.snapshot().definitions);
     for (DirectoryDefinition def : store.snapshot().definitions) {
       if (def.selfMatch() == null || def.selfMatch() instanceof SelfMatch.None) continue;
       // Only the user's own directory holds their entries (and only while it is enabled).
@@ -1567,12 +1586,50 @@ public class EntryService {
           : form.fields().stream().filter(f -> f.selfEditable() && !f.readOnly()).map(FormField::attribute).toList();
       DefinitionSummary summary = summarize(user, def);
       try {
-        results.add(new SelfEntryResult(summary, form, findSelf(user, def, form).stream().map(EntryService::versioned).toList(), editable, null));
+        results.add(new SelfEntryResult(summary, form, findSelf(user, def, form, own).stream().map(EntryService::versioned).toList(), editable, null));
       } catch (RuntimeException e) {
         results.add(new SelfEntryResult(summary, form, List.of(), editable, e.getMessage()));
       }
     }
     return results;
+  }
+
+  /**
+   * ENT-17: the user's own values of the attributes self service matches by, for one overview. The
+   * user's entry was read once per definition matched by an attribute; it is now read once, with
+   * every such attribute, the first time one is needed. A failed read isn't kept: the next
+   * definition tries again, and reports its own error as before.
+   */
+  private final class OwnValues implements java.util.function.Function<String, List<String>> {
+    private final SessionUser user;
+    private final List<String> attributes;
+    private DirectoryEntry entry;
+    private boolean read;
+
+    OwnValues(SessionUser user, List<DirectoryDefinition> definitions) {
+      this.user = user;
+      java.util.Set<String> seen = new java.util.HashSet<>();
+      List<String> wanted = new ArrayList<>();
+      for (DirectoryDefinition d : definitions) {
+        if (d.selfMatch() instanceof SelfMatch.Attribute am && !"dn".equalsIgnoreCase(am.userAttribute())
+            && seen.add(am.userAttribute().toLowerCase(Locale.ROOT))) {
+          wanted.add(am.userAttribute());
+        }
+      }
+      this.attributes = wanted;
+    }
+
+    @Override
+    public List<String> apply(String attribute) {
+      if ("dn".equalsIgnoreCase(attribute) || attributes.stream().noneMatch(attribute::equalsIgnoreCase)) {
+        return userAttributeValues(user, attribute);
+      }
+      if (!read) {
+        entry = directories.forUser(user).ldap().get(user.dn(), attributes);
+        read = true;
+      }
+      return entry == null ? List.of() : entry.values(attribute);
+    }
   }
 
   /** Validate a definition's DN-related fields (used by the admin API). */
