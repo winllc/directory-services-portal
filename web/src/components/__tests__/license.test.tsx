@@ -189,6 +189,57 @@ describe('license screen', () => {
   });
 });
 
+describe('recorded clock time ahead of the clock', () => {
+  it('explains it and lets an administrator reset it, after confirming', async () => {
+    const ahead = license(ALL, {
+      mode: 'READ_ONLY',
+      state: 'EXPIRED',
+      message: "The license ended on 2027-12-31. (This server's clock is behind a time this installation has already seen.)",
+    });
+    ahead.details = { ...ahead.details!, clock: { recorded: '2028-12-13T02:00:00Z', checkedAs: '2028-12-12T02:00:00Z' } };
+    let resetDone = false;
+    const fetchMock = mockApi(admin, {
+      '/api/license': () => ({ status: 200, body: resetDone ? license() : ahead }),
+      '/api/admin/license/clock-reset': (method: string) => {
+        if (method !== 'POST') return undefined;
+        resetDone = true;
+        return {
+          status: 200,
+          body: {
+            reset: true,
+            recorded: '2028-12-13T02:00:00Z',
+            now: '2026-12-13T02:00:00Z',
+            message: 'The recorded time is now 2026-12-13T02:00:00Z: licenses are checked against the clock again.',
+            license: license(),
+          },
+        };
+      },
+    });
+    renderAt('/admin/license');
+    expect(await screen.findByText("Licenses are checked as of an earlier date than the server's clock")).toBeInTheDocument();
+    expect(screen.getByText(/recorded 2028-12-13 as the latest time it has seen/)).toBeInTheDocument();
+    expect(screen.getByText(/licenses are checked as of 2028-12-12/)).toBeInTheDocument();
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole('button', { name: 'Reset the recorded time' }));
+    const dialog = await screen.findByRole('dialog');
+    // Nothing is sent until the administrator confirms.
+    expect(fetchMock.mock.calls.some(([u]) => u === '/api/admin/license/clock-reset')).toBe(false);
+    await user.click(within(dialog).getByRole('button', { name: 'Reset' }));
+    expect(await screen.findByText('The recorded time is now 2026-12-13T02:00:00Z: licenses are checked against the clock again.')).toBeInTheDocument();
+    const post = fetchMock.mock.calls.filter(([u, i]) => u === '/api/admin/license/clock-reset' && i?.method === 'POST');
+    expect(post).toHaveLength(1);
+    await waitFor(() => expect(screen.queryByText("Licenses are checked as of an earlier date than the server's clock")).not.toBeInTheDocument());
+  });
+
+  it('shows nothing when licenses are checked against the clock', async () => {
+    mockApi(admin, { '/api/license': license() });
+    renderAt('/admin/license');
+    expect(await screen.findByText('2,500 directory users')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Reset the recorded time' })).not.toBeInTheDocument();
+  });
+});
+
 describe('banners', () => {
   it('shows the evaluation banner to everyone', async () => {
     mockApi(alice, { '/api/license': { ...license(), evaluation: true, details: undefined } });

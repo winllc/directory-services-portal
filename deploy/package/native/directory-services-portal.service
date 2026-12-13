@@ -9,10 +9,18 @@ User=dsp
 Group=dsp
 EnvironmentFile=/etc/directory-services-portal/portal.env
 WorkingDirectory=/var/lib/directory-services-portal
-ExecStart=@JAVA@ -XX:MaxRAMPercentage=75.0 -jar /opt/directory-services-portal/api/directory-services-portal.jar
+# ExitOnOutOfMemoryError: a JVM out of heap stops (exit code 3) and Restart= starts it again, rather
+# than going on with the threads that hit the error dead and the rest half working.
+ExecStart=@JAVA@ -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -jar /opt/directory-services-portal/api/directory-services-portal.jar
 SuccessExitStatus=143
 Restart=on-failure
 RestartSec=5
+# The heap is 75% of the memory the JVM sees; this bounds the whole process (heap, metaspace, thread
+# stacks, direct buffers) at 90% of the host's, so a leak outside the heap restarts the service
+# instead of starving the host. Where the JVM reads this limit (cgroup v2) the heap is 75% of it,
+# otherwise 75% of the host's: under this cap either way.
+# Change both with a drop-in (systemctl edit directory-services-portal).
+MemoryMax=90%
 
 # The ENS license: written by the license screen, with the installation id (also set in portal.env).
 Environment=ENS_LICENSE_STATE_DIR=/var/lib/ens/directory-portal

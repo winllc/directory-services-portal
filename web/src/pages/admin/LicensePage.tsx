@@ -1,8 +1,8 @@
 import { useRef, useState } from 'react';
 import { Check, Copy, KeyRound, Upload, X } from 'lucide-react';
 import type { LicenseStatus } from '@dsp/shared';
-import { useLicense, useLicenseUpload } from '../../api/hooks';
-import { Alert, Badge, Button, Card, ErrorAlert, PageHeader, Spinner } from '../../components/ui';
+import { useLicense, useLicenseClockReset, useLicenseUpload } from '../../api/hooks';
+import { Alert, Badge, Button, Card, ConfirmDialog, ErrorAlert, PageHeader, Spinner } from '../../components/ui';
 
 const STATE_LABELS: Record<LicenseStatus['state'], string> = {
   VALID: 'Valid',
@@ -107,9 +107,60 @@ function UploadForm() {
   );
 }
 
+/**
+ * Shown while licenses are checked as of an earlier time than the server's clock: a clock that ran
+ * ahead recorded a later time, which stops a clock set back from bringing an expired license back.
+ * Once every clock is right, an administrator resets it (audited).
+ */
+function ClockBehind({
+  recorded,
+  checkedAs,
+  reset,
+}: {
+  recorded: string;
+  checkedAs: string;
+  reset: ReturnType<typeof useLicenseClockReset>;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  return (
+    <Alert tone="warning" title="Licenses are checked as of an earlier date than the server's clock">
+      <p>
+        This installation recorded {day(recorded)} as the latest time it has seen, more than a day ahead of this server's clock,
+        so licenses are checked as of {day(checkedAs)}. A clock that ran ahead (on this server, another server of the portal, or
+        the database) records such a time; setting a clock back would too, which is what this guards against.
+      </p>
+      <p>
+        Once the clocks of the portal's servers and its database are right, reset the recorded time to the current time. The
+        reset is recorded in the audit trail.
+      </p>
+      <Button variant="primary" loading={reset.isPending} onClick={() => setConfirming(true)}>
+        Reset the recorded time
+      </Button>
+      {reset.isError && (
+        <Alert tone="danger" title="The recorded time was not reset">
+          {reset.error.message}
+        </Alert>
+      )}
+      <ConfirmDialog
+        open={confirming}
+        title="Reset the recorded time"
+        message="Licenses will be checked against the current time again. Only do this once every clock is right."
+        confirmLabel="Reset"
+        loading={reset.isPending}
+        onCancel={() => setConfirming(false)}
+        onConfirm={() => {
+          setConfirming(false);
+          reset.mutate();
+        }}
+      />
+    </Alert>
+  );
+}
+
 /** Administration > License: the installed license, this installation's id and the upload. */
 export function LicensePage() {
   const license = useLicense();
+  const clockReset = useLicenseClockReset();
   const status = license.data;
   if (license.isLoading) return <Spinner />;
   if (!status) return <ErrorAlert error={license.error} />;
@@ -133,6 +184,12 @@ export function LicensePage() {
         actions={<Badge tone={modeTone(status)}>{STATE_LABELS[status.state] ?? status.state}</Badge>}
       >
         <p className="license-message">{status.message}</p>
+        {d?.clock && <ClockBehind recorded={d.clock.recorded} checkedAs={d.clock.checkedAs} reset={clockReset} />}
+        {clockReset.data && (
+          <Alert tone="success" title="Recorded time reset">
+            {clockReset.data.message}
+          </Alert>
+        )}
         {d?.licensee && (
           <dl className="detail-grid">
             <div>

@@ -656,6 +656,21 @@ export interface LicenseDetails {
   boundTo?: string;
   /** Licensed size; shown, not counted (`used` is absent). */
   size?: { quantity: number; unit: string; used?: number; usage?: string };
+  /**
+   * Present while licenses are checked as of an earlier time than the server's clock, because the
+   * latest time the installation recorded (by a clock that ran ahead) is more than a day ahead of
+   * it. Reset with POST /api/admin/license/clock-reset once the clock is right.
+   */
+  clock?: { recorded: string; checkedAs: string };
+}
+
+/** POST /api/admin/license/clock-reset: the recorded time was lowered (409 when there was nothing to reset). */
+export interface LicenseClockResetResult {
+  reset: boolean;
+  recorded: string;
+  now: string;
+  message: string;
+  license: LicenseStatus;
 }
 
 /** POST /api/admin/license: the license was installed (refusals are 400 errors saying why). */

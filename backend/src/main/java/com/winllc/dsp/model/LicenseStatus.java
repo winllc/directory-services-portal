@@ -51,7 +51,18 @@ public record LicenseStatus(
       Integer graceDays,
       Instant maintenanceUntil,
       String boundTo,
-      Size size) {}
+      Size size,
+      ClockBehind clock) {}
+
+  /**
+   * Present when licenses are checked as of an earlier time than the clock's: the latest time the
+   * installation recorded is more than a day ahead of this server's clock (LIC-01). An administrator
+   * can reset it once the clock is right ({@code POST /api/admin/license/clock-reset}).
+   *
+   * @param recorded  the latest time recorded
+   * @param checkedAs the time licenses are checked as of (a day before it)
+   */
+  public record ClockBehind(Instant recorded, Instant checkedAs) {}
 
   /**
    * The licensed size. {@code used} and {@code usage} are null: the portal does not count directory

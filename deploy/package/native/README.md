@@ -39,6 +39,12 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   `/etc/directory-services-portal/` (root and `dsp` only) rather than a password in `portal.env`.
 - The unit runs the API without capabilities or devices, with `SystemCallFilter=@system-service`,
   `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `ProtectSystem=strict` and `UMask=0077`.
+- Memory: the API's heap is 75% of the memory the JVM sees (`-XX:MaxRAMPercentage=75.0`) and the
+  unit caps the whole service at 90% of the host's memory (`MemoryMax=90%`). Out of heap, the JVM
+  stops (`-XX:+ExitOnOutOfMemoryError`, exit code 3) and systemd starts it again after 5 s, rather
+  than going on with some of its threads dead. To change these, use a drop-in
+  (`sudo systemctl edit directory-services-portal`), e.g. `[Service]` `MemoryMax=2G`; set the
+  heap in `ExecStart` only together with it.
 - Health: `curl http://127.0.0.1:3001/readyz` (the directory answers and the audit log is
   writable) and `/livez`. For Prometheus set `MANAGEMENT_SERVER_PORT` (e.g. 9090) in `portal.env`:
   `/actuator/prometheus` and the probes are then served there, on 127.0.0.1

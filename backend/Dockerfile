@@ -50,7 +50,9 @@ RUN mkdir -p /var/lib/ens/directory-portal && chown -R 185:0 /var/lib/ens && chm
 RUN mkdir -p /var/log/ens/directory-portal && chown -R 185:0 /var/log/ens && chmod -R 0770 /var/log/ens
 COPY --from=build /src/target/directory-services-portal.jar /app/app.jar
 WORKDIR /app
-ENV DATA_DIR=/data PORT=3001 JAVA_OPTS="-XX:MaxRAMPercentage=75.0"
+# ExitOnOutOfMemoryError: a JVM out of heap stops (exit code 3) and is restarted, rather than going on
+# with the threads that hit the error dead and the rest half working.
+ENV DATA_DIR=/data PORT=3001 JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
 VOLUME /data /var/lib/ens
 EXPOSE 3001
 USER 185

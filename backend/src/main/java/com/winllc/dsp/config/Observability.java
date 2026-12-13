@@ -102,8 +102,9 @@ public class Observability {
   }
 
   /**
-   * {@code ens_license_mode{mode}} (1 for the mode in effect: full, read_only or unlicensed) and
-   * {@code ens_license_days_remaining} (NaN for a perpetual license or none).
+   * {@code ens_license_mode{mode}} (1 for the mode in effect: full, read_only or unlicensed),
+   * {@code ens_license_days_remaining} (NaN for a perpetual license or none) and
+   * {@code ens_license_clock_behind} (1 while licenses are checked as of the recorded time, LIC-01).
    */
   @Bean
   MeterBinder licenseMeters(Licensing licensing) {
@@ -114,6 +115,10 @@ public class Observability {
       }
       Gauge.builder("ens.license.days.remaining", licensing, l -> l.current().daysLeft().map(Long::doubleValue).orElse(Double.NaN))
           .description("Days until the license (or its grace period) ends").register(registry);
+      Gauge.builder("ens.license.clock.behind", licensing, l -> l.clockBehind().isPresent() ? 1 : 0)
+          .description("1 when licenses are checked as of a later time than this server's clock, because the time the"
+              + " installation recorded is more than a day ahead of it; an administrator can reset it on the license screen")
+          .register(registry);
     };
   }
 }

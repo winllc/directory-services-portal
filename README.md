@@ -363,9 +363,12 @@ administrator sets up once:
 **Supply chain** (`.github/`): Dependabot proposes weekly updates (Maven, npm, the Dockerfiles'
 base images, GitHub Actions; minor and patch versions grouped). Actions are pinned to commit SHAs
 and base images to digests. Every pull request and push to `main` runs CodeQL (Java and TypeScript,
-also weekly), fails on `npm audit --omit=dev --audit-level=high`, and scans both images with Trivy
-(`--severity HIGH,CRITICAL --ignore-unfixed`; accepted risks, with their reason and a review date,
-go in `.trivyignore`). On a release tag, both images (by digest) and the chart are signed with
+also weekly), fails on `npm audit --omit=dev --audit-level=high`, and scans both images and the
+API jar's Java libraries with Trivy (`--severity HIGH,CRITICAL --ignore-unfixed`; accepted risks,
+with their reason and a review date, go in `.trivyignore`). The library scan and the npm audit
+also run every Monday (`.github/workflows/dependencies.yml`), so an advisory against a library
+that hasn't changed fails a run without waiting for the next pull request; GitHub e-mails a failed
+scheduled run to whoever last changed that workflow's schedule line. On a release tag, both images (by digest) and the chart are signed with
 cosign (keyless, GitHub OIDC), and each image gets its SPDX SBOM as an attestation. Verify an image
 with:
 
@@ -445,6 +448,24 @@ ENS portal to bind a license to this installation) and an upload. The upload acc
 the request body (`text/plain`) or as the multipart field `file`, and says why a file is refused
 (not signed by ENS, another product, bound to another installation, an older revision, or not yet
 valid or already expired while the installed license is in full effect: `"state": "NOT_IN_EFFECT"`).
+
+**Clock**: so that setting the clock back doesn't bring an expired license back, the installation
+records the latest time it has seen (hourly, in the state directory or the shared database) and
+checks licenses as of a day before it whenever the clock is further behind. A clock that ran ahead
+(an NTP fault, a VM restored with the wrong time, a mistaken `date -s`) therefore leaves licenses
+checked as of that later time even after it is put right, and the license can read as expired or
+read-only. With the shared database the time recorded is never more than an hour past the
+**database's** clock, so one replica's clock running ahead no longer moves the others; only both
+clocks ahead at once can (the replica whose clock is wrong checks its own licenses against it until
+it is corrected, and logs a warning). When licenses are checked as of a later time, the license
+screen says so (`details.clock` in `GET /api/license`, and the metric `ens_license_clock_behind`),
+and an administrator can **reset the recorded time** once the clocks are right
+(`POST /api/admin/license/clock-reset`, also while read-only): it becomes the clock's time (with
+the shared database, the later of the server's and the database's clock; never before this
+release's build date), and is audited as `license.clock-reset` with both times. Other replicas
+follow within 30 seconds. The reset only lowers a time that is more than a day ahead of the clock
+(`409 license_clock_not_ahead` otherwise); it gives an administrator nothing they couldn't do by
+editing the state file or the `ens_license_installation` row.
 
 **Files**: the license and the installation's state are environment settings, not Spring
 properties:
@@ -1292,7 +1313,7 @@ Splunk or any SIEM.
 | account | `grant.save`, `grant.revoke`: permissions on directories for users and groups |
 | data | `entry.create`, `entry.update`, `entry.self_update`, `entry.delete` (each changed attribute as `<attribute>.old` / `.new`; a delete keeps every attribute the entry held, on its form or not, with secrets as `[redacted]` and binary values such as `jpegPhoto` in base64; a rename records `previousDn`; an update whose rename the directory refused after its other changes were made is recorded as what was done, with `partial`; like every detail, each attribute's values are cut at 1,000 characters), `form.*`, `definition.*`, `schema.import`, `schema.attribute_type.*`, `schema.object_class.*`, `analysis.export` and `data.exported` (findings CSV, schema export) |
 | configuration | `dashboard.*`, `analysis.create` / `update` / `delete` |
-| license | `license.installed`, `license.rejected` (with the reason), `license.mode-changed` (old and new mode; checked at startup, every minute and after an upload). Older history keeps the original `license.install` |
+| license | `license.installed`, `license.rejected` (with the reason), `license.mode-changed` (old and new mode; checked at startup, every minute and after an upload), `license.clock-reset` (the recorded and the new time). Older history keeps the original `license.install` |
 | system | `system.started` (version), `system.stopped`, `job.completed` / `job.failed` (the retention job) |
 | audit | `audit.exported`, `audit.verified`, `audit.token-created`, `audit.token-revoked`, `audit.pruned`, `audit.retention-blocked`, `audit.delivery-failed`, `audit.delivery-recovered` |
 
@@ -1845,6 +1866,7 @@ Tomcat's:
 |---|---|
 | `ens_license_mode{mode}` | 1 for the mode in effect (`full`, `read_only`, `unlicensed`), 0 for the others |
 | `ens_license_days_remaining` | days until the license (or its grace) ends; NaN for a perpetual license or none |
+| `ens_license_clock_behind` | 1 while licenses are checked as of a later time than the clock's (see *Clock* under [Licensing](#licensing)); an administrator resets it on the license screen |
 | `ens_audit_events_total{category,outcome}` | audit events stored |
 | `ens_audit_forward_failures_total{output}` | failed deliveries to `splunk` or `syslog` |
 | `ens_auth_attempts_total{method,outcome}` | sign-ins (`password`, `x509`) by outcome (`success`, `failure`, `denied`) |
@@ -2099,7 +2121,9 @@ docker run -d --name dsp-api -p 3001:3001 -v dsp-data:/data -v dsp-license:/var/
   directory-services-portal-api:0.1.0
 # then upload the license on the license screen, or copy it into the volume:
 docker exec -i dsp-api sh -c 'cat > /var/lib/ens/directory-portal/license.lic' < acme.lic
-# JAVA_OPTS defaults to -XX:MaxRAMPercentage=75.0.
+# JAVA_OPTS defaults to -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError: a JVM out of heap
+# stops (exit code 3) so that --restart, Compose or Kubernetes starts it again. If you set
+# JAVA_OPTS yourself, keep -XX:+ExitOnOutOfMemoryError in it.
 ```
 
 ### Building deployment packages

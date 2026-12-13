@@ -54,6 +54,7 @@ import type {
   FindingsFilters,
   FindingsPage,
   FormDefinition,
+  LicenseClockResetResult,
   LicenseInstallResult,
   LicenseStatus,
   ObjectClassDef,
@@ -131,6 +132,18 @@ export function useLicenseUpload() {
     onSuccess: (result) => {
       qc.setQueryData(keys.license, result.license);
       // What the license unlocks may have changed: read everything again.
+      qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'license' });
+    },
+  });
+}
+
+/** Resets the license's recorded clock time (after a clock that ran ahead was put right). */
+export function useLicenseClockReset() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.post<LicenseClockResetResult>('/api/admin/license/clock-reset'),
+    onSuccess: (result) => {
+      qc.setQueryData(keys.license, result.license);
       qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'license' });
     },
   });

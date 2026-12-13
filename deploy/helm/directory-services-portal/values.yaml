@@ -69,7 +69,9 @@ api:
   podDisruptionBudget:
     minAvailable: 1
 
-  # JVM options for the API (the image's entrypoint passes JAVA_OPTS to java).
+  # JVM options for the API (the image's entrypoint passes JAVA_OPTS to java). The chart adds
+  # -XX:+ExitOnOutOfMemoryError (a JVM out of heap stops and the pod restarts) unless these options
+  # mention OutOfMemoryError themselves, e.g. -XX:-ExitOnOutOfMemoryError to turn it off.
   javaOpts: "-XX:MaxRAMPercentage=75.0"
   # JAVA_TOOL_OPTIONS (env.template: extra JVM options). Printed by the JVM at startup, so never
   # put a password here; use ldap.truststore for an LDAPS trust store.

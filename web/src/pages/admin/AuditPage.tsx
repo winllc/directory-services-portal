@@ -100,6 +100,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'license.rejected': 'License refused',
   'license.install': 'Uploaded a license',
   'license.mode-changed': 'License mode changed',
+  'license.clock-reset': 'Reset the license clock time',
   'system.started': 'Portal started',
   'system.stopped': 'Portal stopped',
   'job.completed': 'Job completed',

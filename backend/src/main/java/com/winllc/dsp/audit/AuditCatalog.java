@@ -47,7 +47,7 @@ public final class AuditCatalog {
       ACTIONS.put(a, "configuration");
     }
     // license.install: the name used before ens-audit/1, kept on migrated history.
-    for (String a : List.of("license.installed", "license.rejected", "license.mode-changed", "license.install")) {
+    for (String a : List.of("license.installed", "license.rejected", "license.mode-changed", "license.clock-reset", "license.install")) {
       ACTIONS.put(a, "license");
     }
     for (String a : List.of("system.started", "system.stopped", "job.completed", "job.failed", "webhook.delivery-failed", "webhook.delivery-dropped")) ACTIONS.put(a, "system");

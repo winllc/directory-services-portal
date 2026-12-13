@@ -465,7 +465,7 @@ Existing claims (`existingClaim`) are never touched.
 | `api.replicaCount` | `1` | more than 1 needs `database.url` and no ReadWriteOnce data volume (see Several API replicas) |
 | `api.updateStrategy` | `""` | `""`: `RollingUpdate` with `database.url` and no ReadWriteOnce volume, else `Recreate`; `RollingUpdate` needs `database.url` |
 | `api.podDisruptionBudget.minAvailable` | `1` | rendered while `replicaCount > 1` |
-| `api.javaOpts` | `-XX:MaxRAMPercentage=75.0` | `JAVA_OPTS` |
+| `api.javaOpts` | `-XX:MaxRAMPercentage=75.0` | `JAVA_OPTS`; the chart adds `-XX:+ExitOnOutOfMemoryError` (a JVM out of heap stops and the pod restarts) unless the options mention `OutOfMemoryError` themselves (`-XX:-ExitOnOutOfMemoryError` turns it off) |
 | `api.javaToolOptions` | `""` | `JAVA_TOOL_OPTIONS` (printed at startup: no passwords) |
 | `api.resources` | requests 250m / 768Mi, limit 1536Mi | |
 | `api.podSecurityContext` | non-root 185/185, fsGroup 185, RuntimeDefault seccomp | |

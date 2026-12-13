@@ -366,10 +366,17 @@ true
 {{- end -}}
 {{- end -}}
 
-{{/* JAVA_OPTS: api.javaOpts plus the LDAP trust store (its password through $(DSP_TRUSTSTORE_PASSWORD)). */}}
+{{/*
+JAVA_OPTS: api.javaOpts plus the LDAP trust store (its password through $(DSP_TRUSTSTORE_PASSWORD)),
+and -XX:+ExitOnOutOfMemoryError unless api.javaOpts already says what to do on an OutOfMemoryError
+(e.g. -XX:-ExitOnOutOfMemoryError): a JVM out of heap then stops and the pod restarts.
+*/}}
 {{- define "dsp.javaOpts" -}}
 {{- $opts := list -}}
 {{- with .Values.api.javaOpts -}}{{- $opts = append $opts . -}}{{- end -}}
+{{- if not (contains "OutOfMemoryError" (toString .Values.api.javaOpts)) -}}
+{{- $opts = append $opts "-XX:+ExitOnOutOfMemoryError" -}}
+{{- end -}}
 {{- $ts := .Values.ldap.truststore -}}
 {{- if $ts.existingSecret -}}
 {{- $opts = append $opts (printf "-Djavax.net.ssl.trustStore=/etc/dsp/truststore/%s -Djavax.net.ssl.trustStoreType=%s" $ts.key $ts.type) -}}
