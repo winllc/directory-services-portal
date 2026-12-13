@@ -8,6 +8,8 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -17,19 +19,29 @@ import tools.jackson.databind.json.JsonMapper;
 /**
  * A small list of records kept as one JSON document: alone, a file in the data directory (written
  * atomically, readable by the portal's user only); with the shared database, the named
- * {@code dsp_document}, read again whenever another replica changed it. A file written before the
- * database was configured is imported into it once. For settings-sized data (API tokens, webhooks).
+ * {@code dsp_document}. A file written before the database was configured is imported into it once.
+ * For settings-sized data (API tokens, webhooks, access requests).
+ *
+ * <p>Reads take the copy in memory without waiting: with the shared database, one reader at a time
+ * checks whether another replica changed the document, at most every {@code DSP_CONFIG_REFRESH}
+ * (as the configuration does), while the others go on with the copy they have (CLU-01). Before,
+ * every read (every API token check) waited in turn on one lock for a query to the database. A
+ * change on this replica is seen by its next read at once.
  */
 public final class SharedJsonList<T> {
   private static final Logger log = LoggerFactory.getLogger(SharedJsonList.class);
+
+  /** The items as last read or written, the document's version, and when it was last checked. */
+  private record Snapshot<T>(List<T> items, long version, long checkedAt) {}
 
   private final String document;
   private final Path file;
   private final JsonMapper mapper;
   private final TypeReference<List<T>> type;
   private final SharedDocuments shared;
-  private final List<T> items = new ArrayList<>();
-  private long version;
+  private final long refreshMillis;
+  private final AtomicReference<Snapshot<T>> snapshot = new AtomicReference<>(new Snapshot<>(List.of(), 0, 0));
+  private final ReentrantLock checking = new ReentrantLock();
 
   public SharedJsonList(String document, Path file, JsonMapper mapper, Cluster cluster, TypeReference<List<T>> type) {
     this.document = document;
@@ -37,6 +49,7 @@ public final class SharedJsonList<T> {
     this.mapper = mapper;
     this.type = type;
     this.shared = cluster.shared() ? cluster.documents() : null;
+    this.refreshMillis = shared == null ? 0 : shared.refresh().toMillis();
     load();
   }
 
@@ -56,7 +69,7 @@ public final class SharedJsonList<T> {
     }
     if (!Files.exists(file)) return;
     try {
-      items.addAll(parse(Files.readString(file, StandardCharsets.UTF_8)));
+      use(parse(Files.readString(file, StandardCharsets.UTF_8)), 0);
     } catch (IOException | RuntimeException e) {
       log.error("Could not read {}: {}; it is treated as empty until fixed", file, LogSafe.of(e.getMessage()));
     }
@@ -67,19 +80,38 @@ public final class SharedJsonList<T> {
   }
 
   private void use(SharedDocuments.Doc doc) {
-    items.clear();
-    if (doc.exists()) items.addAll(parse(doc.content()));
-    version = doc.version();
+    use(doc.exists() ? parse(doc.content()) : List.of(), doc.version());
   }
 
-  /** With the shared database: reads the list again when another replica changed it. */
-  private void sync() {
-    if (shared == null) return;
+  /** Keeps these items unless a newer version is already kept (a slow check doesn't undo a change). */
+  private void use(List<T> items, long version) {
+    Snapshot<T> next = new Snapshot<>(List.copyOf(items), version, System.currentTimeMillis());
+    snapshot.accumulateAndGet(next, (current, fresh) -> fresh.version() >= current.version() ? fresh : current);
+  }
+
+  /** With the shared database: reads the document again when another replica changed it. */
+  private Snapshot<T> sync() {
+    Snapshot<T> s = snapshot.get();
+    if (System.currentTimeMillis() - s.checkedAt() < refreshMillis) return s;
     try {
-      if (shared.version(document) != version) use(shared.get(document));
+      long current = shared.version(document);
+      if (current < s.version()) {
+        // Removed and written again (versions start over): the database's copy it is, unless a
+        // change was made here meanwhile (then the next check decides).
+        SharedDocuments.Doc doc = shared.get(document);
+        snapshot.compareAndSet(s, new Snapshot<>(doc.exists() ? List.copyOf(parse(doc.content())) : List.of(), doc.version(),
+            System.currentTimeMillis()));
+      } else if (current != s.version()) {
+        use(shared.get(document));
+      } else {
+        snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
+      }
     } catch (RuntimeException e) {
+      // The copy in hand is used; checked again after the refresh interval, not on every read.
+      snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
       log.warn("Could not check the shared {} for changes: {}", document, LogSafe.of(e.getMessage()));
     }
+    return snapshot.get();
   }
 
   /** Where the list is kept, for messages: the file, or the shared database's document. */
@@ -87,10 +119,17 @@ public final class SharedJsonList<T> {
     return shared != null ? "the shared database (dsp_document " + document + ")" : file.toString();
   }
 
-  /** The current items (a copy). */
-  public synchronized List<T> list() {
-    sync();
-    return List.copyOf(items);
+  /** The current items (unmodifiable); never waits for another reader's check or a change. */
+  public List<T> list() {
+    Snapshot<T> s = snapshot.get();
+    if (shared != null && System.currentTimeMillis() - s.checkedAt() >= refreshMillis && checking.tryLock()) {
+      try {
+        s = sync();
+      } finally {
+        checking.unlock();
+      }
+    }
+    return s.items();
   }
 
   /** Applies a change to the latest items and stores them; on failure nothing changes. */
@@ -107,11 +146,11 @@ public final class SharedJsonList<T> {
       }
       return;
     }
-    List<T> next = new ArrayList<>(items);
+    Snapshot<T> s = snapshot.get();
+    List<T> next = new ArrayList<>(s.items());
     change.accept(next);
     save(next);
-    items.clear();
-    items.addAll(next);
+    use(next, s.version() + 1);
   }
 
   private void save(List<T> list) throws IOException {

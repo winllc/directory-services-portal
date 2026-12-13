@@ -226,7 +226,7 @@ public class AdminAnalysisController {
   }
 
   private AnalysisResult jobResult(SessionUser user, String jobId) {
-    Job job = jobs.get(user, jobId);
+    Job job = jobs.getWithResult(user, jobId);
     if (job.status() != Job.Status.SUCCEEDED || !(job.result() instanceof AnalysisResult r)) {
       throw ApiException.notFound("No analysis result for this run");
     }

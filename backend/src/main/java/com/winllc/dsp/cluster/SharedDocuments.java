@@ -1,5 +1,6 @@
 package com.winllc.dsp.cluster;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -23,10 +24,23 @@ public class SharedDocuments {
 
   private final JdbcTemplate jdbc;
   private final TransactionTemplate tx;
+  private final Duration refresh;
 
+  /** Documents whose readers check for another replica's change on every read. */
   public SharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx) {
+    this(jdbc, tx, Duration.ZERO);
+  }
+
+  /** {@code refresh}: how often readers of a kept copy check whether another replica changed it ({@code DSP_CONFIG_REFRESH}). */
+  public SharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx, Duration refresh) {
     this.jdbc = jdbc;
     this.tx = tx;
+    this.refresh = refresh == null || refresh.isNegative() ? Duration.ZERO : refresh;
+  }
+
+  /** How often a copy kept in memory is checked against the database. */
+  public Duration refresh() {
+    return refresh;
   }
 
   public Doc get(String name) {

@@ -46,6 +46,8 @@ public class ConfigStore {
   private volatile StoreData data;
   private volatile long version;
   private volatile long checkedAt;
+  /** Held by the one reader checking the shared database for a newer version. */
+  private final java.util.concurrent.locks.ReentrantLock refreshing = new java.util.concurrent.locks.ReentrantLock();
 
   public ConfigStore(JsonMapper mapper, PortalProperties props, Cluster cluster, DatabaseProperties database) {
     this.mapper = mapper;
@@ -225,23 +227,41 @@ public class ConfigStore {
         StoreData.CURRENT_VERSION, DirectoryProperties.DEFAULT_ID);
   }
 
-  /** Current configuration. Treat as read-only; use {@link #update} to change it. */
+  /**
+   * Current configuration. Treat as read-only; use {@link #update} to change it. Never waits for a
+   * check of the shared database another request is making, nor for a change being written: it
+   * returns the configuration in hand meanwhile (CLU-01).
+   */
   public StoreData snapshot() {
-    if (shared != null && System.currentTimeMillis() - checkedAt >= refreshMillis) refresh();
+    if (shared != null && System.currentTimeMillis() - checkedAt >= refreshMillis && refreshing.tryLock()) {
+      try {
+        refresh();
+      } finally {
+        refreshing.unlock();
+      }
+    }
     return data;
   }
 
   /** Reads the shared document again when another replica wrote a newer version. */
-  private synchronized void refresh() {
+  private void refresh() {
     if (System.currentTimeMillis() - checkedAt < refreshMillis) return;
     try {
+      long known = version;
       long current = shared.version(DOCUMENT);
-      if (current != version) {
+      if (current != known) {
         SharedDocuments.Doc doc = shared.get(DOCUMENT);
         if (doc.exists()) {
-          data = parse(doc.content());
-          version = doc.version();
-          log.debug("Configuration version {} loaded (changed on another replica)", version);
+          StoreData parsed = parse(doc.content());
+          synchronized (this) {
+            // A change written here meanwhile is newer: kept. A lower version than the one known
+            // means the document was removed and written again: the database's copy it is.
+            if (doc.version() > version || (current < known && version == known)) {
+              data = parsed;
+              version = doc.version();
+              log.debug("Configuration version {} loaded (changed on another replica)", version);
+            }
+          }
         }
       }
     } catch (RuntimeException e) {

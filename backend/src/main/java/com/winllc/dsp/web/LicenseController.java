@@ -129,6 +129,8 @@ public class LicenseController {
         event.detail("state", check.state()).detail("mode.old", previousMode).detail("mode.new", check.mode().name()).success();
       }
     }
+    // In force on this replica from the next request (others within ENS_LICENSE_RECHECK).
+    refreshLicense();
     lifecycle.checkLicenseMode();
     Map<String, Object> body = new LinkedHashMap<>();
     body.put("installed", true);
@@ -189,5 +191,13 @@ public class LicenseController {
         l.installationId().orElse(null),
         // Display only: counting directory users would mean scanning the whole directory.
         new LicenseStatus.Size(l.limitQuantity(), l.limitUnit(), null, null));
+  }
+
+  private void refreshLicense() {
+    try {
+      licensing.refresh();
+    } catch (RuntimeException e) {
+      // The check that follows reports it.
+    }
   }
 }

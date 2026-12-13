@@ -52,23 +52,39 @@ public class SharedDatabase {
     }
   }
 
-  @Bean(destroyMethod = "close")
-  HikariDataSource dataSource(DatabaseProperties props) {
+  /** The URL, credentials and the timeouts and keepalives every connection gets (DB-01, CLU-03). */
+  @Bean
+  DatabaseConnections databaseConnections(DatabaseProperties props) {
     String url = props.getUrl().trim();
     if (!url.startsWith("jdbc:postgresql:")) {
       throw new IllegalStateException("DSP_DATABASE_URL must be a PostgreSQL JDBC URL (jdbc:postgresql://host:5432/database)");
     }
+    DatabaseConnections connections = DatabaseConnections.of(props);
+    String warning = connections.transportWarning();
+    if (warning != null) log.warn("{}", warning);
+    return connections;
+  }
+
+  @Bean(destroyMethod = "close")
+  HikariDataSource dataSource(DatabaseProperties props, DatabaseConnections connections) {
     HikariConfig config = new HikariConfig();
     config.setPoolName("dsp-shared");
-    config.setJdbcUrl(url);
-    if (!props.getUsername().isBlank()) config.setUsername(props.getUsername());
-    String password = props.resolvedPassword();
+    config.setJdbcUrl(connections.url());
+    if (!connections.username().isBlank()) config.setUsername(connections.username());
+    String password = connections.password();
     if (password != null && !password.isEmpty()) config.setPassword(password);
     config.setMaximumPoolSize(Math.max(4, props.getPoolSize()));
     config.setConnectionTimeout(Duration.ofSeconds(10).toMillis());
+    config.setDataSourceProperties(connections.driverProperties());
+    String settings = connections.sessionSettingsSql();
+    if (settings != null) config.setConnectionInitSql(settings);
+    config.setLeakDetectionThreshold(DatabaseConnections.LEAK_THRESHOLD.toMillis());
     HikariDataSource ds = new HikariDataSource(config);
     try {
-      var result = Flyway.configure().dataSource(ds).locations("classpath:db/migration").load().migrate();
+      // Migrations connect on their own, without the pool's timeouts: a migration may rightly take
+      // longer than a request's statement (an index on a large table).
+      var result = Flyway.configure().dataSource(connections.url(), connections.username().isBlank() ? null : connections.username(),
+          password == null || password.isEmpty() ? null : password).locations("classpath:db/migration").load().migrate();
       log.info("Shared database ready ({} migration(s) applied, schema version {})", result.migrationsExecuted,
           result.targetSchemaVersion == null ? "unchanged" : result.targetSchemaVersion);
     } catch (RuntimeException e) {
@@ -104,8 +120,8 @@ public class SharedDatabase {
   }
 
   @Bean
-  SharedDocuments sharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx) {
-    return new SharedDocuments(jdbc, tx);
+  SharedDocuments sharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx, DatabaseProperties props) {
+    return new SharedDocuments(jdbc, tx, props.getConfigRefresh());
   }
 
   // ---------------------------------------------------------------------------

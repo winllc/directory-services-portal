@@ -82,10 +82,20 @@ public class AuditTokens {
   private final Path file;
   private final JsonMapper mapper;
   private final SharedDocuments shared;
+  /** The tokens as stored; changed under this object's lock. */
   private final List<Token> tokens = new ArrayList<>();
   /** Expiry given to tokens of an earlier version, by id. */
   private final Map<String, String> firstSeen = new HashMap<>();
-  private long version;
+  private volatile long version;
+  /**
+   * What {@link #authenticate} and {@link #list} read, without the lock: a copy of {@link #tokens}
+   * made after each change (SEC-15). With the shared database one reader at a time checks for
+   * another replica's change, at most every {@code DSP_CONFIG_REFRESH}; the others go on with this.
+   */
+  private volatile List<Token> current = List.of();
+  private volatile long checkedAt;
+  private final long refreshMillis;
+  private final java.util.concurrent.locks.ReentrantLock checking = new java.util.concurrent.locks.ReentrantLock();
 
   @org.springframework.beans.factory.annotation.Autowired
   public AuditTokens(AuditLog audit, JsonMapper mapper, Cluster cluster) {
@@ -96,10 +106,17 @@ public class AuditTokens {
     this.file = file;
     this.mapper = mapper;
     this.shared = shared;
+    this.refreshMillis = shared == null ? 0 : shared.refresh().toMillis();
     synchronized (this) {
       load();
       storeUpgradeExpiries(!firstSeen.isEmpty());
+      publish();
     }
+  }
+
+  /** Makes the stored tokens the ones readers see (under the lock, after a change). */
+  private void publish() {
+    current = List.copyOf(tokens);
   }
 
   private void load() {
@@ -134,6 +151,8 @@ public class AuditTokens {
     if (doc.exists()) tokens.addAll(parse(doc.content()));
     version = doc.version();
     giveExpiries();
+    publish();
+    checkedAt = System.currentTimeMillis();
   }
 
   /**
@@ -165,14 +184,37 @@ public class AuditTokens {
     }
   }
 
-  /** With the shared database: reads the tokens again when another replica changed them. */
-  private void sync() {
-    if (shared == null) return;
-    try {
-      if (shared.version(DOCUMENT) != version) use(shared.get(DOCUMENT));
-    } catch (RuntimeException e) {
-      log.warn("Could not check the shared audit API tokens for changes: {}", LogSafe.of(e.getMessage()));
+  /**
+   * The tokens, without waiting: with the shared database, read again when another replica changed
+   * them, by one reader at a time and at most every refresh interval; the others take the copy in
+   * hand. Before, every attempt, a flood of wrong tokens included, queried the database in turn
+   * under one lock, and the SIEM's own pulls waited behind them.
+   */
+  private List<Token> tokens() {
+    if (shared != null && System.currentTimeMillis() - checkedAt >= refreshMillis && checking.tryLock()) {
+      try {
+        if (System.currentTimeMillis() - checkedAt >= refreshMillis) {
+          try {
+            long known = version;
+            long stored = shared.version(DOCUMENT);
+            if (stored != known) {
+              SharedDocuments.Doc doc = shared.get(DOCUMENT);
+              synchronized (this) {
+                // A change written here meanwhile is newer: kept. A lower version than the one known
+                // means the document was removed and written again: the database's copy it is.
+                if (doc.version() > version || (stored < known && version == known)) use(doc);
+              }
+            }
+          } catch (RuntimeException e) {
+            log.warn("Could not check the shared audit API tokens for changes: {}", LogSafe.of(e.getMessage()));
+          }
+          checkedAt = System.currentTimeMillis();
+        }
+      } finally {
+        checking.unlock();
+      }
     }
+    return current;
   }
 
   /** Applies a change to the latest shared tokens and stores them (shared database only). */
@@ -193,9 +235,8 @@ public class AuditTokens {
     DurableFiles.write(file, mapper.writeValueAsString(tokens).getBytes(StandardCharsets.UTF_8));
   }
 
-  public synchronized List<View> list() {
-    sync();
-    return tokens.stream().map(AuditTokens::view).toList().reversed();
+  public List<View> list() {
+    return tokens().stream().map(AuditTokens::view).toList().reversed();
   }
 
   /** A new token for {@code creator}, valid for {@code lifetime}. */
@@ -216,6 +257,7 @@ public class AuditTokens {
       tokens.remove(t);
       throw e;
     }
+    publish();
     return new Created(view(t), secret);
   }
 
@@ -231,7 +273,13 @@ public class AuditTokens {
       if (!t.id().equals(id)) continue;
       if (t.revokedAt() == null) {
         tokens.set(i, t.revoked(AuditLog.now(), by));
-        save();
+        try {
+          save();
+        } catch (IOException e) {
+          tokens.set(i, t);
+          throw e;
+        }
+        publish();
       }
       return view(tokens.get(i));
     }
@@ -243,32 +291,50 @@ public class AuditTokens {
    * (unknown, revoked or expired). Whether its creator may still read the audit trail is for the
    * caller to check.
    */
-  public synchronized Token authenticate(String presented) {
+  public Token authenticate(String presented) {
     if (presented == null || !presented.startsWith(PREFIX) || presented.length() > 200) return null;
-    sync();
     byte[] hash = AuditJson.sha256Hex(presented).getBytes(StandardCharsets.US_ASCII);
-    for (int i = 0; i < tokens.size(); i++) {
-      Token t = tokens.get(i);
+    for (Token t : tokens()) {
       if (!MessageDigest.isEqual(hash, t.hash().getBytes(StandardCharsets.US_ASCII))) continue;
       Instant now = Instant.now();
       if (t.revokedAt() != null || t.expired(now)) return null;
-      boolean stale = t.lastUsedAt() == null || Duration.between(Instant.parse(t.lastUsedAt()), now).compareTo(LAST_USED_RESOLUTION) >= 0;
-      if (stale) {
-        String at = AuditLog.now();
-        try {
-          if (shared != null) {
-            changeShared(list -> list.replaceAll(x -> x.id().equals(t.id()) ? x.used(at) : x));
-            return tokens.stream().filter(x -> x.id().equals(t.id())).findFirst().orElse(t);
-          }
-          tokens.set(i, t.used(at));
-          save();
-        } catch (IOException e) {
-          log.warn("Could not record the last use of audit API token {}: {}", LogSafe.of(t.name()), LogSafe.of(e.getMessage()));
-        }
-      }
-      return tokens.get(i);
+      return stale(t, now) ? recordUse(t) : t;
     }
     return null;
+  }
+
+  private static boolean stale(Token t, Instant now) {
+    return t.lastUsedAt() == null || Duration.between(Instant.parse(t.lastUsedAt()), now).compareTo(LAST_USED_RESOLUTION) >= 0;
+  }
+
+  /** Records a token's use (at most once a minute: the only part of a pull that takes the lock). */
+  private synchronized Token recordUse(Token seen) {
+    int i = -1;
+    for (int k = 0; k < tokens.size(); k++) {
+      if (tokens.get(k).id().equals(seen.id())) i = k;
+    }
+    if (i < 0) return seen;
+    Token t = tokens.get(i);
+    // Another pull may have recorded it meanwhile.
+    if (!stale(t, Instant.now())) return t;
+    String at = AuditLog.now();
+    try {
+      if (shared != null) {
+        changeShared(list -> list.replaceAll(x -> x.id().equals(t.id()) ? x.used(at) : x));
+        return tokens.stream().filter(x -> x.id().equals(t.id())).findFirst().orElse(t);
+      }
+      tokens.set(i, t.used(at));
+      try {
+        save();
+      } catch (IOException e) {
+        tokens.set(i, t);
+        throw e;
+      }
+      publish();
+    } catch (IOException e) {
+      log.warn("Could not record the last use of audit API token {}: {}", LogSafe.of(t.name()), LogSafe.of(e.getMessage()));
+    }
+    return tokens.get(i);
   }
 
   private static View view(Token t) {

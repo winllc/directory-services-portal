@@ -454,12 +454,14 @@ properties:
 | `ENS_LICENSE_FILE` | `/etc/ens/directory-portal.lic` | `/var/lib/ens/directory-portal/license.lic` |
 | `ENS_LICENSE_STATE_DIR` (installation id, highest revisions seen) | `/var/lib/ens/directory-portal` | `/var/lib/ens/directory-portal` |
 
-**Menu entry**: whether the navigation menu lists the license page. A Spring property
-(`ens.license-menu-visible`), unlike the two above:
+**Menu entry and checks**: whether the navigation menu lists the license page, and how often
+requests check the license. Spring properties (`ens.license-menu-visible`,
+`ens.license-recheck`), unlike the two above:
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `ENS_LICENSE_MENU_VISIBLE` | `true` | `false` hides *Administration > License* from the navigation menu (the web client reads it from `GET /api/license`, field `menuVisible`). The page stays at `/admin/license` for administrators, and so do the ways to it: the license screen and its link in the reduced header while no license is in effect, and the links in the read-only and renewal notices. The license line at the bottom of the menu stays too. A value that is not a boolean stops the API at startup |
+| `ENS_LICENSE_RECHECK` | `2s` | requests use the license as checked at most this long ago: one check at a time runs in the background (it reads the license file, or the shared database) while requests go on with the last answer. A license uploaded on this instance is in force at once; one uploaded on another instance, or a file replaced by hand, within this time. `0s`: every request checks (as before) |
 
 The state directory, and the license file's directory, must be writable by the API (the upload
 writes the file) and persistent: losing it gives the installation a new id, and bound licenses
@@ -1687,6 +1689,16 @@ later) database:
 | `DSP_DATABASE_PASSWORD_FILE` / `DSP_DATABASE_PASSWORD` | | prefer the file |
 | `DSP_DATABASE_POOL_SIZE` | `10` | connections per instance |
 | `DSP_CONFIG_REFRESH` | `2s` | how soon an instance sees a configuration change made on another |
+| `DSP_DATABASE_STATEMENT_TIMEOUT` | `30s` | longest a database statement may run before the database cancels it; a transaction left idle is ended after twice this, and the driver gives up on a database that stops answering 15 s after it. `0`: no limits (as before) |
+
+Every database connection is opened with those limits and with TCP keepalives (idle 30 s, then
+3 probes 10 s apart, and unacknowledged data abandoned after 60 s), set per session, so the server
+also notices an instance that vanished: its locks, such as the one held by the instance that runs
+the audit forwarders, are freed within about a minute and another instance takes over. Settings in
+`DSP_DATABASE_URL` win (`socketTimeout`, `options=-c statement_timeout=...`). A connection held
+by a request for more than 60 s is logged as a possible leak. Use `sslmode=verify-full` (with
+`sslrootcert`) for a database that is not on the same host: the API logs a warning at startup
+otherwise.
 
 PostgreSQL was chosen because the portal had no datastore of its own and the configuration and
 audit chain must survive any one instance: a durable SQL store holds all shared state with one

@@ -13,11 +13,11 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -91,7 +91,8 @@ public class JobService implements DisposableBean {
     }
   }
 
-  private final Map<String, Job> jobs = new LinkedHashMap<>();
+  /** Read without the service's lock; changes that must look at several jobs at once take it. */
+  private final Map<String, Job> jobs = new ConcurrentHashMap<>();
   private final ThreadPoolExecutor metrics;
   private final ThreadPoolExecutor analysis;
   private final int maxActivePerUser;
@@ -224,17 +225,24 @@ public class JobService implements DisposableBean {
 
   private Job start(SessionUser user, Spec spec, Supplier<Object> work, boolean forceNew) {
     Job job;
+    // Asked before taking the lock: a query to the database under it held up every job request (JOB-01).
+    long activeElsewhere = mirror != null ? activeShared(user) : 0;
+    List<String> unshare;
     synchronized (this) {
-      housekeeping();
+      unshare = housekeeping();
       if (spec.dedupeKey() != null) {
         for (Job j : jobs.values()) {
           // Join the same work already running for this user, unless a fresh run was asked for.
-          if (!j.status().finished() && j.owner.equals(user.key()) && spec.dedupeKey().equals(j.dedupeKey) && !forceNew) return j;
+          if (!j.status().finished() && j.owner.equals(user.key()) && spec.dedupeKey().equals(j.dedupeKey) && !forceNew) {
+            unshare(unshare);
+            return j;
+          }
         }
       }
       long active = jobs.values().stream().filter(j -> j.owner.equals(user.key()) && !j.status().finished()).count();
-      if (mirror != null) active = Math.max(active, activeShared(user));
+      active = Math.max(active, activeElsewhere);
       if (active >= maxActivePerUser) {
+        unshare(unshare);
         throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
             "You already have " + active + " computations running. Wait for one to finish, or cancel one.");
       }
@@ -242,6 +250,7 @@ public class JobService implements DisposableBean {
           spec.latestOnly(), spec.reads());
       jobs.put(job.id, job);
     }
+    unshare(unshare);
     publish(job);
     Job running = job;
     if (spec.pool() == Pool.ANALYSIS) {
@@ -362,9 +371,10 @@ public class JobService implements DisposableBean {
 
   /**
    * Drop finished jobs past their retention, the runs replaced by a later successful one of the
-   * same user and target ({@link Spec#latest()}), and the oldest finished jobs beyond the cap.
+   * same user and target ({@link Spec#latest()}), and the oldest finished jobs beyond the cap. Under
+   * the lock; returns the jobs whose shared copy is to be removed, for {@link #unshare} after it.
    */
-  private void housekeeping() {
+  private List<String> housekeeping() {
     Instant cutoff = Instant.now().minus(retain);
     jobs.values().removeIf(j -> {
       boolean old = j.status().finished() && j.finishedAt() != null && j.finishedAt().isBefore(cutoff);
@@ -385,11 +395,12 @@ public class JobService implements DisposableBean {
       Job newest = latest.get(Arrays.asList(j.owner, j.target));
       if (newest != null && j.createdAt.isBefore(newest.createdAt)) replaced.add(j);
     }
+    List<String> unshare = new ArrayList<>();
     for (Job j : replaced) {
       jobs.remove(j.id);
-      if (mirror != null) deleteShared(j.id);
+      if (mirror != null) unshare.add(j.id);
     }
-    if (jobs.size() <= maxJobs) return;
+    if (jobs.size() <= maxJobs) return unshare;
     List<Job> finished = jobs.values().stream().filter(j -> j.status().finished()).sorted(Comparator.comparing(Job::finishedAt)).toList();
     for (Job j : finished) {
       if (jobs.size() <= maxJobs) break;
@@ -397,6 +408,12 @@ public class JobService implements DisposableBean {
       // JOB-05: its last written revision is not needed any more.
       if (mirror != null) mirror.forget(j.id);
     }
+    return unshare;
+  }
+
+  /** Removes the shared copies {@link #housekeeping} returned (not under the lock). */
+  private void unshare(List<String> ids) {
+    for (String id : ids) deleteShared(id);
   }
 
   private void deleteShared(String id) {
@@ -413,8 +430,12 @@ public class JobService implements DisposableBean {
   // The user's jobs
   // ---------------------------------------------------------------------------
 
-  public synchronized List<Job.View> list(SessionUser user) {
-    housekeeping();
+  public List<Job.View> list(SessionUser user) {
+    List<String> unshare;
+    synchronized (this) {
+      unshare = housekeeping();
+    }
+    unshare(unshare);
     if (mirror != null) return shared(user, null, null);
     List<Job.View> out = new ArrayList<>();
     for (Job j : jobs.values()) {
@@ -427,17 +448,30 @@ public class JobService implements DisposableBean {
     return out;
   }
 
-  public synchronized Job get(SessionUser user, String id) {
+  /**
+   * A job of the user, for its status: one running on another replica is read without its result
+   * (which can be tens of megabytes), and nothing waits for the service's lock (JOB-01).
+   */
+  public Job get(SessionUser user, String id) {
+    return get(user, id, false);
+  }
+
+  /** {@link #get}, with the result of a job that ran on another replica: for the result's own endpoints. */
+  public Job getWithResult(SessionUser user, String id) {
+    return get(user, id, true);
+  }
+
+  private Job get(SessionUser user, String id, boolean withResult) {
     Job j = jobs.get(id);
     if (mirror != null) {
       try {
         if (j != null && j.finishedInBackground() && !mirror.exists(id)) {
           // Dismissed on another replica.
-          jobs.remove(id);
+          jobs.remove(id, j);
           mirror.forget(id);
           j = null;
         } else if (j == null) {
-          j = mirror.find(id, true);
+          j = mirror.find(id, withResult);
         }
       } catch (RuntimeException e) {
         log.warn("Could not read shared job {}: {}", LogSafe.of(id), LogSafe.of(e.getMessage()));
@@ -448,7 +482,7 @@ public class JobService implements DisposableBean {
   }
 
   /** Active or recent jobs of the user about one target (e.g. a saved analysis). */
-  public synchronized List<Job.View> forTarget(SessionUser user, String type, String id) {
+  public List<Job.View> forTarget(SessionUser user, String type, String id) {
     if (mirror != null) return shared(user, type, id);
     return jobs.values().stream()
         .filter(j -> j.owner.equals(user.key()) && j.background() && j.target != null && j.target.type().equals(type) && j.target.id().equals(id))
@@ -558,12 +592,11 @@ public class JobService implements DisposableBean {
       return;
     }
     cancelLocal(j);
+    boolean removed;
     synchronized (this) {
-      if (j.status().finished()) {
-        jobs.remove(id);
-        if (mirror != null) mirror.delete(id);
-      }
+      removed = j.status().finished() && jobs.remove(id, j);
     }
+    if (removed && mirror != null) mirror.delete(id);
   }
 
   /**

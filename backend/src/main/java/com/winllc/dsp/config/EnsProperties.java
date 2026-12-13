@@ -33,6 +33,12 @@ public class EnsProperties {
    * fail to bind it.
    */
   private boolean licenseMenuVisible = true;
+  /**
+   * How long a license check is reused before it is made again (ENS_LICENSE_RECHECK, default 2s):
+   * requests take it without waiting, and one background thread makes the next (LIC-02). 0 checks
+   * on every call, as before.
+   */
+  private java.time.Duration licenseRecheck = java.time.Duration.ofSeconds(2);
 
   public Csp getCsp() { return csp; }
   public Cookie getCookie() { return cookie; }
@@ -41,6 +47,8 @@ public class EnsProperties {
   public X509 getX509() { return x509; }
   public boolean isLicenseMenuVisible() { return licenseMenuVisible; }
   public void setLicenseMenuVisible(boolean licenseMenuVisible) { this.licenseMenuVisible = licenseMenuVisible; }
+  public java.time.Duration getLicenseRecheck() { return licenseRecheck; }
+  public void setLicenseRecheck(java.time.Duration licenseRecheck) { this.licenseRecheck = licenseRecheck; }
 
   /** Content-Security-Policy. */
   public static class Csp {

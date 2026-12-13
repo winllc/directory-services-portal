@@ -492,6 +492,7 @@ Existing claims (`existingClaim`) are never touched.
 | `database.username` | `""` | |
 | `database.password.value` / `.existingSecret` / `.existingSecretKey` | `""` / `""` / `database-password` | mounted as `DSP_DATABASE_PASSWORD_FILE` |
 | `database.poolSize` / `.configRefresh` | `10` / `2s` | connections per pod; how soon other replicas see a configuration change |
+| `database.statementTimeout` | `30s` | `DSP_DATABASE_STATEMENT_TIMEOUT`: longest a database statement may run; `0` turns the database timeouts off |
 | `license.existingSecret` | `""` | Secret with key `license.lic` |
 | `license.file` | `""` | `--set-file license.file=./license.lic` |
 | `license.menuVisible` | `true` | `ENS_LICENSE_MENU_VISIBLE`: `false` hides the license page's entry in the navigation menu; the page (`/admin/license`) and the ways to it while the portal is unlicensed, expiring or read-only stay |

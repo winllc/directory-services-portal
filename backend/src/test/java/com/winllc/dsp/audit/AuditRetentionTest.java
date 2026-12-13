@@ -15,7 +15,6 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
-import javax.sql.DataSource;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
@@ -120,7 +119,7 @@ class AuditRetentionTest {
     StaticListableBeanFactory none = new StaticListableBeanFactory();
     AuditDelivery delivery = new AuditDelivery(audit, props, Mockito.mock(AuditOutputs.class), AuditChainTest.MAPPER,
         none.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class), Cluster.standalone(),
-        new ClusterLeader(none.getBeanProvider(DataSource.class), Cluster.standalone()));
+        new ClusterLeader(none.getBeanProvider(com.winllc.dsp.cluster.DatabaseConnections.class), Cluster.standalone()));
     return new AuditLifecycle(audit, delivery, props, none.getBeanProvider(Licensing.class), Cluster.standalone());
   }
 

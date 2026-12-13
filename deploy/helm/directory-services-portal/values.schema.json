@@ -1430,6 +1430,9 @@
         },
         "configRefresh": {
           "type": "string"
+        },
+        "statementTimeout": {
+          "type": ["string", "integer"]
         }
       }
     },

@@ -1,0 +1,110 @@
+package com.winllc.dsp.audit;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
+
+import com.winllc.dsp.cluster.GatedDocuments;
+import com.winllc.dsp.cluster.GatedDocuments.Call;
+import com.winllc.dsp.model.SessionUser;
+import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import tools.jackson.databind.json.JsonMapper;
+
+/**
+ * A SIEM pulling the audit trail with its token doesn't wait for a token being made or revoked, nor
+ * for another request's check of the shared database; and a flood of wrong tokens doesn't query the
+ * database on every attempt (SEC-15, AUD-18).
+ */
+class AuditTokensConcurrencyTest {
+  static final JsonMapper MAPPER = JsonMapper.builder().build();
+  static final SessionUser ADMIN = new SessionUser("admin", "uid=admin,ou=people,dc=example,dc=com", "Admin", null, List.of(), true, "password", null);
+  static final Duration QUICK = Duration.ofSeconds(1);
+
+  @TempDir Path dir;
+  GatedDocuments docs;
+
+  @AfterEach
+  void openAll() {
+    if (docs != null) for (Call c : Call.values()) docs.open(c);
+  }
+
+  @Test
+  void aPullIsNotHeldUpByATokenBeingMadeOrAnotherReadersCheck() throws Exception {
+    docs = new GatedDocuments(Duration.ZERO);
+    AuditTokens tokens = new AuditTokens(dir.resolve(AuditTokens.FILE), MAPPER, docs);
+    String secret = tokens.create("siem", ADMIN, Duration.ofDays(30)).secret();
+    assertThat(tokens.authenticate(secret)).isNotNull();
+
+    // An admin makes a token while the database is slow: the change holds the lock meanwhile.
+    docs.close(Call.UPDATE);
+    CompletableFuture<?> making = CompletableFuture.runAsync(() -> {
+      try {
+        tokens.create("other", ADMIN, Duration.ofDays(30));
+      } catch (java.io.IOException e) {
+        throw new IllegalStateException(e);
+      }
+    });
+    docs.awaitStalled(Call.UPDATE);
+    assertThat(assertTimeoutPreemptively(QUICK, () -> tokens.authenticate(secret))).isNotNull();
+    assertThat(assertTimeoutPreemptively(QUICK, () -> tokens.authenticate("ensat_wrong"))).isNull();
+    assertThat(assertTimeoutPreemptively(QUICK, () -> tokens.list())).hasSize(1);
+    docs.open(Call.UPDATE);
+    making.get(5, TimeUnit.SECONDS);
+    assertThat(tokens.list()).hasSize(2);
+
+    // Another request's check of the database is slow: pulls take the tokens in hand.
+    docs.close(Call.VERSION);
+    CompletableFuture<?> checking = CompletableFuture.supplyAsync(() -> tokens.authenticate(secret));
+    docs.awaitStalled(Call.VERSION);
+    assertThat(assertTimeoutPreemptively(QUICK, () -> tokens.authenticate(secret))).isNotNull();
+    docs.open(Call.VERSION);
+    checking.get(5, TimeUnit.SECONDS);
+  }
+
+  @Test
+  void wrongTokensAndRepeatedPullsDoNotWriteOrQueryOnEveryAttempt() throws Exception {
+    docs = new GatedDocuments(Duration.ofHours(1));
+    AuditTokens tokens = new AuditTokens(dir.resolve(AuditTokens.FILE), MAPPER, docs);
+    String secret = tokens.create("siem", ADMIN, Duration.ofDays(30)).secret();
+    int versions = docs.versions.get();
+    int updates = docs.updates.get();
+    for (int i = 0; i < 500; i++) assertThat(tokens.authenticate("ensat_wrong" + i)).isNull();
+    for (int i = 0; i < 500; i++) assertThat(tokens.authenticate(secret)).isNotNull();
+    assertThat(docs.versions.get()).as("database checks").isEqualTo(versions);
+    // The last use is recorded once (then at most once a minute), not on every pull.
+    assertThat(docs.updates.get() - updates).as("writes").isEqualTo(1);
+    assertThat(tokens.list().get(0).lastUsedAt()).isNotNull();
+  }
+
+  @Test
+  void aRevocationOnAnotherReplicaIsSeenWithinTheRefreshInterval() throws Exception {
+    docs = new GatedDocuments(Duration.ofMillis(200));
+    AuditTokens here = new AuditTokens(dir.resolve(AuditTokens.FILE), MAPPER, docs);
+    String secret = here.create("siem", ADMIN, Duration.ofDays(30)).secret();
+    assertThat(here.authenticate(secret)).isNotNull();
+    AuditTokens there = new AuditTokens(dir.resolve("other-" + AuditTokens.FILE), MAPPER, docs);
+    there.revoke(here.list().get(0).id(), "admin");
+    long deadline = System.nanoTime() + Duration.ofSeconds(3).toNanos();
+    while (here.authenticate(secret) != null && System.nanoTime() < deadline) Thread.sleep(20);
+    assertThat(here.authenticate(secret)).isNull();
+  }
+
+  @Test
+  void tokensRemovedAndWrittenAgainAreReadAgain() throws Exception {
+    docs = new GatedDocuments(Duration.ZERO);
+    AuditTokens tokens = new AuditTokens(dir.resolve(AuditTokens.FILE), MAPPER, docs);
+    String secret = tokens.create("siem", ADMIN, Duration.ofDays(30)).secret();
+    tokens.create("other", ADMIN, Duration.ofDays(30));
+    assertThat(tokens.authenticate(secret)).isNotNull();
+    // The document is removed and created again empty (its version starts over).
+    docs.write(AuditTokens.DOCUMENT, "[]", 1);
+    assertThat(tokens.authenticate(secret)).isNull();
+    assertThat(tokens.list()).isEmpty();
+  }
+}

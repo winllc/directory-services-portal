@@ -255,6 +255,9 @@ database:
   poolSize: 10
   # How soon a configuration change made on one replica is seen by the others.
   configRefresh: 2s
+  # Longest a database statement may run (DSP_DATABASE_STATEMENT_TIMEOUT); a transaction left
+  # idle ends after twice this. 0: no limits.
+  statementTimeout: 30s
 
 # --- Single sign-on (SSO_*) ---------------------------------------------------------------------
 # OpenID Connect and SAML 2.0, each off until configured; password and certificate sign-in work as

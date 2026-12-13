@@ -3,11 +3,14 @@ package com.winllc.dsp.audit;
 import com.winllc.dsp.cluster.Cluster;
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.function.Consumer;
 import java.util.function.Predicate;
 import org.slf4j.Logger;
@@ -15,6 +18,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.dao.DataAccessException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.core.RowMapper;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
@@ -36,12 +40,24 @@ public class JdbcAuditStore extends AuditStore {
   static final int PRUNE_CHUNK = 10_000;
   private static final RowMapper<Stored> ROW = (rs, i) -> new Stored(rs.getLong(1), rs.getString(2));
 
+  /** How long an append waits for the cluster-wide lock in the database before it fails (AUD-08). */
+  static final String LOCK_TIMEOUT = "5s";
+  /** How long an append waits for this replica's earlier appends before it fails (AUD-08). */
+  static final Duration QUEUE_TIMEOUT = Duration.ofSeconds(30);
+
   private final Cluster cluster;
   private final JdbcTemplate jdbc;
   private final TransactionTemplate tx;
   private final Path dir;
   private volatile Instant lastWriteFailure;
   private final Object appended = new Object();
+  /**
+   * This replica's appends, one at a time and in arrival order, before they take a connection: the
+   * cluster-wide lock lets one append in at a time anyway, and before, every request with an event
+   * to write held a pooled connection while it waited for that lock, so a burst of them took the
+   * whole pool (shared with sessions) and stalled every request (AUD-08).
+   */
+  private final ReentrantLock appending = new ReentrantLock(true);
 
   public JdbcAuditStore(Cluster cluster, Path dir) {
     this.cluster = cluster;
@@ -141,9 +157,33 @@ public class JdbcAuditStore extends AuditStore {
 
   @Override
   public Stored append(AuditEvent event, Runnable alongside, Consumer<Stored> afterCommit) throws IOException {
+    // Within a caller's transaction (which already holds a connection, and the lock once it took
+    // it) the append joins it as before; waiting here for other appends could then deadlock.
+    boolean queue = !TransactionSynchronizationManager.isActualTransactionActive();
+    if (queue) {
+      boolean turn;
+      try {
+        turn = appending.tryLock(QUEUE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new IOException("Interrupted while waiting to write the audit event", e);
+      }
+      if (!turn) throw new IOException("The audit store is busy: earlier events were still being written after " + QUEUE_TIMEOUT.toSeconds() + " s");
+    }
+    try {
+      return appendNow(event, alongside, afterCommit);
+    } finally {
+      if (queue) appending.unlock();
+    }
+  }
+
+  private Stored appendNow(AuditEvent event, Runnable alongside, Consumer<Stored> afterCommit) throws IOException {
     Stored stored;
     try {
       stored = tx.execute(status -> {
+        // A replica that holds the lock and stopped answering fails this append in seconds, not
+        // after the statement timeout.
+        jdbc.execute("SET LOCAL lock_timeout = '" + LOCK_TIMEOUT + "'");
         cluster.lockForTransaction(LOCK);
         Stored head = head();
         long seq = head == null ? 1 : head.seq() + 1;

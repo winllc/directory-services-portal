@@ -69,7 +69,7 @@ public class JobsController {
    */
   @GetMapping("/{id}/result")
   public JobResult result(@AuthenticationPrincipal SessionUser user, @PathVariable String id) {
-    Job job = jobs.get(user, id);
+    Job job = jobs.getWithResult(user, id);
     switch (job.status()) {
       case SUCCEEDED -> {
         requireStillAllowed(user, job.view());

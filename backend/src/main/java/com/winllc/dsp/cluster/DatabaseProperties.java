@@ -27,6 +27,14 @@ public class DatabaseProperties {
    * latest version before changing it).
    */
   private Duration configRefresh = Duration.ofSeconds(2);
+  /**
+   * The longest one statement may run on the database before PostgreSQL cancels it
+   * ({@code statement_timeout}); it also sets how long a transaction may sit idle (twice this) and
+   * how long the API waits for any answer from the server (this plus 15 seconds) before giving up on
+   * the connection. 0 turns all three off (as before these defaults). A setting named in the URL
+   * wins over the default derived from this one.
+   */
+  private Duration statementTimeout = Duration.ofSeconds(30);
 
   public boolean enabled() {
     return url != null && !url.isBlank();
@@ -59,4 +67,6 @@ public class DatabaseProperties {
   public void setPoolSize(int poolSize) { this.poolSize = poolSize; }
   public Duration getConfigRefresh() { return configRefresh; }
   public void setConfigRefresh(Duration configRefresh) { this.configRefresh = configRefresh; }
+  public Duration getStatementTimeout() { return statementTimeout; }
+  public void setStatementTimeout(Duration statementTimeout) { this.statementTimeout = statementTimeout; }
 }

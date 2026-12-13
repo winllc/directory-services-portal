@@ -122,6 +122,7 @@ data:
   {{- end }}
   DSP_DATABASE_POOL_SIZE: {{ include "dsp.str" $v.database.poolSize | quote }}
   DSP_CONFIG_REFRESH: {{ include "dsp.str" $v.database.configRefresh | quote }}
+  DSP_DATABASE_STATEMENT_TIMEOUT: {{ include "dsp.str" $v.database.statementTimeout | quote }}
   # Single sign-on
   PORTAL_PUBLIC_URL: {{ include "dsp.str" $v.server.publicUrl | quote }}
   SSO_IDP_ADMIN_SESSION_LIFETIME: {{ include "dsp.str" $v.sso.idpAdminSessionLifetime | quote }}

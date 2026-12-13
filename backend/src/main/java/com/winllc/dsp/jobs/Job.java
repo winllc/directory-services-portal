@@ -115,6 +115,8 @@ public final class Job {
   private String remoteCreatedAt;
   /** Set once the shared copy holds the result (it is written once). */
   volatile boolean resultPublished;
+  /** Held while this job's shared copy is written: one write of a job at a time, others' in parallel. */
+  final Object publishing = new Object();
 
   boolean isRemote() {
     return remote;

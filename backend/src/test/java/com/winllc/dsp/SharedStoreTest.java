@@ -357,12 +357,72 @@ class SharedStoreTest extends ApiTestSupport {
           JobService.Pool.METRICS, Duration.ZERO), () -> Map.of("total", 8));
       jobs.await(done, Duration.ofSeconds(5));
       invokeSync(jobs);
+      // A status read does not load the (possibly large) result from the database; the result read does.
       Job seen = other.get(alice, done.id());
       assertThat(seen.view().status()).isEqualTo("succeeded");
-      assertThat(((JsonNode) seen.result()).get("total").asInt()).isEqualTo(8);
+      assertThat(seen.result()).isNull();
+      Job withResult = other.getWithResult(alice, done.id());
+      assertThat(((JsonNode) withResult.result()).get("total").asInt()).isEqualTo(8);
       other.dismiss(alice, done.id());
       assertThat(jobs.list(alice)).extracting(Job.View::id).doesNotContain(done.id());
     } finally {
+      other.destroy();
+    }
+  }
+
+  /**
+   * A write of the shared jobs table that waits (a row locked by another replica, a slow database)
+   * holds up no status read and no new job: before, the service's lock was held around it (JOB-01).
+   */
+  @Test
+  void aSlowWriteOfTheSharedJobsTableHoldsUpNoStatusRead() throws Exception {
+    SessionUser erin = new SessionUser("erin", "uid=erin,ou=people," + B, "Erin", null, List.of(), false, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch finish = new CountDownLatch(1);
+    try {
+      Job slow = other.submit(erin, new JobService.Spec("analysis", "Slow", new Job.Target("analysis-draft", null), "/r/{job}", null,
+          JobService.Pool.ANALYSIS, null), () -> {
+            try {
+              finish.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            return Map.of("total", 1);
+          });
+      long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      while (jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE id = ?", Long.class, slow.id()) == 0 && System.nanoTime() < deadline) {
+        Thread.sleep(20);
+      }
+      try (java.sql.Connection lock = context.getBean(javax.sql.DataSource.class).getConnection()) {
+        lock.setAutoCommit(false);
+        try (var st = lock.prepareStatement("SELECT 1 FROM dsp_job WHERE id = ? FOR UPDATE")) {
+          st.setString(1, slow.id());
+          st.executeQuery().close();
+        }
+        // The job ends: writing its end waits for the row.
+        finish.countDown();
+        deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+            Long.class) == 0 && System.nanoTime() < deadline) {
+          Thread.sleep(20);
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+            Long.class)).as("the write is waiting").isEqualTo(1);
+
+        Duration quick = Duration.ofSeconds(1);
+        assertThat(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.list(erin)))
+            .extracting(Job.View::id).contains(slow.id());
+        assertThat(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.get(erin, slow.id())).id()).isEqualTo(slow.id());
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.forTarget(erin, "analysis-draft", null));
+        Job next = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.submit(erin, new JobService.Spec("analysis",
+            "Next", new Job.Target("analysis-draft", null), "/r/{job}", null, JobService.Pool.ANALYSIS, null), () -> Map.of("total", 2)));
+        lock.commit();
+        other.await(next, Duration.ofSeconds(10));
+      }
+      other.await(slow, Duration.ofSeconds(10));
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_job WHERE id = ?", String.class, slow.id())).isEqualTo("SUCCEEDED");
+    } finally {
+      finish.countDown();
       other.destroy();
     }
   }

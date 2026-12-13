@@ -47,8 +47,18 @@ final class JobMirror {
     this.replica = cluster.replicaId();
   }
 
-  /** Writes a local job's view (and result, once it succeeded) when it changed since last time. */
-  synchronized void publish(Job job) {
+  /**
+   * Writes a local job's view (and result, once it succeeded) when it changed since last time. One
+   * write of the same job at a time; different jobs are written in parallel (before, one large
+   * result being written held up every other job's progress and every request that started one).
+   */
+  void publish(Job job) {
+    synchronized (job.publishing) {
+      publishNow(job);
+    }
+  }
+
+  private void publishNow(Job job) {
     Job.Snapshot snap = job.snapshot();
     Long last = published.get(job.id);
     if (last != null && last == snap.revision()) return;
