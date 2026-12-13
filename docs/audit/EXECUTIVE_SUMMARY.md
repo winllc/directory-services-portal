@@ -11,7 +11,7 @@ Audit date: 2026-12-12. Repository `winllc/directory-services-portal`, revision 
 - browser checks;
 - targeted reproductions of the most severe findings.
 
-Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to M of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, all of Phase 3 (3.1–3.11, including all fifteen security-hardening findings and, in Batch K, rolling-upgrade safety), items 4.5–4.7 of Phase 4 in Batch L (a scan of the API's Java libraries on every pull request and weekly, a restart on out-of-memory, and the license clock guard for LIC-01), and items 4.2 and 4.4 in Batch M (audit writes that share their syncs to disk and write stdout on a thread of their own, and the browser and the server judging form values alike). See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). Items 4.1 and 4.3 and Phase 5 still await approval. The findings below describe the audited revision.
+Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to N of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, all of Phase 3 (3.1–3.11, including all fifteen security-hardening findings and, in Batch K, rolling-upgrade safety), items 4.5–4.7 of Phase 4 in Batch L (a scan of the API's Java libraries on every pull request and weekly, a restart on out-of-memory, and the license clock guard for LIC-01), items 4.2 and 4.4 in Batch M (audit writes that share their syncs to disk and write stdout on a thread of their own, and the browser and the server judging form values alike), and item 4.3 in Batch N (administration and metrics pages fetched on demand, and nginx compression and caching checked and set). See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). Item 4.1 and Phase 5 still await approval. The findings below describe the audited revision.
 
 ## 1. Overall health
 
@@ -126,7 +126,7 @@ Ranked by value ÷ risk. Details, dependencies and acceptance criteria are in [R
 - **Real AD and OpenLDAP:** ENT-04 and MET-12 (size limits and ranged retrieval), ENT-06 (LDAPS handshake cost of churn), and server-side sort on Active Directory for 2.4. (Batch G tested 2.4 against a local OpenLDAP 2.6 with its sort overlay: see the Implementation log.)
 - **Configuration-dependent access issues:** ENT-02 and GRP-02 need the production definitions to tell whether they are exposed today.
 - **Heap at 100k-entry scale:** MET-04, ANA-01/02, JOB-02.
-- **Core Web Vitals:** LCP and INP on a throttled device, and nginx compression in the real image (FE-18).
+- **Core Web Vitals:** INP, and LCP on real devices. Batch N measured first and largest paint in a throttled Chromium through a real nginx (B-9); the web image's own nginx is checked by a new CI step, not here (FE-18).
 
 The reproducible commands are in [TESTING_AND_BENCHMARK_PLAN.md](TESTING_AND_BENCHMARK_PLAN.md).
 

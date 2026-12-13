@@ -2,7 +2,7 @@
 
 Audit date: 2026-12-12, revision `5792c26`. Scope: `web/` (React SPA), `shared/src` (shared TypeScript helpers), the nginx templates and the Vite build.
 
-**Remediation status:** the findings below describe the audited revision. Batch A fixed FE-01. Batch D fixed FE-02, FE-03, FE-05, FE-06 and FE-13, and FE-08's session and license handling (downloads are still buffered with `blob()`). Batch M fixed FE-04 and FE-12: field patterns are translated to JavaScript or left to the server's check, DNs are parsed as the server parses them, and the DN browser's *Up* compares DNs. `@dsp/shared` now has tests (the parity fixture, `dn.test.ts`). Each fix has regression tests except FE-13; see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
+**Remediation status:** the findings below describe the audited revision. Batch A fixed FE-01. Batch D fixed FE-02, FE-03, FE-05, FE-06 and FE-13, and FE-08's session and license handling (downloads are still buffered with `blob()`). Batch M fixed FE-04 and FE-12: field patterns are translated to JavaScript or left to the server's check, DNs are parsed as the server parses them, and the DN browser's *Up* compares DNs. `@dsp/shared` now has tests (the parity fixture, `dn.test.ts`). Batch N fixed FE-07 and FE-18: the administration and metrics pages are fetched when first opened, React and the router are a vendor chunk kept across releases, a tab whose page file is gone after a release reloads once, and nginx compresses at level 5 and sends `immutable` for hashed files. FE-18's `text/javascript` gap was not live with upstream nginx's MIME table (section 3). Each fix has regression tests except FE-13 and FE-18 (a CI check instead); see the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
 
 ## 1. Summary
 
@@ -73,6 +73,18 @@ Module share before minification (relative only): react-dom ~537 kB; app pages (
 - `app.css` (3,501 lines): no `@import`, no web fonts, one data URI. No render-blocking third-party resources.
 - nginx serves `/assets` with `expires 1y`. `gzip_types` lists `application/javascript`; whether nginx 1.26 on UBI9 maps `.js` to `text/javascript` (and so skips gzip) was not verified (FE-18).
 
+**After Batch N** (`npm run build -w web`; details and B-9 in the Implementation log of [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md)):
+
+| What `index.html` loads | Raw | gzip |
+|---|---|---|
+| `assets/index-*.js` (the app shell and the user pages) | 140.89 kB | 39.15 kB |
+| `assets/vendor-*.js` (React, React DOM, the router, the query client) | 297.70 kB | 92.98 kB |
+| `assets/hooks-*.js` (the API hooks of `web/src/api`, shared with the pages fetched on demand) | 48.41 kB | 15.56 kB |
+| `assets/rolldown-runtime-*.js` | 0.59 kB | 0.36 kB |
+| **Total** | **487.6 kB** | **148.1 kB** |
+
+Each administration and metrics page is a chunk of its own, fetched when first opened (6–24 kB raw; the form editor is the largest, 24.28 kB, 7.50 kB gzip). FE-18 was checked with a real nginx (1.24 here): upstream's MIME table, and 1.26's, map `.js` to `application/javascript`, so the scripts were already gzipped, at nginx's default level 1. The UBI9 image's own table was not checked here; a CI check now fetches the main script from the image and fails unless it is gzipped and sent with `immutable`.
+
 ## 4. Findings
 
 Full functional entries are in [BUG_REPORT.md](BUG_REPORT.md); performance entries are in [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md).
@@ -117,6 +129,8 @@ build: { rolldownOptions: { output: { advancedChunks: { groups: [
 Add an error boundary that reloads once on `ChunkLoadError`, to cover an old `index.html` after a deploy.
 
 **Acceptance:** the initial JS for `/` (non-admin) is smaller than today's 188 kB gzip (measure the actual figure; no target is promised without measurement), and the a11y e2e suite passes.
+
+**Batch N:** met. Per-page chunks instead of the two route groups above, and `codeSplitting.groups` (the current name of `advancedChunks`). The initial JS is 148.1 kB gzip by Vite's count (191.58 kB after Batch M); through nginx at the new level it was 149.4 kB on the network against 230.0 kB at the old level; the a11y suite passes 66 of 66. The error boundary catches any page error, not only a failed chunk.
 
 ## 5. Large data rendering
 

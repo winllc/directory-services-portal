@@ -18,7 +18,7 @@ All load and fault tests must run in an isolated environment on synthetic data: 
 
 No test failures existed before the audit's (proposed) changes. Any failure after a remediation batch is therefore introduced by that batch, apart from the Docker-dependent skips.
 
-After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B, 526 tests; Batch C, 544 tests; Batch D, 573 tests; Batch E, 598 tests; Batch F, 632 tests; Batch G, 646 tests; Batch H, 662 tests; Batch I, 685 tests; Batch J, 715 tests; Batch K, 735 tests; Batch L, 751 tests; Batch M, 766 tests. All had 0 failures and 0 errors. The 40 Docker-only skips of Batches A to D became 41 in Batch E, with one new PostgreSQL case, and stayed 41 in Batches F and G. In Batch H the PostgreSQL tests ran against a local server (`DSP_TEST_DATABASE_URL`, section 5): 43 of them, none skipped. On the code before Batch H, one of the 41 failed there (`SharedStoreTest.aDeadReceiverIsBackedOffAsAWholeWithTheSharedOutbox`, a Batch F defect fixed in Batch H). In Batch I they ran the same way: 43, none skipped, none failed; in Batch J, 55 (12 new), none skipped, none failed; in Batch K, 60 (5 new), none skipped, none failed; in Batch L, 64 (4 new), none skipped, none failed; in Batch M, 65 (1 new), none skipped, none failed. After Batch K the web suite still had 21 files and 129 tests (no web code changed since Batch D); after Batch L it has 21 files and 131 tests (2 new for the license clock warning); after Batch M, 24 files and 199 tests (68 new: the parity fixture, the DN parser and the DN browser). The a11y e2e suite passes 66 of 66. Details are in the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
+After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B, 526 tests; Batch C, 544 tests; Batch D, 573 tests; Batch E, 598 tests; Batch F, 632 tests; Batch G, 646 tests; Batch H, 662 tests; Batch I, 685 tests; Batch J, 715 tests; Batch K, 735 tests; Batch L, 751 tests; Batch M, 766 tests (Batch N changed no backend code). All had 0 failures and 0 errors. The 40 Docker-only skips of Batches A to D became 41 in Batch E, with one new PostgreSQL case, and stayed 41 in Batches F and G. In Batch H the PostgreSQL tests ran against a local server (`DSP_TEST_DATABASE_URL`, section 5): 43 of them, none skipped. On the code before Batch H, one of the 41 failed there (`SharedStoreTest.aDeadReceiverIsBackedOffAsAWholeWithTheSharedOutbox`, a Batch F defect fixed in Batch H). In Batch I they ran the same way: 43, none skipped, none failed; in Batch J, 55 (12 new), none skipped, none failed; in Batch K, 60 (5 new), none skipped, none failed; in Batch L, 64 (4 new), none skipped, none failed; in Batch M, 65 (1 new), none skipped, none failed. After Batch K the web suite still had 21 files and 129 tests (no web code changed since Batch D); after Batch L it has 21 files and 131 tests (2 new for the license clock warning); after Batch M, 24 files and 199 tests (68 new: the parity fixture, the DN parser and the DN browser). The a11y e2e suite passes 66 of 66. Details are in the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
 
 ## 2. Regression tests to add (one per confirmed or high-confidence bug)
 
@@ -62,6 +62,7 @@ After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B,
 | FE-12 | **Added (Batch M):** `web/src/__tests__/dn.test.ts` (8 cases), `web/src/components/__tests__/dn-browser.test.tsx` (4 cases); the DN values of the parity fixture | Multi-valued RDNs in either order, `#hex` values, quoted values and escapes, escaped trailing spaces and `;` separators. The DN browser's *Up* stops at the base when the base is written differently. Old code: 6 of 8 and 4 of 4 failed |
 | ENT-22 | **Added (Batch M):** `DatesTest` (5 cases); the date values of the parity fixture | `20261231230000-0500` is 1 January 2027; `20261231garbage`, `+05:00` and other scripts' digits are refused; a renewal writes a generalized time when the schema gives the attribute that syntax (also through `SUP`), even without a current value |
 | AUD-09 / AUD-20 / AUD-21 | **Added (Batch M):** `AuditGroupCommitTest` (6 cases), `SharedAuditAppendTest.anEventInACallersTransactionGoesToTheOutputsOnlyOnceItCommits` (PostgreSQL); `ApiTestSupport.auditOutput()` for the tests that read the audit file | 16 threads × 50 appends share fewer than 400 syncs and reach the outputs in seq order; only synced events are seen; a failed sync removes what it covered and the chain goes on; a file removed behind the store's back is opened again; a blocked output holds no append up (60 appends, 9 lines dropped and counted, 51 written in order). In a caller's transaction the outputs get the event only once it commits (old code: before) |
+| FE-07 / FE-18 | **Added (Batch N):** `web/src/components/__tests__/lazy-pages.test.tsx` (6 cases); a CI step in the web image job | A page fetched on demand shows a spinner, then the page; when its file is gone the tab reloads once, not again within a minute, and not while offline, and otherwise shows the message with *Reload*; a page that throws shows the message, cleared by going to another page. CI: the image's main script is gzipped and sent with `Cache-Control: public, max-age=31536000, immutable` |
 | BUILD-01 | CI | `npm audit --omit=dev --audit-level=high` exits 0 (**done in Batch A**) |
 | JOB-07 | **Added (Batch A):** `SchedulingTest` | The task scheduler has 4 threads named `scheduling-*`, and a task blocked for 30 s does not stop another from running |
 | SEC-05 | **Added (Batch H):** `SsoStateStoreTest` (5 cases), `SharedSsoStateStoreTest` (2, PostgreSQL) | 5,000 starts from one address on a store of 100 leave two other clients' requests (an IPv4 address and an IPv6 /64) in place, keep the flood's newest, and two new clients still get in; behind one shared address the oldest goes; expired requests go first; a request is taken once. With the shared database and two replicas, a flood of 400 on a cap of 50 leaves 50 rows and the other clients' requests, each taken once from either replica; a row written by a replica not yet upgraded (no owner) counts as one client and stays while another holds more. The old store refused every start once full (`FullException`, asserted by the old `SsoStateStoreTest`) |
@@ -179,10 +180,60 @@ For production-like runs, use k6 or Gatling with the same request mix. The scrip
 | B-7 | Webhook fan-out | One enabled webhook to a local receiver; bulk-change 2,500 adds + 2,500 removes on a 5k group; measure the audit append hold time (JFR `jdk.JavaMonitorWait` / lock events) and sign-in latency on a second session | Not measured | Diff under 200 ms; sign-in p95 unaffected. **After Batch C:** the diff alone measured in `WebhookMemberDiffTest` (71 ms for 10k vs 10k; old algorithm 3.3 s for 1k vs 1k, 48.5 s for 4k vs 4k). The end-to-end fan-out was not run |
 | B-7b | Webhook drain | 10k pending deliveries to a local receiver | Not measured | Drain time recorded; no file-outbox drops. **After Batch F (file outbox, local HTTPS receiver answering at once, 4 CPUs, single runs):** 10,000 waiting deliveries all sent in 36.9 s; 300 in 5.5 s (old code: 99 in 25 s); 20,000 enqueued one change at a time all accepted (old: 10,000). Three webhooks answering in 300 ms, 9 deliveries: one run of 1.1 s (old: 3.3 s) |
 | B-8 | Analysis memory | 30 consecutive quality or compare runs on 100k entries; heap after GC (`jcmd <pid> GC.heap_info`) | Not measured | Post-GC heap bounded (does not grow with run count). **After Batch F (embedded directory, 1,000 groups of 500 members per source, a temporary test that samples the heap after a full GC every 20 ms):** peak held during a 500,000-reference member check 17 MiB (old code: 58 MiB); during a comparison of 2 × 500,000 member values 15 MiB (old: 93 MiB); after 30 draft runs of 50,000 findings 34 MiB (old: 460 MiB); after 30 saved runs no measurable growth (old: 460 MiB). Not run at 100k entries |
-| B-9 | Frontend load | Playwright: cold load of `/` and `/admin/audit`, network throttled to "Fast 3G" and CPU 4×; record `PerformanceNavigationTiming`, LCP (`PerformanceObserver`) and JS transfer size. Lighthouse if available: `npx lighthouse http://localhost:8080 --preset=desktop --output=json` | Single 188 kB gzip JS chunk; 10–12 API GETs per load; `/admin/audit` network idle 2.2 s | Non-admin initial JS reduced (measure); no duplicate `/api/info` or `/api/license` |
+| B-9 | Frontend load | Playwright: cold load of `/` and `/admin/audit`, network throttled to "Fast 3G" and CPU 4×; record `PerformanceNavigationTiming`, LCP (`PerformanceObserver`) and JS transfer size. Lighthouse if available: `npx lighthouse http://localhost:8080 --preset=desktop --output=json` | Single 188 kB gzip JS chunk; 10–12 API GETs per load; `/admin/audit` network idle 2.2 s | Non-admin initial JS reduced (measure); no duplicate `/api/info` or `/api/license`. **Before and after Batch N (measured):** Chromium through a real nginx 1.24 with the container's template, cold and signed in, with Lighthouse's mobile throttling through DevTools (562.5 ms round trip, 1.47 Mbit/s down, CPU 4×; not "Fast 3G"), medians of 5 runs. Home page as a user: JS 230.0 → 149.4 kB on the network, first paint 3,944 → 3,524 ms, ready 4,528 → 4,102 ms. A directory: JS the same, largest paint 4,576 → 4,160 ms, ready 5,122 → 4,709 ms. `/admin/audit` as an administrator: JS 230.0 → 156.1 kB, first paint 4,024 → 3,552 ms, largest paint 4,024 → 4,236 ms, ready 4,612 → 4,869 ms (its chunk is one more round trip). 8, 10 and 10 API calls, unchanged; `/api/info` and `/api/license` once each on the home page. After a release, a returning browser fetched only `index.html` and the 39.4 kB main script. Script: §3.4 |
 | B-10 | Metrics hostile input | Section 2 MET-01 test via API (4 hostile + 1 benign) | Benign job stays `queued` for over 15 s; 4 threads at about 90–100% CPU | Benign job completes; hostile requests refused or bounded. **After Batch B (measured):** each hostile widget refused in 7–78 ms ("Repetition counts above 1000 are not allowed"); the benign count answered in 15 ms; the server process at 0.0% CPU afterwards. `(?:(?:\z){1000}){1000}`, chained `(?:$\|$)` groups and `(a*)*b` were refused too |
 | B-11 | Anonymous flood | 500 anonymous `POST /api/x<i>` without `X-DSP-Request`; count new audit lines | +500 lines (380,390 bytes) in 1.21 s | At most 2 lines |
 | B-12 | Sign-in flood | 300 distinct-username logins, then 200 for one username; count audit lines and throttle map size | +300 and +201 audit lines | Limited by the token bucket; audit lines bounded per key per window. **After Batch B (measured, limit 30/min):** 300 distinct names: 30 × 401 and 270 × 429 (`Retry-After: 2`), +31 audit lines in 0.99 s. 200 for one name: 1 × 401 and 199 × 429, +1 line. When the 60 s window closed: 1 collapsed `auth.login` event with `count` 468 |
+
+### 3.4 B-9 first-load script (Batch N)
+
+Serve the built client (`npm run build -w web`) with the web tier's nginx template, either the web image or a local nginx with `web/nginx/templates/default.conf.template` rendered by `web/nginx/entrypoint.sh` (`API_URL` pointing at the demo server, `WEB_SIGN_IN_LIMIT_PER_MINUTE=0` so repeated sign-ins aren't limited). Then run `node b9.cjs <label> 5 http://localhost:8080` with `DSP_DEMO_PASSWORD` set to the demo users' password (see `ldap/EmbeddedDirectory.java`). Each run is a new browser context, so every load is cold.
+
+```js
+// b9.cjs: cold, signed-in first load with Lighthouse's mobile throttling, medians of N runs.
+const { chromium } = require('playwright');
+const [label, runs = 5, base = 'http://localhost:8080'] = process.argv.slice(2);
+const scenarios = [['user /', 'alice', '/'], ['user /d/staff', 'alice', '/d/staff'], ['admin /admin/audit', 'admin', '/admin/audit']];
+const median = (xs) => { const s = [...xs].sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
+(async () => {
+  const browser = await chromium.launch();
+  for (const [name, user, path] of scenarios) {
+    const rows = [];
+    for (let i = 0; i < Number(runs); i++) {
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const login = await context.request.post(base + '/api/auth/login', { headers: { 'X-DSP-Request': '1' }, data: { username: user, password: process.env.DSP_DEMO_PASSWORD } });
+      if (!login.ok()) throw new Error('login ' + login.status());
+      const page = await context.newPage();
+      const cdp = await context.newCDPSession(page);
+      await cdp.send('Network.enable');
+      await cdp.send('Network.emulateNetworkConditions', { offline: false, latency: 562.5, downloadThroughput: (1474.56 * 1024) / 8, uploadThroughput: (675 * 1024) / 8 });
+      await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+      let transferred = 0;
+      cdp.on('Network.loadingFinished', (e) => { transferred += e.encodedDataLength; });
+      await page.goto(base + path, { timeout: 120_000 });
+      await page.locator('main h1').first().waitFor({ timeout: 120_000 });   // the page's heading is shown
+      await page.waitForFunction(() => !document.querySelector('.loading-block'), null, { timeout: 120_000 });
+      const ready = await page.evaluate(() => performance.now());
+      await page.waitForLoadState('networkidle', { timeout: 120_000 });
+      const m = await page.evaluate(() => new Promise((resolve) => {
+        const res = performance.getEntriesByType('resource'), js = res.filter((r) => r.name.endsWith('.js'));
+        new PerformanceObserver((list) => { const e = list.getEntries(); resolve({
+          lcp: e[e.length - 1].startTime, fcp: performance.getEntriesByName('first-contentful-paint')[0].startTime,
+          jsFiles: js.length, jsBytes: js.reduce((a, r) => a + r.transferSize, 0), api: res.filter((r) => r.name.includes('/api/')).length,
+        }); }).observe({ type: 'largest-contentful-paint', buffered: true });
+      }));
+      rows.push({ ...m, ready, transferred });
+      await context.close();
+    }
+    const pick = (k) => median(rows.map((r) => r[k]));
+    console.log(JSON.stringify({ label, name, jsFiles: pick('jsFiles'), jsKB: pick('jsBytes') / 1000, totalKB: pick('transferred') / 1000,
+      apiCalls: pick('api'), fcpMs: Math.round(pick('fcp')), lcpMs: Math.round(pick('lcp')), readyMs: Math.round(pick('ready')) }));
+  }
+  await browser.close();
+})();
+```
+
+For the release scenarios of Batch N, build the client twice with a visible string changed in between, serve the first build, open a page, replace the served files with the second build, then click a link to an administration page (the tab should reload once at that address) or load the page again in the same context (only the changed files should be fetched; check nginx's access log).
 
 ## 4. Profiling instructions
 
