@@ -859,10 +859,11 @@ seconds after its check ends, so a hung directory never holds the probe past its
   and the `entry.changed` webhook an editor's create or delete sends; the open requests closed
   with a deleted group are `group.access-rejected` with the same `via`.
 - Requests are kept in `group-access-requests.json` in the data directory, or in the shared
-  database when one is configured. Closed requests are kept for a year (at most 5,000); the
-  audit trail keeps them for good. End dates are kept in `group-membership-expiries.json`, or
-  in the shared database's `dsp_group_membership_expiry` table (Flyway V13; the file is imported
-  once).
+  database's `dsp_access_request` table (Flyway V15; one row per request) when one is configured.
+  Closed requests are kept for a year (at most 5,000); the audit trail keeps them for good. End
+  dates are kept in `group-membership-expiries.json`, or in the shared database's
+  `dsp_group_membership_expiry` table (Flyway V13). A file found at the first start with the
+  database is imported once and renamed `*.json.imported`.
 - The demo turns it on for *Groups*. Carol Chen owns the unit `ou=groups` (the demo names a
   unit's owners in `seeAlso`, the one DN attribute the standard class allows), so she creates
   and deletes groups there. She also co-owns *engineering* (and may change its owners),
@@ -1765,9 +1766,19 @@ upgrades its tables itself (Flyway, `backend/src/main/resources/db/migration`; t
 - **Webhooks**: the webhooks (secrets encrypted with `DSP_SECRETS_KEY`, which every instance needs)
   and their outbox are shared; an entry change's deliveries are written in its audit event's
   transaction, so an instance stopping loses none.
-- **Group access**: requests and the end dates of memberships (`dsp_group_membership_expiry`,
-  Flyway V13) are shared. The jobs that expire requests and end memberships run under a cluster
-  lock, and each request or membership is closed by one instance only.
+- **Group access**: requests (`dsp_access_request`, Flyway V15) and the end dates of memberships
+  (`dsp_group_membership_expiry`, Flyway V13) are shared. The jobs that expire requests and end
+  memberships run under a cluster lock, and each request or membership is closed by one instance
+  only. One open request per requester and group, and the limit of open requests per requester,
+  hold whichever instances are asked at once.
+
+  Releases before V15 kept every request in one shared document (`group-access-requests` in
+  `dsp_document`), written whole on every change. The first start of V15 imports it into the table
+  and deletes it. During a rolling upgrade, instances still on the older release therefore list no
+  requests, and deciding one there fails (`404`); a request made there is imported by an upgraded
+  instance the next time it reads the requests (it checks at most every `DSP_CONFIG_REFRESH`).
+  After a rollback to an older release the requests stay in
+  the table, unseen, until the newer release starts again; requests made meanwhile are imported then.
 
 - **The license state** (installation id, license, revisions seen) moves into the database
   (`ens_license_*`, ENS license library 1.2.0's database store): every instance has the same

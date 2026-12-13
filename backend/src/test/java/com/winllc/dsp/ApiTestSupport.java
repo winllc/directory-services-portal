@@ -9,16 +9,22 @@ import com.winllc.dsp.ldap.EmbeddedDirectory;
 import com.winllc.dsp.model.CustomSchema;
 import com.winllc.dsp.store.ConfigStore;
 import com.winllc.dsp.store.DemoConfigSeeder;
+import jakarta.servlet.http.Cookie;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.util.Base64;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
 import org.springframework.context.annotation.Import;
 import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpSession;
+import org.springframework.session.Session;
+import org.springframework.session.jdbc.JdbcIndexedSessionRepository;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -54,6 +60,8 @@ abstract class ApiTestSupport {
 
   @Autowired MockMvc mvc;
   @Autowired JsonMapper mapper;
+  /** The sessions kept in the shared database (when there is one). */
+  @Autowired ObjectProvider<JdbcIndexedSessionRepository> sharedSessions;
   @Autowired ConfigStore store;
   @Autowired EmbeddedDirectory embedded;
   @Autowired com.winllc.dsp.service.EntryListCache entryLists;
@@ -91,23 +99,48 @@ abstract class ApiTestSupport {
     });
   }
 
+  /** The session cookie of Spring Session (the shared database). */
+  static final String SESSION_COOKIE = "DSP_SESSION";
+
   static String q(String dn) {
     // Encode like the browser's encodeURIComponent (spaces as %20, not "+").
-    return "?dn=" + java.net.URLEncoder.encode(dn, java.nio.charset.StandardCharsets.UTF_8).replace("+", "%20");
+    return "?dn=" + java.net.URLEncoder.encode(dn, StandardCharsets.UTF_8).replace("+", "%20");
   }
 
-  /** An authenticated client. URLs are used verbatim (query strings must already be encoded). */
+  /**
+   * An authenticated client. URLs are used verbatim (query strings must already be encoded). Its
+   * session is the container's, or with the shared database (Spring Session) the session cookie.
+   */
   final class Client {
     final MockHttpSession session;
     final JsonNode user;
+    private Cookie cookie;
 
-    Client(MockHttpSession session, JsonNode user) {
+    Client(MockHttpSession session, Cookie cookie, JsonNode user) {
       this.session = session;
+      this.cookie = cookie;
       this.user = user;
     }
 
+    Client(MockHttpSession session, JsonNode user) {
+      this(session, null, user);
+    }
+
+    /** An attribute of the client's session, in the container or in the shared database. */
+    Object sessionAttribute(String name) {
+      if (session != null) return session.getAttribute(name);
+      String id = new String(Base64.getDecoder().decode(cookie.getValue()), StandardCharsets.UTF_8);
+      Session shared = sharedSessions.getObject().findById(id);
+      return shared == null ? null : shared.getAttribute(name);
+    }
+
     MvcResult send(MockHttpServletRequestBuilder req) throws Exception {
-      return mvc.perform(req.session(session)).andReturn();
+      if (session != null) req.session(session);
+      if (cookie != null) req.cookie(cookie);
+      MvcResult r = mvc.perform(req).andReturn();
+      Cookie set = r.getResponse().getCookie(SESSION_COOKIE);
+      if (session == null && set != null) cookie = set.getMaxAge() == 0 ? null : set;
+      return r;
     }
 
     MvcResult get(String url) throws Exception {
@@ -137,7 +170,7 @@ abstract class ApiTestSupport {
     if (r.getResponse().getStatus() != 200) {
       throw new AssertionError("login failed for " + username + ": " + r.getResponse().getContentAsString());
     }
-    return new Client((MockHttpSession) r.getRequest().getSession(false), body(r).get("user"));
+    return new Client((MockHttpSession) r.getRequest().getSession(false), r.getResponse().getCookie(SESSION_COOKIE), body(r).get("user"));
   }
 
   /**

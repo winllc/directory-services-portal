@@ -239,7 +239,7 @@ class GovernedRequestsTest extends ApiTestSupport {
           List.of(GEORGE)));
     }
     Client george = login("george");
-    SessionUser user = (SessionUser) ((SecurityContext) george.session.getAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY))
+    SessionUser user = (SessionUser) ((SecurityContext) george.sessionAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY))
         .getAuthentication().getPrincipal();
     List<String> crews = user.groups().stream().filter(g -> g.startsWith("cn=crew-")).toList();
     assertThat(crews).hasSize(60);

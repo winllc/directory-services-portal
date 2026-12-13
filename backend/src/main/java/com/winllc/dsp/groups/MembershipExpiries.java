@@ -20,14 +20,22 @@ import java.sql.Timestamp;
 import java.time.Instant;
 import java.time.LocalDate;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Collection;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
@@ -37,6 +45,11 @@ import tools.jackson.databind.json.JsonMapper;
  * the shared database in {@code dsp_group_membership_expiry} (Flyway V13), where a file written
  * before the database was configured is imported once. Members without a record have no end date
  * as far as the portal knows (added elsewhere, or before there were end dates).
+ *
+ * <p>In the file, records are found through an index kept beside the list (by record, by group and
+ * by member, each DN normalized once), so adding 1,000 members to a group among 20,000 records no
+ * longer compares every record with every member, parsing their DNs each time (GRP-03). In the
+ * database, the rows of one call are written in one batch and one transaction (GRP-24).
  */
 @Component
 public class MembershipExpiries {
@@ -59,28 +72,103 @@ public class MembershipExpiries {
       return LocalDate.parse(until);
     }
 
-    boolean same(String definition, String group, String value) {
-      return definitionId.equals(definition) && normal(groupDn).equals(normal(group)) && normal(member).equals(normal(value));
-    }
-
     Expiry attempted(String at) {
       return new Expiry(definitionId, groupDn, groupName, member, until, grantedBy, grantedAt, at);
     }
   }
 
+  /** A record's keys in the file's index: its DNs normalized once. */
+  private record Keys(String record, String group, String member, String anyMember) {
+    static Keys of(Expiry e) {
+      return of(e, normal(e.groupDn()));
+    }
+
+    static Keys of(Expiry e, String normalGroup) {
+      String group = e.definitionId() + "\n" + normalGroup;
+      String member = normal(e.member());
+      return new Keys(group + "\n" + member, group, e.definitionId() + "\n" + member, member);
+    }
+  }
+
+  /**
+   * The file's records indexed, for one version of the list ({@code source}, compared by
+   * identity). A record that is in the previous version keeps its keys, so a change only
+   * normalizes the DNs of the records it brings.
+   */
+  private record Index(List<Expiry> source, Map<Expiry, Keys> keys, Map<String, Expiry> byRecord, Map<String, List<Expiry>> byGroup,
+      Map<String, List<Expiry>> byMember, Map<String, List<Expiry>> byAnyMember) {
+    static final Index EMPTY = new Index(null, Map.of(), Map.of(), Map.of(), Map.of(), Map.of());
+
+    static Index of(List<Expiry> list, Index previous) {
+      Map<Expiry, Keys> keys = new IdentityHashMap<>(list.size());
+      Map<String, Expiry> byRecord = new HashMap<>(list.size() * 2);
+      Map<String, List<Expiry>> byGroup = new HashMap<>();
+      Map<String, List<Expiry>> byMember = new HashMap<>();
+      Map<String, List<Expiry>> byAnyMember = new HashMap<>();
+      // A group's records share its DN: each spelling is normalized once.
+      Map<String, String> groups = new HashMap<>();
+      for (Expiry e : list) {
+        Keys k = previous.keys().get(e);
+        if (k == null) k = Keys.of(e, groups.computeIfAbsent(e.groupDn(), MembershipExpiries::normal));
+        keys.put(e, k);
+        // A file edited by hand may hold a record twice: the last one counts, as a change replaces both.
+        byRecord.put(k.record(), e);
+        byGroup.computeIfAbsent(k.group(), x -> new ArrayList<>()).add(e);
+        byMember.computeIfAbsent(k.member(), x -> new ArrayList<>()).add(e);
+        byAnyMember.computeIfAbsent(k.anyMember(), x -> new ArrayList<>()).add(e);
+      }
+      return new Index(list, keys, byRecord, byGroup, byMember, byAnyMember);
+    }
+  }
+
   private final JdbcTemplate jdbc;
+  private final TransactionTemplate tx;
   private final SharedJsonList<Expiry> file;
+  private volatile Index index = Index.EMPTY;
 
   public MembershipExpiries(PortalProperties props, JsonMapper mapper, Cluster cluster) {
     Path path = Path.of(props.getDataDir()).toAbsolutePath().resolve(FILE);
     if (cluster.shared()) {
       this.jdbc = cluster.jdbc();
+      this.tx = cluster.tx();
       this.file = null;
       importFile(path, mapper, cluster);
     } else {
       this.jdbc = null;
+      this.tx = null;
       this.file = new SharedJsonList<>("group-membership-expiries", path, mapper, cluster, new TypeReference<List<Expiry>>() {});
     }
+  }
+
+  /** The index of the file's current records (built again only after a change). */
+  private Index index() {
+    return indexOf(file.list());
+  }
+
+  /**
+   * The index of a list: the stored one, or the copy a change works on. Either is kept, as the
+   * next index reuses its keys (the copy holds the stored records themselves, and the stored list
+   * after the change holds the copy's), so a change normalizes only the DNs of the records it adds.
+   */
+  private Index indexOf(List<Expiry> list) {
+    Index current = index;
+    if (current.source() == list) return current;
+    Index next = Index.of(list, current);
+    index = next;
+    return next;
+  }
+
+  /** The records' keys as one string: the records of a call, in the file or the database. */
+  private static String recordKey(String definitionId, String groupDn, String member) {
+    return definitionId + "\n" + normal(groupDn) + "\n" + normal(member);
+  }
+
+  /** Removes the given records (compared by identity) from the list, in one pass. */
+  private static boolean removeAll(List<Expiry> list, Collection<Expiry> records) {
+    if (records.isEmpty()) return false;
+    Set<Expiry> gone = Collections.newSetFromMap(new IdentityHashMap<>());
+    gone.addAll(records);
+    return list.removeIf(gone::contains);
   }
 
   /** A DN in its normalized form; another value (a login name) in lower case. */
@@ -118,12 +206,19 @@ public class MembershipExpiries {
         rs.getDate("expires_on").toLocalDate().toString(), rs.getString("granted_by"), instant(rs, "granted_at"), instant(rs, "last_attempt"));
   }
 
-  private void insert(Expiry e, String onConflict) {
-    jdbc.update("INSERT INTO dsp_group_membership_expiry (id, group_key, member_key, " + COLUMNS + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) "
-        + "ON CONFLICT (id) " + onConflict,
-        id(e.definitionId(), e.groupDn(), e.member()), groupKey(e.definitionId(), e.groupDn()), memberKey(e.definitionId(), e.member()),
-        e.definitionId(), e.groupDn(), e.groupName(), e.member(), Date.valueOf(e.untilDate()), e.grantedBy(), ts(e.grantedAt()),
-        ts(e.lastAttempt()));
+  private static final String UPSERT = "DO UPDATE SET group_dn = EXCLUDED.group_dn, group_name = EXCLUDED.group_name, member = EXCLUDED.member, "
+      + "expires_on = EXCLUDED.expires_on, granted_by = EXCLUDED.granted_by, granted_at = EXCLUDED.granted_at, last_attempt = EXCLUDED.last_attempt";
+
+  /** Writes the records in one batch and one transaction ({@code onConflict}: what an existing row gets). */
+  private void insert(Collection<Expiry> records, String onConflict) {
+    List<Object[]> rows = new ArrayList<>(records.size());
+    for (Expiry e : records) {
+      rows.add(new Object[] {id(e.definitionId(), e.groupDn(), e.member()), groupKey(e.definitionId(), e.groupDn()),
+          memberKey(e.definitionId(), e.member()), e.definitionId(), e.groupDn(), e.groupName(), e.member(), Date.valueOf(e.untilDate()),
+          e.grantedBy(), ts(e.grantedAt()), ts(e.lastAttempt())});
+    }
+    tx.executeWithoutResult(status -> jdbc.batchUpdate("INSERT INTO dsp_group_membership_expiry (id, group_key, member_key, " + COLUMNS
+        + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) " + onConflict, rows));
   }
 
   /** Imports the file of an installation that ran alone before, once (recorded in a shared document). */
@@ -132,7 +227,7 @@ public class MembershipExpiries {
       if (!Files.exists(path) || cluster.documents().get(IMPORTED).exists()) return;
       List<Expiry> stored = mapper.readValue(Files.readString(path, StandardCharsets.UTF_8), new TypeReference<List<Expiry>>() {});
       // Another replica importing at the same time writes the same rows.
-      for (Expiry e : stored) insert(e, "DO NOTHING");
+      insert(stored, "DO NOTHING");
       cluster.documents().createIfAbsent(IMPORTED, "{\"records\":" + stored.size() + "}");
       log.info("Imported {} into the shared database", path);
     } catch (IOException | RuntimeException e) {
@@ -148,22 +243,29 @@ public class MembershipExpiries {
     }
   }
 
-  /** Records (or replaces) the end dates of memberships. */
+  /** Records (or replaces) the end dates of memberships; of two records for one membership, the last counts. */
   public void set(List<Expiry> records) {
     if (records.isEmpty()) return;
     if (jdbc != null) {
-      for (Expiry e : records) {
-        insert(e, "DO UPDATE SET group_dn = EXCLUDED.group_dn, group_name = EXCLUDED.group_name, member = EXCLUDED.member, "
-            + "expires_on = EXCLUDED.expires_on, granted_by = EXCLUDED.granted_by, granted_at = EXCLUDED.granted_at, "
-            + "last_attempt = EXCLUDED.last_attempt");
-      }
+      insert(records, UPSERT);
       return;
     }
+    // Keyed before the change: the DNs are normalized outside the store's lock.
+    Map<String, Expiry> incoming = new LinkedHashMap<>();
+    for (Expiry e : records) {
+      String key = recordKey(e.definitionId(), e.groupDn(), e.member());
+      incoming.remove(key);
+      incoming.put(key, e);
+    }
     change(list -> {
-      for (Expiry e : records) {
-        list.removeIf(x -> x.same(e.definitionId(), e.groupDn(), e.member()));
-        list.add(e);
+      Index in = indexOf(list);
+      List<Expiry> replaced = new ArrayList<>();
+      for (String key : incoming.keySet()) {
+        Expiry old = in.byRecord().get(key);
+        if (old != null) replaced.add(old);
       }
+      removeAll(list, replaced);
+      list.addAll(incoming.values());
     });
   }
 
@@ -176,11 +278,17 @@ public class MembershipExpiries {
   public void clear(String definitionId, String groupDn, Collection<String> members) {
     if (members.isEmpty()) return;
     if (jdbc != null) {
-      for (String member : members) jdbc.update("DELETE FROM dsp_group_membership_expiry WHERE id = ?", id(definitionId, groupDn, member));
+      List<Object[]> ids = members.stream().map(m -> new Object[] {id(definitionId, groupDn, m)}).toList();
+      tx.executeWithoutResult(status -> jdbc.batchUpdate("DELETE FROM dsp_group_membership_expiry WHERE id = ?", ids));
       return;
     }
-    if (file.list().stream().noneMatch(x -> members.stream().anyMatch(m -> x.same(definitionId, groupDn, m)))) return;
-    change(list -> list.removeIf(x -> members.stream().anyMatch(m -> x.same(definitionId, groupDn, m))));
+    String group = definitionId + "\n" + normal(groupDn);
+    List<String> keys = members.stream().map(m -> group + "\n" + normal(m)).toList();
+    if (keys.stream().noneMatch(index().byRecord()::containsKey)) return;
+    change(list -> {
+      Index in = indexOf(list);
+      removeAll(list, keys.stream().map(in.byRecord()::get).filter(x -> x != null).toList());
+    });
   }
 
   /**
@@ -192,8 +300,14 @@ public class MembershipExpiries {
       return jdbc.update("DELETE FROM dsp_group_membership_expiry WHERE id = ? AND expires_on = ?", id(e.definitionId(), e.groupDn(), e.member()),
           Date.valueOf(e.untilDate())) > 0;
     }
+    String key = recordKey(e.definitionId(), e.groupDn(), e.member());
+    Expiry seen = index().byRecord().get(key);
+    if (seen == null || !seen.until().equals(e.until())) return false;
     boolean[] removed = {false};
-    change(list -> removed[0] = list.removeIf(x -> x.same(e.definitionId(), e.groupDn(), e.member()) && x.until().equals(e.until())));
+    change(list -> {
+      Expiry current = indexOf(list).byRecord().get(key);
+      removed[0] = current != null && current.until().equals(e.until()) && removeAll(list, List.of(current));
+    });
     return removed[0];
   }
 
@@ -204,7 +318,12 @@ public class MembershipExpiries {
       jdbc.update("UPDATE dsp_group_membership_expiry SET last_attempt = ? WHERE id = ?", ts(when), id(e.definitionId(), e.groupDn(), e.member()));
       return;
     }
-    change(list -> list.replaceAll(x -> x.same(e.definitionId(), e.groupDn(), e.member()) ? x.attempted(when) : x));
+    String key = recordKey(e.definitionId(), e.groupDn(), e.member());
+    if (index().byRecord().get(key) == null) return;
+    change(list -> {
+      Expiry current = indexOf(list).byRecord().get(key);
+      if (current != null) list.replaceAll(x -> x == current ? x.attempted(when) : x);
+    });
   }
 
   public Expiry find(String definitionId, String groupDn, String member) {
@@ -213,7 +332,7 @@ public class MembershipExpiries {
           id(definitionId, groupDn, member));
       return rows.isEmpty() ? null : rows.get(0);
     }
-    return file.list().stream().filter(x -> x.same(definitionId, groupDn, member)).findFirst().orElse(null);
+    return index().byRecord().get(recordKey(definitionId, groupDn, member));
   }
 
   /** The end dates recorded for a group's members. */
@@ -222,8 +341,7 @@ public class MembershipExpiries {
       return jdbc.query("SELECT " + COLUMNS + " FROM dsp_group_membership_expiry WHERE group_key = ?", MembershipExpiries::row,
           groupKey(definitionId, groupDn));
     }
-    String group = normal(groupDn);
-    return file.list().stream().filter(x -> x.definitionId().equals(definitionId) && normal(x.groupDn()).equals(group)).toList();
+    return List.copyOf(index().byGroup().getOrDefault(definitionId + "\n" + normal(groupDn), List.of()));
   }
 
   /** The end dates recorded for one member, in a definition's groups. */
@@ -232,8 +350,18 @@ public class MembershipExpiries {
       return jdbc.query("SELECT " + COLUMNS + " FROM dsp_group_membership_expiry WHERE member_key = ?", MembershipExpiries::row,
           memberKey(definitionId, member));
     }
-    String value = normal(member);
-    return file.list().stream().filter(x -> x.definitionId().equals(definitionId) && normal(x.member()).equals(value)).toList();
+    return List.copyOf(index().byMember().getOrDefault(definitionId + "\n" + normal(member), List.of()));
+  }
+
+  /** The end dates recorded for one member, in every definition's groups (to follow a rename). */
+  public List<Expiry> ofMemberAnywhere(String member) {
+    if (jdbc != null) {
+      List<String> definitions = jdbc.queryForList("SELECT DISTINCT definition_id FROM dsp_group_membership_expiry", String.class);
+      List<Expiry> out = new ArrayList<>();
+      for (String definition : definitions) out.addAll(ofMember(definition, member));
+      return out;
+    }
+    return List.copyOf(index().byAnyMember().getOrDefault(normal(member), List.of()));
   }
 
   /** Every record, a group's together. */

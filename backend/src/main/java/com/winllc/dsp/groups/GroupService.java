@@ -543,7 +543,7 @@ public class GroupService {
 
   private Map<String, String> myPending(SessionUser user) {
     Map<String, String> out = new HashMap<>();
-    for (AccessRequests.Request r : requests.list(r -> r.pending() && r.requester().equals(user.key()))) {
+    for (AccessRequests.Request r : requests.pendingOf(user.key())) {
       out.put(r.definitionId() + "|" + normal(r.groupDn()), r.id());
     }
     return out;
@@ -633,7 +633,7 @@ public class GroupService {
     boolean joinable = requestable && governedSystem(def) == null && of != null && !privileged(e.dn())
         && entries.matchesInNamespace(def, e.dn(), of);
     String pending = myPending(user).get(def.id() + "|" + normal(e.dn()));
-    int open = canManage ? requests.list(r -> r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn())).size() : 0;
+    int open = canManage ? requests.pendingIn(def.id(), e.dn()).size() : 0;
     MembershipExpiries.Expiry ends = isMember ? expiries.find(def.id(), e.dn(), mine) : null;
     GroupSummary summary = new GroupSummary(def.id(), def.name(), e.dn(), title(def, e), e.first("description"), isMember, owner, canManage,
         requestable, joinable, pending, ends == null ? null : ends.until());
@@ -1260,7 +1260,7 @@ public class GroupService {
    */
   private int closeRequestsOf(DirectoryDefinition def, String groupDn, String groupName, SessionUser user, String note, String via) {
     int closed = 0;
-    for (AccessRequests.Request r : requests.list(r -> r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), groupDn))) {
+    for (AccessRequests.Request r : requests.pendingIn(def.id(), groupDn)) {
       try {
         requests.close(r.id(), AccessRequests.REJECTED, user != null ? user.key() : "system", user != null ? displayName(user) : PORTAL, note);
       } catch (ApiException decided) {
@@ -1426,19 +1426,19 @@ public class GroupService {
     List<RequestView> out = new ArrayList<>();
     switch (scope == null ? "mine" : scope) {
       case "mine" -> {
-        for (AccessRequests.Request r : requests.list(r -> r.requester().equals(user.key()))) out.add(view(mirror(r), reviewer.name(r.definitionId()), false));
+        for (AccessRequests.Request r : requests.ofRequester(user.key())) out.add(view(mirror(r), reviewer.name(r.definitionId()), false));
       }
       case "review" -> {
         // Governed requests are decided in the governance console, not by owners.
-        for (AccessRequests.Request r : requests.list(r -> r.pending() && !r.governed() && !r.requester().equals(user.key()))) {
+        for (AccessRequests.Request r : requests.pending()) {
+          if (r.governed() || r.requester().equals(user.key())) continue;
           if (reviewer.canDecide(r)) out.add(new RequestView(r, reviewer.name(r.definitionId()), true));
         }
       }
       case "decided" -> {
         // A governed request is decided in the console, recorded as decided by "governance": never
         // by a local user, even one whose login name is "governance" (GRP-18).
-        for (AccessRequests.Request r : requests.list(r -> (AccessRequests.APPROVED.equals(r.status()) || AccessRequests.REJECTED.equals(r.status()))
-            && (user.isAdmin() || (!r.governed() && user.key().equals(r.decidedBy()))))) {
+        for (AccessRequests.Request r : requests.decided(user.isAdmin() ? null : user.key())) {
           out.add(view(r, reviewer.name(r.definitionId()), false));
         }
       }
@@ -1451,7 +1451,7 @@ public class GroupService {
   public List<RequestView> groupRequests(SessionUser user, String definitionId, String dn) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
-    return requests.list(r -> r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn())).stream()
+    return requests.pendingIn(def.id(), e.dn()).stream()
         .map(r -> view(r, def.name(), !r.requester().equals(user.key()))).toList();
   }
 
@@ -1463,20 +1463,18 @@ public class GroupService {
   public RequestHistory groupHistory(SessionUser user, String definitionId, String dn, int page) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
-    List<AccessRequests.Request> closed = requests.list(r -> !r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn())).stream()
-        .sorted(Comparator.comparing(AccessRequests.Request::closedAt).reversed()).toList();
     int p = Math.max(1, page);
-    int from = (int) Math.min((long) (p - 1) * HISTORY_PAGE, closed.size());
-    List<RequestView> items = closed.subList(from, Math.min(from + HISTORY_PAGE, closed.size())).stream().map(r -> view(r, def.name(), false))
-        .toList();
-    return new RequestHistory(items, closed.size(), p, HISTORY_PAGE);
+    AccessRequests.History closed = requests.history(def.id(), e.dn(), (int) Math.min((long) (p - 1) * HISTORY_PAGE, Integer.MAX_VALUE),
+        HISTORY_PAGE);
+    List<RequestView> items = closed.items().stream().map(r -> view(r, def.name(), false)).toList();
+    return new RequestHistory(items, closed.total(), p, HISTORY_PAGE);
   }
 
   public Summary summary(SessionUser user) {
     Reviewer reviewer = new Reviewer(user);
     int review = 0;
     int mine = 0;
-    for (AccessRequests.Request r : requests.list(AccessRequests.Request::pending)) {
+    for (AccessRequests.Request r : requests.pending()) {
       if (r.requester().equals(user.key())) mine++;
       else if (!r.governed() && reviewer.canDecide(r)) review++;
     }
@@ -1728,7 +1726,7 @@ public class GroupService {
     boolean renamed = c.previousDn() != null && !c.previousDn().isBlank() && !Dns.equal(c.previousDn(), c.dn());
     if (!deleted && !renamed) return;
     String gone = deleted ? c.dn() : c.previousDn();
-    List<AccessRequests.Request> open = requests.list(r -> r.pending() && Dns.equal(r.groupDn(), gone));
+    List<AccessRequests.Request> open = requests.pendingInGroup(gone);
     if (open.isEmpty()) return;
     Set<String> defIds = new java.util.HashSet<>(open.stream().map(AccessRequests.Request::definitionId).toList());
     for (DirectoryDefinition def : store.snapshot().definitions) {
@@ -1746,8 +1744,7 @@ public class GroupService {
   void followEndDates(EntryChanged c) {
     boolean renamed = c.previousDn() != null && !c.previousDn().isBlank() && !Dns.equal(c.previousDn(), c.dn());
     if (renamed) {
-      String old = normal(c.previousDn());
-      List<MembershipExpiries.Expiry> theirs = expiries.all().stream().filter(x -> normal(x.member()).equals(old)).toList();
+      List<MembershipExpiries.Expiry> theirs = expiries.ofMemberAnywhere(c.previousDn());
       expiries.set(theirs.stream().map(x -> new MembershipExpiries.Expiry(x.definitionId(), x.groupDn(), x.groupName(), c.dn(), x.until(),
           x.grantedBy(), x.grantedAt(), x.lastAttempt())).toList());
     }
@@ -1827,7 +1824,7 @@ public class GroupService {
    */
   public int refreshRequests(Instant now) {
     int closed = 0;
-    List<AccessRequests.Request> governed = requests.list(r -> r.pending() && r.governed());
+    List<AccessRequests.Request> governed = requests.pendingGoverned();
     for (AccessRequests.Request r : governed) {
       if (!r.submitting() || Instant.parse(r.createdAt()).isAfter(now.minus(SUBMIT_TIMEOUT))) continue;
       try {
@@ -1900,7 +1897,7 @@ public class GroupService {
     Map<String, DirectoryDefinition> defs = new HashMap<>();
     store.snapshot().definitions.stream().filter(DirectoryDefinition::groupAccess).forEach(d -> defs.put(d.id(), d));
     int expired = 0;
-    for (AccessRequests.Request r : requests.list(AccessRequests.Request::pending)) {
+    for (AccessRequests.Request r : requests.pending()) {
       // A governed request is decided, and timed out, in the governance console.
       if (r.governed()) continue;
       DirectoryDefinition def = defs.get(r.definitionId());

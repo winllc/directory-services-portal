@@ -1,36 +1,71 @@
 package com.winllc.dsp.groups;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
+import com.unboundid.ldap.sdk.DN;
+import com.unboundid.ldap.sdk.LDAPException;
+import com.winllc.dsp.audit.AuditJson;
 import com.winllc.dsp.cluster.Cluster;
+import com.winllc.dsp.cluster.SharedDocuments;
 import com.winllc.dsp.cluster.SharedJsonList;
 import com.winllc.dsp.config.PortalProperties;
+import com.winllc.dsp.ldap.Dns;
+import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.web.ApiException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Timestamp;
 import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.Comparator;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Consumer;
 import java.util.function.Predicate;
+import java.util.function.UnaryOperator;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
+import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
- * Requests to join groups: in {@code group-access-requests.json} in the data directory, or the
- * shared database's {@value #DOCUMENT} document. Open requests are kept until decided or cancelled;
- * closed ones for {@link #KEEP_FOR}, at most {@link #KEEP_CLOSED} of them (the oldest go first).
- * The audit trail keeps every request and decision for good.
+ * Requests to join groups: in {@code group-access-requests.json} in the data directory, or with the
+ * shared database one row each in {@code dsp_access_request} (Flyway V15). Open requests are kept
+ * until decided or cancelled; closed ones for {@link #KEEP_FOR}, at most {@link #KEEP_CLOSED} of
+ * them (the oldest go first). The audit trail keeps every request and decision for good.
+ *
+ * <p>Before the table, the shared database kept every request in one document
+ * ({@value #DOCUMENT}), read whole by every replica and written whole on every change, a few
+ * megabytes at the {@link #KEEP_CLOSED} limit (GRP-13). At startup the document is imported into
+ * the table and removed. A replica still on the older release during a rolling upgrade then sees no
+ * requests (the document is gone), and a request it records writes the document again: replicas on
+ * this release import it at their next read, at most every {@code DSP_CONFIG_REFRESH}.
  */
 @Component
 public class AccessRequests {
+  private static final Logger log = LoggerFactory.getLogger(AccessRequests.class);
   static final String DOCUMENT = "group-access-requests";
   static final String FILE = "group-access-requests.json";
+  /** The shared document saying that the data directory's file was imported into the table. */
+  static final String IMPORTED = "group-access-requests-imported";
   static final Duration KEEP_FOR = Duration.ofDays(365);
   static final int KEEP_CLOSED = 5_000;
 
@@ -118,34 +153,121 @@ public class AccessRequests {
     }
   }
 
-  private final SharedJsonList<Request> requests;
+  /** A page of a group's closed requests, and how many it has in all. */
+  public record History(List<Request> items, int total) {}
+
+  /** Where the requests are kept: the file (alone) or the table (shared database). */
+  private interface Store {
+    List<Request> all();
+
+    List<Request> where(Predicate<Request> filter, String sql, Object... args);
+
+    Request find(String id);
+
+    void add(Request r, int maxPendingPerUser);
+
+    Request close(String id, UnaryOperator<Request> closing);
+
+    Request update(String id, UnaryOperator<Request> change, String sqlSet, Object... args);
+
+    void discard(String id);
+
+    int regroup(String definitionId, String groupDn, String newDn, String newName);
+
+    void reopen(Request closed);
+
+    History history(String definitionId, String groupDn, int offset, int limit);
+
+    void clear();
+  }
+
+  private final Store store;
   private final Clock clock;
 
-  @org.springframework.beans.factory.annotation.Autowired
+  @Autowired
   public AccessRequests(PortalProperties props, JsonMapper mapper, Cluster cluster) {
     this(Path.of(props.getDataDir()).toAbsolutePath().resolve(FILE), mapper, cluster, Clock.systemUTC());
   }
 
   AccessRequests(Path file, JsonMapper mapper, Cluster cluster, Clock clock) {
-    this.requests = new SharedJsonList<>(DOCUMENT, file, mapper, cluster, new TypeReference<List<Request>>() {});
     this.clock = clock;
+    this.store = cluster.shared() ? new TableStore(file, mapper, cluster) : new FileStore(file, mapper, cluster);
   }
 
   private String now() {
     return clock.instant().truncatedTo(ChronoUnit.MILLIS).toString();
   }
 
-  /** Every kept request, newest first. */
-  public List<Request> list() {
-    return requests.list().reversed();
+  /** The SHA-256 of the normalized group DN: what the table finds a group's requests by. */
+  static String groupKey(String groupDn) {
+    String normal;
+    try {
+      normal = new DN(groupDn).toNormalizedString();
+    } catch (LDAPException e) {
+      normal = groupDn.toLowerCase(Locale.ROOT);
+    }
+    return AuditJson.sha256Hex(normal);
   }
 
+  /** Every kept request, newest first. */
+  public List<Request> list() {
+    return store.all();
+  }
+
+  /** The open requests, newest first. */
+  public List<Request> pending() {
+    return store.where(Request::pending, "status = 'pending'");
+  }
+
+  /** The open requests of a requester ({@code SessionUser.key()}), newest first. */
+  public List<Request> pendingOf(String requester) {
+    return store.where(r -> r.pending() && r.requester().equals(requester), "status = 'pending' AND requester = ?", requester);
+  }
+
+  /** A requester's kept requests, open and closed, newest first. */
+  public List<Request> ofRequester(String requester) {
+    return store.where(r -> r.requester().equals(requester), "requester = ?", requester);
+  }
+
+  /** The open requests for a group of a definition, newest first. */
+  public List<Request> pendingIn(String definitionId, String groupDn) {
+    return store.where(r -> r.pending() && r.definitionId().equals(definitionId) && Dns.equal(r.groupDn(), groupDn),
+        "status = 'pending' AND definition_id = ? AND group_key = ?", definitionId, groupKey(groupDn));
+  }
+
+  /** The open requests for a group, in any definition, newest first. */
+  public List<Request> pendingInGroup(String groupDn) {
+    return store.where(r -> r.pending() && Dns.equal(r.groupDn(), groupDn), "status = 'pending' AND group_key = ?", groupKey(groupDn));
+  }
+
+  /** The open requests decided in the governance console, newest first. */
+  public List<Request> pendingGoverned() {
+    return store.where(r -> r.pending() && r.governed(), "status = 'pending' AND governance_id IS NOT NULL");
+  }
+
+  /**
+   * Approved and rejected requests, newest first: all of them ({@code decidedBy} null), or those a
+   * user decided here (never a governed one, decided in the console).
+   */
+  public List<Request> decided(String decidedBy) {
+    Predicate<Request> decided = r -> APPROVED.equals(r.status()) || REJECTED.equals(r.status());
+    if (decidedBy == null) return store.where(decided, "status IN ('approved', 'rejected')");
+    return store.where(decided.and(r -> !r.governed() && decidedBy.equals(r.decidedBy())),
+        "status IN ('approved', 'rejected') AND governance_id IS NULL AND decided_by = ?", decidedBy);
+  }
+
+  /** A page of a group's closed requests, the most recently closed first. */
+  public History history(String definitionId, String groupDn, int offset, int limit) {
+    return store.history(definitionId, groupDn, Math.max(0, offset), Math.max(1, limit));
+  }
+
+  /** Every kept request matching {@code filter}, newest first (reads them all: for tests and small lists). */
   public List<Request> list(Predicate<Request> filter) {
     return list().stream().filter(filter).toList();
   }
 
   public Request find(String id) {
-    return requests.list().stream().filter(r -> r.id().equals(id)).findFirst().orElse(null);
+    return store.find(id);
   }
 
   /** Adds a pending request, unless the requester already has one for the group (409). */
@@ -165,17 +287,18 @@ public class AccessRequests {
       String member, String reason, String until, int maxPendingPerUser, String governanceId, String governanceState) {
     Request r = new Request("req-" + UUID.randomUUID(), definitionId, groupDn, groupName, requester, requesterDn, requesterName, member, reason,
         PENDING, now(), null, null, null, null, null, until, null, governanceId, governanceState);
-    store(list -> {
-      List<Request> mine = list.stream().filter(x -> x.pending() && x.requester().equals(requester)).toList();
-      if (mine.stream().anyMatch(x -> x.definitionId().equals(definitionId) && com.winllc.dsp.ldap.Dns.equal(x.groupDn(), groupDn))) {
-        throw new ApiException(HttpStatus.CONFLICT, "You already asked to join this group");
-      }
-      if (mine.size() >= maxPendingPerUser) {
-        throw new ApiException(HttpStatus.CONFLICT, "You have " + mine.size() + " open requests; wait for some to be decided first");
-      }
-      list.add(r);
-    });
+    store.add(r, maxPendingPerUser);
     return r;
+  }
+
+  /** The checks before a request is added, on the requester's open requests. */
+  static void admit(List<Request> mine, Request r, int maxPendingPerUser) {
+    if (mine.stream().anyMatch(x -> x.definitionId().equals(r.definitionId()) && Dns.equal(x.groupDn(), r.groupDn()))) {
+      throw new ApiException(HttpStatus.CONFLICT, "You already asked to join this group");
+    }
+    if (mine.size() >= maxPendingPerUser) {
+      throw new ApiException(HttpStatus.CONFLICT, "You have " + mine.size() + " open requests; wait for some to be decided first");
+    }
   }
 
   /** Closes a pending request (409 when it was decided or cancelled meanwhile); returns it closed. */
@@ -186,7 +309,7 @@ public class AccessRequests {
   /** As above; {@code grantedUntil}: the end date an approval gives the membership (null: none). */
   public Request close(String id, String status, String by, String byName, String note, String grantedUntil) {
     String at = now();
-    return close(id, r -> r.closed(status, at, by, byName, note, grantedUntil));
+    return store.close(id, r -> r.closed(status, at, by, byName, note, grantedUntil));
   }
 
   /**
@@ -194,75 +317,27 @@ public class AccessRequests {
    * (409 when it was decided or cancelled meanwhile, so one caller only expires it).
    */
   public Request expire(String id, Instant at, int afterDays) {
-    return close(id, r -> r.expired(at.truncatedTo(ChronoUnit.MILLIS).toString(), afterDays));
-  }
-
-  private Request close(String id, java.util.function.UnaryOperator<Request> closing) {
-    Request[] out = new Request[1];
-    store(list -> {
-      for (int i = 0; i < list.size(); i++) {
-        Request r = list.get(i);
-        if (!r.id().equals(id)) continue;
-        if (!r.pending()) throw new ApiException(HttpStatus.CONFLICT, "This request was already " + r.status());
-        out[0] = closing.apply(r);
-        list.set(i, out[0]);
-        return;
-      }
-      throw ApiException.notFound("Request not found");
-    });
-    return out[0];
+    return store.close(id, r -> r.expired(at.truncatedTo(ChronoUnit.MILLIS).toString(), afterDays));
   }
 
   /** Records the state a governed request has in the console, while it is still pending here. */
   public Request mirror(String id, String state) {
-    Request[] out = new Request[1];
-    store(list -> {
-      for (int i = 0; i < list.size(); i++) {
-        Request r = list.get(i);
-        if (r.id().equals(id) && r.pending()) {
-          out[0] = r.mirrored(state);
-          list.set(i, out[0]);
-          return;
-        }
-      }
-    });
-    return out[0];
+    return store.update(id, r -> r.mirrored(state), "governance_state = ?", state);
   }
 
   /** Records the console's id and state for a request {@linkplain #SUBMITTING being submitted}; null when it went meanwhile. */
   public Request attach(String id, String governanceId, String state) {
-    Request[] out = new Request[1];
-    store(list -> {
-      for (int i = 0; i < list.size(); i++) {
-        Request r = list.get(i);
-        if (r.id().equals(id) && r.pending()) {
-          out[0] = r.governedAs(governanceId, state);
-          list.set(i, out[0]);
-          return;
-        }
-      }
-    });
-    return out[0];
+    return store.update(id, r -> r.governedAs(governanceId, state), "governance_id = ?, governance_state = ?", governanceId, state);
   }
 
   /** Forgets a request {@linkplain #SUBMITTING being submitted} that the console refused: it never was one. */
   public void discard(String id) {
-    store(list -> list.removeIf(r -> r.id().equals(id) && r.submitting() && r.pending()));
+    store.discard(id);
   }
 
   /** Moves the open requests for a group to its new DN (and name) after a rename; returns how many. */
   public int regroup(String definitionId, String groupDn, String newDn, String newName) {
-    int[] moved = {0};
-    store(list -> {
-      for (int i = 0; i < list.size(); i++) {
-        Request r = list.get(i);
-        if (r.pending() && r.definitionId().equals(definitionId) && com.winllc.dsp.ldap.Dns.equal(r.groupDn(), groupDn)) {
-          list.set(i, r.inGroup(newDn, newName != null ? newName : r.groupName()));
-          moved[0]++;
-        }
-      }
-    });
-    return moved[0];
+    return store.regroup(definitionId, groupDn, newDn, newName);
   }
 
   /**
@@ -270,56 +345,459 @@ public class AccessRequests {
    * out), unless it changed since.
    */
   public void reopen(Request closed) {
-    store(list -> {
-      for (int i = 0; i < list.size(); i++) {
-        if (list.get(i).equals(closed)) {
-          list.set(i, closed.reopened());
-          return;
-        }
-      }
-    });
-  }
-
-  /**
-   * Applies a change and prunes. An {@link ApiException} from the change (a conflict) leaves the
-   * list as it was and is thrown afterwards: thrown inside, the shared store would report it as a
-   * storage failure.
-   */
-  private void store(java.util.function.Consumer<List<Request>> change) {
-    ApiException[] refused = new ApiException[1];
-    try {
-      requests.change(list -> {
-        List<Request> before = List.copyOf(list);
-        try {
-          change.accept(list);
-        } catch (ApiException e) {
-          refused[0] = e;
-          list.clear();
-          list.addAll(before);
-          return;
-        }
-        prune(list);
-      });
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
-    }
-    if (refused[0] != null) throw refused[0];
+    store.reopen(closed);
   }
 
   /** Removes every request (tests reset the portal's state with it). */
   public void clear() {
-    try {
-      requests.change(List::clear);
-    } catch (IOException e) {
-      throw new UncheckedIOException(e);
+    store.clear();
+  }
+
+  /** Whether a closed request is past what is kept: older than {@link #KEEP_FOR}. */
+  private boolean tooOld(Request r, Instant cutoff) {
+    return !r.pending() && r.decidedAt() != null && Instant.parse(r.decidedAt()).isBefore(cutoff);
+  }
+
+  // ---------------------------------------------------------------------------------------------
+  // Alone: the file, read whole and written whole (as before this release).
+  // ---------------------------------------------------------------------------------------------
+
+  private final class FileStore implements Store {
+    private final SharedJsonList<Request> requests;
+
+    FileStore(Path file, JsonMapper mapper, Cluster cluster) {
+      this.requests = new SharedJsonList<>(DOCUMENT, file, mapper, cluster, new TypeReference<List<Request>>() {});
+    }
+
+    @Override
+    public List<Request> all() {
+      return requests.list().reversed();
+    }
+
+    @Override
+    public List<Request> where(Predicate<Request> filter, String sql, Object... args) {
+      return all().stream().filter(filter).toList();
+    }
+
+    @Override
+    public Request find(String id) {
+      return requests.list().stream().filter(r -> r.id().equals(id)).findFirst().orElse(null);
+    }
+
+    @Override
+    public void add(Request r, int maxPendingPerUser) {
+      change(list -> {
+        admit(list.stream().filter(x -> x.pending() && x.requester().equals(r.requester())).toList(), r, maxPendingPerUser);
+        list.add(r);
+      });
+    }
+
+    @Override
+    public Request close(String id, UnaryOperator<Request> closing) {
+      Request[] out = new Request[1];
+      change(list -> {
+        for (int i = 0; i < list.size(); i++) {
+          Request r = list.get(i);
+          if (!r.id().equals(id)) continue;
+          if (!r.pending()) throw new ApiException(HttpStatus.CONFLICT, "This request was already " + r.status());
+          out[0] = closing.apply(r);
+          list.set(i, out[0]);
+          return;
+        }
+        throw ApiException.notFound("Request not found");
+      });
+      return out[0];
+    }
+
+    @Override
+    public Request update(String id, UnaryOperator<Request> change, String sqlSet, Object... args) {
+      Request[] out = new Request[1];
+      change(list -> {
+        for (int i = 0; i < list.size(); i++) {
+          Request r = list.get(i);
+          if (r.id().equals(id) && r.pending()) {
+            out[0] = change.apply(r);
+            list.set(i, out[0]);
+            return;
+          }
+        }
+      });
+      return out[0];
+    }
+
+    @Override
+    public void discard(String id) {
+      change(list -> list.removeIf(r -> r.id().equals(id) && r.submitting() && r.pending()));
+    }
+
+    @Override
+    public int regroup(String definitionId, String groupDn, String newDn, String newName) {
+      int[] moved = {0};
+      change(list -> {
+        // As in the table: a requester with an open request for the new DN keeps the one they have there.
+        Set<String> askedThere = new HashSet<>();
+        for (Request r : list) {
+          if (r.pending() && r.definitionId().equals(definitionId) && Dns.equal(r.groupDn(), newDn)) askedThere.add(r.requester());
+        }
+        for (int i = 0; i < list.size(); i++) {
+          Request r = list.get(i);
+          if (r.pending() && r.definitionId().equals(definitionId) && Dns.equal(r.groupDn(), groupDn) && !askedThere.contains(r.requester())) {
+            list.set(i, r.inGroup(newDn, newName != null ? newName : r.groupName()));
+            moved[0]++;
+          }
+        }
+      });
+      return moved[0];
+    }
+
+    @Override
+    public void reopen(Request closed) {
+      change(list -> {
+        // As in the table: one who asked again meanwhile has that request open.
+        if (list.stream().anyMatch(r -> r.pending() && r.requester().equals(closed.requester()) && r.definitionId().equals(closed.definitionId())
+            && Dns.equal(r.groupDn(), closed.groupDn()))) {
+          return;
+        }
+        for (int i = 0; i < list.size(); i++) {
+          if (list.get(i).equals(closed)) {
+            list.set(i, closed.reopened());
+            return;
+          }
+        }
+      });
+    }
+
+    @Override
+    public History history(String definitionId, String groupDn, int offset, int limit) {
+      List<Request> closed = all().stream().filter(r -> !r.pending() && r.definitionId().equals(definitionId) && Dns.equal(r.groupDn(), groupDn))
+          .sorted(Comparator.comparing(Request::closedAt).reversed()).toList();
+      int from = Math.min(offset, closed.size());
+      return new History(closed.subList(from, Math.min(from + limit, closed.size())), closed.size());
+    }
+
+    @Override
+    public void clear() {
+      try {
+        requests.change(List::clear);
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+    }
+
+    /**
+     * Applies a change and prunes. An {@link ApiException} from the change (a conflict) leaves the
+     * list as it was and is thrown afterwards: thrown inside, the shared store would report it as a
+     * storage failure.
+     */
+    private void change(Consumer<List<Request>> change) {
+      ApiException[] refused = new ApiException[1];
+      try {
+        requests.change(list -> {
+          List<Request> before = List.copyOf(list);
+          try {
+            change.accept(list);
+          } catch (ApiException e) {
+            refused[0] = e;
+            list.clear();
+            list.addAll(before);
+            return;
+          }
+          prune(list);
+        });
+      } catch (IOException e) {
+        throw new UncheckedIOException(e);
+      }
+      if (refused[0] != null) throw refused[0];
+    }
+
+    /** Drops closed requests past {@link #KEEP_FOR}, then the oldest closed ones beyond {@link #KEEP_CLOSED}. */
+    private void prune(List<Request> list) {
+      Instant cutoff = clock.instant().minus(KEEP_FOR);
+      list.removeIf(r -> tooOld(r, cutoff));
+      List<Request> closed = list.stream().filter(r -> !r.pending()).sorted(Comparator.comparing(Request::closedAt)).toList();
+      for (int i = 0; i < closed.size() - KEEP_CLOSED; i++) list.remove(closed.get(i));
     }
   }
 
-  /** Drops closed requests past {@link #KEEP_FOR}, then the oldest closed ones beyond {@link #KEEP_CLOSED}. */
-  private void prune(List<Request> list) {
-    Instant cutoff = clock.instant().minus(KEEP_FOR);
-    list.removeIf(r -> !r.pending() && r.decidedAt() != null && Instant.parse(r.decidedAt()).isBefore(cutoff));
-    List<Request> closed = list.stream().filter(r -> !r.pending()).sorted(Comparator.comparing(Request::closedAt)).toList();
-    for (int i = 0; i < closed.size() - KEEP_CLOSED; i++) list.remove(closed.get(i));
+  // ---------------------------------------------------------------------------------------------
+  // With the shared database: one row per request.
+  // ---------------------------------------------------------------------------------------------
+
+  private final class TableStore implements Store {
+    private static final String COLUMNS = "id, definition_id, group_dn, group_name, requester, requester_dn, requester_name, member, reason, "
+        + "status, created_at, decided_at, decided_by, decided_by_name, note, expired_after_days, until, granted_until, governance_id, "
+        + "governance_state";
+    private static final String SELECT = "SELECT " + COLUMNS + " FROM dsp_access_request";
+    /** How every list is ordered: newest first, as the requests were made. */
+    private static final String NEWEST_FIRST = " ORDER BY seq DESC";
+
+    private final JdbcTemplate jdbc;
+    private final TransactionTemplate tx;
+    private final SharedDocuments documents;
+    private final Cluster cluster;
+    private final JsonMapper mapper;
+    private final Path file;
+    private final long refreshMillis;
+    private final AtomicLong documentCheckedAt = new AtomicLong();
+
+    TableStore(Path file, JsonMapper mapper, Cluster cluster) {
+      this.jdbc = cluster.jdbc();
+      this.tx = cluster.tx();
+      this.documents = cluster.documents();
+      this.cluster = cluster;
+      this.mapper = mapper;
+      this.file = file;
+      this.refreshMillis = documents.refresh().toMillis();
+      importDocument();
+      importFile();
+    }
+
+    private static Timestamp ts(String instant) {
+      return instant == null ? null : Timestamp.from(Instant.parse(instant));
+    }
+
+    private static String instant(ResultSet rs, String column) throws SQLException {
+      Timestamp t = rs.getTimestamp(column);
+      return t == null ? null : t.toInstant().truncatedTo(ChronoUnit.MILLIS).toString();
+    }
+
+    private static Request row(ResultSet rs, int i) throws SQLException {
+      return new Request(rs.getString("id"), rs.getString("definition_id"), rs.getString("group_dn"), rs.getString("group_name"),
+          rs.getString("requester"), rs.getString("requester_dn"), rs.getString("requester_name"), rs.getString("member"),
+          rs.getString("reason"), rs.getString("status"), instant(rs, "created_at"), instant(rs, "decided_at"), rs.getString("decided_by"),
+          rs.getString("decided_by_name"), rs.getString("note"), rs.getObject("expired_after_days", Integer.class), rs.getString("until"),
+          rs.getString("granted_until"), rs.getString("governance_id"), rs.getString("governance_state"));
+    }
+
+    private static Object[] values(Request r) {
+      return new Object[] {r.id(), r.definitionId(), groupKey(r.groupDn()), r.groupDn(), r.groupName(), r.requester(), r.requesterDn(),
+          r.requesterName(), r.member(), r.reason(), r.status(), ts(r.createdAt()), ts(r.decidedAt()), r.decidedBy(), r.decidedByName(), r.note(),
+          r.expiredAfterDays(), r.until(), r.grantedUntil(), r.governanceId(), r.governanceState()};
+    }
+
+    private static final String INSERT = "INSERT INTO dsp_access_request (id, definition_id, group_key, group_dn, group_name, requester, "
+        + "requester_dn, requester_name, member, reason, status, created_at, decided_at, decided_by, decided_by_name, note, expired_after_days, "
+        + "until, granted_until, governance_id, governance_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+    /**
+     * Imports the requests of the older releases' shared document, in their order, and removes it,
+     * under the document's lock: a replica on the older release writing it at the same time comes
+     * before (and is imported) or after (and is imported at a later read). A request already in the
+     * table (same id), or a second open request of a requester for one group, is left out.
+     */
+    private void importDocument() {
+      if (documents.version(DOCUMENT) == 0) return;
+      int[] imported = {0, 0};
+      documents.update(DOCUMENT, current -> {
+        if (current == null) return null;
+        List<Request> stored;
+        try {
+          stored = mapper.readValue(current, new TypeReference<List<Request>>() {});
+        } catch (RuntimeException e) {
+          log.error("Could not read the shared {} to import it: {}; it is left as it is", DOCUMENT, LogSafe.of(e.getMessage()));
+          return current;
+        }
+        imported[0] = stored.size();
+        imported[1] = insertAll(stored);
+        return null;
+      });
+      if (imported[0] > 0 || imported[1] > 0) {
+        log.info("Imported {} of {} group access request(s) from the shared document {} into dsp_access_request", imported[1], imported[0],
+            DOCUMENT);
+      }
+      documents.createIfAbsent(IMPORTED, "{\"from\":\"" + DOCUMENT + "\"}");
+      retireFile();
+    }
+
+    /** Imports the file of an installation that ran alone before, once (recorded in a shared document). */
+    private void importFile() {
+      if (documents.get(IMPORTED).exists()) {
+        retireFile();
+        return;
+      }
+      try {
+        List<Request> stored = Files.exists(file)
+            ? mapper.readValue(Files.readString(file, StandardCharsets.UTF_8), new TypeReference<List<Request>>() {})
+            : List.of();
+        tx.executeWithoutResult(status -> {
+          cluster.lockForTransaction("dsp_access_request:import");
+          if (documents.get(IMPORTED).exists()) return;
+          int n = insertAll(stored);
+          documents.createIfAbsent(IMPORTED, "{\"from\":\"" + FILE + "\",\"requests\":" + n + "}");
+          if (n > 0) log.info("Imported {} group access request(s) from {} into dsp_access_request", n, file);
+        });
+        retireFile();
+      } catch (IOException | RuntimeException e) {
+        log.error("Could not import {}: {}", file, LogSafe.of(e.getMessage()));
+      }
+    }
+
+    /**
+     * Renames the data directory's file once its requests are in the table, so that an older
+     * release started on this database (a rollback) doesn't import that old copy again.
+     */
+    private void retireFile() {
+      if (!Files.exists(file)) return;
+      try {
+        Files.move(file, file.resolveSibling(file.getFileName() + ".imported"), StandardCopyOption.REPLACE_EXISTING);
+      } catch (IOException e) {
+        log.warn("Could not rename {} after importing it: {}", file, LogSafe.of(e.getMessage()));
+      }
+    }
+
+    /**
+     * Inserts requests in their order, in one batch, leaving out those the table already has (and
+     * any without the fields every request has); returns how many were added.
+     */
+    private int insertAll(List<Request> stored) {
+      List<Object[]> rows = new ArrayList<>();
+      for (Request r : stored) {
+        if (r.id() == null || r.definitionId() == null || r.groupDn() == null || r.requester() == null || r.status() == null
+            || r.createdAt() == null) {
+          continue;
+        }
+        rows.add(values(r));
+      }
+      int added = 0;
+      for (int n : jdbc.batchUpdate(INSERT + " ON CONFLICT DO NOTHING", rows)) added += Math.max(n, 0);
+      return added;
+    }
+
+    /** At most every {@code DSP_CONFIG_REFRESH}: imports what a replica on the older release wrote. */
+    private void adopt() {
+      long now = System.currentTimeMillis();
+      long checked = documentCheckedAt.get();
+      if (now - checked < refreshMillis || !documentCheckedAt.compareAndSet(checked, now)) return;
+      try {
+        importDocument();
+      } catch (RuntimeException e) {
+        log.warn("Could not check for group access requests written by an older release: {}", LogSafe.of(e.getMessage()));
+      }
+    }
+
+    private List<Request> query(String where, Object... args) {
+      adopt();
+      return jdbc.query(SELECT + (where.isEmpty() ? "" : " WHERE " + where) + NEWEST_FIRST, TableStore::row, args);
+    }
+
+    @Override
+    public List<Request> all() {
+      return query("");
+    }
+
+    @Override
+    public List<Request> where(Predicate<Request> filter, String sql, Object... args) {
+      return query(sql, args);
+    }
+
+    @Override
+    public Request find(String id) {
+      adopt();
+      List<Request> rows = jdbc.query(SELECT + " WHERE id = ?", TableStore::row, id);
+      return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    /**
+     * The requester's open requests are read and the new one written in one transaction, under a
+     * lock on the requester, so two replicas can't both admit one past the limit.
+     */
+    @Override
+    public void add(Request r, int maxPendingPerUser) {
+      try {
+        tx.executeWithoutResult(status -> {
+          cluster.lockForTransaction("dsp_access_request:" + r.requester());
+          admit(jdbc.query(SELECT + " WHERE status = 'pending' AND requester = ?", TableStore::row, r.requester()), r, maxPendingPerUser);
+          jdbc.update(INSERT, values(r));
+        });
+      } catch (DuplicateKeyException e) {
+        throw new ApiException(HttpStatus.CONFLICT, "You already asked to join this group");
+      }
+      prune();
+    }
+
+    @Override
+    public Request close(String id, UnaryOperator<Request> closing) {
+      Request current = find(id);
+      if (current == null) throw ApiException.notFound("Request not found");
+      if (!current.pending()) throw new ApiException(HttpStatus.CONFLICT, "This request was already " + current.status());
+      Request closed = closing.apply(current);
+      int n = jdbc.update("UPDATE dsp_access_request SET status = ?, decided_at = ?, decided_by = ?, decided_by_name = ?, note = ?, "
+          + "expired_after_days = ?, granted_until = ? WHERE id = ? AND status = 'pending'", closed.status(), ts(closed.decidedAt()),
+          closed.decidedBy(), closed.decidedByName(), closed.note(), closed.expiredAfterDays(), closed.grantedUntil(), id);
+      if (n == 0) {
+        Request now = find(id);
+        if (now == null) throw ApiException.notFound("Request not found");
+        throw new ApiException(HttpStatus.CONFLICT, "This request was already " + now.status());
+      }
+      prune();
+      return closed;
+    }
+
+    @Override
+    public Request update(String id, UnaryOperator<Request> change, String sqlSet, Object... args) {
+      Object[] all = new Object[args.length + 1];
+      System.arraycopy(args, 0, all, 0, args.length);
+      all[args.length] = id;
+      List<Request> rows = jdbc.query("UPDATE dsp_access_request SET " + sqlSet + " WHERE id = ? AND status = 'pending' RETURNING " + COLUMNS,
+          TableStore::row, all);
+      return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    @Override
+    public void discard(String id) {
+      jdbc.update("DELETE FROM dsp_access_request WHERE id = ? AND status = 'pending' AND governance_id IS NOT NULL AND governance_state = ?", id,
+          SUBMITTING);
+    }
+
+    /**
+     * Moves the group's open requests; one whose requester already has an open request for the new
+     * DN (it existed before) stays where it was, as the table holds one open request per requester
+     * and group.
+     */
+    @Override
+    public int regroup(String definitionId, String groupDn, String newDn, String newName) {
+      String newKey = groupKey(newDn);
+      return jdbc.update("UPDATE dsp_access_request r SET group_dn = ?, group_name = COALESCE(?, group_name), group_key = ? "
+          + "WHERE status = 'pending' AND definition_id = ? AND group_key = ? AND NOT EXISTS (SELECT 1 FROM dsp_access_request o "
+          + "WHERE o.status = 'pending' AND o.requester = r.requester AND o.definition_id = r.definition_id AND o.group_key = ?)", newDn, newName,
+          newKey, definitionId, groupKey(groupDn), newKey);
+    }
+
+    @Override
+    public void reopen(Request closed) {
+      try {
+        int n = jdbc.update("UPDATE dsp_access_request SET status = 'pending', decided_at = NULL, decided_by = NULL, decided_by_name = NULL, "
+            + "note = NULL, expired_after_days = NULL, granted_until = NULL WHERE id = ? AND status = ? AND decided_at IS NOT DISTINCT FROM ? "
+            + "AND decided_by IS NOT DISTINCT FROM ? AND note IS NOT DISTINCT FROM ? AND granted_until IS NOT DISTINCT FROM ?", closed.id(),
+            closed.status(), ts(closed.decidedAt()), closed.decidedBy(), closed.note(), closed.grantedUntil());
+        if (n == 0) log.info("Request {} was not reopened: it changed since it was closed", closed.id());
+      } catch (DuplicateKeyException e) {
+        // The requester asked again meanwhile: that request is the open one.
+        log.info("Request {} was not reopened: {} has asked again for the group since", closed.id(), LogSafe.of(closed.requester()));
+      }
+    }
+
+    @Override
+    public History history(String definitionId, String groupDn, int offset, int limit) {
+      adopt();
+      String key = groupKey(groupDn);
+      Integer total = jdbc.queryForObject("SELECT count(*) FROM dsp_access_request WHERE status <> 'pending' AND definition_id = ? AND group_key = ?",
+          Integer.class, definitionId, key);
+      List<Request> items = jdbc.query(SELECT + " WHERE status <> 'pending' AND definition_id = ? AND group_key = ? "
+          + "ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC LIMIT ? OFFSET ?", TableStore::row, definitionId, key, limit, offset);
+      return new History(items, total == null ? 0 : total);
+    }
+
+    @Override
+    public void clear() {
+      jdbc.update("DELETE FROM dsp_access_request");
+    }
+
+    /** Drops closed requests past {@link #KEEP_FOR}, then the oldest closed ones beyond {@link #KEEP_CLOSED}. */
+    private void prune() {
+      jdbc.update("DELETE FROM dsp_access_request WHERE status <> 'pending' AND decided_at < ?", Timestamp.from(clock.instant().minus(KEEP_FOR)));
+      jdbc.update("DELETE FROM dsp_access_request WHERE id IN (SELECT id FROM dsp_access_request WHERE status <> 'pending' "
+          + "ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC OFFSET ?)", KEEP_CLOSED);
+    }
   }
 }

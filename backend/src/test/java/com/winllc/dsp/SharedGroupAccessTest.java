@@ -1,6 +1,7 @@
 package com.winllc.dsp;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -22,9 +23,13 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -247,5 +252,82 @@ class SharedGroupAccessTest extends ApiTestSupport {
     assertThat(expiries.all()).hasSize(1);
     expiries.clear("def-groups", SALES, "uid=bob,ou=people," + B);
     assertThat(new MembershipExpiries(moved, mapper, otherReplica()).all()).isEmpty();
+  }
+
+  @Test
+  void endDatesAreWrittenTogetherOrNotAtAll() {
+    String at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();
+    // The last record can't be stored (no time it was granted): before, the ones ahead of it were.
+    List<MembershipExpiries.Expiry> records = List.of(
+        new MembershipExpiries.Expiry("def-groups", SALES, "sales", DAVE, "2031-01-31", "admin", at, null),
+        new MembershipExpiries.Expiry("def-groups", SALES, "sales", GEORGE, "2031-01-31", "admin", at, null),
+        new MembershipExpiries.Expiry("def-groups", SALES, "sales", "uid=bob,ou=people," + B, "2031-01-31", "admin", null, null));
+    assertThatThrownBy(() -> expiries.set(records)).isInstanceOf(RuntimeException.class);
+    assertThat(expiries.all()).isEmpty();
+  }
+
+  /** A DN as it may be written: its case and the spaces after its commas vary. */
+  static String spelled(String dn, Random random) {
+    StringBuilder out = new StringBuilder();
+    for (String part : dn.split(",")) {
+      if (!out.isEmpty()) out.append(random.nextBoolean() ? ", " : ",");
+      out.append(random.nextBoolean() ? part.toUpperCase(Locale.ROOT) : part);
+    }
+    return out.toString();
+  }
+
+  @Test
+  void theTableHoldsTheEndDatesAFileWouldAfterTheSameChanges() throws Exception {
+    Path dir = Files.createTempDirectory("dsp-expiries-alone");
+    PortalProperties alone = new PortalProperties();
+    alone.setDataDir(dir.toString());
+    MembershipExpiries file = new MembershipExpiries(alone, mapper, Cluster.standalone());
+    Random random = new Random(31);
+    List<String> definitions = List.of("def-groups", "def-teams");
+    List<String> groupDns = List.of(ENGINEERING, SALES, "cn=hr,ou=groups," + B);
+    List<String> members = List.of(DAVE, GEORGE, "uid=bob,ou=people," + B, "uid=erin,ou=people," + B, "frank");
+    String at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();
+    for (int step = 0; step < 400; step++) {
+      String def = definitions.get(random.nextInt(definitions.size()));
+      String group = spelled(groupDns.get(random.nextInt(groupDns.size())), random);
+      switch (random.nextInt(4)) {
+        case 0, 1 -> {
+          List<MembershipExpiries.Expiry> batch = new ArrayList<>();
+          for (int i = random.nextInt(4); i >= 0; i--) {
+            batch.add(new MembershipExpiries.Expiry(def, group, "g", spelled(members.get(random.nextInt(members.size())), random),
+                "2031-0" + (1 + random.nextInt(9)) + "-15", "admin", at, null));
+          }
+          expiries.set(batch);
+          file.set(batch);
+        }
+        case 2 -> {
+          List<String> gone = List.of(spelled(members.get(random.nextInt(members.size())), random),
+              spelled(members.get(random.nextInt(members.size())), random));
+          expiries.clear(def, group, gone);
+          file.clear(def, group, gone);
+        }
+        default -> {
+          MembershipExpiries.Expiry e = new MembershipExpiries.Expiry(def, group, "g", spelled(members.get(random.nextInt(members.size())), random),
+              "2031-0" + (1 + random.nextInt(9)) + "-15", "admin", at, null);
+          assertThat(expiries.remove(e)).as("step %d", step).isEqualTo(file.remove(e));
+        }
+      }
+    }
+    assertThat(new HashSet<>(expiries.all())).isEqualTo(new HashSet<>(file.all()));
+    assertThat(expiries.all()).hasSameSizeAs(file.all()).isNotEmpty();
+    for (String def : definitions) {
+      for (String group : groupDns) {
+        assertThat(new HashSet<>(expiries.ofGroup(def, spelled(group, random))))
+            .isEqualTo(new HashSet<>(file.ofGroup(def, group)));
+      }
+      for (String member : members) {
+        assertThat(new HashSet<>(expiries.ofMember(def, spelled(member, random))))
+            .isEqualTo(new HashSet<>(file.ofMember(def, member)));
+      }
+    }
+    for (String member : members) {
+      assertThat(new HashSet<>(expiries.ofMemberAnywhere(spelled(member, random))))
+          .isEqualTo(new HashSet<>(file.ofMemberAnywhere(member)));
+    }
   }
 }
