@@ -300,7 +300,7 @@ class TransferTest extends ApiTestSupport {
         request.getRequest().getModifications().forEach(m -> seen.add(m.getModificationType() + " " + m.getValues().length));
       }
     });
-    List<String> form = new ArrayList<>(after.stream().map(String::toUpperCase).toList());
+    List<String> form = new ArrayList<>(after.stream().map(v -> v.toUpperCase(java.util.Locale.ROOT)).toList());
     form.add(ALICE);
     start = System.nanoTime();
     MvcResult saved = admin.put("/api/directories/groups/entry" + q(ENGINEERING), Map.of("values", Map.of("member", form)));

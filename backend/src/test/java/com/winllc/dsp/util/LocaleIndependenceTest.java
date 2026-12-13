@@ -48,7 +48,7 @@ public class LocaleIndependenceTest {
 
   /** Calls whose result depends on the default locale, unless they're given one. */
   static final Pattern UNSAFE = Pattern.compile(
-      "\\.to(Lower|Upper)Case\\(\\)|String\\.format\\(\"|\\.formatted\\(|DateTimeFormatter\\.ofPattern\\(\"[^\"]*\"\\)");
+      "\\.to(Lower|Upper)Case\\(\\)|::to(Lower|Upper)Case\\b|String\\.format\\(\"|\\.formatted\\(|DateTimeFormatter\\.ofPattern\\(\"[^\"]*\"\\)");
 
   @Test
   void noCodeUsesTheDefaultLocale() throws IOException {
