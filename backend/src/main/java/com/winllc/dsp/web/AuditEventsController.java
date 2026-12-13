@@ -31,6 +31,9 @@ import org.springframework.web.bind.annotation.RestController;
  * The token's creator must still be an administrator by the directory (read again at most once a
  * minute): the pull is refused (401) once they are not, and answered 503 while the directory can't
  * be read (a SIEM keeps its cursor and retries, so nothing is lost).
+ *
+ * <p>When retention removed events after the cursor before they were read, the answer carries
+ * {@code X-Audit-Pruned-Through: <seq>}: the events after the cursor through that one are gone.
  */
 @RestController
 public class AuditEventsController {
@@ -79,6 +82,19 @@ public class AuditEventsController {
     int max = (int) parse(limit, 500, 1, 1000, "limit");
     List<AuditStore.Stored> events = audit.store().readAfter(afterSeq, max);
     long next = events.isEmpty() ? afterSeq : events.get(events.size() - 1).seq();
+    // Events after the cursor that retention removed before they were read: said in a header (the
+    // body is as before), and logged, rather than skipped without a word (AUD-22). Read only when
+    // the page doesn't start right after the cursor.
+    if (!events.isEmpty() && events.get(0).seq() > afterSeq + 1) {
+      AuditStore.PrunedThrough pruned = audit.store().prunedThrough();
+      if (pruned != null && pruned.seq() > afterSeq) {
+        response.setHeader("X-Audit-Pruned-Through", String.valueOf(pruned.seq()));
+        if (afterSeq > 0) {
+          log.warn("Audit API token {} asked for the events after {}, but retention removed the events through {} before it read them",
+              LogSafe.of(token.name()), afterSeq, pruned.seq());
+        }
+      }
+    }
     String accept = request.getHeader("Accept");
     boolean json = accept != null && accept.contains("application/json") && !accept.contains("application/x-ndjson");
     response.setCharacterEncoding("UTF-8");

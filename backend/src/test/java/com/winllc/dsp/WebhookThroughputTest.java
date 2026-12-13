@@ -165,6 +165,46 @@ class WebhookThroughputTest extends ApiTestSupport {
     }
   }
 
+  /**
+   * HOOK-07: deliveries that fail together are not all tried again in the same second. Twelve
+   * webhooks whose receiver refuses connections fail within milliseconds of each other; their next
+   * attempts spread over the back-off step's random share (up to 6 s of 30 s), never sooner.
+   */
+  @Test
+  void retriesOfDeliveriesThatFailedTogetherAreSpreadOut() throws Exception {
+    WebhookRuns.Tls tls = WebhookRuns.localhostTls();
+    int port;
+    try (java.net.ServerSocket closed = new java.net.ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+      port = closed.getLocalPort();
+    }
+    service.pauseBackground(true);
+    List<String> ids = new ArrayList<>();
+    try {
+      WebhookRuns.sendLocally(service, tls, Duration.ofSeconds(5));
+      for (int i = 0; i < 12; i++) ids.add(hook("https://localhost:" + port + "/refused" + i));
+      for (String id : ids) service.deliveries().enqueue(WebhookRuns.due(id, 1, Duration.ZERO));
+      Instant before = Instant.now();
+      service.dispatch();
+      Instant after = Instant.now();
+      List<Instant> next = new ArrayList<>();
+      for (String id : ids) {
+        Deliveries.Delivery d = service.deliveries().recent(id, 5).get(0);
+        assertThat(d.attempts()).isEqualTo(1);
+        next.add(d.nextAttemptAt());
+      }
+      Instant first = next.stream().min(Instant::compareTo).orElseThrow();
+      Instant last = next.stream().max(Instant::compareTo).orElseThrow();
+      System.out.printf("12 deliveries failing at once (in %d ms): retries spread over %d ms%n", Duration.between(before, after).toMillis(),
+          Duration.between(first, last).toMillis());
+      assertThat(first).isAfterOrEqualTo(before.plusSeconds(30));
+      assertThat(last).isBeforeOrEqualTo(after.plusSeconds(36));
+      assertThat(Duration.between(first, last)).isGreaterThan(Duration.ofSeconds(1));
+    } finally {
+      remove(ids.toArray(String[]::new));
+      service.pauseBackground(false);
+    }
+  }
+
   /** The outbox, except that recording a delivery as delivered fails for the ids given. */
   private static Deliveries failingToRecord(Deliveries real, Set<String> ids) {
     return new Deliveries() {

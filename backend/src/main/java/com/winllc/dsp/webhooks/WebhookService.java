@@ -774,7 +774,7 @@ public class WebhookService {
   private Instant recordFailure(Deliveries.Delivery d, Webhooks.Webhook w, Instant at, Integer status, String error) {
     error = error.length() > 900 ? error.substring(0, 900) : error;
     int max = Math.max(1, props.getWebhooks().getMaxAttempts());
-    Instant next = at.plus(BACKOFF[Math.max(0, Math.min(d.attempts() - 1, BACKOFF.length - 1))]);
+    Instant next = retryAt(at, d.attempts(), java.util.concurrent.ThreadLocalRandom.current().nextDouble());
     if (d.attempts() >= max) {
       deliveries.record(d.attempted(at, status, error, Deliveries.FAILED, d.nextAttemptAt()));
       String name = w == null ? d.webhookId() : w.name();
@@ -786,6 +786,21 @@ public class WebhookService {
       deliveries.record(d.attempted(at, status, error, Deliveries.PENDING, next));
     }
     return next;
+  }
+
+  /** Share of a back-off step added at random to it, at most. */
+  static final double JITTER = 0.2;
+
+  /**
+   * When to try again after attempt {@code attempts} (1 for the first) made at {@code at}: the
+   * back-off step, plus up to {@value #JITTER} of it at random ({@code random} in [0, 1)), so that
+   * deliveries that failed together (a receiver that was down, a replica that restarted) are not all
+   * retried in the same second, each step (HOOK-07). Never sooner than the step.
+   */
+  static Instant retryAt(Instant at, int attempts, double random) {
+    Duration step = BACKOFF[Math.max(0, Math.min(attempts - 1, BACKOFF.length - 1))];
+    long extra = (long) (step.toMillis() * JITTER * Math.min(Math.max(random, 0), 1));
+    return at.plus(step).plusMillis(extra);
   }
 
   /** The URL's host, for logs and the audit trail (never its path or query, which may hold a key). */

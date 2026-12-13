@@ -471,6 +471,13 @@ class AuditLogTest extends ApiTestSupport {
 
     assertThat(status(anonymous(get("/api/audit/events")))).isEqualTo(401);
     assertThat(status(anonymous(get("/api/audit/events").header("Authorization", "Bearer ensat_wrong")))).isEqualTo(401);
+    // Only the pull is reachable on this chain (SEC-18): another path or method under /api/audit
+    // is refused, even with a valid token, not left to whatever handler might be added there.
+    assertThat(status(anonymous(get("/api/audit/other").header("Authorization", "Bearer " + token)))).isEqualTo(403);
+    assertThat(status(anonymous(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/audit/events")
+        .header("Authorization", "Bearer " + token)))).isEqualTo(403);
+    assertThat(status(anonymous(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head("/api/audit/events?limit=1")
+        .header("Authorization", "Bearer " + token)))).isEqualTo(200);
     JsonNode refused = events(admin, "&action=auth.login&q=api-token").get(0);
     assertThat(refused.get("outcome").asString()).isEqualTo("failure");
     assertThat(detail(refused, "method")).isEqualTo("api-token");

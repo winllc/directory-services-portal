@@ -32,7 +32,8 @@ class LoginThrottleTest {
     // ...whose own window had passed too, so it started again.
     throttle.recordFailure("new", 20);
     assertThat(throttle.size()).isEqualTo(2);
-    assertThat(throttle.locked("target", 3, HOUR)).isTrue();
+    // Its three failures were kept: this is the fourth.
+    assertThat(throttle.recordFailure("target", HOUR)).isEqualTo(4);
   }
 
   @Test
@@ -40,9 +41,9 @@ class LoginThrottleTest {
     LoginThrottle throttle = new LoginThrottle(Cluster.standalone());
     String key = "10.0.0.1|default|" + "x".repeat(10_000);
     throttle.recordFailure(key, HOUR);
-    assertThat(throttle.locked(key, 1, HOUR)).isTrue();
+    assertThat(throttle.recordFailure(key, HOUR)).isEqualTo(2);
     throttle.clear(key);
-    assertThat(throttle.locked(key, 1, HOUR)).isFalse();
+    assertThat(throttle.recordFailure(key, HOUR)).isEqualTo(1);
   }
 
   @Test

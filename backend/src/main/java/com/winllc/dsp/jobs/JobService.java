@@ -1,5 +1,6 @@
 package com.winllc.dsp.jobs;
 
+import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.config.PortalProperties;
@@ -234,7 +235,9 @@ public class JobService implements DisposableBean {
    * foreground jobs (waited on for a few seconds, and written once they move to the background)
    * are not counted.
    */
-  private Job start(SessionUser user, Spec spec, Supplier<Object> work, boolean forceNew, boolean background) {
+  private Job start(SessionUser user, Spec spec, Supplier<Object> asked, boolean forceNew, boolean background) {
+    // The events the work records name the request that started it: its address, request id and session (INF-07).
+    Supplier<Object> work = AuditLog.carryOrigin(asked);
     Job job;
     // Asked before taking the lock: a query to the database under it held up every job request (JOB-01).
     long activeElsewhere = mirror != null ? activeShared(user) : 0;

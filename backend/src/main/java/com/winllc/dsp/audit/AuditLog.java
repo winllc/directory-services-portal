@@ -24,6 +24,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -67,6 +68,42 @@ public class AuditLog {
 
   /** The API token behind a request, recorded as {@code details.apiClientId} and {@code apiClientName}. */
   public record ApiClient(String id, String name) {}
+
+  /**
+   * Where a request came from (its address and user agent, request id, session hash and API
+   * client), for events recorded on its behalf on another thread: the per-entry events of an import
+   * job carried none of them (INF-07).
+   */
+  public record Origin(AuditEvent.Source source, String requestId, String session, ApiClient apiClient) {}
+
+  private static final ThreadLocal<Origin> ORIGIN = new ThreadLocal<>();
+
+  /** The current request's origin; on another thread, the one it was given; otherwise null. */
+  public static Origin origin() {
+    HttpServletRequest request = currentRequest();
+    if (request == null) return ORIGIN.get();
+    return new Origin(new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent"))), requestId(request),
+        sessionHash(request), request.getAttribute(API_CLIENT) instanceof ApiClient c ? c : null);
+  }
+
+  /**
+   * {@code work}, run with the origin of the request that calls this method, so that the events
+   * it records name that request (as if recorded during it). Outside a request, {@code work} itself.
+   */
+  public static <T> Supplier<T> carryOrigin(Supplier<T> work) {
+    Origin origin = origin();
+    if (origin == null) return work;
+    return () -> {
+      Origin before = ORIGIN.get();
+      ORIGIN.set(origin);
+      try {
+        return work.get();
+      } finally {
+        if (before == null) ORIGIN.remove();
+        else ORIGIN.set(before);
+      }
+    };
+  }
 
   private final JsonMapper mapper;
   private final AuditStore store;
@@ -367,6 +404,8 @@ public class AuditLog {
       String cat = category != null ? category : AuditCatalog.category(action);
       String sev = severity != null ? severity : AuditCatalog.severity(cat, action, outcome);
       HttpServletRequest request = currentRequest();
+      // On a thread working for a request (a job), that request's origin.
+      Origin carried = request == null ? ORIGIN.get() : null;
       AuditEvent.Actor who = actor;
       Map<String, Object> d = new LinkedHashMap<>();
       if (who == null) {
@@ -378,19 +417,24 @@ public class AuditLog {
           if (u.directory() != null) d.put("actorDirectory", u.directory());
           d.put("authMethod", u.authMethod());
         } else {
-          who = request != null ? new AuditEvent.Actor("anonymous", null, null, List.of()) : AuditEvent.Actor.SYSTEM;
+          who = request != null || carried != null ? new AuditEvent.Actor("anonymous", null, null, List.of()) : AuditEvent.Actor.SYSTEM;
         }
       }
-      if (request != null && request.getAttribute(API_CLIENT) instanceof ApiClient client) {
+      ApiClient client = request != null ? (request.getAttribute(API_CLIENT) instanceof ApiClient c ? c : null)
+          : carried != null ? carried.apiClient() : null;
+      if (client != null) {
         d.put("apiClientId", client.id());
         d.put("apiClientName", AuditDetails.truncate(client.name()));
       }
       d.putAll(details);
-      AuditEvent.Source src = sourceSet ? source : request == null ? null
-          : new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent")));
+      AuditEvent.Source src = sourceSet ? source
+          : request != null ? new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent")))
+          : carried != null ? carried.source() : null;
+      String requestId = request != null ? requestId(request) : carried != null ? carried.requestId() : null;
+      String session = request != null ? sessionHash(request) : carried != null ? carried.session() : null;
       return new AuditEvent(id != null ? id : UUID.randomUUID().toString(), 0, time != null ? time : now(), product(), version, host,
           installationId(), cat, action, outcome, sev, who, src, target, AuditDetails.truncate(reason), d,
-          request == null ? null : requestId(request), request == null ? null : sessionHash(request), null, null);
+          requestId, session, null, null);
     }
   }
 

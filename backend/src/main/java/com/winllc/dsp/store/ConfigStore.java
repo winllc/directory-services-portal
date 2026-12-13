@@ -53,6 +53,8 @@ public class ConfigStore {
   private volatile StoreData data;
   private volatile long version;
   private volatile long checkedAt;
+  /** Counts the configurations this replica has used: one more each time it changes here or is read from another replica. */
+  private final java.util.concurrent.atomic.AtomicLong generation = new java.util.concurrent.atomic.AtomicLong();
   /** Held by the one reader checking the shared database for a newer version. */
   private final java.util.concurrent.locks.ReentrantLock refreshing = new java.util.concurrent.locks.ReentrantLock();
 
@@ -251,6 +253,15 @@ public class ConfigStore {
     return data;
   }
 
+  /**
+   * Changes each time the configuration does: here, or on another replica (seen within {@code
+   * DSP_CONFIG_REFRESH}). For keys of results computed from it, so that none outlives the
+   * configuration it was computed with (MET-17). Read it before the configuration it describes.
+   */
+  public long generation() {
+    return generation.get();
+  }
+
   /** Reads the shared document again when another replica wrote a newer version. */
   private void refresh() {
     if (System.currentTimeMillis() - checkedAt < refreshMillis) return;
@@ -266,6 +277,7 @@ public class ConfigStore {
             // means the document was removed and written again: the database's copy it is.
             if (doc.version() > version || (current < known && version == known)) {
               data = parsed;
+              generation.incrementAndGet();
               version = doc.version();
               log.debug("Configuration version {} loaded (changed on another replica)", version);
             }
@@ -287,12 +299,27 @@ public class ConfigStore {
    *     be stored in the old format under the new number, and not upgraded again
    */
   public synchronized <T> T update(Function<StoreData, T> mutator) {
+    return change(mutator, true);
+  }
+
+  /**
+   * Stores what was read from a directory into an empty slot of the configuration (a schema read
+   * for the first time), as {@link #update} does, without counting it as a change in {@link
+   * #generation}: results computed before it were computed from the same data, read then, so they
+   * stay valid. Another replica can't tell this from a change, and counts it once when it reads it.
+   */
+  public synchronized <T> T fill(Function<StoreData, T> mutator) {
+    return change(mutator, false);
+  }
+
+  private <T> T change(Function<StoreData, T> mutator, boolean counted) {
     if (shared == null) {
       refuseNewer(data.version);
       StoreData draft = mapper.convertValue(data, StoreData.class);
       T result = mutator.apply(draft);
       persist(draft);
       data = draft;
+      if (counted) generation.incrementAndGet();
       return result;
     }
     Object[] out = new Object[2];
@@ -310,6 +337,7 @@ public class ConfigStore {
       return UnknownFields.keep(mapper, storeType, current, mapper.writeValueAsString(draft));
     });
     data = (StoreData) out[1];
+    if (counted) generation.incrementAndGet();
     version = written.version();
     checkedAt = System.currentTimeMillis();
     @SuppressWarnings("unchecked")

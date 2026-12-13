@@ -525,7 +525,8 @@ public class AnalysisService {
       List<String> warnings) {
     List<Check> checks = checks(a, resolved, warnings);
     long[] violations = new long[checks.size()];
-    List<Issue> issues = new ArrayList<>();
+    // The worst findings, not the first ones scanned (ANA-10).
+    TopIssues kept = new TopIssues(maxIssues);
     long[] issueCount = {0};
     long[] severityCount = new long[2];
     // Entries with at least one finding, by "source\u0000dn".
@@ -544,7 +545,7 @@ public class AnalysisService {
       issueCount[0]++;
       severityCount["warning".equals(check.severity()) ? 1 : 0]++;
       flagged.add(source + "\u0000" + dn);
-      if (issues.size() < maxIssues) issues.add(new Issue(check.id(), source, dn, title, attribute, shown(vals), message, check.severity()));
+      if (kept.wants(check.severity(), source, dn)) kept.add(new Issue(check.id(), source, dn, title, attribute, shown(vals), message, check.severity()));
     };
 
     for (int s = 0; s < resolved.size(); s++) {
@@ -590,7 +591,7 @@ public class AnalysisService {
           int others = across ? holders.size() - 1 : perSource.get(h.source()) - 1;
           if (others == 0) continue;
           String message = "";
-          if (issues.size() < maxIssues) {
+          if (kept.wants(c.severity(), h.source(), h.dn())) {
             List<Holder> head = across ? allHead : bySource.get(h.source());
             String names = String.join(", ", head.stream().filter(o -> o != h).limit(3)
                 .map(o -> across && o.source() != h.source() ? o.dn() + " (" + labels.get(o.source()) + ")" : o.dn()).toList());
@@ -655,11 +656,61 @@ public class AnalysisService {
       Check c = checks.get(i);
       ruleStats.add(new RuleStats(c.id(), c.label(), c.attribute(), c.type(), c.severity(), violations[i], c.source()));
     }
+    List<Issue> issues = kept.list();
     issues.sort(java.util.Comparator.comparing(Issue::source).thenComparing(Issue::dn, String.CASE_INSENSITIVE_ORDER));
     long withIssues = flagged.size();
     QualitySummary summary = new QualitySummary(entriesTotal, withIssues, issueCount[0], severityCount[0], severityCount[1],
         entriesTotal == 0 ? 1.0 : (double) (entriesTotal - withIssues) / entriesTotal);
     return new AnalysisResult.Quality(stats, summary, ruleStats, issues, issueCount[0] > issues.size());
+  }
+
+  /**
+   * The {@code max} worst findings of a scan: errors before warnings, then by source and DN, so that
+   * which ones are kept doesn't depend on the order the directory returned the entries (ANA-10).
+   * Kept in a heap whose head is the least bad, which a worse finding replaces.
+   */
+  static final class TopIssues {
+    static final java.util.Comparator<Issue> WORST_FIRST = java.util.Comparator.<Issue>comparingInt(i -> rank(i.severity()))
+        .thenComparingInt(Issue::source)
+        .thenComparing(Issue::dn, String.CASE_INSENSITIVE_ORDER)
+        .thenComparing(Issue::dn)
+        .thenComparing(Issue::ruleId)
+        .thenComparing(i -> i.attribute() == null ? "" : i.attribute())
+        .thenComparing(i -> String.valueOf(i.values()));
+    private final int max;
+    private final java.util.PriorityQueue<Issue> heap;
+
+    TopIssues(int max) {
+      this.max = max;
+      this.heap = new java.util.PriorityQueue<>(Math.min(max, 1024) + 1, WORST_FIRST.reversed());
+    }
+
+    static int rank(String severity) {
+      return "warning".equals(severity) ? 1 : 0;
+    }
+
+    /** Whether a finding of this severity, source and DN may be kept (to skip composing what won't be). */
+    boolean wants(String severity, int source, String dn) {
+      if (heap.size() < max) return true;
+      Issue least = heap.peek();
+      int c = Integer.compare(rank(severity), rank(least.severity()));
+      if (c == 0) c = Integer.compare(source, least.source());
+      if (c == 0) c = String.CASE_INSENSITIVE_ORDER.compare(dn, least.dn());
+      return c <= 0;
+    }
+
+    void add(Issue issue) {
+      if (heap.size() < max) {
+        heap.add(issue);
+      } else if (WORST_FIRST.compare(issue, heap.peek()) < 0) {
+        heap.poll();
+        heap.add(issue);
+      }
+    }
+
+    List<Issue> list() {
+      return new ArrayList<>(heap);
+    }
   }
 
   @FunctionalInterface

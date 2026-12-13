@@ -59,10 +59,20 @@ public class SchemaService {
 
   /** Read a directory's schema from its server and cache it (the primary one's in {@code schemaCache}). */
   public SchemaSnapshot refresh(String directoryId) {
+    return read(directoryId, true);
+  }
+
+  /**
+   * Reads a directory's schema and caches it. A first read ({@code replacing} false, the cache being
+   * empty) is not a configuration change: everything computed so far read the schema the same way,
+   * so results cached from it stay valid (MET-17). Reading it again on request replaces what may
+   * have been different: that is a change.
+   */
+  private SchemaSnapshot read(String directoryId, boolean replacing) {
     Directories.Directory dir = directories.require(directoryId);
     SchemaSnapshot schema = dir.ldap().readSchema();
     failedAt.remove(dir.id());
-    store.update(d -> {
+    Function<StoreData, Object> put = d -> {
       if (dir.primary()) {
         d.schemaCache = schema;
       } else {
@@ -70,7 +80,12 @@ public class SchemaService {
         d.schemaCaches.put(dir.id(), schema);
       }
       return null;
-    });
+    };
+    if (replacing) {
+      store.update(put);
+    } else {
+      store.fill(put);
+    }
     return schema;
   }
 
@@ -90,7 +105,7 @@ public class SchemaService {
         // Read meanwhile by the caller this one waited for, or failed just now.
         if (cachedSchema(store.snapshot(), dir) == null && !failedRecently(dir.id())) {
           try {
-            refresh(dir.id());
+            read(dir.id(), false);
           } catch (RuntimeException e) {
             failedAt.put(dir.id(), clock.getAsLong());
             log.warn("Could not read the schema from directory {} (not tried again for {} s): {}", dir.id(), RETRY_AFTER.toSeconds(),

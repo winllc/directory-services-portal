@@ -822,6 +822,10 @@ seconds after its check ends, so a hung directory never holds the probe past its
     `details.via` `group-change`); a group renamed there keeps them, under its new name.
     Approving a request for a group deleted outside the portal closes it (409, *The group no
     longer exists.*) instead of leaving it open.
+  - Owning a unit does mean control of every group directly in it, owned or not: an owner can
+    delete one and create a group of the same name, which they then own, with the members they
+    choose (administrators' groups excepted, below). Give a unit's ownership only to people you would
+    let own each group in it.
   - Owning a unit gives nothing else: no access to the directory's other pages, and no say over
     the members of groups one doesn't own. Those who may edit the definition keep creating and
     deleting in the directory editor, as before. Like that, both need the directory editor's
@@ -979,7 +983,9 @@ definition, so it only ever covers entries the viewer is allowed to read.
 
 Values can be grouped before counting: lower/upper case, e-mail domain, the name in a DN (e.g.
 a manager's `uid`) or its parent container, the first N characters, a regular expression's first
-group, or a date's year, quarter, month, week or day. Drop-down values are shown with their
+group, or a date's year, quarter, month, week or day. Dates are grouped in UTC, whatever the
+browser's or server's time zone (a time of 23:30 on 31 March in UTC+2 counts as 31 March, one of
+01:30 on 1 April in UTC+2 as 31 March too); weeks start on Monday. Drop-down values are shown with their
 option labels (so `manager` DNs show as people's names). An extra LDAP filter narrows any chart.
 
 Every chart has a table view and a CSV download. Once computed, a page's results stay as they are
@@ -987,7 +993,10 @@ while the portal is open in the browser: going back to the metrics home page, an
 dashboard shows them again, with the time they were computed, and does not compute them again.
 **Refresh** (**Refresh counts** on the home page) recomputes them; saving a dashboard recomputes
 that dashboard. After the browser page is reloaded, the server answers from its own cache for
-`METRICS_CACHE_SECONDS` and computes afresh after that. Charts that read the same directory share
+`METRICS_CACHE_SECONDS` and computes afresh after that, or as soon as the portal's configuration
+changes (a directory definition, a form, the schema, any administrator's change; on other API
+instances within `DSP_CONFIG_REFRESH`). Changes to the directory's own entries show after the cache
+time, or at once with **Refresh**. Charts that read the same directory share
 one paged scan of it; identical charts on one dashboard are computed once, and when several people
 ask for the same chart at the same time it is computed once for all of them. Charts that take
 longer than `METRICS_WAIT_MILLIS` to compute continue in the background (see
@@ -1164,7 +1173,8 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
 ```
 
 - **Delivery**: a 2xx answer delivers; anything else, including a redirect (never followed), is
-  retried after 30 s, 2 min, 10 min, 30 min, 1 h, 3 h and 6 h, up to `WEBHOOK_MAX_ATTEMPTS`
+  retried after 30 s, 2 min, 10 min, 30 min, 1 h, 3 h and 6 h, each plus up to a fifth of it at
+  random (so deliveries that failed together are not all retried in the same second), up to `WEBHOOK_MAX_ATTEMPTS`
   (default 8); then the delivery fails and `webhook.delivery-failed` is audited. Each attempt has
   an overall deadline, `WEBHOOK_SEND_TIMEOUT` (20 s: name lookup, connect, TLS, request and answer
   together).
@@ -1180,7 +1190,10 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   a run ends within that plus one `WEBHOOK_SEND_TIMEOUT`. An unexpected error while recording an
   attempt counts as a failed attempt of that delivery, and the run goes on.
   Delivery is **at least once**: an attempt whose answer was lost is made again with the same
-  `X-DSP-Event-Id`, so receivers should drop events they have already handled. The delivery log
+  `X-DSP-Event-Id`, so receivers should drop events they have already handled. **Order is not
+  guaranteed**, not even per webhook: deliveries go out oldest first, but one being retried
+  arrives after newer ones, and with several API instances two of them may send at the same time.
+  A receiver that needs the latest state should compare the events' times, or read the entry. The delivery log
   (per webhook, with each payload) keeps finished deliveries for `WEBHOOK_LOG_RETENTION` (30 days;
   alone, also at most the last 2,000). Timeouts: `WEBHOOK_CONNECT_TIMEOUT` (5 s),
   `WEBHOOK_READ_TIMEOUT` (10 s). Webhooks connect directly (no HTTP proxy).
@@ -1252,7 +1265,11 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   not base64 is refused);
   the import can be limited to only creating or only updating. Each entry goes through the same
   permission checks, namespace, form validation and audit (`entry.create`, `entry.update`) as the
-  entry form; the import itself is audited as `data.imported`. Limits: `IMPORT_MAX_BYTES` (5 MiB;
+  entry form; the import itself is audited as `data.imported`. Each entry's event names the request
+  the import came from (address, user agent, request id and session), as the form's does, also when
+  the import runs as a background task. An import with rows that failed is recorded with severity
+  `warning` and the reason *N of M rows failed*; its outcome stays `success`, since the other rows
+  were written. Limits: `IMPORT_MAX_BYTES` (5 MiB;
   raise the web tier's `MAX_BODY_SIZE` with it) and `IMPORT_MAX_ROWS` (5,000). A long import runs
   as a background task.
 - **Bulk membership**: on an entry with a member field, *Change members in bulk* adds and removes
@@ -1296,7 +1313,8 @@ The web client is checked against WCAG 2.1 A and AA with axe-core in CI (`access
 critical violation fails the build. See the [self-audit](docs/accessibility/wcag-2.1-aa-self-audit.md)
 and the [draft VPAT 2.5](docs/accessibility/vpat-2.5-draft.md) (a self-assessment for ENS to
 review before publication). Run it locally with `npm run build -w web && npm run test:a11y -w web`
-(starts the API from its test classes with the demo directory, and `vite preview`).
+(starts the API from its test classes with the demo directory, and `vite preview`). That API keeps
+its data in a new temporary directory each run, not in `backend/data`, unless `DATA_DIR` names one.
 
 ### Audit logging
 *Administration → Audit log* (`/admin/audit`, administrators only: `ROLE_ADMIN`)
@@ -1415,7 +1433,11 @@ within 10 seconds fails and is retried. Where no event may be missing, use HEC o
    SHA-256), then poll
    `curl -H "Authorization: Bearer ensat_…" "https://portal.example/api/audit/events?after=<last seq>&limit=500"`.
    It returns NDJSON in seq order (or `{"events": […], "next": <seq>}` with
-   `Accept: application/json`); pass the last seq back as `after`. Tokens only read the audit
+   `Accept: application/json`); pass the last seq back as `after`. Retention doesn't wait for
+   pull clients: when it removed events after the cursor before they were read, the answer carries
+   `X-Audit-Pruned-Through: <seq>` (the events after `after` through that seq are gone; the body is
+   as usual) and the API logs a warning. Only `GET /api/audit/events` is served on this path
+   without a session; anything else under `/api/audit/` is refused (403). Tokens only read the audit
    trail, need no session or CSRF header, work while the portal is unlicensed or read-only, and
    record their last use instead of auditing each pull. A token expires (90 days by default, at
    most `API_TOKEN_MAX_DAYS`; tokens made before expiry dates existed expire 90 days after the
@@ -2018,6 +2040,25 @@ either signature or both:
   for what is validated.
 - Metrics and analyses read through the same permission checks as browsing (see
   [Metrics](#metrics)); comparisons and quality checks are for administrators only.
+- **Every directory's administrators administer the whole portal.** With several directories,
+  each one's `ADMIN_USERS` / `ADMIN_GROUPS` name portal administrators: whoever controls a
+  secondary directory's administrators group (or can create an entry its `ADMIN_USERS` names)
+  can make portal administrators. Connect only directories you trust as much as the primary for
+  this, or leave their administrator settings empty.
+- **Certificate revocation is checked at sign-in only, and only for the user's certificate.** A
+  session started before a certificate was revoked lasts until it ends (idle or absolute
+  timeout), and intermediate CAs are not checked for revocation: should one be revoked, stop
+  trusting it (take it out of `X509_TRUSTED_CA_FILE`, or its DN out of `ENS_X509_ALLOWED_ISSUERS`)
+  and restart.
+- **While the directory can't be read, signed-in users keep the rights they had.** The group
+  refresh (`GROUP_REFRESH_INTERVAL`) keeps them and tries again one interval later, rather than
+  ending sessions during an outage; the session's absolute timeout bounds how long.
+- **`X509_EDGE_TERMINATION=true` trusts the certificate header from the proxy in front of the web
+  tier.** That proxy must verify client certificates and always set or remove `X509_HEADER`, and
+  nothing else may be able to reach the web tier.
+- **Two Jackson generations.** The API uses Jackson 3 (`tools.jackson`); OpenSAML, for SAML
+  sign-on, brings Jackson 2 (`com.fasterxml.jackson`, 2.21.x) as well. Both are in the API jar and
+  scanned by CI (`dependencies.yml`); follow advisories for both until OpenSAML moves to Jackson 3.
 - Changes, sign-ins and denials are recorded in the [audit log](#audit-logging). Treat the audit
   files, exports and API tokens as sensitive: they hold the values that were changed and the
   names people tried to sign in with.

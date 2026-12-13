@@ -9,6 +9,7 @@ import com.unboundid.ldif.LDIFException;
 import com.unboundid.ldif.LDIFReader;
 import com.unboundid.ldif.LDIFRecord;
 import com.unboundid.ldif.LDIFWriter;
+import com.winllc.dsp.audit.AuditEvent;
 import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.integration.IntegrationProperties;
 import com.winllc.dsp.jobs.JobContext;
@@ -357,10 +358,15 @@ public class EntryTransfer {
       }
     }
     if (!dryRun) {
-      audit.event("data.imported").by(user).definition(def.id()).target("directory", def.id(), def.name()).source(ip, userAgent)
+      AuditLog.Draft imported = audit.event("data.imported").by(user).definition(def.id()).target("directory", def.id(), def.name()).source(ip, userAgent)
           .detail("format", format.name().toLowerCase(Locale.ROOT)).detail("mode", mode.name().toLowerCase(Locale.ROOT))
           .detail("rows", rows.size()).detail("created", created).detail("updated", updated).detail("unchanged", unchanged)
-          .detail("failed", failed).success();
+          .detail("failed", failed);
+      // Rows that failed don't make the import a failure (the rest were written), but they are not
+      // a plain success either: a warning, with the count as its reason (INF-08). The outcome stays
+      // one of the schema's three.
+      if (failed > 0) imported.severity(AuditEvent.WARNING).reason(failed + " of " + rows.size() + (rows.size() == 1 ? " row" : " rows") + " failed");
+      imported.success();
     }
     return new ImportResult(format.name().toLowerCase(Locale.ROOT), mode.name().toLowerCase(Locale.ROOT), dryRun, rows.size(), created, updated,
         unchanged, failed, results);

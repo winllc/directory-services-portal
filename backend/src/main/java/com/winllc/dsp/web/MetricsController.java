@@ -78,8 +78,10 @@ public class MetricsController {
    */
   private ResponseEntity<Object> compute(SessionUser user, String title, Job.Target target, String link, String key, List<String> reads,
       boolean refresh, java.util.function.Supplier<Object> work) {
-    JobService.Spec spec = new JobService.Spec("metrics", title, target, link, key + "|reads:" + reads, JobService.Pool.METRICS, reuse)
-        .reading(reads);
+    // A finished result is reused for the cache time, but not after a configuration change: the
+    // configuration's generation is part of the key, as it is of the engine's cache (MET-17).
+    JobService.Spec spec = new JobService.Spec("metrics", title, target, link, key + "|config:" + store.generation() + "|reads:" + reads,
+        JobService.Pool.METRICS, reuse).reading(reads);
     return JobsController.respond(jobs.runOrWait(user, spec, work, wait, refresh));
   }
 

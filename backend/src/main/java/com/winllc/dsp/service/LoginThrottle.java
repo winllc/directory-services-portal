@@ -51,17 +51,6 @@ public class LoginThrottle {
     return failures.size();
   }
 
-  /** Whether {@code key} has reached {@code maxFailures} within the window. */
-  public boolean locked(String key, int maxFailures, long windowMs) {
-    if (jdbc != null) {
-      List<Integer> rows = jdbc.query("SELECT failures FROM dsp_login_failure WHERE throttle_key = ? AND first_at > now() - ? * interval '1 millisecond'",
-          (rs, i) -> rs.getInt(1), hash(key), windowMs);
-      return !rows.isEmpty() && rows.get(0) >= maxFailures;
-    }
-    Failures f = failures.get(hash(key));
-    return f != null && System.currentTimeMillis() - f.first() < windowMs && f.count() >= maxFailures;
-  }
-
   /** Counts one more failure (a new window when the last one has passed); returns the count. */
   public int recordFailure(String key, long windowMs) {
     if (jdbc != null) {

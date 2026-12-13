@@ -49,12 +49,60 @@ class MetricsEngineTest extends ApiTestSupport {
     assertThat(r.get("count").get("result").get("total").asLong()).isEqualTo(8);
   }
 
+  /** MET-17: a configuration change (here the schema's) starts new cache keys; numbers aren't kept for a minute after it. */
+  @Test
+  void aConfigurationChangeIsNotAnsweredFromTheCache() throws Exception {
+    Client admin = login("admin");
+    // A filter no other test uses, so that no other test's result is cached under it.
+    Object chart = widget("met17", "count", "filter", "(description=met17*)");
+    java.util.function.Function<Client, Long> count = c -> {
+      try {
+        JsonNode r = awaitResult(c, c.post("/api/metrics/evaluate", Map.of("widgets", List.of(chart))));
+        return r.get("met17").get("result").get("total").asLong();
+      } catch (Exception e) {
+        throw new AssertionError(e);
+      }
+    };
+    try {
+      assertThat(count.apply(admin)).isZero();
+      directory.modify(ALICE, List.of(new Modification(ModificationType.REPLACE, "description", "met17 marker")));
+      // A change of the directory's data: answered from the cache, as designed (60 s here).
+      assertThat(count.apply(admin)).isZero();
+      // A change of the configuration: computed again, not answered from the cache.
+      assertThat(status(admin.put("/api/admin/schema/attribute-types", Map.of("definition", Map.of("oid", "1.3.6.1.4.1.99999.17.1",
+          "names", List.of("met17Marker"), "singleValue", true, "noUserModification", false, "desc", "MET-17 test"))))).isEqualTo(200);
+      assertThat(count.apply(admin)).isEqualTo(1);
+    } finally {
+      admin.del("/api/admin/schema/attribute-types/1.3.6.1.4.1.99999.17.1");
+      directory.modify(ALICE, List.of(new Modification(ModificationType.DELETE, "description")));
+    }
+  }
+
   @Test
   void identicalWidgetsShareOneResult() throws Exception {
     JsonNode r = evaluate(login("admin"), widget("a", "distribution", "attribute", "departmentNumber"),
         widget("b", "distribution", "attribute", "departmentNumber", "chart", "bar", "title", "Same, drawn as bars"));
     assertThat(r.get("a").get("result")).isEqualTo(r.get("b").get("result"));
     assertThat(r.get("a").get("result").get("rows").size()).isPositive();
+  }
+
+  /**
+   * MET-17: a directory's schema read for the first time (into an empty cache) is not a change, so
+   * results computed before it stay valid; reading it again on request is one.
+   */
+  @Test
+  void aFirstSchemaReadIsNotAConfigurationChange(@Autowired com.winllc.dsp.store.ConfigStore store,
+      @Autowired com.winllc.dsp.schema.SchemaService schema) {
+    store.update(d -> {
+      d.schemaCache = null;
+      return null;
+    });
+    long before = store.generation();
+    assertThat(schema.serverSchema()).isNotNull();
+    assertThat(store.snapshot().schemaCache).isNotNull();
+    assertThat(store.generation()).isEqualTo(before);
+    schema.refresh();
+    assertThat(store.generation()).isEqualTo(before + 1);
   }
 
   /** B-6 (MET-05): two people recounting the same chart while the directory is slow cause one scan. */

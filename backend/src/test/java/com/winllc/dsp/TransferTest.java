@@ -163,6 +163,46 @@ class TransferTest extends ApiTestSupport {
   }
 
   @Test
+  void importedEntriesNameTheRequestAndFailedRowsAreAWarning() throws Exception {
+    Client admin = login("admin");
+    // One good row, one the schema refuses (an unknown device type).
+    String file = "cn,acmeDeviceSerial,acmeDeviceType,acmeDeviceStatus\r\nLT-6161,SN-6161,Laptop,In stock\r\nLT-6162,SN-6162,Toaster,In stock\r\n";
+    MvcResult started = admin.send(post(URI.create("/api/directories/devices/import")).header("X-DSP-Request", "1").header("User-Agent", "import-test/1")
+        .contentType("text/csv").content(file.getBytes(StandardCharsets.UTF_8)));
+    JsonNode run = awaitResult(admin, started);
+    assertThat(run.get("created").asInt()).isEqualTo(1);
+    assertThat(run.get("failed").asInt()).isEqualTo(1);
+
+    JsonNode imported = body(admin.get("/api/admin/audit?action=data.imported&pageSize=1")).get("events").get(0);
+    JsonNode created = null;
+    for (JsonNode e : body(admin.get("/api/admin/audit?action=entry.create&pageSize=50")).get("events")) {
+      if (e.get("target").get("id").asString().equals("cn=LT-6161,ou=devices," + B)) created = e;
+    }
+    assertThat(created).as("entry.create for the imported entry").isNotNull();
+    // The entry's event names where the import came from, as the import's own event does (INF-07):
+    // the job ran on another thread, where these were missing.
+    assertThat(created.get("source").isObject()).as("source of %s", created).isTrue();
+    assertThat(created.get("source").get("userAgent").asString()).isEqualTo("import-test/1");
+    assertThat(created.get("source").get("ip").asString()).isNotBlank();
+    assertThat(created.get("requestId").asString()).isNotBlank().isEqualTo(imported.get("requestId").asString());
+    assertThat(created.get("session").asString()).isNotBlank().isEqualTo(imported.get("session").asString());
+    assertThat(created.get("actor").get("id").asString()).isEqualTo(imported.get("actor").get("id").asString());
+    // An import with failed rows is a warning with the count, not a plain success (INF-08). The
+    // outcome stays "success": the other rows were written, and the schema has three outcomes.
+    assertThat(imported.get("outcome").asString()).isEqualTo("success");
+    assertThat(imported.get("severity").asString()).isEqualTo("warning");
+    assertThat(imported.get("reason").asString()).isEqualTo("1 of 2 rows failed");
+    assertThat(imported.get("details").get("failed").asInt()).isEqualTo(1);
+
+    // A clean import is still a plain success.
+    String clean = "cn,acmeDeviceSerial,acmeDeviceType,acmeDeviceStatus\r\nLT-6163,SN-6163,Laptop,In stock\r\n";
+    assertThat(imported(admin, "/api/directories/devices/import", "text/csv", clean).get("failed").asInt()).isZero();
+    JsonNode cleanEvent = body(admin.get("/api/admin/audit?action=data.imported&pageSize=1")).get("events").get(0);
+    assertThat(cleanEvent.get("severity").asString()).isNotEqualTo("warning");
+    assertThat(cleanEvent.get("reason") == null || cleanEvent.get("reason").isNull()).isTrue();
+  }
+
+  @Test
   void refusesUnknownColumnsOversizedFilesAndReaders() throws Exception {
     Client admin = login("admin");
     MvcResult unknown = importFile(admin, "/api/directories/devices/import", "text/csv", "cn,shoeSize\r\nLT-1,44\r\n");

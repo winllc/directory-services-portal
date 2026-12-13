@@ -10,6 +10,7 @@ import com.winllc.dsp.model.FormField;
 import com.winllc.dsp.model.OptionItem;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.schema.SchemaService;
+import com.winllc.dsp.store.ConfigStore;
 import com.winllc.dsp.service.DataSources;
 import com.winllc.dsp.service.DirectoryOptions;
 import com.winllc.dsp.service.EntryService;
@@ -35,13 +36,15 @@ import org.springframework.stereotype.Service;
  * Computes metric widgets. Widgets that read the same directory with the same filter share one
  * paged scan of it, each folding the stream into its own result, so a dashboard costs one pass
  * per directory rather than one per chart. Results are cached briefly (keyed by what determines
- * them, including the definition's and form's last change), after the access checks have passed.
+ * them, including the definition's and form's last change and the configuration's generation),
+ * after the access checks have passed.
  */
 @Service
 public class MetricEngine {
   private final DataSources sources;
   private final DirectoryOptions directoryOptions;
   private final SchemaService schema;
+  private final ConfigStore store;
   private final int maxEntries;
   private final long cacheMillis;
   private final Map<String, Cached> cache = new LinkedHashMap<>(64, 0.75f, true) {
@@ -74,8 +77,9 @@ public class MetricEngine {
     }
   }
 
-  public MetricEngine(DataSources sources, SchemaService schema, PortalProperties props, DirectoryOptions directoryOptions) {
+  public MetricEngine(DataSources sources, SchemaService schema, PortalProperties props, DirectoryOptions directoryOptions, ConfigStore store) {
     this.sources = sources;
+    this.store = store;
     this.directoryOptions = directoryOptions;
     this.schema = schema;
     this.maxEntries = Math.max(1, props.getMetrics().getMaxEntries());
@@ -125,6 +129,9 @@ public class MetricEngine {
 
   private Map<String, Outcome> evaluate(SessionUser user, List<MetricWidget> widgets, String[] ids, boolean refresh, boolean retried) {
     Map<String, Outcome> out = new LinkedHashMap<>();
+    // Read before the configuration is: a result is never kept under a newer configuration than it
+    // was computed with. Any configuration change (the schema's, for one) starts new keys (MET-17).
+    long configuration = store.generation();
     Map<String, List<Integer>> groups = new LinkedHashMap<>();
     for (int i = 0; i < widgets.size(); i++) {
       MetricWidget w = widgets.get(i);
@@ -146,7 +153,7 @@ public class MetricEngine {
         for (int i : group) out.put(ids[i], Outcome.failed(e));
         continue;
       }
-      String version = source.definition().updatedAt() + "/" + source.form().updatedAt();
+      String version = source.definition().updatedAt() + "/" + source.form().updatedAt() + "/" + configuration;
       EntryValues values = new EntryValues(schema.mergedIndex(source.definition().directory()));
       Map<Integer, Aggregator> pending = new LinkedHashMap<>();
       Map<Integer, String> keys = new HashMap<>();
@@ -397,8 +404,4 @@ public class MetricEngine {
     if (cacheMillis > 0) cache.put(key, new Cached(System.currentTimeMillis(), result));
   }
 
-  /** Forget cached results (after configuration changes that alter what a widget means). */
-  public synchronized void clearCache() {
-    cache.clear();
-  }
 }
