@@ -18,7 +18,7 @@ All load and fault tests must run in an isolated environment on synthetic data: 
 
 No test failures existed before the audit's (proposed) changes. Any failure after a remediation batch is therefore introduced by that batch, apart from the Docker-dependent skips.
 
-After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B, 526 tests; Batch C, 544 tests; Batch D, 573 tests; Batch E, 598 tests; Batch F, 632 tests; Batch G, 646 tests; Batch H, 662 tests; Batch I, 685 tests; Batch J, 715 tests; Batch K, 735 tests; Batch L, 751 tests; Batch M, 766 tests (Batch N changed no backend code); Batch O, 827 tests, 1 skipped on purpose (a hand-damaged file record has no table equivalent); Batch P, 851 tests, the same 1 skipped; Batch Q, 866 tests, the same 1 skipped. All had 0 failures and 0 errors. The 40 Docker-only skips of Batches A to D became 41 in Batch E, with one new PostgreSQL case, and stayed 41 in Batches F and G. In Batch H the PostgreSQL tests ran against a local server (`DSP_TEST_DATABASE_URL`, section 5): 43 of them, none skipped. On the code before Batch H, one of the 41 failed there (`SharedStoreTest.aDeadReceiverIsBackedOffAsAWholeWithTheSharedOutbox`, a Batch F defect fixed in Batch H). In Batch I they ran the same way: 43, none skipped, none failed; in Batch J, 55 (12 new), none skipped, none failed; in Batch K, 60 (5 new), none skipped, none failed; in Batch L, 64 (4 new), none skipped, none failed; in Batch M, 65 (1 new), none skipped, none failed; in Batch O, 120 (55 new, 41 of them existing HTTP test classes run again on the shared database), one skipped as above, none failed; in Batch P, 123 (3 new), one skipped as above, none failed; in Batch Q, 128 (5 new, one of them the new `GroupsTest` case in its shared-database copy), one skipped as above, none failed. After Batch K the web suite still had 21 files and 129 tests (no web code changed since Batch D); after Batch L it has 21 files and 131 tests (2 new for the license clock warning); after Batch M, 24 files and 199 tests (68 new: the parity fixture, the DN parser and the DN browser); after Batch N, 25 files and 205 tests, unchanged in Batches O, P and Q. The a11y e2e suite passes 66 of 66. Details are in the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
+After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B, 526 tests; Batch C, 544 tests; Batch D, 573 tests; Batch E, 598 tests; Batch F, 632 tests; Batch G, 646 tests; Batch H, 662 tests; Batch I, 685 tests; Batch J, 715 tests; Batch K, 735 tests; Batch L, 751 tests; Batch M, 766 tests (Batch N changed no backend code); Batch O, 827 tests, 1 skipped on purpose (a hand-damaged file record has no table equivalent); Batch P, 851 tests, the same 1 skipped; Batch Q, 866 tests, the same 1 skipped (Batch R changed no backend code). All had 0 failures and 0 errors. The 40 Docker-only skips of Batches A to D became 41 in Batch E, with one new PostgreSQL case, and stayed 41 in Batches F and G. In Batch H the PostgreSQL tests ran against a local server (`DSP_TEST_DATABASE_URL`, section 5): 43 of them, none skipped. On the code before Batch H, one of the 41 failed there (`SharedStoreTest.aDeadReceiverIsBackedOffAsAWholeWithTheSharedOutbox`, a Batch F defect fixed in Batch H). In Batch I they ran the same way: 43, none skipped, none failed; in Batch J, 55 (12 new), none skipped, none failed; in Batch K, 60 (5 new), none skipped, none failed; in Batch L, 64 (4 new), none skipped, none failed; in Batch M, 65 (1 new), none skipped, none failed; in Batch O, 120 (55 new, 41 of them existing HTTP test classes run again on the shared database), one skipped as above, none failed; in Batch P, 123 (3 new), one skipped as above, none failed; in Batch Q, 128 (5 new, one of them the new `GroupsTest` case in its shared-database copy), one skipped as above, none failed. After Batch K the web suite still had 21 files and 129 tests (no web code changed since Batch D); after Batch L it has 21 files and 131 tests (2 new for the license clock warning); after Batch M, 24 files and 199 tests (68 new: the parity fixture, the DN parser and the DN browser); after Batch N, 25 files and 205 tests, unchanged in Batches O, P and Q; after Batch R, 30 files and 215 tests (10 new). The a11y e2e suite passes 66 of 66. Details are in the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md).
 
 ## 2. Regression tests to add (one per confirmed or high-confidence bug)
 
@@ -121,6 +121,11 @@ After each remediation batch (`./mvnw -B -o test`): Batch A, 495 tests; Batch B,
 | ENT-13 | **Added (Batch Q):** `SchemaReadRetryTest` | A schema read that fails is not tried again by 20 more requests (21 reads before); it is tried after 61 s and at once on an administrator's refresh; readable again, it is used |
 | ENT-17 | **Added (Batch Q):** `service/PermissionServiceTest` (3 cases), `SelfMatchTakeoverTest.theOverviewReadsTheUsersOwnEntryOnce` | Normalized DNs compare as `Dns.equal` does on 14 × 14 awkward DNs; group and user grants match as before, a subject that isn't a DN matches nothing; the kept DNs stay at or under 20,000. The overview reads the user's entry once for three definitions matched by attributes (3 times before) |
 | AUD-19 | **Added (Batch Q):** `audit/AuditOutputsTest.hecBatchesShareOneConnection`, `insecureTlsBatchesShareOneConnectionToo` | 5 plain batches arrive on one connection (already so before); 3 batches over TLS with `insecure` arrive on one connection (3 before) |
+| FE-10 | **Added (Batch R):** `web/src/components/__tests__/url-search.test.tsx` (2 cases) | The directory list's search box shows the URL's search after Back, empties after the sidebar's link to the same directory, and typing then searches for what was typed alone; the audit log's actor and target follow a link, and typing another filter doesn't bring the old actor back. A sidebar link to the audit log clears all its filters |
+| FE-09 | **Added (Batch R):** `web/src/components/__tests__/create-navigation.test.tsx` | Saving a new directory definition opens its editor with the name filled in, never "Definition not found", while the list is being read again (that read held until the test releases it) |
+| FE-15 / FE-17 | **Added (Batch R):** `web/src/components/__tests__/error-states.test.tsx` (5 cases) | A 503 reading a group shows the server's message and *Try again*, not "Group not found"; trying again on a 404 shows "Group not found". Page 5 of 30 entries says "Nothing on this page" and goes to page 2; page 3 of none goes to page 1 and the ordinary empty state. Copying a DN: copied, refused and without a clipboard each give a message; a refused copy of the installation id too |
+| FE-11 | **Added (Batch R):** `web/src/components/__tests__/schema-filter.test.tsx` (passes before and after: it checks behaviour, not speed; speed is B-13) | Lists sorted by name; the filter matches names in any case, OIDs and descriptions, applies to the open tab and carries over to the other; "No matches."; the source filter; choosing a row shows it |
+| FE-14 | **Added (Batch R):** `web/src/components/__tests__/dashboard-preview.test.tsx` | Two moves in the dashboard editor change the order and keep the results with no new evaluation request (one before); duplicating a chart sends exactly one, for 4 charts |
 
 Scratch reproduction used for FE-01 (MembersCard) during the audit. It failed before the fix (now covered by `modal-focus.test.tsx`):
 
@@ -211,6 +216,7 @@ For production-like runs, use k6 or Gatling with the same request mix. The scrip
 | B-10 | Metrics hostile input | Section 2 MET-01 test via API (4 hostile + 1 benign) | Benign job stays `queued` for over 15 s; 4 threads at about 90–100% CPU | Benign job completes; hostile requests refused or bounded. **After Batch B (measured):** each hostile widget refused in 7–78 ms ("Repetition counts above 1000 are not allowed"); the benign count answered in 15 ms; the server process at 0.0% CPU afterwards. `(?:(?:\z){1000}){1000}`, chained `(?:$\|$)` groups and `(a*)*b` were refused too |
 | B-11 | Anonymous flood | 500 anonymous `POST /api/x<i>` without `X-DSP-Request`; count new audit lines | +500 lines (380,390 bytes) in 1.21 s | At most 2 lines |
 | B-12 | Sign-in flood | 300 distinct-username logins, then 200 for one username; count audit lines and throttle map size | +300 and +201 audit lines | Limited by the token bucket; audit lines bounded per key per window. **After Batch B (measured, limit 30/min):** 300 distinct names: 30 × 401 and 270 × 429 (`Retry-After: 2`), +31 audit lines in 0.99 s. 200 for one name: 1 × 401 and 199 × 429, +1 line. When the 60 s window closed: 1 collapsed `auth.login` event with `count` 468 |
+| B-13 | Schema filter typing (FE-11) | Section 3.5: Playwright, production build, the demo directory's schema copied up to 1,500 attribute types and 280 object classes, CPU 4×, 8 keys typed at 120 ms each on the *Attribute types* tab; Event Timing per interaction | Not measured in the audit. **Before Batch R (6 runs):** keystroke median 96, 104, 96, then 96, 104, 80 ms; slowest 232, 208, 216, then 144, 224, 312 ms; long tasks 592, 557, 562, then 509, 698, 574 ms; list final 37–83 ms after the last key | A keystroke's median under 50 ms and the slowest under 150 ms, with the final list no later than before. **After Batch R (partly met, 9 runs):** median 32, 40, 40; 56, 56, 40; 48, 72, 32 ms (under 50 in 6 of 9); slowest 120, 112, 96; 136, 200, 88; 88, 160, 112 ms (under 150 in 7 of 9); long tasks 0–280 ms; list final 42–72 ms after the last key. The second set alternated old and new builds; the third used the script in section 3.5 as written. Run-to-run spread is large: compare sets measured together |
 
 ### 3.4 B-9 first-load script (Batch N)
 
@@ -261,6 +267,68 @@ const median = (xs) => { const s = [...xs].sort((a, b) => a - b), m = s.length >
 ```
 
 For the release scenarios of Batch N, build the client twice with a visible string changed in between, serve the first build, open a page, replace the served files with the second build, then click a link to an administration page (the tab should reload once at that address) or load the page again in the same context (only the changed files should be fetched; check nginx's access log).
+
+### 3.5 B-13 schema filter script (Batch R)
+
+Build the client (`npm run build -w web`), serve it with `npx vite preview --port 8080` (it forwards `/api` to the demo server on 3001), and run `node schema-typing.cjs http://localhost:8080 <label>` with `DSP_DEMO_PASSWORD` set as for B-9. To compare two versions, build each with `--outDir` to its own folder and serve them side by side with `vite preview --outDir <folder> --port <port>`.
+
+```js
+// schema-typing.cjs: typing in the schema filter with an Active Directory-sized schema, CPU 4x.
+const { chromium } = require('playwright');
+const [base, label] = process.argv.slice(2);
+function inflate(body) { // copies of the demo schema's entries under new names, up to the target sizes
+  const grow = (list, target, prefix) => {
+    const seed = list.slice();
+    for (let i = 0; list.length < target; i++) {
+      const src = seed[i % seed.length];
+      list.push({ ...src, oid: `${src.oid}.9${i}`, names: [`${prefix}${i}${src.names[0]}`], source: 'server' });
+    }
+  };
+  grow(body.merged.attributeTypes, 1500, 'msExch');
+  grow(body.merged.objectClasses, 280, 'msDS');
+  return body;
+}
+(async () => {
+  const browser = await chromium.launch();
+  const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
+  await page.route('**/api/admin/schema', async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: inflate(await res.json()) });
+  });
+  await page.goto(`${base}/login`);
+  await page.getByLabel('Username').fill('admin');
+  await page.getByLabel('Password').fill(process.env.DSP_DEMO_PASSWORD);
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('navigation').first().waitFor();
+  await page.goto(`${base}/admin/schema`);
+  await page.getByRole('tab', { name: /Attribute types/ }).click();
+  await page.getByRole('region', { name: 'Attribute types' }).locator('tbody tr').nth(1000).waitFor({ state: 'attached' });
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send('Emulation.setCPUThrottlingRate', { rate: 4 });
+  await page.evaluate(() => {
+    window.__events = []; window.__long = 0;
+    new PerformanceObserver((l) => { for (const e of l.getEntries()) if (e.interactionId) window.__events.push([e.interactionId, e.duration]); })
+      .observe({ type: 'event', durationThreshold: 16 });
+    new PerformanceObserver((l) => { for (const e of l.getEntries()) window.__long += e.duration; }).observe({ type: 'longtask' });
+  });
+  await page.getByLabel('Filter schema').click();
+  const text = 'msexch12';
+  await page.keyboard.type(text, { delay: 120 });
+  const typed = Date.now();
+  await page.waitForFunction((f) => {
+    const names = [...document.querySelectorAll('[aria-label="Attribute types"] tbody tr td:first-child strong')].map((n) => n.textContent.toLowerCase());
+    return names.length > 0 && names.every((n) => n.includes(f));
+  }, text, { polling: 16, timeout: 60000 });
+  const settled = Date.now() - typed;
+  await page.waitForTimeout(500);
+  const { events, long } = await page.evaluate(() => ({ events: window.__events, long: window.__long }));
+  const byId = new Map();
+  for (const [id, d] of events) byId.set(id, Math.max(byId.get(id) || 0, d));
+  const d = [...byId.values()].sort((a, b) => a - b);
+  console.log(JSON.stringify({ label, medianMs: d[d.length >> 1], maxMs: d.at(-1), longTaskMs: Math.round(long), settleAfterLastKeyMs: settled }));
+  await browser.close();
+})();
+```
 
 ## 4. Profiling instructions
 
