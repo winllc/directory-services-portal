@@ -70,6 +70,18 @@ import { ApiError, api, dnParam, qs, responseError } from './client';
 import { watchJob } from '../lib/jobWatch';
 import { saveBlob } from '../lib/csv';
 
+/**
+ * What ad-hoc chart results depend on (FE-14): each chart's query, by id, whatever the charts'
+ * order, titles, descriptions, chart types or widths (the server reads none of them). Before, the key
+ * was the whole list: moving a chart in the dashboard editor, or renaming one, asked the server for
+ * every chart again.
+ */
+function evaluationKey(widgets: MetricWidget[]) {
+  return widgets
+    .map(({ title: _title, description: _description, chart: _chart, width: _width, ...query }) => query)
+    .sort((a, b) => (a.id ?? '').localeCompare(b.id ?? ''));
+}
+
 export const keys = {
   info: ['info'] as const,
   license: ['license'] as const,
@@ -97,7 +109,7 @@ export const keys = {
   dashboards: ['metrics', 'dashboards'] as const,
   dashboard: (id: string) => ['metrics', 'dashboard', id] as const,
   dashboardResults: (id: string) => ['metrics', 'dashboard-results', id] as const,
-  evaluate: (widgets: MetricWidget[]) => ['metrics', 'evaluate', widgets] as const,
+  evaluate: (widgets: MetricWidget[]) => ['metrics', 'evaluate', evaluationKey(widgets)] as const,
   analyses: ['admin', 'analyses'] as const,
   analysis: (id: string) => ['admin', 'analysis', id] as const,
   analysisResult: (id: string) => ['admin', 'analysis-result', id] as const,
@@ -381,6 +393,15 @@ export const useForms = () => useQuery({ queryKey: keys.forms, queryFn: () => ap
 
 export type FormInput = Omit<FormDefinition, 'id' | 'createdAt' | 'updatedAt'>;
 
+/**
+ * Puts a saved item into its cached list before the list is read again (FE-09). The editor
+ * navigates to a new item's page as soon as it is created; that page looked for it in the list
+ * still cached, found nothing and showed "not found" until the list came back.
+ */
+function seedList<T extends { id: string }>(qc: ReturnType<typeof useQueryClient>, key: readonly unknown[], item: T) {
+  qc.setQueryData<T[]>(key, (list) => (list ? [...list.filter((x) => x.id !== item.id), item] : list));
+}
+
 export function useFormMutations() {
   const qc = useQueryClient();
   const onSuccess = () => {
@@ -389,11 +410,15 @@ export function useFormMutations() {
     qc.invalidateQueries({ queryKey: ['definition'] });
     qc.invalidateQueries({ queryKey: keys.me });
   };
+  const onSaved = (r: { form: FormDefinition }) => {
+    seedList(qc, keys.forms, r.form);
+    onSuccess();
+  };
   return {
-    create: useMutation({ mutationFn: (f: FormInput) => api.post<{ form: FormDefinition; warnings: string[] }>('/api/admin/forms', f), onSuccess }),
+    create: useMutation({ mutationFn: (f: FormInput) => api.post<{ form: FormDefinition; warnings: string[] }>('/api/admin/forms', f), onSuccess: onSaved }),
     update: useMutation({
       mutationFn: ({ id, form }: { id: string; form: FormInput }) => api.put<{ form: FormDefinition; warnings: string[] }>(`/api/admin/forms/${id}`, form),
-      onSuccess,
+      onSuccess: onSaved,
     }),
     remove: useMutation({ mutationFn: (id: string) => api.del(`/api/admin/forms/${id}`), onSuccess }),
   };
@@ -413,11 +438,15 @@ export function useDefinitionMutations() {
     qc.invalidateQueries({ queryKey: keys.grants });
     qc.invalidateQueries({ queryKey: keys.me });
   };
+  const onSaved = (r: DirectoryDefinition) => {
+    seedList(qc, keys.adminDefinitions, r);
+    onSuccess();
+  };
   return {
-    create: useMutation({ mutationFn: (d: DefinitionInput) => api.post<DirectoryDefinition>('/api/admin/definitions', d), onSuccess }),
+    create: useMutation({ mutationFn: (d: DefinitionInput) => api.post<DirectoryDefinition>('/api/admin/definitions', d), onSuccess: onSaved }),
     update: useMutation({
       mutationFn: ({ id, def }: { id: string; def: DefinitionInput }) => api.put<DirectoryDefinition>(`/api/admin/definitions/${id}`, def),
-      onSuccess,
+      onSuccess: onSaved,
     }),
     remove: useMutation({ mutationFn: (id: string) => api.del(`/api/admin/definitions/${id}`), onSuccess }),
   };

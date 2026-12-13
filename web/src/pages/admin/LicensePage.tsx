@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { Check, Copy, KeyRound, Upload, X } from 'lucide-react';
 import type { LicenseStatus } from '@dsp/shared';
 import { useLicense, useLicenseClockReset, useLicenseUpload } from '../../api/hooks';
-import { Alert, Badge, Button, Card, ConfirmDialog, ErrorAlert, PageHeader, Spinner } from '../../components/ui';
+import { Alert, Badge, Button, Card, ConfirmDialog, ErrorAlert, PageHeader, Spinner, useToast } from '../../components/ui';
 
 const STATE_LABELS: Record<LicenseStatus['state'], string> = {
   VALID: 'Valid',
@@ -31,6 +31,7 @@ function modeTone(status: LicenseStatus) {
 
 function InstallationId({ id, error }: { id?: string; error?: string }) {
   const [copied, setCopied] = useState(false);
+  const toast = useToast();
   if (!id) return <Alert tone="danger" title="No installation id">{error ?? 'The installation id is not available.'}</Alert>;
   return (
     <div className="installation-id" role="group" aria-label="Installation id">
@@ -38,15 +39,18 @@ function InstallationId({ id, error }: { id?: string; error?: string }) {
       <Button
         size="sm"
         icon={copied ? <Check size={14} /> : <Copy size={14} />}
-        onClick={() =>
-          navigator.clipboard?.writeText(id).then(
-            () => {
-              setCopied(true);
-              setTimeout(() => setCopied(false), 2000);
-            },
-            () => setCopied(false),
-          )
-        }
+        onClick={async () => {
+          // As on the entry page: a missing or refused clipboard is reported, not silently ignored.
+          try {
+            if (!navigator.clipboard) throw new Error('No clipboard');
+            await navigator.clipboard.writeText(id);
+            setCopied(true);
+            setTimeout(() => setCopied(false), 2000);
+          } catch {
+            setCopied(false);
+            toast.error('Copy failed: select the installation id and copy it by hand.');
+          }
+        }}
       >
         {copied ? 'Copied' : 'Copy'}
       </Button>

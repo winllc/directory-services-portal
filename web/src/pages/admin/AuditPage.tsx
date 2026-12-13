@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Check,
@@ -299,12 +299,27 @@ function EventsTab() {
     setParams(p, { replace: true });
   };
 
-  // Text filters follow the URL (links from other pages) and update it once typing pauses.
+  // Text filters update the URL once typing pauses, and follow it when it changes by navigation
+  // (a link, the sidebar, Back). `written` holds each filter's value as last written or followed:
+  // only what was typed since is written. Before, every filter whose box differed from the URL was
+  // written, so a box left behind by a navigation put its old filter back on the next keystroke.
+  const written = useRef(text);
   useEffect(() => {
-    const changed = TEXT_FILTERS.filter((k) => (params.get(k) ?? '') !== debounced[k]);
-    if (changed.length) setParam(Object.fromEntries(changed.map((k) => [k, debounced[k]])));
+    const changed = TEXT_FILTERS.filter((k) => debounced[k] !== written.current[k]);
+    if (!changed.length) return;
+    written.current = { ...written.current, ...Object.fromEntries(changed.map((k) => [k, debounced[k]])) };
+    setParam(Object.fromEntries(changed.map((k) => [k, debounced[k]])));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debounced]);
+  const urlText = TEXT_FILTERS.map((k) => params.get(k) ?? '').join('\u0000');
+  useEffect(() => {
+    const fromUrl = Object.fromEntries(TEXT_FILTERS.map((k) => [k, params.get(k) ?? ''])) as typeof text;
+    const moved = TEXT_FILTERS.filter((k) => fromUrl[k] !== written.current[k]);
+    if (!moved.length) return;
+    written.current = { ...written.current, ...Object.fromEntries(moved.map((k) => [k, fromUrl[k]])) };
+    setText((t) => ({ ...t, ...Object.fromEntries(moved.map((k) => [k, fromUrl[k]])) }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlText]);
 
   const filters: AuditFilters = {
     q: params.get('q') ?? '',

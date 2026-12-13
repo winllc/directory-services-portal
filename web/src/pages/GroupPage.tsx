@@ -4,6 +4,7 @@ import { ArrowLeft, CalendarClock, ChevronLeft, ChevronRight, Download, ListPlus
 import type { AccessRequest, GroupDetail, GroupMember, GroupPeopleResolved, GroupPerson, GroupSummary } from '@dsp/shared';
 import { downloadGroupMembers, useGroup, useGroupAccessMembers, useGroupHistory, useGroupMutations, useGroupRequestsFor } from '../api/hooks';
 import { Alert, Badge, Button, Card, ConfirmDialog, EmptyState, ErrorAlert, FormRow, Modal, PageHeader, Spinner, useDebounced, useToast } from '../components/ui';
+import { ApiError } from '../api/client';
 import { useFeature } from '../lib/license';
 import { day, EndDateField, expiredText, GroupBadges, JoinButton, PersonSearch, RequestAccessDialog, RequestStatus, when } from '../components/groups/GroupParts';
 import { RequestQueue } from './GroupsPage';
@@ -18,6 +19,21 @@ export function GroupPage() {
   const editor = useFeature('directory-editor');
 
   if (group.isLoading) return <Spinner label="Loading…" />;
+  if (!group.data && group.error && !(group.error instanceof ApiError && group.error.status === 404)) {
+    // The directory or the server failed, not the group: say so, and let the user try again. Before,
+    // every failure read "Group not found", so an outage looked like a deleted group.
+    return (
+      <div className="page">
+        <Link to="/groups" className="back-link">
+          <ArrowLeft size={14} /> Group access
+        </Link>
+        <ErrorAlert error={group.error} />
+        <Button onClick={() => group.refetch()} loading={group.isFetching}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
   if (!group.data) {
     return (
       <EmptyState icon={<Users size={28} />} title="Group not found" action={<Link to="/groups">Group access</Link>}>

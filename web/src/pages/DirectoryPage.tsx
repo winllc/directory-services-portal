@@ -89,6 +89,14 @@ function DirectoryView({ slug }: { slug: string }) {
     );
   }, [debounced, setParams]);
 
+  useEffect(() => {
+    // The URL's search changed by navigation (a sidebar link, Back), not by typing: the box follows
+    // it. Before, it kept the old text, and the next keystroke searched for that text again.
+    if (q === pushed.current) return;
+    pushed.current = q;
+    setSearch(q);
+  }, [q]);
+
   const entries = useEntries(definition?.id, { q, page, pageSize: PAGE_SIZE, sort, order });
   const columns = useMemo(() => definition?.listAttributes ?? [], [definition]);
   // The labels of directory-search drop-down columns, for the whole page at once (not per row).
@@ -244,7 +252,21 @@ function DirectoryView({ slug }: { slug: string }) {
           </tbody>
         </table>
         {entries.isLoading && <Spinner />}
-        {entries.data && entries.data.entries.length === 0 && (
+        {entries.data && entries.data.entries.length === 0 && page > 1 ? (
+          // A page past the end (an old link, or entries removed since): say so and offer a way back.
+          // Before, it read "This directory is empty", and with one page left there was no pager.
+          <EmptyState
+            icon={<SearchX size={28} />}
+            title="Nothing on this page"
+            action={
+              <Button size="sm" onClick={() => setParam({ page: total > 0 && pages > 1 ? String(pages) : undefined })}>
+                {total > 0 && pages > 1 ? `Go to page ${pages}` : 'Go to page 1'}
+              </Button>
+            }
+          >
+            {`Page ${page} is past the end of the list.`}
+          </EmptyState>
+        ) : entries.data && entries.data.entries.length === 0 && (
           <EmptyState icon={<SearchX size={28} />} title={q ? 'No matches' : 'No entries yet'}>
             {q ? `Nothing matches “${q}”.` : definition.access === 'write' ? 'Create the first entry with the button above.' : 'This directory is empty.'}
           </EmptyState>
