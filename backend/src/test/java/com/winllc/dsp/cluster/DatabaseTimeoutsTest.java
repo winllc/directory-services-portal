@@ -87,9 +87,20 @@ class DatabaseTimeoutsTest {
     assertThat(ds.getLeakDetectionThreshold()).isEqualTo(60_000);
   }
 
+  /**
+   * pg_locks lists the whole server's locks, and other test contexts on the same server hold their
+   * own leader lock in their own database: only this test's database counts.
+   */
+  private static final String THIS_DATABASE = "l.database = (SELECT oid FROM pg_database WHERE datname = current_database())";
+
+  /** {@code url} with more parameters: CI's Testcontainers URL already has a query string. */
+  private static String withParameters(String url, String parameters) {
+    return url + (url.contains("?") ? "&" : "?") + parameters;
+  }
+
   @Test
   void settingsInTheUrlWin() throws Exception {
-    String url = SharedDatabaseSupport.newDatabase() + "?socketTimeout=7&options=-c%20statement_timeout%3D4000%20-c%20tcp_keepalives_idle%3D99";
+    String url = withParameters(SharedDatabaseSupport.newDatabase(), "socketTimeout=7&options=-c%20statement_timeout%3D4000%20-c%20tcp_keepalives_idle%3D99");
     HikariDataSource ds = pool(props(url, null));
     try (Connection c = ds.getConnection()) {
       assertThat(c.getNetworkTimeout()).isEqualTo(7_000);
@@ -177,7 +188,7 @@ class DatabaseTimeoutsTest {
       // Not a pooled connection: the pool has every connection to lend.
       assertThat(ds.getHikariPoolMXBean().getActiveConnections()).isZero();
       // The session holding the lock has the keepalives that free it once its replica is gone.
-      String sql = "SELECT a.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted";
+      String sql = "SELECT a.pid FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid WHERE l.locktype = 'advisory' AND l.granted AND " + THIS_DATABASE;
       Integer pid = new JdbcTemplate(ds).queryForObject(sql, Integer.class);
       try (Connection c = connections.open()) {
         assertThat(show(c, "tcp_keepalives_idle")).isEqualTo("30");
@@ -189,7 +200,7 @@ class DatabaseTimeoutsTest {
       leader.stop();
     }
     // Stopped: the session, and the lock with it, is gone.
-    Integer locks = new JdbcTemplate(ds).queryForObject("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'", Integer.class);
+    Integer locks = new JdbcTemplate(ds).queryForObject("SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND " + THIS_DATABASE, Integer.class);
     assertThat(locks).isZero();
   }
 

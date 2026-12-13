@@ -58,6 +58,23 @@ abstract class ApiTestSupport {
     return java.nio.file.Files.readString(AUDIT_FILE);
   }
 
+  @Autowired com.winllc.dsp.audit.AuditProperties auditProperties;
+
+  /**
+   * The audit outputs are appenders on the JVM-wide {@code ens.audit} logger, set up by each
+   * application context as it starts. A context of another test class started after this one
+   * (ManagementPortTest, with no audit file) leaves the logger without {@link #AUDIT_FILE}: set this
+   * context's outputs up again when that happened.
+   */
+  @BeforeEach
+  void auditOutputsOfThisContext() {
+    if (org.slf4j.LoggerFactory.getILoggerFactory() instanceof ch.qos.logback.classic.LoggerContext ctx
+        && !(ctx.getLogger(com.winllc.dsp.audit.AuditLog.LOGGER).getAppender("ENS_AUDIT_FILE") instanceof ch.qos.logback.core.FileAppender<?> file
+            && AUDIT_FILE.toAbsolutePath().toString().equals(file.getFile()))) {
+      new com.winllc.dsp.audit.AuditOutputs(auditProperties);
+    }
+  }
+
   @Autowired MockMvc mvc;
   @Autowired JsonMapper mapper;
   /** The sessions kept in the shared database (when there is one). */
