@@ -21,6 +21,14 @@ map $http_x_forwarded_proto $dsp_forwarded_proto {
 # is refused here, before the API's own per-address limit (LOGIN_RATE_LIMIT_PER_MINUTE).
 ${DSP_SIGN_IN_ZONE}
 
+# Hashed build files (/assets/*) never change, whatever the version: cached for a year and not
+# revalidated (immutable). Sent with successful answers only, so a missing file (a 404 during an
+# update) is not cached. Empty, as for every other path: no header from here.
+map $uri $dsp_asset_cache_control {
+    ~^/assets/  "public, max-age=31536000, immutable";
+    default     "";
+}
+
 server {
     listen 8080;
     server_name _;
@@ -31,8 +39,13 @@ server {
     # IMPORT_MAX_BYTES).
     client_max_body_size ${DSP_MAX_BODY_SIZE};
 
+    # Level 5 instead of nginx's 1: the app's main script is about a sixth smaller for a few
+    # milliseconds more, once per release per browser (FE-18). text/javascript is how newer MIME
+    # tables name .js files; Vary keeps a shared cache from giving gzip to a client without it.
     gzip on;
-    gzip_types text/css application/javascript application/json image/svg+xml;
+    gzip_comp_level 5;
+    gzip_vary on;
+    gzip_types text/css application/javascript text/javascript application/json image/svg+xml;
 
     # The client's address behind trusted proxies in front of this server (WEB_TRUSTED_PROXIES):
     # taken from their X-Forwarded-For, for the access log and the API's per-address limits.
@@ -47,6 +60,7 @@ server {
     add_header X-Frame-Options DENY always;
     add_header Referrer-Policy strict-origin-when-cross-origin always;
     add_header Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()" always;
+    add_header Cache-Control $dsp_asset_cache_control;
 
     # Resolve the API host at request time so the web container starts even if the API isn't
     # up yet, and follows it if its address changes.
@@ -100,9 +114,8 @@ server {
         return 429 '{"error":"Too many sign-in attempts from this address. Wait a minute, then try again.","code":"rate_limited"}';
     }
 
-    # Hashed build assets never change.
+    # Hashed build assets: cached for a year by the Cache-Control header above.
     location ^~ /assets/ {
-        expires 1y;
         try_files $uri =404;
     }
 

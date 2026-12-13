@@ -562,6 +562,13 @@ jobs:
                 grep -qi '^cache-control: no-cache' <<<"$headers" || { echo "$path: no Cache-Control: no-cache"; exit 1; }
                 grep -qi '^x-frame-options: deny' <<<"$headers" || { echo "$path: no X-Frame-Options"; exit 1; }
               done
+              # The image's own nginx compresses the hashed scripts and has browsers keep them a year
+              # (FE-18): checked here because its MIME table may name .js differently from upstream's.
+              asset="$(curl -fsS http://localhost:8080/ | grep -o '/assets/index-[^"]*\.js' | head -n 1)"
+              [ -n "$asset" ] || { echo "no script in index.html"; exit 1; }
+              headers="$(curl -fsS -o /dev/null -D - -H 'Accept-Encoding: gzip' "http://localhost:8080$asset")"
+              grep -qi '^content-encoding: gzip' <<<"$headers" || { echo "$asset: not compressed"; exit 1; }
+              grep -qi '^cache-control: public, max-age=31536000, immutable' <<<"$headers" || { echo "$asset: not cached as immutable"; exit 1; }
               # Unlicensed (the image only trusts the production key and has no license): sign-in
               # works, everything else answers license_required.
               curl -fsS -c /tmp/jar -H 'X-DSP-Request: 1' -H 'Content-Type: application/json' \
