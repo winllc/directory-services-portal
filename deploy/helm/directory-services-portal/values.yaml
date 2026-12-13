@@ -106,11 +106,22 @@ api:
     readOnlyRootFilesystem: true
     runAsNonRoot: true
 
+  # Seconds a stopping pod goes on serving before the API is told to stop: time for the Service's
+  # endpoints and the ingress controller to stop sending it requests. Without it, a rolling update
+  # answers a few requests with 502 while they catch up. 0: none.
+  preStopDelaySeconds: 5
+  # How long Kubernetes waits for the pod to stop before killing it: preStopDelaySeconds, then up
+  # to 30 s for requests in progress to finish (the API's graceful shutdown) and the rest of its
+  # shutdown (the system.stopped audit event, closing connections).
+  terminationGracePeriodSeconds: 45
+
   # Spring Boot's probes, no license or sign-in needed: liveness (the API itself) for the startup
   # and liveness probes, readiness (the directory answers, the audit log is writable, the data disk
   # has room) for the readiness probe. On the management port with metrics.enabled
   # (/actuator/health/liveness, /readiness), else on 3001 (/livez, /readyz). The startup probe
-  # allows 3 minutes for the first start (configuration seeding, audit store check).
+  # allows 3 minutes for the first start (configuration seeding, audit store check). Converting
+  # original audit files and the first import of the audit files into the database run after it
+  # has passed, while readiness is down, so they may take longer.
   startupProbe:
     enabled: true
     initialDelaySeconds: 10
@@ -181,6 +192,11 @@ web:
     # nginx writes its rendered config, pid and temp files to emptyDirs.
     readOnlyRootFilesystem: true
     runAsNonRoot: true
+
+  # As api.preStopDelaySeconds: a stopping pod goes on serving while the ingress controller
+  # catches up. Then nginx stops gracefully, finishing the requests in progress.
+  preStopDelaySeconds: 5
+  terminationGracePeriodSeconds: 40
 
   # GET / on 8080 (or HTTPS on 8443 with tls.enabled).
   livenessProbe:
@@ -523,6 +539,9 @@ audit:
   # ENS_AUDIT_STDOUT: each event as one JSON line on the API's stdout (kubectl logs, log collectors).
   stdout: true
   # ENS_AUDIT_FILE: a rolling file under /var/log/ens for a log forwarder (sidecar) to read.
+  # {host} in the path is replaced with the pod's name: with persistence shared by several pods
+  # (more than one replica, or a rolling update), each needs a file of its own, e.g.
+  # /var/log/ens/directory-portal/audit-{host}.jsonl, read by the forwarder as audit-*.jsonl.
   file:
     enabled: false
     path: /var/log/ens/directory-portal/audit.jsonl

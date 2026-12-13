@@ -82,12 +82,16 @@ public class Observability {
     };
   }
 
-  /** Audit events can be stored: changes and sign-ins are refused while they can't. */
+  /**
+   * Audit events can be stored: changes and sign-ins are refused while they can't (the store is not
+   * writable, or the audit trail is still being converted or imported at startup).
+   */
   @Bean
   HealthIndicator auditLogHealthIndicator(AuditLog audit) {
-    return () -> audit.store().writable()
-        ? Health.up().build()
-        : Health.down().withDetail("error", "The audit store is not writable or its disk is full").build();
+    return () -> {
+      String problem = audit.unavailable();
+      return problem == null ? Health.up().build() : Health.down().withDetail("error", problem).build();
+    };
   }
 
   /** {@code /actuator/prometheus} only on the management port; without one, not at all. */

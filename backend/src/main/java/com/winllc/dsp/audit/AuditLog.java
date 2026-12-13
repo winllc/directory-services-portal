@@ -69,6 +69,14 @@ public class AuditLog {
 
   private final JsonMapper mapper;
   private final AuditStore store;
+  private final FileAuditStore files;
+  private final AuditMigration migration;
+  /** The shared store, with the database; else null. */
+  private final JdbcAuditStore shared;
+  /** False until the original audit files are converted and the files copied into the database (see {@link #prepare}). */
+  private volatile boolean prepared;
+  /** What {@link #prepare} is doing, for the health details. */
+  private volatile String preparing;
   private final ObjectProvider<Licensing> licensing;
   private final ObjectProvider<MeterRegistry> meters;
   private final String version;
@@ -85,18 +93,78 @@ public class AuditLog {
     this.host = hostname();
     String configured = props.getAudit().getDir();
     Path dir = configured == null || configured.isBlank() ? Path.of(props.getDataDir()).resolve("audit") : Path.of(configured);
-    FileAuditStore files = new FileAuditStore(dir);
-    new AuditMigration(mapper, this).run(files);
+    this.files = new FileAuditStore(dir);
+    this.migration = new AuditMigration(mapper, this);
+    boolean legacy = migration.pending(files);
     if (cluster.shared()) {
       // Replicas share one chain in the database; the files of a single-instance past are copied in once.
-      JdbcAuditStore shared = new JdbcAuditStore(cluster, dir);
-      shared.importFrom(files);
+      this.shared = new JdbcAuditStore(cluster, dir);
       this.store = shared;
+      // A conflict with what the database holds stops the start here, as before; with original
+      // files still to convert, it is known only once they are (then prepare() stops it).
+      this.prepared = !legacy && !shared.importPending(files);
+    } else {
+      this.shared = null;
+      this.store = files;
+      this.prepared = !legacy;
+    }
+    if (prepared) {
+      logStore();
+    } else {
+      preparing = legacy ? CONVERTING : IMPORTING;
+      log.info("Audit store not ready yet: {} at startup", preparing.toLowerCase(java.util.Locale.ROOT));
+    }
+  }
+
+  private static final String CONVERTING = "Converting the original audit files";
+  private static final String IMPORTING = "Importing this instance's audit events into the shared database";
+
+  private void logStore() {
+    if (shared != null) {
       log.info("Audit store in the shared database; chain head seq {}", store.headSeq());
     } else {
-      this.store = files;
       log.info("Audit store at {}; chain head seq {}", store.dir(), store.headSeq());
     }
+  }
+
+  /**
+   * Converts the original audit files and copies this instance's files into the shared database,
+   * when there is any of that to do: at startup, once the server answers its liveness probe
+   * ({@link AuditPreparation}). Both can take long with years of events, and used to run while the
+   * application context was created, where a long run outlasted the startup probe: the pod was
+   * killed and the work started over, for ever (AUD-13). Meanwhile the server is not ready (the
+   * readiness check fails) and no event is stored here: they would come before the older ones.
+   *
+   * @throws IllegalStateException when this instance's audit files can't be imported (see {@link
+   *     JdbcAuditStore#importFrom}): the start fails, as it did before
+   */
+  public synchronized void prepare() {
+    if (prepared) return;
+    if (migration.pending(files)) {
+      preparing = CONVERTING;
+      migration.run(files);
+    }
+    if (shared != null) {
+      preparing = IMPORTING;
+      shared.importFrom(files);
+    }
+    prepared = true;
+    preparing = null;
+    logStore();
+  }
+
+  /** Why audit events can't be stored now (the readiness check's details); null when they can. */
+  public String unavailable() {
+    if (!prepared) {
+      String progress = shared == null ? null : shared.importProgress();
+      return (preparing != null ? preparing : "Preparing the audit trail") + (progress != null ? " (" + progress + " events)" : "")
+          + "; events are stored once this is done";
+    }
+    if (store.writable()) return null;
+    if (shared != null && shared.importUnderWay()) {
+      return "Another instance is importing its audit events into the shared database; events are stored once it is done";
+    }
+    return "The audit store is not writable or its disk is full";
   }
 
   public AuditStore store() {
@@ -128,7 +196,8 @@ public class AuditLog {
     return id;
   }
 
-  private static String hostname() {
+  /** The pod's (or machine's) name, as recorded in each event's {@code host}. */
+  static String hostname() {
     String env = System.getenv("HOSTNAME");
     if (env != null && !env.isBlank()) return env;
     try {
@@ -147,6 +216,7 @@ public class AuditLog {
    * security action that can't be undone, so it isn't performed unaudited.
    */
   public void requireWritable() {
+    if (!prepared) throw new AuditUnavailableException(unavailable());
     if (!store.writable()) throw new AuditUnavailableException("The audit log at " + store.dir() + " is not writable");
   }
 
@@ -331,6 +401,7 @@ public class AuditLog {
   private AuditStore.Stored record(AuditEvent event, Runnable alongside) {
     boolean required = AuditCatalog.mustBeRecorded(event.category(), event.action());
     try {
+      if (!prepared) throw new IOException(unavailable());
       AuditStore.Stored stored = store.append(event, alongside, s -> emit(s.line()));
       count(event);
       return stored;

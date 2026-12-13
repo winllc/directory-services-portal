@@ -26,7 +26,10 @@ import org.springframework.stereotype.Component;
  *   <li>stdout ({@code ENS_AUDIT_STDOUT}, on by default): one raw JSON line per event, for Docker
  *       logging drivers and the Splunk Universal Forwarder;
  *   <li>a file ({@code ENS_AUDIT_FILE}, off when empty): rolled daily and at 100 MB, keeping
- *       {@code ENS_AUDIT_FILE_KEEP} days of files (default 30).
+ *       {@code ENS_AUDIT_FILE_KEEP} days of files (default 30). {@code {host}} in its path is
+ *       replaced with the host (pod) name: replicas sharing a volume each write and roll a file of
+ *       their own, where several processes appending to and rolling one file lose and mix lines
+ *       (AUD-14).
  * </ul>
  *
  * The monthly store files are not this file: they are never rotated or deleted (except by
@@ -45,9 +48,19 @@ public class AuditOutputs {
   public AuditOutputs(AuditProperties props) {
     this.props = props;
     this.stdout = props.isStdout();
-    this.file = props.getFile() == null || props.getFile().isBlank() ? null : props.getFile().trim();
+    this.file = props.getFile() == null || props.getFile().isBlank() ? null : withHost(props.getFile().trim(), AuditLog.hostname());
     configure();
   }
+
+  /** {@code {host}} replaced with the host name, kept to characters safe in a file name. */
+  static String withHost(String path, String host) {
+    if (!path.contains(HOST)) return path;
+    String safe = host == null || host.isBlank() ? "unknown" : host.replaceAll("[^A-Za-z0-9._-]", "_");
+    if (safe.startsWith(".")) safe = "_" + safe.substring(1);
+    return path.replace(HOST, safe);
+  }
+
+  static final String HOST = "{host}";
 
   public boolean stdoutEnabled() {
     return stdout;

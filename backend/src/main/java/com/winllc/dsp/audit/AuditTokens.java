@@ -81,6 +81,7 @@ public class AuditTokens {
 
   private final Path file;
   private final JsonMapper mapper;
+  private final tools.jackson.databind.JavaType tokensType;
   private final SharedDocuments shared;
   /** The tokens as stored; changed under this object's lock. */
   private final List<Token> tokens = new ArrayList<>();
@@ -105,6 +106,7 @@ public class AuditTokens {
   AuditTokens(Path file, JsonMapper mapper, SharedDocuments shared) {
     this.file = file;
     this.mapper = mapper;
+    this.tokensType = mapper.getTypeFactory().constructType(new TypeReference<List<Token>>() {});
     this.shared = shared;
     this.refreshMillis = shared == null ? 0 : shared.refresh().toMillis();
     synchronized (this) {
@@ -223,7 +225,8 @@ public class AuditTokens {
       use(shared.update(DOCUMENT, current -> {
         List<Token> list = current == null ? new ArrayList<>() : parse(current);
         change.accept(list);
-        return mapper.writeValueAsString(list);
+        // A newer release's fields are kept through a change made here during an upgrade (CLU-02).
+        return com.winllc.dsp.cluster.UnknownFields.keep(mapper, tokensType, current, mapper.writeValueAsString(list));
       }));
     } catch (RuntimeException e) {
       throw new IOException("Could not store the audit API tokens: " + e.getMessage(), e);

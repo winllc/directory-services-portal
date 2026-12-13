@@ -30,7 +30,12 @@ import org.springframework.transaction.support.TransactionTemplate;
  *
  * <p>On the first start with the database the file store's events (after any legacy migration)
  * are copied in unchanged, so the chain carries on from the same head; the files are left as they
- * were.
+ * were. The copy is made {@value #IMPORT_CHUNK} events per transaction, at startup but after the
+ * server answers its liveness probe (see {@link AuditLog#prepare}), and an interrupted copy carries
+ * on where it stopped (AUD-13): before, it was one transaction inside startup, so a long history
+ * outlasted the startup probe, was killed, rolled back and started over, for ever. While a copy is
+ * under way, the import marker says so and no replica appends (each checks the marker under the
+ * append lock until it has seen the copy finished): the chain can't fork.
  */
 public class JdbcAuditStore extends AuditStore {
   private static final Logger log = LoggerFactory.getLogger(JdbcAuditStore.class);
@@ -66,56 +71,175 @@ public class JdbcAuditStore extends AuditStore {
     this.dir = dir.toAbsolutePath();
   }
 
-  /** The {@code dsp_document} row recording which local audit chain was imported (its head). */
+  /**
+   * The {@code dsp_document} row recording which local audit chain was imported: its head
+   * ({@code seq:hash}), or {@value #IMPORTING} and that head while the copy is under way.
+   */
   static final String IMPORT_MARKER = "import/audit";
+  /** The import marker's prefix while a copy is under way. */
+  static final String IMPORTING = "importing ";
+  /** Events copied per transaction when importing the file store (AUD-13). */
+  static final int IMPORT_CHUNK = 10_000;
+  private static final String INSERT = "INSERT INTO dsp_audit_event (seq, event_month, line) VALUES (?, ?, ?)";
+
+  /** Set once this replica has seen the table hold events and no copy under way: no copy can start after that. */
+  private volatile boolean importSettled;
+  /** Whether a copy was under way when last checked (for the health details). */
+  private volatile boolean importUnderWay;
+  /** Progress of a copy made here: events copied, and how many there are. */
+  private volatile long importCopied;
+  private volatile long importTotal;
+
+  private enum ImportPlan { NONE, START, RESUME }
 
   /** The {@code dsp_document} row where retention records how far it pruned: {@code seq:hash}. */
   static final String PRUNED_MARKER = "audit/pruned";
 
   /**
+   * Whether this instance's audit files are still to be copied into the database: quick, made at
+   * startup so that a conflict stops it at once (see {@link #importFrom}).
+   *
+   * @throws IllegalStateException as {@link #importFrom}
+   */
+  public boolean importPending(FileAuditStore files) {
+    ImportPlan plan = tx.execute(status -> {
+      cluster.lockForTransaction(LOCK);
+      return plan(files, false);
+    });
+    return plan != ImportPlan.NONE;
+  }
+
+  /**
    * Copies the file store's events in when the table is still empty (first start with the
-   * database) and records which chain it was (the import marker). Returns how many were imported.
+   * database), or carries on with a copy that was interrupted, and records which chain it was (the
+   * import marker). Returns how many were copied now.
    *
    * @throws IllegalStateException when this instance has local audit events the shared store
    *     doesn't hold (another instance started on the database first, or these files were written
    *     after the import): starting would silently drop them
    */
   public long importFrom(FileAuditStore files) {
-    if (files.headSeq() == 0) return 0;
-    String localHead = files.headSeq() + ":" + files.headHash();
-    Long imported = tx.execute(status -> {
+    ImportPlan plan = tx.execute(status -> {
       cluster.lockForTransaction(LOCK);
-      Long existing = jdbc.queryForObject("SELECT count(*) FROM dsp_audit_event", Long.class);
-      List<String> marker = jdbc.queryForList("SELECT content FROM dsp_document WHERE name = ?", String.class, IMPORT_MARKER);
-      if (existing != null && existing > 0) {
-        if (!marker.isEmpty() && marker.get(0).equals(localHead)) return 0L;
-        throw new IllegalStateException("Refusing to start: the shared database's audit store already holds events, but the "
-            + files.headSeq() + " audit events in " + files.dir() + " were " + (marker.isEmpty() ? "never imported" : "not the ones imported")
-            + ". Upgrade a single instance to the database first, with its data volume, so it imports them; or, if these files"
-            + " are an outdated copy, move them out of " + files.dir() + " (keep them as an archive) and start again.");
-      }
-      List<Object[]> batch = new ArrayList<>();
-      long[] count = {0};
-      files.scanOldestFirst(s -> {
-        if (s.seq() < 0) return true;
-        batch.add(new Object[] {s.seq(), monthOf(s.time()), s.line()});
-        count[0]++;
-        if (batch.size() >= PAGE) {
-          jdbc.batchUpdate("INSERT INTO dsp_audit_event (seq, event_month, line) VALUES (?, ?, ?)", batch);
-          batch.clear();
-        }
+      return plan(files, true);
+    });
+    if (plan == ImportPlan.NONE) return 0;
+    importUnderWay = true;
+    String localHead = files.headSeq() + ":" + files.headHash();
+    // Interrupted before: what is in the table was copied from these files, in order.
+    long after = plan == ImportPlan.RESUME ? headSeq() : 0;
+    String lastCopied = after > 0 ? jdbc.queryForObject("SELECT line FROM dsp_audit_event WHERE seq = ?", String.class, after) : null;
+    importTotal = Math.max(0, files.headSeq() - after);
+    importCopied = 0;
+    if (after > 0) log.info("Carrying on with the import of the audit events in {} into the shared database after seq {}", files.dir(), after);
+    List<Object[]> chunk = new ArrayList<>();
+    long[] copied = {0};
+    boolean[] matches = {lastCopied == null};
+    files.scanOldestFirst(s -> {
+      if (s.seq() < 0) return true;
+      if (s.seq() <= after) {
+        if (s.seq() == after) matches[0] = s.line().equals(lastCopied);
         return true;
-      });
-      if (!batch.isEmpty()) jdbc.batchUpdate("INSERT INTO dsp_audit_event (seq, event_month, line) VALUES (?, ?, ?)", batch);
+      }
+      if (!matches[0]) return false;
+      chunk.add(new Object[] {s.seq(), monthOf(s.time()), s.line()});
+      if (chunk.size() >= IMPORT_CHUNK) {
+        insertChunk(chunk);
+        copied[0] += chunk.size();
+        importCopied = copied[0];
+        chunk.clear();
+      }
+      return true;
+    });
+    if (!matches[0]) {
+      throw new IllegalStateException("Refusing to start: the audit events imported into the shared database so far (up to seq " + after
+          + ") are not the ones in " + files.dir() + ", whose import was interrupted. Restore the files the import started from, or"
+          + " empty dsp_audit_event and remove the " + IMPORT_MARKER + " row of dsp_document to import these again.");
+    }
+    tx.executeWithoutResult(status -> {
+      cluster.lockForTransaction(LOCK);
+      insertRows(chunk);
       jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO UPDATE SET content = EXCLUDED.content,"
           + " version = dsp_document.version + 1, updated_at = now()", IMPORT_MARKER, localHead);
       PrunedThrough pruned = files.prunedThrough();
       if (pruned != null) recordPrunedThrough(pruned);
-      return count[0];
     });
-    long n = imported == null ? 0 : imported;
-    if (n > 0) log.info("Imported {} audit events (up to seq {}) from {} into the shared database", n, files.headSeq(), files.dir());
-    return n;
+    copied[0] += chunk.size();
+    importCopied = copied[0];
+    importUnderWay = false;
+    if (copied[0] > 0) log.info("Imported {} audit events (up to seq {}) from {} into the shared database", copied[0], files.headSeq(), files.dir());
+    return copied[0];
+  }
+
+  /**
+   * What {@link #importFrom} has to do, under the append lock; with {@code begin}, a copy to start
+   * is recorded as under way (before any event is copied, so no replica appends meanwhile).
+   */
+  private ImportPlan plan(FileAuditStore files, boolean begin) {
+    if (files.headSeq() == 0) return ImportPlan.NONE;
+    String localHead = files.headSeq() + ":" + files.headHash();
+    String marker = importMarker();
+    if (localHead.equals(marker)) return ImportPlan.NONE;
+    if ((IMPORTING + localHead).equals(marker)) return ImportPlan.RESUME;
+    // Whether the table holds anything: not a count of millions of rows at every start.
+    boolean empty = jdbc.queryForList("SELECT 1 FROM dsp_audit_event LIMIT 1", Integer.class).isEmpty();
+    if (!empty || (marker != null && marker.startsWith(IMPORTING))) {
+      String why = !empty
+          ? "already holds events, but the " + files.headSeq() + " audit events in " + files.dir() + " were "
+              + (marker == null ? "never imported" : "not the ones imported")
+          : "is importing the audit events of another instance";
+      throw new IllegalStateException("Refusing to start: the shared database's audit store " + why
+          + ". Upgrade a single instance to the database first, with its data volume, so it imports them; or, if these files"
+          + " are an outdated copy, move them out of " + files.dir() + " (keep them as an archive) and start again.");
+    }
+    if (begin) {
+      jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO UPDATE SET content = EXCLUDED.content,"
+          + " version = dsp_document.version + 1, updated_at = now()", IMPORT_MARKER, IMPORTING + localHead);
+    }
+    return ImportPlan.START;
+  }
+
+  private String importMarker() {
+    List<String> rows = jdbc.queryForList("SELECT content FROM dsp_document WHERE name = ?", String.class, IMPORT_MARKER);
+    return rows.isEmpty() ? null : rows.get(0);
+  }
+
+  private void insertChunk(List<Object[]> rows) {
+    tx.executeWithoutResult(status -> {
+      cluster.lockForTransaction(LOCK);
+      insertRows(rows);
+    });
+  }
+
+  private void insertRows(List<Object[]> rows) {
+    for (int from = 0; from < rows.size(); from += PAGE) {
+      jdbc.batchUpdate(INSERT, rows.subList(from, Math.min(rows.size(), from + PAGE)));
+    }
+  }
+
+  /** "copied of total" while this replica copies its files in; null otherwise. */
+  String importProgress() {
+    return importTotal == 0 || !importUnderWay ? null : importCopied + " of " + importTotal;
+  }
+
+  /** Whether a copy of audit files into the database (by any replica) was under way when last checked. */
+  boolean importUnderWay() {
+    return importUnderWay;
+  }
+
+  /**
+   * Refuses an append while a copy is under way (its events would fork the chain); once the table
+   * holds events and no copy is under way, never checked again.
+   */
+  private void refuseWhileImporting(boolean hasEvents) {
+    String marker = importMarker();
+    boolean underWay = marker != null && marker.startsWith(IMPORTING);
+    importUnderWay = underWay;
+    if (underWay) {
+      throw new IllegalStateException("The audit trail is being imported into the shared database; events can be stored once that"
+          + " is done");
+    }
+    if (hasEvents) importSettled = true;
   }
 
   @Override
@@ -148,8 +272,14 @@ public class JdbcAuditStore extends AuditStore {
   @Override
   public boolean writable() {
     try {
-      jdbc.queryForObject("SELECT 1", Integer.class);
-      return true;
+      if (importSettled) {
+        jdbc.queryForObject("SELECT 1", Integer.class);
+        return true;
+      }
+      // Not while audit files are being imported: appends are refused meanwhile.
+      String marker = importMarker();
+      importUnderWay = marker != null && marker.startsWith(IMPORTING);
+      return !importUnderWay;
     } catch (DataAccessException e) {
       return false;
     }
@@ -186,6 +316,7 @@ public class JdbcAuditStore extends AuditStore {
         jdbc.execute("SET LOCAL lock_timeout = '" + LOCK_TIMEOUT + "'");
         cluster.lockForTransaction(LOCK);
         Stored head = head();
+        if (!importSettled) refuseWhileImporting(head != null);
         long seq = head == null ? 1 : head.seq() + 1;
         String prev = head == null ? AuditJson.GENESIS : AuditJson.hashOf(head.line());
         AuditEvent chained = event.chained(seq, prev);

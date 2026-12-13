@@ -48,3 +48,6 @@ USER 1001
 EXPOSE 8080 8443
 ENTRYPOINT ["/usr/local/bin/dsp-entrypoint.sh"]
 CMD ["nginx", "-g", "daemon off;"]
+# nginx stops at once on SIGTERM, dropping the requests in progress; on SIGQUIT it finishes them
+# first (a pod stopping during a rolling update, docker stop).
+STOPSIGNAL SIGQUIT

@@ -282,12 +282,20 @@ class AuditChainTest {
     assertThat((String) d.get("long")).hasSize(1000);
   }
 
+  /** An audit log as the application starts it: made, then prepared (its startup task). */
   static AuditLog newLog(Path auditDir) {
+    AuditLog log = unpreparedLog(auditDir, com.winllc.dsp.cluster.Cluster.standalone());
+    log.prepare();
+    return log;
+  }
+
+  /** An audit log as it is before its startup task has run. */
+  static AuditLog unpreparedLog(Path auditDir, com.winllc.dsp.cluster.Cluster cluster) {
     PortalProperties props = new PortalProperties();
     props.getAudit().setDir(auditDir.toString());
     StaticListableBeanFactory none = new StaticListableBeanFactory();
     return new AuditLog(MAPPER, props, none.getBeanProvider(BuildProperties.class), none.getBeanProvider(Licensing.class),
-        none.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class), com.winllc.dsp.cluster.Cluster.standalone());
+        none.getBeanProvider(io.micrometer.core.instrument.MeterRegistry.class), cluster);
   }
 
   static Instant at(String s) {

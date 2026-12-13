@@ -107,4 +107,18 @@ class AuditTokensConcurrencyTest {
     assertThat(tokens.authenticate(secret)).isNull();
     assertThat(tokens.list()).isEmpty();
   }
+
+  @Test
+  void aRevocationOnAnOlderReplicaKeepsTheNewerReleasesFields() throws Exception {
+    // A newer release stored a field this one doesn't read; revoking here keeps it (CLU-02).
+    JsonMapper lenient = JsonMapper.builder().disable(tools.jackson.databind.DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES).build();
+    docs = new GatedDocuments(Duration.ZERO);
+    docs.write(AuditTokens.DOCUMENT, "[{\"id\":\"t1\",\"name\":\"siem\",\"hash\":\"x\",\"prefix\":\"ensat_ab\",\"createdBy\":\"admin\","
+        + "\"createdAt\":\"2026-01-01T00:00:00Z\",\"allowedNetworks\":[\"10.0.0.0/8\"]}]", 5);
+    AuditTokens tokens = new AuditTokens(dir.resolve(AuditTokens.FILE), lenient, docs);
+    tokens.revoke("t1", "admin");
+    var doc = lenient.readTree(docs.get(AuditTokens.DOCUMENT).content());
+    assertThat(doc.at("/0/revokedBy").asString()).isEqualTo("admin");
+    assertThat(doc.at("/0/allowedNetworks/0").asString()).isEqualTo("10.0.0.0/8");
+  }
 }

@@ -14,6 +14,7 @@ import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import tools.jackson.core.type.TypeReference;
+import tools.jackson.databind.JavaType;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -27,6 +28,10 @@ import tools.jackson.databind.json.JsonMapper;
  * (as the configuration does), while the others go on with the copy they have (CLU-01). Before,
  * every read (every API token check) waited in turn on one lock for a query to the database. A
  * change on this replica is seen by its next read at once.
+ *
+ * <p>A change keeps the fields of the stored items that this release doesn't read, as a newer
+ * release writes them during a rolling upgrade (CLU-02): see {@link UnknownFields}. Items are
+ * matched by their {@code id}, or by the key fields given.
  */
 public final class SharedJsonList<T> {
   private static final Logger log = LoggerFactory.getLogger(SharedJsonList.class);
@@ -38,16 +43,26 @@ public final class SharedJsonList<T> {
   private final Path file;
   private final JsonMapper mapper;
   private final TypeReference<List<T>> type;
+  private final JavaType javaType;
+  private final List<List<String>> keys;
   private final SharedDocuments shared;
   private final long refreshMillis;
   private final AtomicReference<Snapshot<T>> snapshot = new AtomicReference<>(new Snapshot<>(List.of(), 0, 0));
   private final ReentrantLock checking = new ReentrantLock();
 
   public SharedJsonList(String document, Path file, JsonMapper mapper, Cluster cluster, TypeReference<List<T>> type) {
+    this(document, file, mapper, cluster, type, UnknownFields.DEFAULT_KEYS);
+  }
+
+  /** @param keys how a stored item is matched with the changed one, to keep what this release doesn't read */
+  public SharedJsonList(String document, Path file, JsonMapper mapper, Cluster cluster, TypeReference<List<T>> type,
+      List<List<String>> keys) {
     this.document = document;
     this.file = file;
     this.mapper = mapper;
     this.type = type;
+    this.javaType = mapper.getTypeFactory().constructType(type);
+    this.keys = keys;
     this.shared = cluster.shared() ? cluster.documents() : null;
     this.refreshMillis = shared == null ? 0 : shared.refresh().toMillis();
     load();
@@ -139,7 +154,7 @@ public final class SharedJsonList<T> {
         use(shared.update(document, current -> {
           List<T> list = current == null ? new ArrayList<>() : parse(current);
           change.accept(list);
-          return mapper.writeValueAsString(list);
+          return UnknownFields.keep(mapper, javaType, keys, current, mapper.writeValueAsString(list));
         }));
       } catch (RuntimeException e) {
         throw new IOException("Could not store " + document + ": " + e.getMessage(), e);

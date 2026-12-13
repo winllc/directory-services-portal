@@ -300,6 +300,15 @@ true
 {{- fail "api.replicaCount > 1 with audit.file.persistence ReadWriteOnce: use ReadWriteMany or no persistence for the audit file (the audit store itself is in the database)" -}}
 {{- end -}}
 {{- end -}}
+{{- range $tier := list "api" "web" -}}
+{{- $t := index $.Values $tier -}}
+{{- if le (int $t.terminationGracePeriodSeconds) (int $t.preStopDelaySeconds) -}}
+{{- fail (printf "%s.terminationGracePeriodSeconds must be longer than %s.preStopDelaySeconds, with time left for the shutdown itself" $tier $tier) -}}
+{{- end -}}
+{{- end -}}
+{{- if and .Values.audit.file.enabled .Values.audit.file.persistence.enabled (not (contains "{host}" .Values.audit.file.path)) (or (gt (int .Values.api.replicaCount) 1) (eq (include "dsp.apiStrategy" .) "RollingUpdate")) -}}
+{{- fail "audit.file.persistence is shared by more than one API pod (several replicas, or old and new pods during a rolling update), and they would all write and roll the same audit file: put {host} in audit.file.path (e.g. /var/log/ens/directory-portal/audit-{host}.jsonl), so each pod writes its own, and have the forwarder read audit-*.jsonl" -}}
+{{- end -}}
 {{- if and .Values.database.url (not (hasPrefix "jdbc:postgresql://" .Values.database.url)) -}}
 {{- fail "database.url must be a PostgreSQL JDBC URL: jdbc:postgresql://host:5432/database" -}}
 {{- end -}}

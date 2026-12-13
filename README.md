@@ -1344,7 +1344,7 @@ nor is a save that changes nothing.
 | Variable | Default | Meaning |
 |---|---|---|
 | `ENS_AUDIT_STDOUT` | `true` | each event as one raw JSON line on stdout (logger `ens.audit`, its own appender, no log prefix) |
-| `ENS_AUDIT_FILE` | empty (off) | also a rolling file, e.g. `/var/log/ens/directory-portal/audit.jsonl` (rolled daily and at 100 MB) |
+| `ENS_AUDIT_FILE` | empty (off) | also a rolling file, e.g. `/var/log/ens/directory-portal/audit.jsonl` (rolled daily and at 100 MB). `{host}` in the path is replaced with the host (pod) name: instances that share the directory need a file each, e.g. `audit-{host}.jsonl` |
 | `ENS_AUDIT_FILE_KEEP` | `30` | days of rolled files kept |
 | `ENS_AUDIT_RETENTION_DAYS` | `0` (keep forever) | a daily job deletes older events that every enabled output has delivered, never the newest, and records `audit.pruned`. An event stamped later than events recorded after it (a clock that was ahead) is deleted with them. When events older than the period have to stay, because an output has not delivered them or a long run of events carries later times, it records `audit.retention-blocked` |
 | `ENS_AUDIT_SPLUNK_URL` | empty (off) | Splunk HTTP Event Collector, e.g. `https://splunk.example:8088` |
@@ -1714,7 +1714,13 @@ upgrades its tables itself (Flyway, `backend/src/main/resources/db/migration`; t
   holds whichever instance a request reaches.
 - **Configuration** is a versioned document: a change locks it, applies to the latest version and
   writes the next, so changes made on different instances at once are applied one after the
-  other, never lost; other instances read the new version within `DSP_CONFIG_REFRESH`.
+  other, never lost; other instances read the new version within `DSP_CONFIG_REFRESH`. During a
+  rolling upgrade, a change made on an instance still on the older release keeps the settings
+  only the newer release knows (in the configuration, API tokens, webhooks, access requests and
+  audit API tokens): what the older release doesn't read is written back as it was. A
+  configuration stored by a newer release in a format the older one doesn't know is read but not
+  changed there: configuration changes on the older instances fail (`409`, code
+  `configuration_newer`) until they are upgraded.
 - **The audit store** is one hash chain in `dsp_audit_event` (appends are serialized by a database
   lock), with the same lines and verification as the files. Audit API tokens and forwarder
   cursors are shared too. The Splunk and syslog forwarders run on one elected instance (another
@@ -1764,7 +1770,13 @@ upgrades its tables itself (Flyway, `backend/src/main/resources/db/migration`; t
 `DSP_DATABASE_*` variables and restart the single instance with its data volume still mounted. The first start imports
 `portal-config.json`, the audit files (the chain carries on from the same head), the audit API
 tokens and forwarder cursors and, when first read, the saved analysis results, and logs an
-`Imported ...` line for each, and records what it imported. An instance that later finds the
+`Imported ...` line for each, and records what it imported. The audit files are copied once the
+instance answers its liveness check (`/livez`), 10,000 events per transaction (about 33 s for two
+million events against a local PostgreSQL in our test), while it reports not ready (`/readyz`,
+with the progress in the health details) and stores no event; instances that start meanwhile
+refuse audited actions (`503`) and report not ready until the copy is done. If the instance stops
+half way, its next start carries on where the copy stopped. Converting audit files of the
+portal's original format (before `ens-audit/1`) runs the same way, one month at a time. An instance that later finds the
 database already holding a configuration or audit chain that was not imported from its own
 (non-empty) files refuses to start and says how to proceed, rather than silently drop them. The
 files are left as they were but are no longer read or written:

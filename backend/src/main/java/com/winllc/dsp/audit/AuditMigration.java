@@ -1,5 +1,6 @@
 package com.winllc.dsp.audit;
 
+import java.io.BufferedReader;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -9,6 +10,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.Map;
+import java.util.TreeMap;
 import java.util.UUID;
 import java.util.stream.Stream;
 import org.slf4j.Logger;
@@ -30,6 +33,10 @@ import tools.jackson.databind.json.JsonMapper;
  *
  * Interrupted half way, the next start removes what was migrated (lines marked migrated, nothing
  * else) and runs it again.
+ *
+ * <p>One month's files are held in memory at a time, sorted, and appended before the next month
+ * is read (AUD-13): before, every event of every file was. An event filed under a month other than
+ * its own time's (not written by the portal) is placed with its file's month.
  */
 final class AuditMigration {
   private static final Logger log = LoggerFactory.getLogger(AuditMigration.class);
@@ -61,29 +68,54 @@ final class AuditMigration {
         log.warn("Not migrating {}: the audit store already holds new events; the original files stay in {}", legacy, legacy);
         return;
       }
-      List<Legacy> events = new ArrayList<>();
       int skipped = 0;
-      for (Path f : sources) {
-        for (String line : Files.readAllLines(f, StandardCharsets.UTF_8)) {
-          if (line.isBlank()) continue;
-          try {
-            JsonNode n = mapper.readTree(line);
-            Instant at = Instant.parse(n.get("at").asString());
-            events.add(new Legacy(at, n));
-          } catch (RuntimeException e) {
-            skipped++;
+      long migrated = 0;
+      // audit-YYYY-MM.jsonl and its .1, .2 ... copies: one month, in name (so time) order.
+      Map<String, List<Path>> months = new TreeMap<>();
+      for (Path f : sources) months.computeIfAbsent(f.getFileName().toString().substring(0, 13), k -> new ArrayList<>()).add(f);
+      for (List<Path> month : months.values()) {
+        List<Legacy> events = new ArrayList<>();
+        for (Path f : month) {
+          try (BufferedReader r = Files.newBufferedReader(f, StandardCharsets.UTF_8)) {
+            String line;
+            while ((line = r.readLine()) != null) {
+              if (line.isBlank()) continue;
+              try {
+                JsonNode n = mapper.readTree(line);
+                Instant at = Instant.parse(n.get("at").asString());
+                events.add(new Legacy(at, n));
+              } catch (RuntimeException e) {
+                skipped++;
+              }
+            }
           }
         }
+        events.sort(Comparator.comparing(Legacy::at)); // stable: file order within the same instant
+        List<AuditEvent> converted = new ArrayList<>(events.size());
+        for (Legacy l : events) converted.add(convert(l.at(), l.node()));
+        events.clear();
+        store.appendAll(converted);
+        migrated += converted.size();
       }
-      events.sort(Comparator.comparing(Legacy::at)); // stable: file order within the same instant
-      List<AuditEvent> converted = new ArrayList<>(events.size());
-      for (Legacy l : events) converted.add(convert(l.at(), l.node()));
-      store.appendAll(converted);
-      Files.writeString(legacy.resolve(MARKER), "Migrated " + converted.size() + " event(s) to ens-audit/1 at " + AuditLog.now()
+      Files.writeString(legacy.resolve(MARKER), "Migrated " + migrated + " event(s) to ens-audit/1 at " + AuditLog.now()
           + (skipped > 0 ? "; " + skipped + " unreadable line(s) left in the original files" : "") + "\n");
-      log.info("Migrated {} audit event(s) from {} into the ens-audit/1 store ({} unreadable line(s) skipped)", converted.size(), legacy, skipped);
+      log.info("Migrated {} audit event(s) from {} into the ens-audit/1 store ({} unreadable line(s) skipped)", migrated, legacy, skipped);
     } catch (IOException | RuntimeException e) {
       log.error("Could not migrate the original audit files in {}: {}", legacy, e.getMessage(), e);
+    }
+  }
+
+  /**
+   * Whether {@link #run} has anything to do (quick: a look at the directories and at the first
+   * line of each store file); it may still find the store holds new events and leave them.
+   */
+  boolean pending(FileAuditStore store) {
+    try {
+      if (!store.legacyFiles().isEmpty()) return true;
+      Path legacy = store.dir().resolve(LEGACY_DIR);
+      return Files.isDirectory(legacy) && !Files.exists(legacy.resolve(MARKER)) && !legacySources(legacy).isEmpty();
+    } catch (IOException | RuntimeException e) {
+      return true; // run() reports what is wrong
     }
   }
 

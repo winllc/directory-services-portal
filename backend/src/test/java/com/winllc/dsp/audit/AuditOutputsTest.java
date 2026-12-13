@@ -219,4 +219,17 @@ class AuditOutputsTest {
     assertThat(SyslogForwarder.severityCode("warning")).isEqualTo(4);
     assertThat(SyslogForwarder.severityCode("alert")).isEqualTo(1);
   }
+
+  @Test
+  void eachPodWritesAnAuditFileOfItsOwn() {
+    // Pods sharing a volume would otherwise all append to and roll one file (AUD-14).
+    String path = "/var/log/ens/directory-portal/audit-{host}.jsonl";
+    assertThat(AuditOutputs.withHost(path, "dsp-api-7c9f8-x2kq4")).isEqualTo("/var/log/ens/directory-portal/audit-dsp-api-7c9f8-x2kq4.jsonl");
+    assertThat(AuditOutputs.withHost(path, "dsp-api-7c9f8-p9zz1")).isNotEqualTo(AuditOutputs.withHost(path, "dsp-api-7c9f8-x2kq4"));
+    // Only characters safe in a file name: a host name can't move the file elsewhere.
+    assertThat(AuditOutputs.withHost(path, "../../etc/x")).isEqualTo("/var/log/ens/directory-portal/audit-_._.._etc_x.jsonl");
+    assertThat(AuditOutputs.withHost(path, "")).isEqualTo("/var/log/ens/directory-portal/audit-unknown.jsonl");
+    // Without the placeholder the path is used as it is.
+    assertThat(AuditOutputs.withHost("/var/log/ens/audit.jsonl", "pod")).isEqualTo("/var/log/ens/audit.jsonl");
+  }
 }

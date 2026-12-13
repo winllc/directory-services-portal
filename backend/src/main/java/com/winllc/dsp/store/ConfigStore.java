@@ -3,6 +3,7 @@ package com.winllc.dsp.store;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.cluster.DatabaseProperties;
 import com.winllc.dsp.cluster.SharedDocuments;
+import com.winllc.dsp.cluster.UnknownFields;
 import com.winllc.dsp.config.PortalProperties;
 import com.winllc.dsp.config.DirectoryProperties;
 import com.winllc.dsp.model.CustomSchema;
@@ -10,6 +11,7 @@ import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.PermissionGrant;
 import com.winllc.dsp.util.DurableFiles;
 import com.winllc.dsp.util.LogSafe;
+import com.winllc.dsp.web.ApiException;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -19,7 +21,9 @@ import java.time.Duration;
 import java.util.function.Function;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Component;
+import tools.jackson.databind.JavaType;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
@@ -38,8 +42,11 @@ public class ConfigStore {
   private static final Logger log = LoggerFactory.getLogger(ConfigStore.class);
   static final String DOCUMENT = "portal-config";
   static final String IMPORT_MARKER = "import/portal-config";
+  /** The error code of a change refused because a newer release stored the configuration. */
+  public static final String NEWER_CODE = "configuration_newer";
 
   private final JsonMapper mapper;
+  private final JavaType storeType;
   private final Path file;
   private final SharedDocuments shared;
   private final long refreshMillis;
@@ -51,6 +58,7 @@ public class ConfigStore {
 
   public ConfigStore(JsonMapper mapper, PortalProperties props, Cluster cluster, DatabaseProperties database) {
     this.mapper = mapper;
+    this.storeType = mapper.constructType(StoreData.class);
     this.file = Path.of(props.getDataDir()).toAbsolutePath().resolve("portal-config.json");
     this.shared = cluster.shared() ? cluster.documents() : null;
     Duration refresh = database.getConfigRefresh();
@@ -270,8 +278,17 @@ public class ConfigStore {
     checkedAt = System.currentTimeMillis();
   }
 
+  /**
+   * Changes the configuration. With the shared database, the fields of the stored configuration
+   * this release doesn't read (a newer release's, during a rolling upgrade) are kept (CLU-02).
+   *
+   * @throws ApiException 409 when the configuration was stored by a newer release in a format this
+   *     one doesn't know ({@link StoreData#version} above {@link StoreData#CURRENT_VERSION}): it would
+   *     be stored in the old format under the new number, and not upgraded again
+   */
   public synchronized <T> T update(Function<StoreData, T> mutator) {
     if (shared == null) {
+      refuseNewer(data.version);
       StoreData draft = mapper.convertValue(data, StoreData.class);
       T result = mutator.apply(draft);
       persist(draft);
@@ -280,10 +297,17 @@ public class ConfigStore {
     }
     Object[] out = new Object[2];
     SharedDocuments.Doc written = shared.update(DOCUMENT, current -> {
-      StoreData draft = current == null ? new StoreData() : parse(current);
+      StoreData draft;
+      if (current == null) {
+        draft = new StoreData();
+      } else {
+        StoreData raw = mapper.readValue(current, StoreData.class);
+        refuseNewer(raw.version);
+        draft = normalize(raw);
+      }
       out[0] = mutator.apply(draft);
       out[1] = draft;
-      return mapper.writeValueAsString(draft);
+      return UnknownFields.keep(mapper, storeType, current, mapper.writeValueAsString(draft));
     });
     data = (StoreData) out[1];
     version = written.version();
@@ -291,6 +315,15 @@ public class ConfigStore {
     @SuppressWarnings("unchecked")
     T result = (T) out[0];
     return result;
+  }
+
+  /** A configuration stored in a newer format than this release's is not written over (see {@link #update}). */
+  private static void refuseNewer(int storedVersion) {
+    if (storedVersion <= StoreData.CURRENT_VERSION) return;
+    throw new ApiException(HttpStatus.CONFLICT, "The portal configuration was last saved by a newer release of the portal (format "
+        + storedVersion + "; this server knows up to " + StoreData.CURRENT_VERSION + "), so this server can't change it without"
+        + " losing what the newer release added. Make the change on a server running the newer release, or once the upgrade has"
+        + " finished.", NEWER_CODE);
   }
 
   /**
