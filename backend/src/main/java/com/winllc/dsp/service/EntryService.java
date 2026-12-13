@@ -622,14 +622,15 @@ public class EntryService {
       throw new IllegalStateException(impossible);
     }
     new java.util.TreeMap<>(e.attributes()).forEach((name, values) -> {
-      update(digest, name);
-      values.stream().sorted().forEach(v -> update(digest, "\u0001" + v));
-      update(digest, "\u0002");
+      feed(digest, name);
+      values.stream().sorted().forEach(v -> feed(digest, "\u0001" + v));
+      feed(digest, "\u0002");
     });
     return Base64.getUrlEncoder().withoutPadding().encodeToString(Arrays.copyOf(digest.digest(), 18));
   }
 
-  private static void update(java.security.MessageDigest digest, String s) {
+  /** Adds {@code s} to the digest, length first, so that no two lists of values hash alike. */
+  private static void feed(java.security.MessageDigest digest, String s) {
     byte[] b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
     digest.update(java.nio.ByteBuffer.allocate(4).putInt(b.length).array());
     digest.update(b);

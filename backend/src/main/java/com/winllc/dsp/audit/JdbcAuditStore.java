@@ -290,21 +290,19 @@ public class JdbcAuditStore extends AuditStore {
   public Stored append(AuditEvent event, Runnable alongside, Consumer<Stored> afterCommit) throws IOException {
     // Within a caller's transaction (which already holds a connection, and the lock once it took
     // it) the append joins it as before; waiting here for other appends could then deadlock.
-    boolean queue = !TransactionSynchronizationManager.isActualTransactionActive();
-    if (queue) {
-      boolean turn;
-      try {
-        turn = appending.tryLock(QUEUE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
-      } catch (InterruptedException e) {
-        Thread.currentThread().interrupt();
-        throw new IOException("Interrupted while waiting to write the audit event", e);
-      }
-      if (!turn) throw new IOException("The audit store is busy: earlier events were still being written after " + QUEUE_TIMEOUT.toSeconds() + " s");
+    if (TransactionSynchronizationManager.isActualTransactionActive()) return appendNow(event, alongside, afterCommit);
+    boolean turn;
+    try {
+      turn = appending.tryLock(QUEUE_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Interrupted while waiting to write the audit event", e);
     }
+    if (!turn) throw new IOException("The audit store is busy: earlier events were still being written after " + QUEUE_TIMEOUT.toSeconds() + " s");
     try {
       return appendNow(event, alongside, afterCommit);
     } finally {
-      if (queue) appending.unlock();
+      appending.unlock();
     }
   }
 
