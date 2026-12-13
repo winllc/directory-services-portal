@@ -230,8 +230,18 @@ export function browserPattern(pattern: string): RegExp | null {
   return re;
 }
 
-/** Java's String.trim: strips characters up to U+0020 from both ends. */
-const javaTrim = (s: string) => s.replace(/^[\u0000- ]+|[\u0000- ]+$/g, '');
+/**
+ * Java's String.trim: strips characters up to U+0020 from both ends. A scan, not a pattern: a
+ * trailing `[\u0000- ]+$` is tried again at each character of a long inner run, which takes time
+ * quadratic in its length (CodeQL js/polynomial-redos).
+ */
+function javaTrim(s: string): string {
+  let start = 0;
+  let end = s.length;
+  while (start < end && s.charCodeAt(start) <= 0x20) start++;
+  while (end > start && s.charCodeAt(end - 1) <= 0x20) end--;
+  return s.slice(start, end);
+}
 
 const isOther = (c: string) => {
   const code = c.charCodeAt(0);

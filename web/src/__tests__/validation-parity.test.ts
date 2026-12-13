@@ -67,6 +67,21 @@ describe('the browser judges values as the server does', () => {
   });
 });
 
+describe('trimming as Java does', () => {
+  it('strips control characters and spaces from both ends of a date', () => {
+    expect(validateFieldValues(field('date'), ['\u0001 2026-01-02 \u0000\t'])).toBeUndefined();
+  });
+
+  // CodeQL js/polynomial-redos: a trailing-whitespace pattern was retried at every position, so a
+  // long run of them between two other characters took quadratic time.
+  it('takes linear time on a long run of spaces inside a value', () => {
+    const value = 'x' + ' '.repeat(60_000) + 'x';
+    const started = performance.now();
+    expect(validateFieldValues(field('date'), [value])).toBeDefined();
+    expect(performance.now() - started).toBeLessThan(250);
+  });
+});
+
 describe('the form editor', () => {
   const form = (pattern: string): FormDefinition =>
     ({ name: 'F', objectClasses: ['person'], rdnAttribute: 'cn', fields: [{ ...field(undefined, pattern), attribute: 'cn' }] }) as FormDefinition;
