@@ -14,6 +14,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
@@ -275,7 +276,7 @@ abstract class Aggregator {
       List<Row> rows = new ArrayList<>();
       for (int i = 0; i < attrs.size(); i++) {
         String a = attrs.get(i);
-        rows.add(new Row(a, fieldLabels.getOrDefault(a.toLowerCase(), a), present[i], share(present[i]), null, null));
+        rows.add(new Row(a, fieldLabels.getOrDefault(a.toLowerCase(Locale.ROOT), a), present[i], share(present[i]), null, null));
       }
       if ("count".equals(widget.sort())) rows.sort(Comparator.comparingDouble(Row::value));
       return result(truncated, rows, null, null, null, null);
@@ -448,7 +449,7 @@ abstract class Aggregator {
 
   static Map<String, String> lowerKeys(Map<String, String> in) {
     Map<String, String> out = new LinkedHashMap<>();
-    in.forEach((k, v) -> out.put(k.toLowerCase(), v));
+    in.forEach((k, v) -> out.put(k.toLowerCase(Locale.ROOT), v));
     return out;
   }
 }

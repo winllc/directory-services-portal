@@ -1067,7 +1067,7 @@ public class LdapDirectory implements AutoCloseable {
   static DirectoryEntry toEntry(Entry entry) {
     Map<String, List<String>> attributes = new LinkedHashMap<>();
     for (Attribute a : entry.getAttributes()) {
-      String name = a.getName().toLowerCase();
+      String name = a.getName().toLowerCase(Locale.ROOT);
       List<String> values = attributes.computeIfAbsent(name, k -> new ArrayList<>());
       if (isBinary(name)) {
         for (byte[] b : a.getValueByteArrays()) values.add(Base64.getEncoder().encodeToString(b));

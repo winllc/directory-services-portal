@@ -6,6 +6,7 @@ import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -179,14 +180,14 @@ public final class AuditJson {
         case '\t' -> sb.append("\\t");
         default -> {
           if (c < 0x20) {
-            sb.append(String.format("\\u%04x", (int) c));
+            sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
           } else if (Character.isSurrogate(c)) {
             // Well-formed pairs as is; a lone surrogate escaped (as JSON.stringify does).
             boolean pair = Character.isHighSurrogate(c) && i + 1 < s.length() && Character.isLowSurrogate(s.charAt(i + 1));
             if (pair) {
               sb.append(c).append(s.charAt(++i));
             } else {
-              sb.append(String.format("\\u%04x", (int) c));
+              sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
             }
           } else {
             sb.append(c);

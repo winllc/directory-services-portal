@@ -2,6 +2,7 @@ package com.winllc.dsp.util;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Parses a user-supplied regular expression, refuses those the regex engine could spend unbounded
@@ -181,7 +182,7 @@ final class RegexCheck {
   /** Letters and digits as they are, anything else as \x{...}: a literal in any context. */
   static void literal(int cp, StringBuilder out) {
     if (cp < 128 && Character.isLetterOrDigit(cp)) out.append((char) cp);
-    else out.append("\\x{").append(Integer.toHexString(cp).toUpperCase()).append('}');
+    else out.append("\\x{").append(Integer.toHexString(cp).toUpperCase(Locale.ROOT)).append('}');
   }
 
   // ---------------------------------------------------------------------------

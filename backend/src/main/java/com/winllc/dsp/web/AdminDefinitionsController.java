@@ -179,7 +179,8 @@ public class AdminDefinitionsController {
           .orElseThrow(() -> ApiException.notFound("Definition not found"));
       d.definitions.remove(def);
       int before = d.grants.size();
-      d.grants.removeIf(g -> g.definitionId().equals(id));
+      // Also grants an earlier release stored under the slug (they never applied).
+      d.grants.removeIf(g -> g.definitionId().equals(def.id()) || g.definitionId().equals(def.slug()));
       grantsRemoved.set(before - d.grants.size());
       return def;
     });

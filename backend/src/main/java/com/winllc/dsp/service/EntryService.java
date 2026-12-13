@@ -115,7 +115,7 @@ public class EntryService {
 
   /** Password-like attributes that are never returned, aggregated or searched on. */
   public static boolean isHidden(String attribute) {
-    String a = attribute.toLowerCase();
+    String a = attribute.toLowerCase(Locale.ROOT);
     int semi = a.indexOf(';');
     return HIDDEN.contains(a) || (semi > 0 && HIDDEN.contains(a.substring(0, semi)));
   }
@@ -265,7 +265,7 @@ public class EntryService {
     List<String> all = new ArrayList<>(List.of("objectClass", def.titleAttribute()));
     all.addAll(def.listAttributes());
     form.fields().forEach(f -> all.add(f.attribute()));
-    for (String a : all) if (a != null) set.putIfAbsent(a.toLowerCase(), a);
+    for (String a : all) if (a != null) set.putIfAbsent(a.toLowerCase(Locale.ROOT), a);
     return new ArrayList<>(set.values());
   }
 
@@ -273,7 +273,7 @@ public class EntryService {
     Map<String, List<String>> attrs = new LinkedHashMap<>();
     e.attributes().forEach((k, v) -> {
       // isHidden: also with an attribute option (userPassword;x), which a directory may return.
-      if (!isHidden(k)) attrs.put(k.toLowerCase(), v);
+      if (!isHidden(k)) attrs.put(k.toLowerCase(Locale.ROOT), v);
     });
     return new DirectoryEntry(e.dn(), attrs);
   }
@@ -729,10 +729,10 @@ public class EntryService {
   private Map<String, List<OptionItem>> resolveOptions(DirectoryDefinition def, FormDefinition form, Map<String, Object> input, DirectoryEntry current) {
     Map<String, List<OptionItem>> out = new HashMap<>();
     Map<String, Object> byAttr = new HashMap<>();
-    if (input != null) input.forEach((k, v) -> byAttr.put(k.toLowerCase(), v));
+    if (input != null) input.forEach((k, v) -> byAttr.put(k.toLowerCase(Locale.ROOT), v));
     for (FormField f : form.fields()) {
       if (!f.dropdownWidget() || !(f.dropdown() instanceof DropdownSource.Ldap src) || f.allowsCustomValues()) continue;
-      String key = f.attribute().toLowerCase();
+      String key = f.attribute().toLowerCase(Locale.ROOT);
       List<String> submitted = FormValidator.normalize(byAttr.get(key));
       List<OptionItem> resolved = new ArrayList<>();
       List<String> lookUp = submitted;
@@ -783,7 +783,7 @@ public class EntryService {
     Map<String, List<String>> out = new LinkedHashMap<>(result.values());
     Map<String, String> errors = new LinkedHashMap<>();
     for (FormField f : form.fields()) {
-      String key = f.attribute().toLowerCase();
+      String key = f.attribute().toLowerCase(Locale.ROOT);
       if (!out.containsKey(key) || !LdapDirectory.isBinary(f.attribute())) continue;
       try {
         out.put(key, binaryValues(f, out.get(key)));
@@ -809,7 +809,7 @@ public class EntryService {
       try {
         out.add(Base64.getEncoder().encodeToString(LdapDirectory.decodeValue(field.attribute(), v)));
       } catch (IllegalArgumentException e) {
-        throw ApiException.badRequest("Some fields are invalid", Map.of(field.attribute().toLowerCase(), field.label() + " must be base64-encoded"));
+        throw ApiException.badRequest("Some fields are invalid", Map.of(field.attribute().toLowerCase(Locale.ROOT), field.label() + " must be base64-encoded"));
       }
     }
     return out;
@@ -892,7 +892,7 @@ public class EntryService {
     }
 
     Map<String, List<String>> values = validate(def, form, input, FormValidator.Mode.CREATE, null);
-    String rdnKey = form.rdnAttribute().toLowerCase();
+    String rdnKey = form.rdnAttribute().toLowerCase(Locale.ROOT);
     List<String> rdnValues = values.getOrDefault(rdnKey, List.of());
     if (rdnValues.isEmpty()) throw ApiException.badRequest("Missing naming attribute", Map.of(rdnKey, "Required"));
 
@@ -900,13 +900,13 @@ public class EntryService {
     Map<String, List<String>> attributes = new LinkedHashMap<>();
     attributes.put("objectClass", form.objectClasses());
     for (FormField f : form.fields()) {
-      List<String> v = values.get(f.attribute().toLowerCase());
+      List<String> v = values.get(f.attribute().toLowerCase(Locale.ROOT));
       if (v != null && !v.isEmpty()) attributes.put(f.attribute(), v);
     }
     extra.forEach((attribute, v) -> {
       if (!v.isEmpty() && attributes.keySet().stream().noneMatch(a -> a.equalsIgnoreCase(attribute))) attributes.put(attribute, v);
     });
-    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(), List.of());
+    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(Locale.ROOT), List.of());
     event.target("entry", dn, titles.isEmpty() ? rdnValues.get(0) : titles.get(0));
     event.changes(attributes.entrySet().stream().map(e -> change(e.getKey(), List.of(), e.getValue())).toList());
     requireStillInDefinition(def, form, schema.mergedIndex(def.directory()), attributes, "The new entry would not belong to this directory");
@@ -1008,7 +1008,7 @@ public class EntryService {
     // A new value of the naming attribute renames the entry: done last, after the other changes,
     // so a refused change never leaves the entry renamed (see the end of this method).
     String targetDn = current.dn();
-    String rdnKey = form.rdnAttribute().toLowerCase();
+    String rdnKey = form.rdnAttribute().toLowerCase(Locale.ROOT);
     RDN currentRdn = Dns.parse(current.dn()).getRDN();
     String rdnPrimary = index.primaryAttributeName(form.rdnAttribute());
     String[] rdnNames = currentRdn.getAttributeNames();
@@ -1034,8 +1034,8 @@ public class EntryService {
     List<Filter> asRead = new ArrayList<>();
     // Ensure the entry carries the form's object classes (e.g. auxiliary extensions).
     Set<String> currentClasses = new LinkedHashSet<>();
-    current.values("objectClass").forEach(c -> currentClasses.add(c.toLowerCase()));
-    List<String> missingClasses = form.objectClasses().stream().filter(c -> !currentClasses.contains(c.toLowerCase())).toList();
+    current.values("objectClass").forEach(c -> currentClasses.add(c.toLowerCase(Locale.ROOT)));
+    List<String> missingClasses = form.objectClasses().stream().filter(c -> !currentClasses.contains(c.toLowerCase(Locale.ROOT))).toList();
     boolean writesSomething = values.entrySet().stream().anyMatch(e -> !sameSet(e.getValue(), current.values(e.getKey())));
     // The entry as it will be, for the attributes this update writes (checked against the definition's filter).
     Map<String, List<String>> written = new LinkedHashMap<>(values);
@@ -1204,14 +1204,14 @@ public class EntryService {
   private void recordUpdate(AuditLog.Draft event, SessionUser user, DirectoryDefinition def, FormDefinition form, DirectoryEntry current,
       Map<String, List<String>> values, String targetDn, List<AuditEvent.Change> recorded, boolean self) {
     if (recorded.isEmpty()) return;
-    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(), current.values(def.titleAttribute()));
+    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(Locale.ROOT), current.values(def.titleAttribute()));
     String name = titles.isEmpty() ? Dns.rdnValue(targetDn) : titles.get(0);
     event.target("entry", targetDn, name)
         .alongside(changed(user, EntryChanged.UPDATE, def, form, targetDn, Dns.equal(targetDn, current.dn()) ? null : current.dn(), name,
             recorded, self))
         .success();
     // A password set through a form: the user's own change, or an administrator's reset.
-    List<String> secrets = recorded.stream().map(AuditEvent.Change::attribute).filter(a -> HIDDEN.contains(a.toLowerCase())).toList();
+    List<String> secrets = recorded.stream().map(AuditEvent.Change::attribute).filter(a -> HIDDEN.contains(a.toLowerCase(Locale.ROOT))).toList();
     if (!secrets.isEmpty()) {
       audit.event(self ? "auth.password-changed" : "auth.password-reset").by(user).definition(def.id()).directory(directoryId(def)).target("user", targetDn, name)
           .detail("attributes", String.join(",", secrets)).success();
@@ -1267,7 +1267,7 @@ public class EntryService {
       String name = title(def, current);
       event.target("entry", current.dn(), name);
       String attr = field.attribute();
-      String key = attr.toLowerCase();
+      String key = attr.toLowerCase(Locale.ROOT);
       // Binary values as the directory returns them, so they compare with the present ones.
       List<String> adding = binaryValues(field, add);
       List<String> removing = binaryValues(field, remove);
@@ -1342,7 +1342,7 @@ public class EntryService {
       Set<String> removing = valueKeys(toRemove, dnValued);
       List<String> left = loadEntry(def, form, dn).values(attr).stream().filter(v -> !removing.contains(valueKey(v, dnValued))).toList();
       if (left.isEmpty()) {
-        throw ApiException.badRequest("Some fields are invalid", Map.of(attr.toLowerCase(), field.label() + " must keep at least one value: "
+        throw ApiException.badRequest("Some fields are invalid", Map.of(attr.toLowerCase(Locale.ROOT), field.label() + " must keep at least one value: "
             + "someone else removed the others meanwhile"));
       }
       Filter now = oneOf(schema.mergedIndex(def.directory()), attr, left);

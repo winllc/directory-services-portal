@@ -2,6 +2,7 @@ package com.winllc.dsp.model;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 
 /**
@@ -19,7 +20,7 @@ public record DirectoryEntry(String dn, Map<String, List<String>> attributes, @J
   }
 
   public List<String> values(String attribute) {
-    List<String> v = attributes.get(attribute.toLowerCase());
+    List<String> v = attributes.get(attribute.toLowerCase(Locale.ROOT));
     return v == null ? List.of() : v;
   }
 

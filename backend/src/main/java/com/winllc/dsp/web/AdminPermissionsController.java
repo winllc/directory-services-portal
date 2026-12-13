@@ -51,7 +51,10 @@ public class AdminPermissionsController {
 
   @GetMapping("/grants")
   public List<PermissionGrant> grants(@RequestParam(required = false) String definitionId) {
-    return store.snapshot().grants.stream().filter(g -> definitionId == null || g.definitionId().equals(definitionId)).toList();
+    // A definition may be named by its id or its slug; grants are stored under its id.
+    String id = definitionId == null ? null : store.snapshot().definitions.stream()
+        .filter(d -> d.id().equals(definitionId) || d.slug().equals(definitionId)).map(DirectoryDefinition::id).findFirst().orElse(definitionId);
+    return store.snapshot().grants.stream().filter(g -> id == null || g.definitionId().equals(id)).toList();
   }
 
   /** Create a grant, or update the access level of an existing grant for the same subject. */
@@ -74,15 +77,17 @@ public class AdminPermissionsController {
     PermissionGrant saved = store.update(d -> {
       for (int i = 0; i < d.grants.size(); i++) {
         PermissionGrant g = d.grants.get(i);
-        if (g.definitionId().equals(in.definitionId()) && g.subjectType().equals(in.subjectType()) && g.subject().equalsIgnoreCase(in.subject())
+        // A grant an earlier release stored under the definition's slug never applied: saving it again moves it to the id.
+        boolean sameDefinition = g.definitionId().equals(def.id()) || g.definitionId().equals(def.slug());
+        if (sameDefinition && g.subjectType().equals(in.subjectType()) && g.subject().equalsIgnoreCase(in.subject())
             && directories.same(g.directory() != null ? g.directory() : def.directory(), dirId)) {
-          PermissionGrant next = g.withAccess(in.access(), in.subjectLabel() != null ? in.subjectLabel() : g.subjectLabel());
+          PermissionGrant next = g.withAccess(in.access(), in.subjectLabel() != null ? in.subjectLabel() : g.subjectLabel()).withDefinition(def.id());
           previous.set(g);
           d.grants.set(i, next);
           return next;
         }
       }
-      PermissionGrant g = new PermissionGrant("grant-" + UUID.randomUUID(), in.definitionId(), in.subjectType(), in.subject().trim(),
+      PermissionGrant g = new PermissionGrant("grant-" + UUID.randomUUID(), def.id(), in.subjectType(), in.subject().trim(),
           in.subjectLabel(), in.access(), Instant.now().toString(), dirId);
       d.grants.add(g);
       return g;

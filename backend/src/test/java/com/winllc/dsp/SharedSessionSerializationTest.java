@@ -18,6 +18,7 @@ import java.rmi.server.RemoteRef;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -127,7 +128,7 @@ class SharedSessionSerializationTest extends ApiTestSupport {
     int n = jdbc.update("""
         UPDATE spring_session_attributes SET attribute_bytes = ? WHERE attribute_name = 'SPRING_SECURITY_CONTEXT'
           AND session_primary_id IN (SELECT primary_id FROM spring_session WHERE principal_name = ?)""",
-        bytes.toByteArray(), com.winllc.dsp.audit.AuditJson.sha256Hex(dn.toLowerCase()));
+        bytes.toByteArray(), com.winllc.dsp.audit.AuditJson.sha256Hex(dn.toLowerCase(Locale.ROOT)));
     assertThat(n).isPositive();
   }
 
@@ -164,7 +165,7 @@ class SharedSessionSerializationTest extends ApiTestSupport {
     gadget.put(URI.create("http://gadget.invalid/").toURL(), "x");
     tamper("uid=george,ou=people," + B, gadget);
     jdbc.update("UPDATE spring_session SET expiry_time = 0 WHERE principal_name = ?",
-        com.winllc.dsp.audit.AuditJson.sha256Hex(("uid=george,ou=people," + B).toLowerCase()));
+        com.winllc.dsp.audit.AuditJson.sha256Hex(("uid=george,ou=people," + B).toLowerCase(Locale.ROOT)));
     sessions.removeExpiredSessions();
     assertThat(jdbc.queryForObject("SELECT count(*) FROM spring_session WHERE expiry_time = 0", Long.class)).isZero();
   }

@@ -8,6 +8,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 
@@ -20,12 +21,12 @@ public class SchemaIndex {
   public SchemaIndex(SchemaSnapshot schema) {
     this.schema = schema;
     for (AttributeTypeDef a : schema.attributeTypes()) {
-      attrs.put(a.oid().toLowerCase(), a);
-      for (String n : a.names()) attrs.put(n.toLowerCase(), a);
+      attrs.put(a.oid().toLowerCase(Locale.ROOT), a);
+      for (String n : a.names()) attrs.put(n.toLowerCase(Locale.ROOT), a);
     }
     for (ObjectClassDef c : schema.objectClasses()) {
-      classes.put(c.oid().toLowerCase(), c);
-      for (String n : c.names()) classes.put(n.toLowerCase(), c);
+      classes.put(c.oid().toLowerCase(Locale.ROOT), c);
+      for (String n : c.names()) classes.put(n.toLowerCase(Locale.ROOT), c);
     }
   }
 
@@ -34,11 +35,11 @@ public class SchemaIndex {
   }
 
   public AttributeTypeDef attribute(String name) {
-    return name == null ? null : attrs.get(name.toLowerCase());
+    return name == null ? null : attrs.get(name.toLowerCase(Locale.ROOT));
   }
 
   public ObjectClassDef objectClass(String name) {
-    return name == null ? null : classes.get(name.toLowerCase());
+    return name == null ? null : classes.get(name.toLowerCase(Locale.ROOT));
   }
 
   public String primaryAttributeName(String name) {
@@ -100,13 +101,13 @@ public class SchemaIndex {
     for (ObjectClassDef c : expanded) {
       for (String a : c.must()) {
         String p = primaryAttributeName(a);
-        must.put(p.toLowerCase(), p);
+        must.put(p.toLowerCase(Locale.ROOT), p);
       }
     }
     for (ObjectClassDef c : expanded) {
       for (String a : c.may()) {
         String p = primaryAttributeName(a);
-        if (!must.containsKey(p.toLowerCase())) may.put(p.toLowerCase(), p);
+        if (!must.containsKey(p.toLowerCase(Locale.ROOT))) may.put(p.toLowerCase(Locale.ROOT), p);
       }
     }
     must.remove("objectclass");

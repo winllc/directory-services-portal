@@ -890,7 +890,9 @@ In the Helm chart: `integrations.governance.url`, `.portalUrl`, `.systems` (a ma
 What changes for a governed directory:
 
 - **Requesting** a group asks the console, on the user's behalf (`on_behalf_of`, their login
-  name, which must be their login in the console's identity source). The portal keeps its own
+  name, which must be their login in the console's identity source; when one console system
+  serves several directories, their logins must be unique across them, and the API logs a
+  warning at startup naming such a system). The portal keeps its own
   record with the console's request id, and the `group.access-requested` audit event says
   `governed: true` and `governanceRequest`. The record is made first, so a second click or a
   request over the limit of open requests is refused (409) before the console hears of it, and

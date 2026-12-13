@@ -19,6 +19,7 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -59,7 +60,7 @@ public class AuditLog {
   /** Dedicated logger (own appenders, additivity off) so log shippers can route audit events on their own. */
   public static final String LOGGER = "ens.audit";
   private static final Logger auditLogger = LoggerFactory.getLogger(LOGGER);
-  static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
+  static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
   private static final String REQUEST_ID = AuditLog.class.getName() + ".requestId";
   /** Request attribute: the integration API token a request was made with ({@link ApiClient}). */
   public static final String API_CLIENT = AuditLog.class.getName() + ".apiClient";

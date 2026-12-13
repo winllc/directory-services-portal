@@ -26,6 +26,7 @@ import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TreeMap;
@@ -540,7 +541,7 @@ public class FileAuditStore extends AuditStore {
   }
 
   private Path fileFor(YearMonth month) {
-    return dir.resolve(String.format("audit-%04d-%02d.jsonl", month.getYear(), month.getMonthValue()));
+    return dir.resolve(String.format(Locale.ROOT, "audit-%04d-%02d.jsonl", month.getYear(), month.getMonthValue()));
   }
 
   static YearMonth monthOf(Path file) {

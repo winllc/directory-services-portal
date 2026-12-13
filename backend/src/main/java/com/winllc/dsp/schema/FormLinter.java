@@ -7,6 +7,7 @@ import com.winllc.dsp.model.ObjectClassDef;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 
 /** Structural and schema checks for forms. Errors block saving; warnings are advisory. */
@@ -73,7 +74,7 @@ public final class FormLinter {
 
     Set<String> seen = new HashSet<>();
     for (FormField f : fs) {
-      String key = f.attribute().toLowerCase();
+      String key = f.attribute().toLowerCase(Locale.ROOT);
       if (!seen.add(key)) errors.add("Attribute \"" + f.attribute() + "\" is used by more than one field");
       if (f.dropdownWidget()) {
         DropdownSource dd = f.dropdown();
@@ -120,16 +121,16 @@ public final class FormLinter {
       }
       SchemaIndex.ClassAttributes ca = index.classAttributes(classes);
       Set<String> fieldPrimary = new HashSet<>();
-      for (FormField f : fs) fieldPrimary.add(index.primaryAttributeName(f.attribute()).toLowerCase());
-      List<String> missing = ca.must().stream().filter(m -> !fieldPrimary.contains(m.toLowerCase())).toList();
+      for (FormField f : fs) fieldPrimary.add(index.primaryAttributeName(f.attribute()).toLowerCase(Locale.ROOT));
+      List<String> missing = ca.must().stream().filter(m -> !fieldPrimary.contains(m.toLowerCase(Locale.ROOT))).toList();
       if (!missing.isEmpty()) warnings.add("Required by the object classes but not in the form: " + String.join(", ", missing));
       boolean extensible = expanded.stream().anyMatch(c -> c.names().stream().anyMatch(n -> n.equalsIgnoreCase("extensibleObject")));
       if (!extensible) {
         Set<String> allowed = new HashSet<>();
-        ca.must().forEach(a -> allowed.add(a.toLowerCase()));
-        ca.may().forEach(a -> allowed.add(a.toLowerCase()));
+        ca.must().forEach(a -> allowed.add(a.toLowerCase(Locale.ROOT)));
+        ca.may().forEach(a -> allowed.add(a.toLowerCase(Locale.ROOT)));
         for (FormField f : fs) {
-          if (index.attribute(f.attribute()) != null && !allowed.contains(index.primaryAttributeName(f.attribute()).toLowerCase())) {
+          if (index.attribute(f.attribute()) != null && !allowed.contains(index.primaryAttributeName(f.attribute()).toLowerCase(Locale.ROOT))) {
             warnings.add("\"" + f.attribute() + "\" is not allowed by the selected object classes");
           }
         }

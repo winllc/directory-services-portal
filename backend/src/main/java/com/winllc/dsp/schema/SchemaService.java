@@ -12,6 +12,7 @@ import com.winllc.dsp.web.ApiException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -114,8 +115,8 @@ public class SchemaService {
 
   private static Set<String> keys(String oid, List<String> names) {
     Set<String> k = new HashSet<>();
-    k.add(oid.toLowerCase());
-    names.forEach(n -> k.add(n.toLowerCase()));
+    k.add(oid.toLowerCase(Locale.ROOT));
+    names.forEach(n -> k.add(n.toLowerCase(Locale.ROOT)));
     return k;
   }
 

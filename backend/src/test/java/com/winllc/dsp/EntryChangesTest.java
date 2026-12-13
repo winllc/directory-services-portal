@@ -14,6 +14,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import org.junit.jupiter.api.BeforeEach;
@@ -62,7 +63,7 @@ class EntryChangesTest extends ApiTestSupport {
   /** The entry's attributes without the named ones. */
   private static Map<String, List<String>> without(DirectoryEntry e, String... attributes) {
     Map<String, List<String>> m = new HashMap<>(e.attributes());
-    for (String a : attributes) m.remove(a.toLowerCase());
+    for (String a : attributes) m.remove(a.toLowerCase(Locale.ROOT));
     return m;
   }
 

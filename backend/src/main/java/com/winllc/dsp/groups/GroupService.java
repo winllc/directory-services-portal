@@ -292,6 +292,23 @@ public class GroupService {
   }
 
   /**
+   * Warns, once the portal has started, when one governance system serves several directories:
+   * requests name the user by login only ({@code on_behalf_of}, as the console expects), so two
+   * directories' users with the same login are the same person to the console (GRP-19).
+   */
+  @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+  void warnAboutSharedGovernanceSystems() {
+    try {
+      List<String> ids = directories.all().stream().filter(d -> directories.available(d.id())).map(Directories.Directory::id).toList();
+      governance.properties().sharedSystems(ids).forEach((system, dirs) -> log.warn("Governance system {} serves the directories {}: requests "
+          + "name the user by login alone, so their logins must be unique across them, or be the same people", LogSafe.of(system),
+          LogSafe.of(String.join(", ", dirs))));
+    } catch (RuntimeException e) {
+      log.debug("Could not check the governance systems: {}", e.toString());
+    }
+  }
+
+  /**
    * Warns, once the portal has started, about open-group filters that match an administrators'
    * group: joining it is refused ({@link #requireUnprivileged}), but the filter says otherwise.
    */
@@ -743,7 +760,8 @@ public class GroupService {
     // Filtered by value (a DN's RDN holds the name, e.g. uid=alice); names are read for the page shown.
     List<String> matching = needle.isEmpty() ? values : values.stream().filter(v -> v.toLowerCase(Locale.ROOT).contains(needle)).toList();
     int p = Math.max(1, page);
-    int from = Math.min((p - 1) * MEMBERS_PAGE, matching.size());
+    // In long: a huge page number overflowed int and failed with a 500 (GRP-17); past the end is an empty page.
+    int from = (int) Math.min((long) (p - 1) * MEMBERS_PAGE, matching.size());
     List<String> shown = matching.subList(from, Math.min(from + MEMBERS_PAGE, matching.size()));
     Map<String, String> until = new HashMap<>();
     for (MembershipExpiries.Expiry x : expiries.ofGroup(def.id(), e.dn())) until.put(normal(x.member()), x.until());
@@ -1511,15 +1529,21 @@ public class GroupService {
     // Refused before the request is closed: it stays open for an administrator to decide.
     if (approve) requireUnprivileged(user, def, r.groupDn());
     LocalDate ends = approve ? approvedUntil(def, r, until) : null;
-    String granted = ends == null ? null : ends.toString();
+    // Added to the group since they asked (by an editor or an owner, with or without an end date):
+    // the approval leaves that membership as it is, rather than giving it this request's end date
+    // or taking its end date away (GRP-16). When the group can't be read, as before.
+    Set<String> present = approve ? presentMembers(def, r.groupDn(), memberField(def).attribute()) : null;
+    boolean alreadyMember = present != null && present.contains(normal(r.member()));
+    String granted = ends == null || alreadyMember ? null : ends.toString();
     AuditLog.Draft event = audit.event(approve ? "group.access-approved" : "group.access-rejected").by(user).definition(def.id())
         .directory(entries.directoryId(def)).target("group", r.groupDn(), r.groupName()).detail("request", r.id())
         .detail("requester", r.requesterDn() != null ? r.requesterDn() : r.requester()).detail("note", why).detail("until", granted);
+    if (alreadyMember) event.detail("alreadyMember", true);
     // Closed first (409 when it was cancelled or decided meanwhile), so the group is changed only for
     // a request this decision closed; reopened when the directory refuses the change.
     AccessRequests.Request closed = requests.close(id, approve ? AccessRequests.APPROVED : AccessRequests.REJECTED, user.key(), displayName(user), why,
         granted);
-    if (approve) {
+    if (approve && !alreadyMember) {
       try {
         changeWithEndDate(user, def, r.groupDn(), r.groupName(), List.of(r.member()), List.of(), ends, VIA_REQUEST);
       } catch (RuntimeException e) {

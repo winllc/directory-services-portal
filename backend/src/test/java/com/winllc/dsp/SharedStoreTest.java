@@ -150,6 +150,77 @@ class SharedStoreTest extends ApiTestSupport {
     assertThat(auditEvents("auth.session-expired", "\"reason\":\"concurrent\"")).isPositive();
   }
 
+  @Autowired org.springframework.session.jdbc.JdbcIndexedSessionRepository sessionRepository;
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void aUsersSessionsReadBackWithAllTheirAttributes() {
+    // Spring Session's lookup by user has no ORDER BY, and it reads a session's attributes only from
+    // rows that arrive together. PostgreSQL can return them interleaved (in the order they were
+    // written), and a session then came back with part of its attributes: the session limit read
+    // the sign-in time from them, and two sign-ins could each end the other's session.
+    org.springframework.session.SessionRepository<org.springframework.session.Session> repo =
+        (org.springframework.session.SessionRepository) sessionRepository;
+    String owner = "attribute-rows-" + java.util.UUID.randomUUID();
+    List<org.springframework.session.Session> created = new java.util.ArrayList<>();
+    try {
+      for (int i = 0; i < 4; i++) {
+        org.springframework.session.Session s = repo.createSession();
+        s.setAttribute(org.springframework.session.FindByIndexNameSessionRepository.PRINCIPAL_NAME_INDEX_NAME, owner);
+        repo.save(s);
+        created.add(s);
+      }
+      // Written in turns, so the sessions' attribute rows are interleaved in the table.
+      for (int a = 0; a < 5; a++) {
+        for (org.springframework.session.Session s : created) {
+          s.setAttribute("attribute" + a, (long) a);
+          repo.save(s);
+        }
+      }
+      Map<String, ? extends org.springframework.session.Session> found = sessionRepository.findByPrincipalName(owner);
+      assertThat(found).hasSize(4);
+      for (org.springframework.session.Session s : found.values()) {
+        assertThat(s.getAttributeNames()).as(s.getId()).hasSize(6);
+        assertThat((Long) s.getAttribute("attribute4")).isEqualTo(4L);
+      }
+    } finally {
+      for (org.springframework.session.Session s : created) repo.deleteById(s.getId());
+    }
+  }
+
+  @Test
+  void simultaneousSignInsStayWithinTheSessionLimit() throws Exception {
+    // SEC-11: each sign-in counted the others before its own session was saved, so two at the
+    // same moment saw none and both stayed.
+    ens.getSession().setMaxPerUser(1);
+    SessionUser hana = new SessionUser("hana", "uid=hana,ou=partners," + B, null, null, List.of(), false, null, null);
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+    try {
+      for (int round = 0; round < 10; round++) {
+        java.util.concurrent.CyclicBarrier together = new java.util.concurrent.CyclicBarrier(4);
+        List<java.util.concurrent.Future<Browser>> browsers = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+          browsers.add(pool.submit(() -> {
+            together.await();
+            return signIn("hana");
+          }));
+        }
+        // Every sign-in finishes first: a browser asked while a newer sign-in is still running is
+        // signed in at that moment, and only that sign-in ends its session.
+        List<Browser> done = new java.util.ArrayList<>();
+        for (var b : browsers) done.add(b.get());
+        int signedIn = 0;
+        for (Browser b : done) {
+          if (!b.me().isNull()) signedIn++;
+        }
+        assertThat(sessions.sessionsOf(hana)).as("round %d", round).isEqualTo(1);
+        assertThat(signedIn).as("round %d", round).isEqualTo(1);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
   @Test
   void idleSessionsAreRecordedAndRemovedByTheCleanupJob() throws Exception {
     Browser frank = signIn("frank");

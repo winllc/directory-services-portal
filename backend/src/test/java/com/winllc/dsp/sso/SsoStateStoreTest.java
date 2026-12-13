@@ -3,6 +3,7 @@ package com.winllc.dsp.sso;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import java.time.Duration;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /**
@@ -79,5 +80,29 @@ class SsoStateStoreTest {
     store.put("short", "192.0.2.2", "z", Duration.ofMillis(-1));
     store.sweep();
     assertThat(store.pendingInMemory()).isEqualTo(1);
+  }
+
+  @Test
+  void signInRequestsReadBackButOtherClassesDoNot() {
+    // SEC-13: the filter allowed all of java.base and Spring Security; now only what requests hold.
+    var oauth = org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest.authorizationCode()
+        .authorizationUri("https://idp.example/authorize").clientId("portal").redirectUri("https://portal.example/callback")
+        .scopes(java.util.Set.of("openid", "profile")).state("state-1")
+        .additionalParameters(Map.of("nonce", "n-1", "code_challenge", "c", "code_challenge_method", "S256"))
+        .attributes(Map.of("registration_id", "oidc", "nonce", "n-1", "code_verifier", "v")).build();
+    Object back = SsoStateStore.deserialize(SsoStateStore.serialize(new SsoRequests.Pending(oauth, true)));
+    assertThat(back).isInstanceOf(SsoRequests.Pending.class);
+    var read = (org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest) ((SsoRequests.Pending) back).request();
+    assertThat(read.getState()).isEqualTo("state-1");
+    assertThat(read.getAttributes()).containsEntry("code_verifier", "v");
+    assertThat(read.getScopes()).containsExactlyInAnyOrder("openid", "profile");
+
+    // Classes a gadget chain uses, from java.base and Spring Security, are refused.
+    assertThat(SsoStateStore.deserialize(SsoStateStore.serialize(new java.util.PriorityQueue<>(java.util.List.of("a"))))).isNull();
+    assertThat(SsoStateStore.deserialize(SsoStateStore.serialize(new java.util.TreeMap<>(Map.of("a", "b"))))).isNull();
+    assertThat(SsoStateStore.deserialize(SsoStateStore.serialize(
+        new org.springframework.security.core.authority.SimpleGrantedAuthority("ROLE_ADMIN")))).isNull();
+    assertThat(SsoStateStore.deserialize(SsoStateStore.serialize(new SsoRequests.Pending(new java.util.TreeMap<>(Map.of("a", "b")), true))))
+        .isNull();
   }
 }

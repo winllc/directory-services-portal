@@ -10,6 +10,7 @@ import java.nio.file.Path;
 import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -29,7 +30,7 @@ class AuditGroupCommitTest {
   @TempDir Path dir;
 
   static AuditEvent event(int i) {
-    return AuditChainTest.event("system.started", String.format("2026-01-01T00:00:%02d.%03dZ", (i / 1000) % 60, i % 1000));
+    return AuditChainTest.event("system.started", String.format(Locale.ROOT, "2026-01-01T00:00:%02d.%03dZ", (i / 1000) % 60, i % 1000));
   }
 
   /** A store whose syncs are counted and take {@code millis}, as on network storage. */

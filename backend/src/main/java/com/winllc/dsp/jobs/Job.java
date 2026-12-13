@@ -3,6 +3,7 @@ package com.winllc.dsp.jobs;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.Future;
 
 /**
@@ -248,7 +249,7 @@ public final class Job {
 
   public synchronized View view() {
     // "{job}" in a link stands for the job's own id (pages that show one job's result).
-    return new View(id, kind, title, status.name().toLowerCase(), target, link == null ? null : link.replace("{job}", id), entries, expectedEntries, phase,
+    return new View(id, kind, title, status.name().toLowerCase(Locale.ROOT), target, link == null ? null : link.replace("{job}", id), entries, expectedEntries, phase,
         remoteCreatedAt != null ? remoteCreatedAt : createdAt.toString(),
         startedAt == null ? null : startedAt.toString(), finishedAt == null ? null : finishedAt.toString(), error, seen, reads);
   }

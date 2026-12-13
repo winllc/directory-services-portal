@@ -216,6 +216,23 @@ class TransferTest extends ApiTestSupport {
   }
 
   @Test
+  void theNamingValueOfAMultiValuedRdnIsItsOwn() throws Exception {
+    // An entry named by two values; the import has no cn line, so cn comes from the DN, whose first value is the serial's (ENT-21).
+    String dn = "acmeDeviceSerial=SN-7101+cn=LT-7101,ou=devices," + B;
+    directory.add(dn, Map.of("objectClass", List.of("top", "acmeDevice"), "cn", List.of("LT-7101"), "acmeDeviceSerial", List.of("SN-7101"),
+        "acmeDeviceType", List.of("Laptop"), "acmeDeviceStatus", List.of("In stock")));
+    String ldif = "dn: " + dn + "\nacmeDeviceStatus: In use\n";
+    Client admin = login("admin");
+    JsonNode r = imported(admin, "/api/directories/devices/import?format=ldif", "text/plain", ldif);
+    assertThat(r.get("updated").asInt()).as(r.toString()).isEqualTo(1);
+    // Only the status changed: before, the update also set cn to the serial.
+    assertThat(r.get("rows").get(0).get("attributes").toString()).as(r.toString()).isEqualTo("[\"acmeDeviceStatus\"]");
+    JsonNode e = body(admin.get("/api/directories/devices/entry" + q(dn)));
+    assertThat(e.get("attributes").get("cn").toString()).isEqualTo("[\"LT-7101\"]");
+    assertThat(e.get("attributes").get("acmedevicestatus").toString()).isEqualTo("[\"In use\"]");
+  }
+
+  @Test
   void refusesLdifValuesGivenAsUrls() throws Exception {
     Client admin = login("admin");
     int importsBefore = actions(admin, "data.imported").size();
@@ -360,45 +377,8 @@ class TransferTest extends ApiTestSupport {
     });
   }
 
-  /**
-   * Answers like Active Directory for engineering's members: {@code size} values per range, and
-   * the rest when asked for {@code member;range=N-*}, the last range ending in "-*".
-   */
   private void rangedEngineering(int size) {
-    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
-      @Override
-      public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request) {
-        List<String> attrs = new ArrayList<>();
-        int start = 0;
-        for (String a : request.getRequest().getAttributeList()) {
-          String l = a.toLowerCase(java.util.Locale.ROOT);
-          if (l.startsWith("member;range=")) {
-            start = Integer.parseInt(l.substring("member;range=".length(), l.indexOf('-')));
-            attrs.add("member");
-          } else {
-            attrs.add(a);
-          }
-        }
-        com.unboundid.ldap.sdk.SearchRequest copy = request.getRequest().duplicate();
-        copy.setAttributes(attrs);
-        request.setRequest(copy);
-        request.setProperty("rangeStart", start);
-      }
-
-      @Override
-      public void processSearchEntry(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry entry) {
-        var e = entry.getSearchEntry();
-        if (!com.winllc.dsp.ldap.Dns.equal(e.getDN(), ENGINEERING) || !e.hasAttribute("member")) return;
-        int start = entry.getProperty("rangeStart") instanceof Integer i ? i : 0;
-        String[] values = e.getAttributeValues("member");
-        int end = Math.min(values.length, start + size);
-        com.unboundid.ldap.sdk.Entry copy = e.duplicate();
-        copy.removeAttribute("member");
-        copy.addAttribute("member;range=" + start + "-" + (end >= values.length ? "*" : String.valueOf(end - 1)),
-            java.util.Arrays.copyOfRange(values, start, end));
-        entry.setSearchEntry(copy);
-      }
-    });
+    answerInRanges(ENGINEERING, "member", size);
   }
 
   @Test

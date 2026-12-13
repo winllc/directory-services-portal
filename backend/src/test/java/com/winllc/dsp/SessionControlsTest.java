@@ -155,6 +155,49 @@ class SessionControlsTest extends ApiTestSupport {
   }
 
   @Test
+  void aSignInWhileTheLastSessionEndsStillCountsAgainstTheLimit() throws Exception {
+    // SEC-11: the sign-in could land in the user's list just as the end of their last session
+    // dropped it, and then never count against the limit again.
+    SessionUser ivan = new SessionUser("ivan", "uid=ivan,ou=people," + B, null, null, List.of(), false, null, null);
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+    try {
+      for (int i = 0; i < 3000; i++) {
+        MockHttpSession first = new MockHttpSession();
+        sessions.signedIn(requestWith(first), ivan);
+        MockHttpSession second = new MockHttpSession();
+        java.util.concurrent.CyclicBarrier together = new java.util.concurrent.CyclicBarrier(2);
+        // The sign-in has more to do before it reaches the list: the end starts a little later,
+        // by an amount that sweeps the window where the two meet.
+        long delay = (i % 64) * 250L;
+        var ended = pool.submit(() -> {
+          together.await();
+          for (long until = System.nanoTime() + delay; System.nanoTime() < until; ) Thread.onSpinWait();
+          sessions.sessionDestroyed(new HttpSessionEvent(first));
+          return null;
+        });
+        var signedIn = pool.submit(() -> {
+          together.await();
+          sessions.signedIn(requestWith(second), ivan);
+          return null;
+        });
+        ended.get();
+        signedIn.get();
+        assertThat(sessions.sessionsOf(ivan)).as("round %d", i).isEqualTo(1);
+        sessions.sessionDestroyed(new HttpSessionEvent(second));
+        assertThat(sessions.sessionsOf(ivan)).isZero();
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  private static org.springframework.mock.web.MockHttpServletRequest requestWith(MockHttpSession session) {
+    org.springframework.mock.web.MockHttpServletRequest request = new org.springframework.mock.web.MockHttpServletRequest();
+    request.setSession(session);
+    return request;
+  }
+
+  @Test
   void auditsContainerTimeoutsButNotShutdownOrSignOut() throws Exception {
     Client alice = login("alice");
     SessionUser user = (SessionUser) ((SecurityContext) alice.session
@@ -230,6 +273,29 @@ class SessionControlsTest extends ApiTestSupport {
     assertExpired(alice.get("/api/admin/forms"));
     assertThat(status(alice.get("/api/admin/forms"))).isEqualTo(401);
     assertThat(events("auth.session-expired")).anySatisfy(e -> assertThat(e.get("reason").asString()).isEqualTo("account-disabled"));
+  }
+
+  @Autowired io.micrometer.core.instrument.MeterRegistry meters;
+
+  private long binds() {
+    return meters.find("ens.dsp.ldap.operation").tag("operation", "bind").timers().stream()
+        .mapToLong(io.micrometer.core.instrument.Timer::count).sum();
+  }
+
+  @Test
+  void anUnknownNameCostsTheDirectoryWorkOfAWrongPassword() throws Exception {
+    // SEC-17: a name that exists added a bind on a new connection, so the answer came later.
+    long before = binds();
+    MvcResult unknown = mvc.perform(json(post("/api/auth/login"), Map.of("username", "no-such-person", "password", "wrong"))).andReturn();
+    long forUnknown = binds() - before;
+    before = binds();
+    MvcResult wrong = mvc.perform(json(post("/api/auth/login"), Map.of("username", "fatima", "password", "wrong"))).andReturn();
+    long forWrong = binds() - before;
+    assertThat(status(unknown)).isEqualTo(401);
+    assertThat(status(wrong)).isEqualTo(401);
+    assertThat(unknown.getResponse().getContentAsString()).isEqualTo(wrong.getResponse().getContentAsString());
+    assertThat(forWrong).isEqualTo(1);
+    assertThat(forUnknown).isEqualTo(forWrong);
   }
 
   @Test

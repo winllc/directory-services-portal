@@ -13,6 +13,7 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
@@ -79,7 +80,7 @@ public class SplunkHecForwarder extends AuditForwarder {
         t = Instant.now();
       }
       long ms = t.toEpochMilli();
-      sb.append("{\"time\":").append(Math.floorDiv(ms, 1000)).append('.').append(String.format("%03d", Math.floorMod(ms, 1000)));
+      sb.append("{\"time\":").append(Math.floorDiv(ms, 1000)).append('.').append(String.format(Locale.ROOT, "%03d", Math.floorMod(ms, 1000)));
       sb.append(",\"host\":");
       AuditJson.str(sb, host);
       sb.append(",\"source\":");

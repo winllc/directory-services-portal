@@ -31,9 +31,26 @@ import org.springframework.stereotype.Component;
  */
 @Component
 public class SsoStateStore {
-  /** Only what sign-in requests are made of may be read back. */
-  private static final ObjectInputFilter CLASSES = ObjectInputFilter.Config.createFilter(
-      "maxdepth=20;maxrefs=10000;maxbytes=262144;java.base/*;com.winllc.dsp.sso.*;org.springframework.security.**;!*");
+  /**
+   * Only what sign-in requests are made of may be read back (SEC-13): the OAuth 2 / OpenID Connect
+   * and SAML requests Spring Security keeps, the strings, boxed values and collections inside
+   * them. Anything else in a row (a gadget chain written by someone with access to the table) is
+   * refused before it is built, and the request reads as absent.
+   */
+  static final ObjectInputFilter CLASSES = ObjectInputFilter.Config.createFilter(String.join(";",
+      "maxdepth=20", "maxrefs=10000", "maxbytes=262144", "maxarray=10000",
+      "com.winllc.dsp.sso.SsoRequests$Pending",
+      "org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationRequest",
+      "org.springframework.security.oauth2.core.endpoint.OAuth2AuthorizationResponseType",
+      "org.springframework.security.oauth2.core.AuthorizationGrantType",
+      "org.springframework.security.saml2.provider.service.authentication.AbstractSaml2AuthenticationRequest",
+      "org.springframework.security.saml2.provider.service.authentication.Saml2RedirectAuthenticationRequest",
+      "org.springframework.security.saml2.provider.service.authentication.Saml2PostAuthenticationRequest",
+      "java.lang.String", "java.lang.Boolean", "java.lang.Integer", "java.lang.Long", "java.lang.Number",
+      "java.util.HashMap", "java.util.LinkedHashMap", "java.util.HashSet", "java.util.LinkedHashSet", "java.util.ArrayList",
+      "java.util.Collections$Unmodifiable*", "java.util.Collections$Empty*", "java.util.ImmutableCollections$*", "java.util.CollSer",
+      "java.util.Map$Entry", "java.lang.Object",
+      "!*"));
 
   private record Entry(Object value, Instant expires, String owner) {}
 

@@ -161,7 +161,7 @@ class SharedGroupAccessTest extends ApiTestSupport {
 
     // Another replica reads it, by group and by member, whatever the DN's spelling.
     MembershipExpiries otherExpiries = new MembershipExpiries(props, mapper, otherReplica());
-    assertThat(otherExpiries.find("def-groups", ENGINEERING.toUpperCase(), GEORGE).until()).isEqualTo(last.toString());
+    assertThat(otherExpiries.find("def-groups", ENGINEERING.toUpperCase(Locale.ROOT), GEORGE).until()).isEqualTo(last.toString());
     assertThat(otherExpiries.ofGroup("def-groups", ENGINEERING)).hasSize(1);
     assertThat(otherExpiries.ofMember("def-groups", GEORGE)).extracting(MembershipExpiries.Expiry::groupDn).containsExactly(ENGINEERING);
     assertThat(otherExpiries.ofMember("def-groups", DAVE)).isEmpty();

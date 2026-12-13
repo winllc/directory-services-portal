@@ -27,6 +27,10 @@ public record PermissionGrant(
     return new PermissionGrant(id, definitionId, subjectType, subject, newLabel, newAccess, createdAt, directory);
   }
 
+  public PermissionGrant withDefinition(String newDefinitionId) {
+    return new PermissionGrant(id, newDefinitionId, subjectType, subject, subjectLabel, access, createdAt, directory);
+  }
+
   public PermissionGrant withDirectory(String directoryId) {
     return new PermissionGrant(id, definitionId, subjectType, subject, subjectLabel, access, createdAt, directoryId);
   }

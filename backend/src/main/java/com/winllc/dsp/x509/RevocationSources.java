@@ -15,6 +15,7 @@ import java.security.MessageDigest;
 import java.security.cert.X509Certificate;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Where a certificate's revocation status can be found (the OCSP responders in its Authority
@@ -75,7 +76,7 @@ final class RevocationSources {
     String value = new String(uri.getValue(), StandardCharsets.US_ASCII).trim();
     try {
       URI u = new URI(value);
-      String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase();
+      String scheme = u.getScheme() == null ? "" : u.getScheme().toLowerCase(Locale.ROOT);
       if ((scheme.equals("http") || scheme.equals("https")) && !out.contains(u)) out.add(u);
     } catch (Exception e) {
       // Not a URI.

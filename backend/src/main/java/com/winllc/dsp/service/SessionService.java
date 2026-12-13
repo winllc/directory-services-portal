@@ -56,7 +56,7 @@ import org.springframework.stereotype.Service;
  * timeouts before removing expired sessions.
  */
 @Service
-public class SessionService implements HttpSessionListener {
+public class SessionService implements HttpSessionListener, com.winllc.dsp.cluster.SessionSaved {
   private static final Logger log = LoggerFactory.getLogger(SessionService.class);
   /** Sent by the web client on polling requests, which are not user activity. */
   public static final String BACKGROUND_HEADER = "X-DSP-Background";
@@ -67,6 +67,8 @@ public class SessionService implements HttpSessionListener {
   static final String ENDED = SessionService.class.getName() + ".ended";
   private static final String KEY = SessionService.class.getName() + ".key";
   private static final String OWNER = SessionService.class.getName() + ".owner";
+  /** A request attribute: the shared-index owner whose session limit is checked again once the session is saved. */
+  private static final String LIMIT_CHECK = SessionService.class.getName() + ".limitCheck";
   /**
    * Set for a single sign-on whose provider groups grant administrator rights (by the configured
    * mapping): kept when groups are read again from the directory.
@@ -147,7 +149,7 @@ public class SessionService implements HttpSessionListener {
     session.setAttribute(LAST_ACTIVITY, now);
     session.setAttribute(GROUPS_RESOLVED_AT, now);
     session.setMaxInactiveInterval(seconds(ens.getSession().idleTimeoutFor(user.isAdmin())));
-    register(session, user);
+    register(request, session, user);
   }
 
   /** Before sign-out invalidates the session. */
@@ -254,9 +256,9 @@ public class SessionService implements HttpSessionListener {
     }
   }
 
-  private void register(HttpSession session, SessionUser user) {
+  private void register(HttpServletRequest request, HttpSession session, SessionUser user) {
     if (shared != null) {
-      registerShared(session, user);
+      registerShared(request, session, user);
       return;
     }
     unregister(session);
@@ -264,18 +266,22 @@ public class SessionService implements HttpSessionListener {
     String key = UUID.randomUUID().toString();
     session.setAttribute(KEY, key);
     session.setAttribute(OWNER, owner);
+    int max = ens.getSession().getMaxPerUser();
     List<Map.Entry<HttpSession, SessionUser>> evicted = new ArrayList<>();
-    LinkedHashMap<String, HttpSession> sessions = byUser.computeIfAbsent(owner, k -> new LinkedHashMap<>());
-    synchronized (sessions) {
-      sessions.put(key, session);
-      int max = ens.getSession().getMaxPerUser();
-      while (max > 0 && sessions.size() > max) {
-        String oldest = sessions.keySet().iterator().next();
-        HttpSession old = sessions.remove(oldest);
-        evicted.add(Map.entry(old, user));
+    // Atomic with unregister (SEC-11): a sign-in never lands in a map a concurrent sign-out of the
+    // user's last session has just dropped, where it would no longer count against the limit.
+    byUser.compute(owner, (k, sessions) -> {
+      LinkedHashMap<String, HttpSession> list = sessions != null ? sessions : new LinkedHashMap<>();
+      synchronized (list) {
+        list.put(key, session);
+        while (max > 0 && list.size() > max) {
+          String oldest = list.keySet().iterator().next();
+          evicted.add(Map.entry(list.remove(oldest), user));
+        }
       }
-    }
-    // Outside the lock: invalidating calls sessionDestroyed, which takes it again.
+      return list;
+    });
+    // Outside the map's lock: invalidating calls sessionDestroyed, which updates the map again.
     for (Map.Entry<HttpSession, SessionUser> e : evicted) {
       SessionUser previous = userOf(e.getKey());
       expire(e.getKey(), previous != null ? previous : e.getValue(), "concurrent");
@@ -301,20 +307,64 @@ public class SessionService implements HttpSessionListener {
    * Indexes the session by its user and, over the limit, ends that user's oldest other sessions
    * (on any replica: they are removed from the shared store).
    */
-  private void registerShared(HttpSession session, SessionUser user) {
+  private void registerShared(HttpServletRequest request, HttpSession session, SessionUser user) {
     String owner = sharedOwner(user);
     session.setAttribute(FindByIndexNameSessionRepository.PRINCIPAL_NAME_INDEX_NAME, owner);
     int max = ens.getSession().getMaxPerUser();
     if (max <= 0) return;
-    List<Session> others = new ArrayList<>(shared.findByPrincipalName(owner).values());
-    others.removeIf(o -> o.getId().equals(session.getId()));
-    others.sort(Comparator.comparing((Session o) -> o.getAttribute(SIGNED_IN_AT) instanceof Long l ? l : o.getCreationTime().toEpochMilli()));
-    for (int i = 0; i < others.size() + 1 - max; i++) {
-      Session old = others.get(i);
-      SessionUser previous = userOfContext(old.getAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY));
-      shared.deleteById(old.getId());
-      recordExpiry(previous != null ? previous : user, "concurrent");
+    Long at = attribute(session, SIGNED_IN_AT);
+    endOldest(owner, max, new Signed(at != null ? at : System.currentTimeMillis(), session.getId(), null), user);
+    // This session is only saved when the request ends, so a sign-in of the same user at the same
+    // moment (on any replica) did not see it, nor this one that: check again once it is saved.
+    request.setAttribute(LIMIT_CHECK, owner);
+  }
+
+  /** A shared session in sign-in order; {@code session} is null for this request's, not yet saved. */
+  private record Signed(long at, String id, Session session) {
+    static Signed of(Session s) {
+      return new Signed(s.getAttribute(SIGNED_IN_AT) instanceof Long l ? l : s.getCreationTime().toEpochMilli(), s.getId(), s);
     }
+  }
+
+  /**
+   * Oldest sign-in first; the session id breaks ties. Both checks (during the sign-in and once its
+   * session is saved) and every replica use this one order, so they agree on which sessions are the
+   * newest: those are never ended, and at least the newest {@code max} remain.
+   */
+  private static final Comparator<Signed> OLDEST_FIRST = Comparator.comparingLong(Signed::at).thenComparing(Signed::id);
+
+  /**
+   * Ends the user's shared sessions beyond the newest {@code max} (SEC-11). {@code current}, this
+   * sign-in's unsaved session, counts but is not ended here: if it is among the oldest, the check
+   * once it is saved ends it.
+   */
+  private void endOldest(String owner, int max, Signed current, SessionUser fallback) {
+    List<Signed> all = new ArrayList<>();
+    for (Session s : shared.findByPrincipalName(owner).values()) {
+      if (current == null || !s.getId().equals(current.id())) all.add(Signed.of(s));
+    }
+    if (current != null) all.add(current);
+    if (all.size() <= max) return;
+    all.sort(OLDEST_FIRST);
+    for (Signed old : all.subList(0, all.size() - max)) {
+      if (old.session() == null) continue;
+      SessionUser previous = userOfContext(old.session().getAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY));
+      shared.deleteById(old.id());
+      if (previous != null || fallback != null) recordExpiry(previous != null ? previous : fallback, "concurrent");
+    }
+  }
+
+  /**
+   * Once a sign-in's shared session is saved: the limit is checked again, this session included,
+   * which is ended too if later sign-ins fill the limit (SEC-11). Whichever of two simultaneous
+   * sign-ins checks last sees both saved, so the limit holds however they interleave.
+   */
+  @Override
+  public void sessionSaved(HttpServletRequest request) {
+    if (shared == null || !(request.getAttribute(LIMIT_CHECK) instanceof String owner)) return;
+    request.removeAttribute(LIMIT_CHECK);
+    int max = ens.getSession().getMaxPerUser();
+    if (max > 0) endOldest(owner, max, null, null);
   }
 
   private void unregister(HttpSession session) {
@@ -327,12 +377,12 @@ public class SessionService implements HttpSessionListener {
       return;
     }
     if (owner == null || key == null) return;
-    LinkedHashMap<String, HttpSession> sessions = byUser.get(owner);
-    if (sessions == null) return;
-    synchronized (sessions) {
-      sessions.remove(key);
-      if (sessions.isEmpty()) byUser.remove(owner, sessions);
-    }
+    byUser.computeIfPresent(owner, (k, sessions) -> {
+      synchronized (sessions) {
+        sessions.remove(key);
+        return sessions.isEmpty() ? null : sessions;
+      }
+    });
   }
 
   /** Signed-in sessions of a user (for tests and diagnostics). */

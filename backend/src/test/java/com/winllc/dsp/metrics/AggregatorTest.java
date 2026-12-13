@@ -15,6 +15,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import java.util.Set;
@@ -235,7 +236,7 @@ class AggregatorTest {
         "00010101000000Z", "15821004000000Z", "16000101000000Z", "20260314093000.0+0000", "2026O314093000Z"));
     Random random = new Random(3);
     for (int i = 0; i < 2_000; i++) {
-      samples.add(String.format("%04d%02d%02d%02d%02d%02dZ", 1 + random.nextInt(9_999), random.nextInt(14), random.nextInt(33), random.nextInt(26),
+      samples.add(String.format(Locale.ROOT, "%04d%02d%02d%02d%02d%02dZ", 1 + random.nextInt(9_999), random.nextInt(14), random.nextInt(33), random.nextInt(26),
           random.nextInt(62), random.nextInt(62)));
     }
     int fast = 0;

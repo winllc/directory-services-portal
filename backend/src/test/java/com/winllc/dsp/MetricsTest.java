@@ -247,6 +247,56 @@ class MetricsTest extends ApiTestSupport {
     assertThat(seen).hasSize(600).doesNotHaveDuplicates();
   }
 
+  @Test
+  void valuesGivenInRangesAreCountedInFull() throws Exception {
+    // Engineering gets seven members, which the directory gives three at a time, as Active Directory does past 1,500 (MET-12).
+    List<String> seven = new ArrayList<>();
+    for (String uid : List.of("alice", "bob", "carol", "dave", "erin", "fatima", "george")) seven.add("uid=" + uid + ",ou=people," + B);
+    directory.modify("cn=engineering,ou=groups," + B, List.of(new com.unboundid.ldap.sdk.Modification(
+        com.unboundid.ldap.sdk.ModificationType.REPLACE, "member", seven.toArray(String[]::new))));
+    answerInRanges("cn=engineering,ou=groups," + B, "member", 3);
+    JsonNode r = evaluate(login("admin"), widget("members", "def-groups", "numeric", "attribute", "member", "measure", "valueCount"),
+        widget("who", "def-groups", "distribution", "attribute", "member"));
+    JsonNode members = r.get("members").get("result");
+    // Six groups as in timelinesAndNumericStatistics, engineering now with seven: before, its first three only.
+    assertThat(members.get("stats").get("count").asLong()).isEqualTo(6);
+    assertThat(members.get("stats").get("sum").asDouble()).isEqualTo(13.0);
+    assertThat(rows(members)).containsEntry("7", 1.0);
+    assertThat(rows(r.get("who").get("result")).keySet()).anyMatch(k -> k.contains("george") || k.contains("George"));
+  }
+
+  @Test
+  void aScanTheDirectoryCutShortSaysHowManyEntriesWereRead() throws Exception {
+    // The directory stops after four devices with "size limit exceeded", as a server's own limit does (MET-13).
+    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request) {
+        if (com.winllc.dsp.ldap.Dns.equal(request.getRequest().getBaseDN(), "ou=devices," + B)) {
+          request.setProperty("seen", new java.util.concurrent.atomic.AtomicInteger());
+        }
+      }
+
+      @Override
+      public void processSearchEntry(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry entry) {
+        if (entry.getProperty("seen") instanceof java.util.concurrent.atomic.AtomicInteger seen && seen.incrementAndGet() > 4) {
+          entry.setSearchEntry(null);
+        }
+      }
+
+      @Override
+      public void processSearchResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchResult result) {
+        if (result.getProperty("seen") instanceof java.util.concurrent.atomic.AtomicInteger seen && seen.get() > 4) {
+          result.setResult(new com.unboundid.ldap.sdk.LDAPResult(result.getMessageID(), com.unboundid.ldap.sdk.ResultCode.SIZE_LIMIT_EXCEEDED));
+        }
+      }
+    });
+    JsonNode r = evaluate(login("admin"), widget("n", "def-devices", "count")).get("n").get("result");
+    assertThat(r.get("truncated").asBoolean()).as(r.toString()).isTrue();
+    assertThat(r.get("total").asLong()).isEqualTo(4);
+    // Before: "Only the first 100000 entries", the configured limit.
+    assertThat(r.get("warnings").get(0).asString()).isEqualTo("Only the first 4 entries were analysed");
+  }
+
   /** MET-01, as reproduced: a reader's pattern that loops without reading input pinned a metrics thread until restart. */
   @Test
   void aPatternThatWouldPinAMetricsThreadIsRefusedAndChartsCarryOn() throws Exception {

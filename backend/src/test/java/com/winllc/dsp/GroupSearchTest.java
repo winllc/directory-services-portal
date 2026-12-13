@@ -121,8 +121,8 @@ class GroupSearchTest extends ApiTestSupport {
   @Test
   void listingGroupsReadsTheGroupsItShows() throws Exception {
     for (int i = 0; i < 600; i++) {
-      directory.add(String.format("cn=bulk-%03d,ou=groups,%s", i, B),
-          Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of(String.format("bulk-%03d", i)), "member", List.of(ALICE)));
+      directory.add(String.format(Locale.ROOT, "cn=bulk-%03d,ou=groups,%s", i, B),
+          Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of(String.format(Locale.ROOT, "bulk-%03d", i)), "member", List.of(ALICE)));
     }
     AtomicInteger searches = new AtomicInteger();
     AtomicInteger entries = new AtomicInteger();

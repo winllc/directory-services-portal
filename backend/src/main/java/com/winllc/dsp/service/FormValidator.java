@@ -10,6 +10,7 @@ import java.net.URI;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -153,12 +154,12 @@ public final class FormValidator {
    */
   public static Result validate(FormDefinition form, Map<String, ?> input, Mode mode, Map<String, List<OptionItem>> resolvedOptions) {
     Map<String, Object> byAttr = new LinkedHashMap<>();
-    if (input != null) input.forEach((k, v) -> byAttr.put(k.toLowerCase(), v));
+    if (input != null) input.forEach((k, v) -> byAttr.put(k.toLowerCase(Locale.ROOT), v));
 
     Map<String, List<String>> values = new LinkedHashMap<>();
     Map<String, String> errors = new LinkedHashMap<>();
     for (FormField field : form.fields()) {
-      String key = field.attribute().toLowerCase();
+      String key = field.attribute().toLowerCase(Locale.ROOT);
       if (!isWritable(form, field, mode)) continue;
       boolean present = byAttr.containsKey(key);
       if (!present && mode != Mode.CREATE) continue;

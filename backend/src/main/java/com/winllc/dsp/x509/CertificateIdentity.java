@@ -9,6 +9,7 @@ import java.security.cert.X509Certificate;
 import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -110,7 +111,7 @@ public record CertificateIdentity(String subject, String issuer, String serial, 
       List<Rdn> rdns = new LdapName(rfc2253).getRdns(); // least specific first
       for (int i = rdns.size() - 1; i >= 0; i--) {
         Rdn rdn = rdns.get(i);
-        String type = rdn.getType().toLowerCase();
+        String type = rdn.getType().toLowerCase(Locale.ROOT);
         if (type.startsWith("oid.")) type = type.substring(4);
         if (!out.containsKey(type)) {
           String value = decodeValue(rdn.getValue());

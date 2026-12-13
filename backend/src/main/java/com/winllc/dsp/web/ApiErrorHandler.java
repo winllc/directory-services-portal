@@ -11,15 +11,18 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.TypeMismatchException;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.http.converter.HttpMessageNotReadableException;
+import org.springframework.web.ErrorResponse;
 import org.springframework.web.HttpRequestMethodNotSupportedException;
 import org.springframework.web.bind.MethodArgumentNotValidException;
 import org.springframework.web.bind.MissingServletRequestParameterException;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
 import org.springframework.web.method.annotation.HandlerMethodValidationException;
+import org.springframework.web.method.annotation.MethodArgumentTypeMismatchException;
 import org.springframework.web.servlet.resource.NoResourceFoundException;
 
 /** Renders every API error as {"error": message, "details": {field: message}}. */
@@ -126,8 +129,24 @@ public class ApiErrorHandler {
     return body(HttpStatus.METHOD_NOT_ALLOWED, "Method not allowed", null);
   }
 
+  /** A query or path value of the wrong type ({@code ?page=abc}): the client's mistake. */
+  @ExceptionHandler(TypeMismatchException.class)
+  ResponseEntity<Map<String, Object>> typeMismatch(TypeMismatchException e) {
+    String name = e instanceof MethodArgumentTypeMismatchException m ? m.getName() : e.getPropertyName();
+    return body(HttpStatus.BAD_REQUEST, name == null ? "Invalid request" : "Invalid value for \"" + name + "\"", null);
+  }
+
   @ExceptionHandler(Exception.class)
   ResponseEntity<Map<String, Object>> unexpected(Exception e) {
+    // The framework's own errors carry their status (415 for a content type it can't read, 406, a
+    // missing header...): a client's mistake, answered as such and not logged as a failure (SEC-08).
+    if (e instanceof ErrorResponse r) {
+      HttpStatus status = HttpStatus.resolve(r.getStatusCode().value());
+      if (status != null && status.is4xxClientError()) {
+        log.debug("Refused a request: {}", e.toString());
+        return body(status, status.getReasonPhrase(), null);
+      }
+    }
     log.error("Unhandled error", e);
     return body(HttpStatus.INTERNAL_SERVER_ERROR, "Internal server error", null);
   }

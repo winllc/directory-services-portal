@@ -18,6 +18,7 @@ import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -236,6 +237,14 @@ class GroupsTest extends ApiTestSupport {
     page.get("items").forEach(p -> names.add(p.get("name").asString()));
     assertThat(names).contains("Alice Anderson", "Fatima Farouk");
     assertThat(body(carol.get("/api/groups/def-groups/members" + q(ENGINEERING) + "&q=fatima")).get("total").asInt()).isEqualTo(1);
+    // A page past the end is empty, however large its number (before, (page - 1) * 25 overflowed:
+    // page 85899347 gave a negative offset and a 500).
+    for (String n : List.of("2", "85899347", "2147483647")) {
+      MvcResult far = carol.get("/api/groups/def-groups/members" + q(ENGINEERING) + "&page=" + n);
+      assertThat(status(far)).as(n).isEqualTo(200);
+      assertThat(body(far).get("items")).as(n).isEmpty();
+      assertThat(body(far).get("total").asInt()).isEqualTo(3);
+    }
 
     JsonNode people = body(carol.get("/api/groups/def-groups/people" + q(ENGINEERING) + "&q=george"));
     assertThat(people.get(0).get("value").asString()).isEqualTo("uid=george,ou=people," + B);
@@ -398,7 +407,7 @@ class GroupsTest extends ApiTestSupport {
     assertThat(status(carol.post("/api/groups/def-groups/owners" + q(SALES), Map.of("add", List.of(carolDn), "remove", List.of())))).isEqualTo(403);
 
     // Any owner value can go, but never the last one.
-    MvcResult removed = carol.post("/api/groups/def-groups/owners" + q(ENGINEERING), Map.of("add", List.of(), "remove", List.of(adminDn, george.toUpperCase())));
+    MvcResult removed = carol.post("/api/groups/def-groups/owners" + q(ENGINEERING), Map.of("add", List.of(), "remove", List.of(adminDn, george.toUpperCase(Locale.ROOT))));
     assertThat(status(removed)).as(removed.getResponse().getContentAsString()).isEqualTo(200);
     assertThat(body(removed).get("removed")).hasSize(2);
     MvcResult last = carol.post("/api/groups/def-groups/owners" + q(ENGINEERING), Map.of("add", List.of(), "remove", List.of(carolDn)));
@@ -828,18 +837,18 @@ class GroupsTest extends ApiTestSupport {
     directory.modify(george, List.of(new Modification(ModificationType.REPLACE, "mail", "dave@example.com")));
     Client carol = login("carol");
     String resolve = "/api/groups/def-groups/people/resolve" + q(ENGINEERING);
-    List<String> lines = List.of("erin", " BOB@example.com ", george.toUpperCase(), "alice", "nobody", "uid=ghost,ou=people," + B, SALES,
+    List<String> lines = List.of("erin", " BOB@example.com ", george.toUpperCase(Locale.ROOT), "alice", "nobody", "uid=ghost,ou=people," + B, SALES,
         "dave@example.com", "", "erin@example.com", "erin");
     JsonNode r = body(carol.post(resolve, Map.of("lines", lines)));
     Map<String, JsonNode> found = new HashMap<>();
     r.get("found").forEach(f -> found.put(f.get("line").asString(), f));
     // By login, by e-mail and by DN; a person named twice is listed once; alice is a member already.
-    assertThat(found).containsOnlyKeys("erin", "BOB@example.com", george.toUpperCase(), "alice");
+    assertThat(found).containsOnlyKeys("erin", "BOB@example.com", george.toUpperCase(Locale.ROOT), "alice");
     assertThat(found.get("erin").get("value").asString()).isEqualTo("uid=erin,ou=people," + B);
     assertThat(found.get("erin").get("name").asString()).isEqualTo("Erin Evans (erin)");
     assertThat(found.get("erin").get("member").asBoolean()).isFalse();
     assertThat(found.get("BOB@example.com").get("dn").asString()).isEqualTo("uid=bob,ou=people," + B);
-    assertThat(found.get(george.toUpperCase()).get("value").asString()).isEqualTo(george);
+    assertThat(found.get(george.toUpperCase(Locale.ROOT)).get("value").asString()).isEqualTo(george);
     assertThat(found.get("alice").get("member").asBoolean()).isTrue();
     // Nobody, a DN that isn't there, and a group aren't people; an address two people have is ambiguous.
     List<String> notFound = new ArrayList<>();

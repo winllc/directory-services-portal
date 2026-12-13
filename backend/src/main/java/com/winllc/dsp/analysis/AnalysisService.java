@@ -546,7 +546,7 @@ public class AnalysisService {
       });
       entriesTotal += scan.entries();
       stats.add(new SourceStats(labels.get(s), src.definition().id(), src.definition().name(), scan.entries(), scan.truncated(), null, null, null));
-      if (scan.truncated()) warnings.add("Only the first " + maxEntries + " entries of " + labels.get(s) + " were checked");
+      if (scan.truncated()) warnings.add("Only the first " + scan.entries() + " entries of " + labels.get(s) + " were checked");
     }
 
     // unique: every holder of a value someone else also holds. The others are counted (per source

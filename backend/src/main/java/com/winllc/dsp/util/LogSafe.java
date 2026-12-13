@@ -1,4 +1,5 @@
 package com.winllc.dsp.util;
+import java.util.Locale;
 
 /**
  * Values from users, identity providers or stored data, made safe for one log line: control
@@ -21,7 +22,7 @@ public final class LogSafe {
         case '\n' -> out.append("\\n");
         case '\t' -> out.append("\\t");
         default -> {
-          if (Character.isISOControl(c) || c == ' ' || c == ' ') out.append(String.format("\\u%04x", (int) c));
+          if (Character.isISOControl(c) || c == ' ' || c == ' ') out.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
           else out.append(c);
         }
       }

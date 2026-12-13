@@ -25,6 +25,18 @@ class GovernancePropertiesTest {
   }
 
   @Test
+  void aSystemServingSeveralDirectoriesIsNamed() {
+    GovernanceProperties p = at("https://syncd.example.com", false);
+    p.setToken("t");
+    p.setSystems("dir-a=sys-1;dir-b=sys-2");
+    assertThat(p.sharedSystems(java.util.List.of("dir-a", "dir-b", "dir-c"))).isEmpty();
+    p.setSystems("dir-a=sys-1;*=sys-2");
+    assertThat(p.sharedSystems(java.util.List.of("dir-a", "dir-b", "dir-c"))).isEqualTo(java.util.Map.of("sys-2", java.util.List.of("dir-b", "dir-c")));
+    // One directory: nothing to confuse.
+    assertThat(p.sharedSystems(java.util.List.of("dir-b"))).isEmpty();
+  }
+
+  @Test
   void theConsoleMustBeHttpsExceptOnLoopbackOrWhenAllowed() {
     assertThat(at("https://syncd.example.com", false).problems()).isEmpty();
     assertThat(at("https://syncd.example.com/", false).secureTransport()).isTrue();

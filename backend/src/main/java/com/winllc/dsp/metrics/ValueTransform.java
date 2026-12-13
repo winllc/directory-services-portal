@@ -250,7 +250,7 @@ public final class ValueTransform {
     public String key(LocalDate start) {
       return switch (this) {
         case DAY -> start.toString();
-        case WEEK -> String.format("%d-W%02d", start.get(IsoFields.WEEK_BASED_YEAR), start.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR));
+        case WEEK -> String.format(Locale.ROOT, "%d-W%02d", start.get(IsoFields.WEEK_BASED_YEAR), start.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR));
         case MONTH -> start.toString().substring(0, 7);
         case QUARTER -> start.getYear() + "-Q" + start.get(IsoFields.QUARTER_OF_YEAR);
         case YEAR -> String.valueOf(start.getYear());

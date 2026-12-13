@@ -15,6 +15,7 @@ import java.time.YearMonth;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.mockito.Mockito;
@@ -105,7 +106,7 @@ class AuditRetentionTest {
     store.append(AuditChainTest.event("auth.login", at(Instant.now())), null);
     YearMonth next = YearMonth.now(ZoneOffset.UTC).plusMonths(1);
     assertThat(dir.resolve("audit-2099-01.jsonl")).doesNotExist();
-    assertThat(dir.resolve(String.format("audit-%04d-%02d.jsonl", next.getYear(), next.getMonthValue()))).exists();
+    assertThat(dir.resolve(String.format(Locale.ROOT, "audit-%04d-%02d.jsonl", next.getYear(), next.getMonthValue()))).exists();
     assertThat(store.readAfter(0, 10)).extracting(AuditStore.Stored::seq).containsExactly(1L, 2L);
     assertThat(store.verify().intact()).isTrue();
   }

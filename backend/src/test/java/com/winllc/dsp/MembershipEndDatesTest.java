@@ -191,6 +191,34 @@ class MembershipEndDatesTest extends ApiTestSupport {
   }
 
   @Test
+  void approvingARequestOfSomeoneAddedSinceLeavesTheirMembershipAsItIs() throws Exception {
+    Client admin = login("admin");
+    // George asks for five days; an owner then adds him for twenty: approving the old request keeps the twenty (GRP-16).
+    String first = body(login("george").post("/api/groups/def-groups/requests" + q(ENGINEERING), Map.of("reason", "On call", "until",
+        TODAY.plusDays(5).toString()))).get("id").asString();
+    addUntil(GEORGE, TODAY.plusDays(20));
+    MvcResult approved = login("carol").post("/api/groups/requests/" + first + "/approve", Map.of());
+    assertThat(status(approved)).as(approved.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(requests.find(first).status()).isEqualTo(AccessRequests.APPROVED);
+    assertThat(until(ENGINEERING, GEORGE)).isEqualTo(TODAY.plusDays(20).toString());
+
+    // Removed, he asks again for five days; an editor then adds him for good: the approval gives him no end date.
+    assertThat(status(admin.post("/api/directories/groups/members" + q(ENGINEERING), Map.of("add", List.of(), "remove", List.of(GEORGE)))))
+        .isEqualTo(200);
+    String second = body(login("george").post("/api/groups/def-groups/requests" + q(ENGINEERING), Map.of("reason", "On call", "until",
+        TODAY.plusDays(5).toString()))).get("id").asString();
+    assertThat(status(admin.post("/api/directories/groups/members" + q(ENGINEERING), Map.of("add", List.of(GEORGE), "remove", List.of()))))
+        .isEqualTo(200);
+    assertThat(status(login("carol").post("/api/groups/requests/" + second + "/approve", Map.of()))).isEqualTo(200);
+    assertThat(until(ENGINEERING, GEORGE)).isNull();
+    // Before, the run five days on removed him.
+    assertThat(jobs.expireMemberships(at(TODAY.plusDays(6), 0))).isZero();
+    assertThat(member(ENGINEERING, GEORGE)).isTrue();
+    // Removed again, for the other tests.
+    admin.post("/api/directories/groups/members" + q(ENGINEERING), Map.of("add", List.of(), "remove", List.of(GEORGE)));
+  }
+
+  @Test
   void anApprovalTheDirectoryRefusedIsOpenAgainWithoutAnEndDate() throws Exception {
     String id = body(login("dave").post("/api/groups/def-groups/requests" + q(ENGINEERING), Map.of("reason", "On call", "until",
         TODAY.plusDays(5).toString()))).get("id").asString();

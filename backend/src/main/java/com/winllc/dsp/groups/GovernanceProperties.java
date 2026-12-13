@@ -8,6 +8,7 @@ import java.nio.file.Path;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -170,6 +171,21 @@ public class GovernanceProperties {
       if (!dir.isEmpty() && !sys.isEmpty()) out.put(dir, sys);
     }
     return out;
+  }
+
+  /**
+   * The governance systems that more than one of these directories map to, each with its
+   * directories. Requests go to the console as the user's login ({@code on_behalf_of}), so in such a
+   * system two directories' users with the same login are one person to the console (GRP-19).
+   */
+  public Map<String, List<String>> sharedSystems(Collection<String> directoryIds) {
+    Map<String, List<String>> bySystem = new LinkedHashMap<>();
+    for (String id : directoryIds) {
+      String system = systemFor(id);
+      if (system != null) bySystem.computeIfAbsent(system, k -> new ArrayList<>()).add(id);
+    }
+    bySystem.values().removeIf(dirs -> dirs.size() < 2);
+    return bySystem;
   }
 
   /** The governance system of a directory, or null when it is not governed. */

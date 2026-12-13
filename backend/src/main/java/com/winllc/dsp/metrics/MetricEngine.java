@@ -21,6 +21,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -198,7 +199,8 @@ public class MetricEngine {
               MetricResult r = relabel(source, widgets.get(i), p.getValue().finish(scan.truncated()));
               if (scan.truncated()) {
                 List<String> warnings = new ArrayList<>(r.warnings() == null ? List.of() : r.warnings());
-                warnings.add(0, "Only the first " + maxEntries + " entries were analysed");
+                // As many as were read: fewer than the limit when the directory or the time budget stopped the scan (MET-13).
+                warnings.add(0, "Only the first " + scan.entries() + " entries were analysed");
                 r = new MetricResult(r.kind(), r.total(), true, r.computedAt(), r.rows(), r.series(), r.matrix(), r.distinctValues(), r.stats(), warnings);
               }
               store(keys.get(i), r);
@@ -290,7 +292,7 @@ public class MetricEngine {
         if (attrs.isEmpty()) throw ApiException.badRequest("Choose at least one attribute", Map.of("attributes", "Required"));
         for (String a : attrs) sources.requireAttribute(source, a, "attributes");
         Map<String, String> labels = new HashMap<>();
-        source.form().fields().forEach(f -> labels.putIfAbsent(f.attribute().toLowerCase(), f.label()));
+        source.form().fields().forEach(f -> labels.putIfAbsent(f.attribute().toLowerCase(Locale.ROOT), f.label()));
         return new Aggregator.Completeness(w, values, attrs, labels);
       }
       case "timeline" -> {
@@ -319,7 +321,7 @@ public class MetricEngine {
       if (!f.attribute().equalsIgnoreCase(attribute) || !f.dropdownWidget() || !(f.dropdown() instanceof DropdownSource.Static s)) continue;
       Map<String, String> labels = new HashMap<>();
       for (OptionItem o : s.options()) {
-        if (o.label() != null && !o.label().isBlank()) labels.putIfAbsent(o.value().trim().toLowerCase(), o.label());
+        if (o.label() != null && !o.label().isBlank()) labels.putIfAbsent(o.value().trim().toLowerCase(Locale.ROOT), o.label());
       }
       return labels;
     }

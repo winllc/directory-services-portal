@@ -84,6 +84,49 @@ abstract class ApiTestSupport {
     }
   }
 
+  /**
+   * Answers like Active Directory for {@code dn}'s {@code attribute}: {@code size} values per range
+   * ({@code member;range=0-1499}), and the rest when asked for {@code member;range=N-*}, the last
+   * range ending in "-*".
+   */
+  protected void answerInRanges(String dn, String attribute, int size) {
+    String prefix = attribute.toLowerCase(java.util.Locale.ROOT) + ";range=";
+    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request) {
+        java.util.List<String> attrs = new java.util.ArrayList<>();
+        int start = 0;
+        for (String a : request.getRequest().getAttributeList()) {
+          String l = a.toLowerCase(java.util.Locale.ROOT);
+          if (l.startsWith(prefix)) {
+            start = Integer.parseInt(l.substring(prefix.length(), l.indexOf('-')));
+            attrs.add(attribute);
+          } else {
+            attrs.add(a);
+          }
+        }
+        com.unboundid.ldap.sdk.SearchRequest copy = request.getRequest().duplicate();
+        copy.setAttributes(attrs);
+        request.setRequest(copy);
+        request.setProperty("rangeStart", start);
+      }
+
+      @Override
+      public void processSearchEntry(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry entry) {
+        var e = entry.getSearchEntry();
+        if (!com.winllc.dsp.ldap.Dns.equal(e.getDN(), dn) || !e.hasAttribute(attribute)) return;
+        int start = entry.getProperty("rangeStart") instanceof Integer i ? i : 0;
+        String[] values = e.getAttributeValues(attribute);
+        int end = Math.min(values.length, start + size);
+        com.unboundid.ldap.sdk.Entry copy = e.duplicate();
+        copy.removeAttribute(attribute);
+        copy.addAttribute(attribute + ";range=" + start + "-" + (end >= values.length ? "*" : String.valueOf(end - 1)),
+            java.util.Arrays.copyOfRange(values, start, end));
+        entry.setSearchEntry(copy);
+      }
+    });
+  }
+
   @BeforeEach
   void resetState() throws IOException {
     TestLicensing.use(TestLicenses.full());

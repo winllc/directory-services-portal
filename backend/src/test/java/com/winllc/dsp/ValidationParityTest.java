@@ -8,6 +8,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 import tools.jackson.databind.JsonNode;
@@ -46,7 +47,7 @@ class ValidationParityTest {
 
   static String printable(String s) {
     StringBuilder b = new StringBuilder("\"");
-    s.codePoints().forEach(c -> b.append(c < 0x20 || c == 0x85 || c == 0xA0 || c == 0x2028 ? String.format("\\u%04X", c) : Character.toString(c)));
+    s.codePoints().forEach(c -> b.append(c < 0x20 || c == 0x85 || c == 0xA0 || c == 0x2028 ? String.format(Locale.ROOT, "\\u%04X", c) : Character.toString(c)));
     return b.append('"').toString();
   }
 

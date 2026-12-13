@@ -6,6 +6,7 @@ import com.winllc.dsp.ldap.LdapDirectory;
 import com.winllc.dsp.model.DropdownSource;
 import com.winllc.dsp.model.FormDefinition;
 import com.winllc.dsp.model.FormField;
+import com.winllc.dsp.service.DirectoryOptions;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -21,6 +22,7 @@ class DirectoryOptionsTest extends ApiTestSupport {
   static final String PEOPLE = "ou=people," + B;
 
   @Autowired LdapDirectory directory;
+  @Autowired DirectoryOptions options;
 
   static Map<String, Object> source(Object... extra) {
     Map<String, Object> s = new LinkedHashMap<>(Map.of("type", "ldap", "baseDn", PEOPLE, "scope", "one",
@@ -111,6 +113,28 @@ class DirectoryOptionsTest extends ApiTestSupport {
     // Outside the drop down's search base is not an option either.
     MvcResult outside = admin.put("/api/directories/staff/entry" + q(ALICE), Map.of("values", Map.of("manager", "cn=LT-0001,ou=devices," + B)));
     assertThat(status(outside)).isEqualTo(400);
+  }
+
+  @Test
+  void valuesManyEntriesShareAreStillFoundByLookup() throws Exception {
+    // 30 people in Sales, then one in Legal: one search for both values is cut short by the Sales entries.
+    for (int i = 0; i < 30; i++) addPerson("d" + (10 + i), "Sales");
+    addPerson("z-legal", "Legal");
+    DropdownSource.Ldap src = new DropdownSource.Ldap(PEOPLE, "one", "(objectClass=inetOrgPerson)", "departmentNumber", "departmentNumber", "list",
+        null, null, null, 5, null, null, null, 0);
+    List<String> found = options.lookup(directory, src, List.of("legal", "Sales", "Nowhere")).stream().map(o -> o.value()).toList();
+    // As submitted (the directory matches case-insensitively), and only the values that are options.
+    assertThat(found).containsExactly("legal", "Sales");
+  }
+
+  void addPerson(String uid, String department) {
+    Map<String, List<String>> a = new LinkedHashMap<>();
+    a.put("objectClass", List.of("top", "person", "organizationalPerson", "inetOrgPerson"));
+    a.put("uid", List.of(uid));
+    a.put("cn", List.of("Person " + uid));
+    a.put("sn", List.of("P" + uid));
+    a.put("departmentNumber", List.of(department));
+    directory.add("uid=" + uid + "," + PEOPLE, a);
   }
 
   static FormDefinition withManagerSource(FormDefinition f, DropdownSource source) {

@@ -18,6 +18,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -87,7 +88,7 @@ class GovernedRequestsTest extends ApiTestSupport {
     console = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     console.createContext("/api/v1/governance/", ex -> {
       String path = ex.getRequestURI().getPath();
-      String query = java.net.URLDecoder.decode(String.valueOf(ex.getRequestURI().getRawQuery()), StandardCharsets.UTF_8).toLowerCase();
+      String query = java.net.URLDecoder.decode(String.valueOf(ex.getRequestURI().getRawQuery()), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
       int status = 200;
       String answer;
       if (wrongConsole.get()) {

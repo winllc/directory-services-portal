@@ -7,6 +7,7 @@ import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.service.EntryChanged;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Random;
 import org.junit.jupiter.api.Test;
@@ -27,11 +28,11 @@ class WebhookMemberDiffTest {
     String uid = "user" + person;
     return switch (r.nextInt(7)) {
       case 0 -> "uid=" + uid + ",ou=people,dc=example,dc=com";
-      case 1 -> "UID=" + uid.toUpperCase() + ",OU=People,DC=Example,DC=com";
+      case 1 -> "UID=" + uid.toUpperCase(Locale.ROOT) + ",OU=People,DC=Example,DC=com";
       case 2 -> "uid=" + uid + ", ou=people, dc=example, dc=com";
       case 3 -> "uid=" + uid + ",ou=people,dc=example,dc=org";
       case 4 -> uid;
-      case 5 -> uid.toUpperCase();
+      case 5 -> uid.toUpperCase(Locale.ROOT);
       default -> "cn=" + uid + "\\, jr,ou=people,dc=example,dc=com";
     };
   }

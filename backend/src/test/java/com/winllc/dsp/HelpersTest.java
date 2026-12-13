@@ -75,6 +75,37 @@ class HelpersTest {
   }
 
   @Test
+  void filterPlaceholdersAreFilledInOnce() {
+    // A user name that is itself a placeholder stays a user name (SEC-12): before, {{dn}} in it was filled in too.
+    java.util.Map<String, String> values = new java.util.LinkedHashMap<>();
+    values.put("username", "{{dn}}");
+    values.put("dn", "uid=ann,ou=people,dc=example,dc=com");
+    assertThat(com.winllc.dsp.service.AuthService.template("(&(uid={{username}})(member={{dn}}))", values).toString())
+        .isEqualTo("(&(uid={{dn}})(member=uid=ann,ou=people,dc=example,dc=com))");
+    // Values are escaped, and a placeholder without a value stays as written.
+    assertThat(com.winllc.dsp.service.AuthService.template("(cn={{username}}{{other}})", Map.of("username", "a*(b)")).toString())
+        .isEqualTo("(cn=a\\2a\\28b\\29{{other}})");
+  }
+
+  @Test
+  void ldifFoldedInsideAWordIsJoinedWithoutASpace() {
+    // RFC 2849: a line break and the one space after it are removed, wherever the line was folded.
+    String ldif = "dn: cn=acme,cn=schema,cn=config\n"
+        + "olcAttributeTypes: {0}( 1.2.3.4.1 NAME 'fooAttr' DESC 'a long descri\n"
+        + " ption' SYNTAX 1.3.6.1.4.1.1466.115.121.1.1\n"
+        + " 5 )\n";
+    SchemaMapper.ParsedText parsed = SchemaMapper.parseText(ldif, "custom");
+    assertThat(parsed.errors()).isEmpty();
+    assertThat(parsed.attributeTypes().get(0).desc()).isEqualTo("a long description");
+    assertThat(parsed.attributeTypes().get(0).syntax()).isEqualTo("1.3.6.1.4.1.1466.115.121.1.15");
+    // In a .schema file, an indented line continues the previous one between words.
+    String schema = "attributetype ( 1.2.3.4.9 NAME 'barAttr'\n\tDESC 'bar'\n    SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )\n";
+    SchemaMapper.ParsedText file = SchemaMapper.parseText(schema, "custom");
+    assertThat(file.errors()).isEmpty();
+    assertThat(file.attributeTypes().get(0).desc()).isEqualTo("bar");
+  }
+
+  @Test
   void validatesRequiredSingleValueFormatsAndOptions() {
     FormValidator.Result r = FormValidator.validate(FORM,
         Map.of("uid", List.of("a", "b"), "mail", List.of("nope"), "departmentNumber", "C"), FormValidator.Mode.CREATE, null);

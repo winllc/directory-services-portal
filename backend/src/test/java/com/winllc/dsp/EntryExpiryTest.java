@@ -19,6 +19,7 @@ import com.winllc.dsp.expiry.EntryExpiryService;
 import com.winllc.dsp.ldap.Directories;
 import com.winllc.dsp.service.EntryService;
 import com.winllc.dsp.webhooks.WebhookService;
+import java.util.Locale;
 import java.util.concurrent.atomic.AtomicInteger;
 import org.mockito.Mockito;
 import com.winllc.dsp.ldap.EmbeddedDirectory;
@@ -144,7 +145,7 @@ class EntryExpiryTest extends ApiTestSupport {
     return new InMemoryOperationInterceptor() {
       @Override
       public void processSearchRequest(InMemoryInterceptedSearchRequest request) throws LDAPException {
-        if (!request.getRequest().getFilter().toString().toLowerCase().contains("carlicense")) return;
+        if (!request.getRequest().getFilter().toString().toLowerCase(Locale.ROOT).contains("carlicense")) return;
         limited.incrementAndGet();
         SearchRequest r = request.getRequest().duplicate();
         Control c = r.getControl(SimplePagedResultsControl.PAGED_RESULTS_OID);

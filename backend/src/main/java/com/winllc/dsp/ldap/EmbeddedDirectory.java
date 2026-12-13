@@ -91,6 +91,12 @@ public class EmbeddedDirectory implements AutoCloseable {
       var i = interceptor;
       if (i != null) i.processSearchEntry(entry);
     }
+
+    @Override
+    public void processSearchResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchResult result) {
+      var i = interceptor;
+      if (i != null) i.processSearchResult(result);
+    }
   }
 
   private static Schema readSchema(String resource) throws IOException, LDAPException {

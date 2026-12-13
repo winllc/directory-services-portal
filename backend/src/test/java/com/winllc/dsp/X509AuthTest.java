@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.bouncycastle.asn1.x509.KeyPurposeId;
 import org.junit.jupiter.api.AfterEach;
@@ -294,7 +295,7 @@ class X509AuthTest extends ApiTestSupport {
     assertThat(status(missing)).isEqualTo(401);
     assertThat(error(missing)).isEqualTo("The client certificate was not forwarded by the portal's proxy");
 
-    for (String wrong : new String[] {"", "wrong", PROXY_SECRET.substring(1), PROXY_SECRET + "0", PROXY_SECRET.toUpperCase()}) {
+    for (String wrong : new String[] {"", "wrong", PROXY_SECRET.substring(1), PROXY_SECRET + "0", PROXY_SECRET.toUpperCase(Locale.ROOT)}) {
       MvcResult r = mvc.perform(post("/api/auth/x509").header("X-DSP-Request", "1").header("X-SSL-Client-Cert", header)
           .header("X-DSP-Proxy-Secret", wrong)).andReturn();
       assertThat(status(r)).as(wrong).isEqualTo(401);

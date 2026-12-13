@@ -47,12 +47,18 @@ public class AuthService {
     this.throttle = throttle;
   }
 
-  /** Substitute placeholders with filter-escaped values and parse. */
+  private static final java.util.regex.Pattern PLACEHOLDER = java.util.regex.Pattern.compile("\\{\\{([A-Za-z0-9_]+)}}");
+
+  /**
+   * Substitute placeholders with filter-escaped values and parse. In one pass: a value that itself
+   * holds a placeholder ({@code {{dn}}} as a user name) is not expanded again (SEC-12); a
+   * placeholder without a value stays as written.
+   */
   public static Filter template(String template, Map<String, String> values) {
-    String f = template;
-    for (Map.Entry<String, String> e : values.entrySet()) {
-      f = f.replace("{{" + e.getKey() + "}}", Filter.encodeValue(e.getValue()));
-    }
+    String f = PLACEHOLDER.matcher(template).replaceAll(m -> {
+      String v = values.get(m.group(1));
+      return java.util.regex.Matcher.quoteReplacement(v == null ? m.group() : Filter.encodeValue(v));
+    });
     try {
       return Filter.create(f);
     } catch (LDAPException e) {
@@ -119,7 +125,14 @@ public class AuthService {
     boolean ok;
     try {
       dn = findUserDn(dir, username);
-      ok = dn != null && dir.ldap().authenticate(dn, password);
+      if (dn != null) {
+        ok = dir.ldap().authenticate(dn, password);
+      } else {
+        // An unknown name costs what a wrong password does, a bind on a new connection (SEC-17):
+        // otherwise the time of the answer tells which names exist. No entry has this DN.
+        dir.ldap().authenticate(decoyDn(dir), password);
+        ok = false;
+      }
     } catch (RuntimeException e) {
       throttle.undo(throttleKey);
       throw e;
@@ -138,6 +151,14 @@ public class AuthService {
     SessionUser user = buildUser(dir, dn, username, "password", null);
     event.by(user).target("user", user.dn(), user.displayName()).success();
     return user;
+  }
+
+  /** The RDN of the DN an unknown user's password is tried against; random per process, so no entry has it. */
+  private static final String DECOY_RDN = "cn=dsp-no-such-user-" + java.util.UUID.randomUUID();
+
+  private static String decoyDn(Directories.Directory dir) {
+    String base = dir.config().effectiveUserSearchBase();
+    return base == null || base.isBlank() ? DECOY_RDN : DECOY_RDN + "," + base;
   }
 
   /**

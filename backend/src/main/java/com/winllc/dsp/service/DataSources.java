@@ -20,9 +20,12 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Queue;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.function.Consumer;
 import org.springframework.stereotype.Service;
 
@@ -143,7 +146,7 @@ public class DataSources {
     Map<String, String> attrs = new LinkedHashMap<>();
     for (String a : attributes) {
       if (a == null || DN.equalsIgnoreCase(a) || EntryService.isHidden(a, index)) continue;
-      attrs.putIfAbsent(a.toLowerCase(), a);
+      attrs.putIfAbsent(a.toLowerCase(Locale.ROOT), a);
     }
     // "1.1" asks for no attributes at all (RFC 4511), for scans that only need DNs.
     List<String> requested = attrs.isEmpty() ? List.of("1.1") : new ArrayList<>(attrs.values());
@@ -154,19 +157,45 @@ public class DataSources {
     Integer expected = sizes.get(sizeKey);
     job.phase("Reading " + def.name(), expected == null ? null : expected.longValue());
     int[] skipped = {0};
-    LdapDirectory.ScanResult r = entries.directoryOf(def).ldap().scan(def.baseDn(), EntryService.searchScope(def), source.filter(), requested, max + 1, e -> {
+    LdapDirectory ldap = entries.directoryOf(def).ldap();
+    // Entries whose values came in ranges (Active Directory, past 1,500 values of an attribute): read
+    // in full once the scan is done, not with the first range only (MET-12). Their DNs are kept, not
+    // the entries, and they're read outside the scan, whose consumer may run on its reader thread.
+    Queue<String> ranged = new ConcurrentLinkedQueue<>();
+    LdapDirectory.ScanResult r = ldap.scan(def.baseDn(), EntryService.searchScope(def), source.filter(), requested, max + 1, e -> {
       if (Dns.equal(e.dn(), def.baseDn())) {
         skipped[0]++;
         return;
       }
       job.entryRead();
+      if (!rangedAttributes(e).isEmpty()) {
+        ranged.add(e.dn());
+        return;
+      }
       // Password attributes never reach an aggregator, whatever name they were asked for by.
       consumer.accept(EntryService.withoutHidden(e, index));
     });
+    for (String dn : ranged) {
+      job.checkCancelled();
+      DirectoryEntry full = ldap.get(dn, requested);
+      if (full == null) continue; // deleted meanwhile
+      for (String a : rangedAttributes(full)) full = ldap.withAllValues(full, a);
+      consumer.accept(EntryService.withoutHidden(full, index));
+    }
     int delivered = r.entries() - skipped[0];
     if (!r.truncated()) sizes.put(sizeKey, delivered);
     // max + 1 was requested to leave room for the base entry; trim back to max.
     return new LdapDirectory.ScanResult(Math.min(delivered, max), r.truncated() || delivered > max);
+  }
+
+  /** The attributes of {@code e} given as a range of their values ({@code member;range=0-1499}), by name. */
+  static Set<String> rangedAttributes(DirectoryEntry e) {
+    Set<String> out = new LinkedHashSet<>();
+    for (String k : e.attributes().keySet()) {
+      int at = k.indexOf(";range=");
+      if (at > 0) out.add(k.substring(0, at));
+    }
+    return out;
   }
 
   /** The LDAP directory a source reads (its definition's). */
@@ -181,14 +210,14 @@ public class DataSources {
     Map<String, AttributeChoice> out = new LinkedHashMap<>();
     for (FormField f : form.fields()) {
       if (EntryService.isHidden(f.attribute()) || LdapDirectory.isBinary(f.attribute())) continue;
-      out.putIfAbsent(f.attribute().toLowerCase(),
+      out.putIfAbsent(f.attribute().toLowerCase(Locale.ROOT),
           new AttributeChoice(f.attribute(), f.label(), "form", f.multiValued(), f.widget(), f.format()));
     }
     for (String a : EntryService.readableAttributes(def, form)) {
       if (EntryService.isHidden(a) || LdapDirectory.isBinary(a)) continue;
-      out.putIfAbsent(a.toLowerCase(), new AttributeChoice(a, a, "list", !index.isSingleValue(a), null, null));
+      out.putIfAbsent(a.toLowerCase(Locale.ROOT), new AttributeChoice(a, a, "list", !index.isSingleValue(a), null, null));
     }
-    for (String t : TIMESTAMPS) out.putIfAbsent(t.toLowerCase(), new AttributeChoice(t, label(t), "operational", false, null, null));
+    for (String t : TIMESTAMPS) out.putIfAbsent(t.toLowerCase(Locale.ROOT), new AttributeChoice(t, label(t), "operational", false, null, null));
     out.putIfAbsent(DN, new AttributeChoice(DN, "Entry DN", "dn", false, null, "dn"));
     if (user.isAdmin()) {
       SchemaIndex.ClassAttributes ca = index.classAttributes(form.objectClasses());
@@ -196,7 +225,7 @@ public class DataSources {
       all.addAll(ca.may());
       for (String a : all) {
         if (EntryService.isHidden(a) || LdapDirectory.isBinary(a)) continue;
-        out.putIfAbsent(a.toLowerCase(), new AttributeChoice(a, a, "schema", !index.isSingleValue(a), null, null));
+        out.putIfAbsent(a.toLowerCase(Locale.ROOT), new AttributeChoice(a, a, "schema", !index.isSingleValue(a), null, null));
       }
     }
     return new ArrayList<>(out.values());
