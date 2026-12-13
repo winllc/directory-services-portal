@@ -12,6 +12,7 @@ import java.util.Map;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
@@ -260,6 +261,13 @@ class LicenseModesTest extends ApiTestSupport {
       JsonNode status = body(admin.get("/api/license"));
       assertThat(status.get("mode").asString()).isEqualTo("UNLICENSED");
       assertThat(status.get("menuVisible").asBoolean()).isFalse();
+      // A file larger than any license is refused as too large (413), whether text or a file part.
+      MvcResult big = upload(admin, "x".repeat(100 * 1024));
+      assertThat(status(big)).isEqualTo(413);
+      assertThat(body(big).get("code").asString()).isEqualTo("license_refused");
+      MvcResult bigFile = mvc.perform(multipart("/api/admin/license").file(new MockMultipartFile("file", "big.lic", "text/plain",
+          new byte[100 * 1024])).header("X-DSP-Request", "1").session(admin.session)).andReturn();
+      assertThat(status(bigFile)).isEqualTo(413);
       MvcResult r = upload(admin, TestLicenses.full());
       assertThat(status(r)).isEqualTo(200);
       assertThat(body(r).get("license").get("mode").asString()).isEqualTo("FULL");

@@ -111,7 +111,12 @@ public class SecurityConfig {
         .requestCache(AbstractHttpConfigurer::disable)
         .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
         .securityContext(sc -> sc.securityContextRepository(new NullSecurityContextRepository()))
-        .authorizeHttpRequests(auth -> auth.anyRequest().permitAll())
+        // The pull itself checks its bearer token. Nothing else under /api/audit is let through:
+        // an endpoint added there later would otherwise be public (SEC-18).
+        .authorizeHttpRequests(auth -> auth
+            .requestMatchers(org.springframework.http.HttpMethod.GET, "/api/audit/events").permitAll()
+            .requestMatchers(org.springframework.http.HttpMethod.HEAD, "/api/audit/events").permitAll()
+            .anyRequest().denyAll())
         .headers(baselineHeaders(ens));
     return http.build();
   }

@@ -1,0 +1,20 @@
+name: Set up Trivy
+description: >-
+  Downloads the pinned Trivy release, checks its SHA-256 and puts trivy on the PATH. Used by the
+  image scan (ci.yml) and the dependency scan (dependencies.yml), so both run the same version.
+
+runs:
+  using: composite
+  steps:
+    - name: Download and check Trivy
+      shell: bash
+      env:
+        TRIVY_VERSION: "0.75.0"
+        TRIVY_SHA256: c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f
+      run: |
+        curl -fsSLo "$RUNNER_TEMP/trivy.tar.gz" \
+          "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+        echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
+        mkdir -p "$RUNNER_TEMP/trivy"
+        tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/trivy" trivy
+        echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"

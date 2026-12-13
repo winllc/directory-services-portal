@@ -2,6 +2,8 @@ package com.winllc.dsp.jobs;
 
 import com.fasterxml.jackson.annotation.JsonInclude;
 import java.time.Instant;
+import java.util.List;
+import java.util.Locale;
 import java.util.concurrent.Future;
 
 /**
@@ -20,10 +22,20 @@ public final class Job {
   /** What a job is about, so pages can find their own jobs (e.g. analysis "an-…"). */
   public record Target(String type, String id) {}
 
-  /** The API representation. {@code link} is the portal page that shows the result. */
+  /**
+   * The API representation. {@code link} is the portal page that shows the result. {@code reads}:
+   * the directory definitions the result was computed from (null: none in particular); its owner
+   * sees the result only while they can still read all of them (MET-15).
+   */
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record View(String id, String kind, String title, String status, Target target, String link, long entries, Long expectedEntries,
-      String phase, String createdAt, String startedAt, String finishedAt, String error, boolean seen) {}
+      String phase, String createdAt, String startedAt, String finishedAt, String error, boolean seen,
+      List<String> reads) {
+    public View(String id, String kind, String title, String status, Target target, String link, long entries, Long expectedEntries,
+        String phase, String createdAt, String startedAt, String finishedAt, String error, boolean seen) {
+      this(id, kind, title, status, target, link, entries, expectedEntries, phase, createdAt, startedAt, finishedAt, error, seen, null);
+    }
+  }
 
   final String id;
   final String kind;
@@ -32,6 +44,10 @@ public final class Job {
   final Target target;
   final String link;
   final String dedupeKey;
+  /** Replaced by the same user's later finished run about the same target ({@code JobService.Spec#latest()}). */
+  final boolean latestOnly;
+  /** See {@link View#reads()}. */
+  final List<String> reads;
   final Instant createdAt = Instant.now();
   private Status status = Status.QUEUED;
   private Instant startedAt;
@@ -53,12 +69,20 @@ public final class Job {
   volatile Future<?> future;
   final java.util.concurrent.CompletableFuture<Void> done = new java.util.concurrent.CompletableFuture<>();
 
-  Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey) {
-    this(id, kind, title, owner, target, link, dedupeKey, false);
+  Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey, boolean latestOnly) {
+    this(id, kind, title, owner, target, link, dedupeKey, latestOnly, null, false);
   }
 
-  private Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey, boolean remote) {
+  Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey, boolean latestOnly,
+      List<String> reads) {
+    this(id, kind, title, owner, target, link, dedupeKey, latestOnly, reads, false);
+  }
+
+  private Job(String id, String kind, String title, String owner, Target target, String link, String dedupeKey, boolean latestOnly,
+      List<String> reads, boolean remote) {
     this.remote = remote;
+    this.reads = reads == null ? null : List.copyOf(reads);
+    this.latestOnly = latestOnly;
     this.id = id;
     this.kind = kind;
     this.title = title;
@@ -73,7 +97,7 @@ public final class Job {
    * it) and, once it succeeded, its result.
    */
   static Job remote(View v, String owner, Object result, boolean background) {
-    Job j = new Job(v.id(), v.kind(), v.title(), owner, v.target(), v.link(), null, true);
+    Job j = new Job(v.id(), v.kind(), v.title(), owner, v.target(), v.link(), null, false, v.reads(), true);
     j.status = Status.valueOf(v.status().toUpperCase(java.util.Locale.ROOT));
     j.startedAt = v.startedAt() == null ? null : Instant.parse(v.startedAt());
     j.finishedAt = v.finishedAt() == null ? null : Instant.parse(v.finishedAt());
@@ -92,6 +116,8 @@ public final class Job {
   private String remoteCreatedAt;
   /** Set once the shared copy holds the result (it is written once). */
   volatile boolean resultPublished;
+  /** Held while this job's shared copy is written: one write of a job at a time, others' in parallel. */
+  final Object publishing = new Object();
 
   boolean isRemote() {
     return remote;
@@ -223,8 +249,8 @@ public final class Job {
 
   public synchronized View view() {
     // "{job}" in a link stands for the job's own id (pages that show one job's result).
-    return new View(id, kind, title, status.name().toLowerCase(), target, link == null ? null : link.replace("{job}", id), entries, expectedEntries, phase,
+    return new View(id, kind, title, status.name().toLowerCase(Locale.ROOT), target, link == null ? null : link.replace("{job}", id), entries, expectedEntries, phase,
         remoteCreatedAt != null ? remoteCreatedAt : createdAt.toString(),
-        startedAt == null ? null : startedAt.toString(), finishedAt == null ? null : finishedAt.toString(), error, seen);
+        startedAt == null ? null : startedAt.toString(), finishedAt == null ? null : finishedAt.toString(), error, seen, reads);
   }
 }

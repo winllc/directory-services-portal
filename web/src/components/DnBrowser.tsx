@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { ChevronRight, CornerLeftUp, FolderTree } from 'lucide-react';
-import { parentDn } from '@dsp/shared';
+import { isDnUnder, parentDnOrNull } from '@dsp/shared';
 import { useBrowse, useServerInfo } from '../api/hooks';
 import { Button, ErrorAlert, Modal, Spinner } from './ui';
 
@@ -28,7 +28,10 @@ export function DnBrowser({
   const [base, setBase] = useState(initial || '');
   const current = base || root || '';
   const q = useBrowse(current, open && !!current, directory);
-  const atRoot = !!root && current.toLowerCase() === root.toLowerCase();
+  // "Up" stays within the base DN, compared as DNs (spacing, case, the order of a multi-valued
+  // RDN), not as text (FE-12); without a known base, up to the top.
+  const parent = parentDnOrNull(current);
+  const up = parent && (!root || isDnUnder(current, root, true)) ? parent : null;
 
   return (
     <Modal
@@ -48,8 +51,8 @@ export function DnBrowser({
       <div className="browser-path">
         <FolderTree size={16} />
         <code>{current}</code>
-        {!atRoot && current && (
-          <Button size="sm" variant="ghost" icon={<CornerLeftUp size={14} />} onClick={() => setBase(parentDn(current))}>
+        {up && (
+          <Button size="sm" variant="ghost" icon={<CornerLeftUp size={14} />} onClick={() => setBase(up)}>
             Up
           </Button>
         )}

@@ -7,8 +7,8 @@ import com.winllc.dsp.model.ObjectClassDef;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
-import java.util.regex.PatternSyntaxException;
 
 /** Structural and schema checks for forms. Errors block saving; warnings are advisory. */
 public final class FormLinter {
@@ -25,6 +25,20 @@ public final class FormLinter {
     }
     if (l.searchAttributes() != null && l.searchAttributes().stream().anyMatch(a -> a.equalsIgnoreCase("dn"))) {
       errors.add(name + ": the entry DN can't be searched; pick attributes");
+    }
+    // A password attribute as a value, label, description, sort or search attribute would show or
+    // test password values (a substring search is an oracle on the hashes).
+    List<String> roles = new ArrayList<>();
+    roles.add(l.labelAttribute());
+    roles.add(l.valueAttribute());
+    if (l.descriptionAttribute() != null) roles.add(l.descriptionAttribute());
+    if (l.sortAttribute() != null) roles.add(l.sortAttribute());
+    if (l.searchAttributes() != null) roles.addAll(l.searchAttributes());
+    roles.addAll(l.templateAttributes());
+    for (String a : new java.util.LinkedHashSet<>(roles)) {
+      if (a != null && (index != null ? com.winllc.dsp.service.EntryService.isHidden(a, index) : com.winllc.dsp.service.EntryService.isHidden(a))) {
+        errors.add(name + ": \"" + a + "\" is a password attribute and can't be listed or searched");
+      }
     }
     if ("exact".equals(l.match()) && l.minCharsOrDefault() > 0 && l.searchMode()) {
       // Fine, but worth knowing: exact matching needs the whole value typed.
@@ -60,7 +74,7 @@ public final class FormLinter {
 
     Set<String> seen = new HashSet<>();
     for (FormField f : fs) {
-      String key = f.attribute().toLowerCase();
+      String key = f.attribute().toLowerCase(Locale.ROOT);
       if (!seen.add(key)) errors.add("Attribute \"" + f.attribute() + "\" is used by more than one field");
       if (f.dropdownWidget()) {
         DropdownSource dd = f.dropdown();
@@ -72,9 +86,10 @@ public final class FormLinter {
       }
       if (f.pattern() != null && !f.pattern().isEmpty()) {
         try {
-          java.util.regex.Pattern.compile(f.pattern());
-        } catch (PatternSyntaxException e) {
-          errors.add("Field \"" + f.label() + "\" has an invalid pattern");
+          // The checks every new pattern must pass: one the time budget can't stop is refused here.
+          com.winllc.dsp.util.SafeRegex.compile(f.pattern(), true, false);
+        } catch (IllegalArgumentException e) {
+          errors.add("Field \"" + f.label() + "\" has an invalid pattern: " + e.getMessage());
         }
       }
       if (index != null) {
@@ -106,16 +121,16 @@ public final class FormLinter {
       }
       SchemaIndex.ClassAttributes ca = index.classAttributes(classes);
       Set<String> fieldPrimary = new HashSet<>();
-      for (FormField f : fs) fieldPrimary.add(index.primaryAttributeName(f.attribute()).toLowerCase());
-      List<String> missing = ca.must().stream().filter(m -> !fieldPrimary.contains(m.toLowerCase())).toList();
+      for (FormField f : fs) fieldPrimary.add(index.primaryAttributeName(f.attribute()).toLowerCase(Locale.ROOT));
+      List<String> missing = ca.must().stream().filter(m -> !fieldPrimary.contains(m.toLowerCase(Locale.ROOT))).toList();
       if (!missing.isEmpty()) warnings.add("Required by the object classes but not in the form: " + String.join(", ", missing));
       boolean extensible = expanded.stream().anyMatch(c -> c.names().stream().anyMatch(n -> n.equalsIgnoreCase("extensibleObject")));
       if (!extensible) {
         Set<String> allowed = new HashSet<>();
-        ca.must().forEach(a -> allowed.add(a.toLowerCase()));
-        ca.may().forEach(a -> allowed.add(a.toLowerCase()));
+        ca.must().forEach(a -> allowed.add(a.toLowerCase(Locale.ROOT)));
+        ca.may().forEach(a -> allowed.add(a.toLowerCase(Locale.ROOT)));
         for (FormField f : fs) {
-          if (index.attribute(f.attribute()) != null && !allowed.contains(index.primaryAttributeName(f.attribute()).toLowerCase())) {
+          if (index.attribute(f.attribute()) != null && !allowed.contains(index.primaryAttributeName(f.attribute()).toLowerCase(Locale.ROOT))) {
             warnings.add("\"" + f.attribute() + "\" is not allowed by the selected object classes");
           }
         }

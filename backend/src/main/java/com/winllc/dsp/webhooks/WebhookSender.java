@@ -116,6 +116,9 @@ public class WebhookSender {
     try (Socket raw = socketToUse) {
       raw.connect(new InetSocketAddress(target.address(), target.port()), (int) Math.max(1, Math.min(connectTimeout.toMillis(), deadline.toMillis())));
       raw.setSoTimeout((int) readTimeout.toMillis());
+      // The request goes out at once: with Nagle's algorithm its last segment waited for the
+      // receiver's delayed acknowledgement, about 40 ms on every delivery.
+      raw.setTcpNoDelay(true);
       try (SSLSocket socket = (SSLSocket) tls.getSocketFactory().createSocket(raw, target.host(), target.port(), true)) {
         SSLParameters params = socket.getSSLParameters();
         params.setEndpointIdentificationAlgorithm("HTTPS");
@@ -123,8 +126,12 @@ public class WebhookSender {
         socket.setSSLParameters(params);
         socket.startHandshake();
         OutputStream out = socket.getOutputStream();
-        out.write(request(target, headers, body.length).getBytes(StandardCharsets.US_ASCII));
-        out.write(body);
+        // Head and body in one write (one TLS record where they fit), not two small ones.
+        byte[] head = request(target, headers, body.length).getBytes(StandardCharsets.US_ASCII);
+        byte[] whole = new byte[head.length + body.length];
+        System.arraycopy(head, 0, whole, 0, head.length);
+        System.arraycopy(body, 0, whole, head.length, body.length);
+        out.write(whole);
         out.flush();
         return new Result(status(socket.getInputStream()), null);
       }

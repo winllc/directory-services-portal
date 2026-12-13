@@ -2,6 +2,7 @@ package com.winllc.dsp.sso;
 
 import com.winllc.dsp.integration.ApiRateLimiter;
 import com.winllc.dsp.service.ConsentService;
+import com.winllc.dsp.service.SignInLimiter;
 import jakarta.servlet.FilterChain;
 import jakarta.servlet.ServletException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -439,9 +440,11 @@ public class SsoSecurity {
 
   /**
    * No sign-on starts until the notice-and-consent banner is acknowledged (refusal audited). Starts
-   * are anonymous and each keeps a sign-in request for 10 minutes, so a client address may start
-   * at most SSO_START_LIMIT_PER_MINUTE (across replicas with the shared database): more are
-   * sent back to the login page with {@code sso_error=busy} and Retry-After, keeping nothing.
+   * are anonymous and each keeps a sign-in request for 5 minutes, so a client (its address, or its
+   * /64 for IPv6) may start at most SSO_START_LIMIT_PER_MINUTE (across replicas with the shared
+   * database): more are sent back to the login page with {@code sso_error=busy} and Retry-After,
+   * keeping nothing. When the store of requests is full, the store makes room from the client
+   * holding the most ({@link SsoStateStore#put}); no one else is refused.
    */
   final class ConsentGate extends OncePerRequestFilter {
     @Override
@@ -459,14 +462,9 @@ public class SsoSecurity {
         SsoSignIn.redirect(request, response, "/login?sso_error=consent");
         return;
       }
-      long wait = limiter.acquireShared("sso-start:" + request.getRemoteAddr(), props.getStartLimitPerMinute());
+      long wait = limiter.acquireShared("sso-start:" + SignInLimiter.clientKey(request.getRemoteAddr()), props.getStartLimitPerMinute());
       if (wait > 0) {
         response.setHeader("Retry-After", Long.toString(wait));
-        SsoSignIn.redirect(request, response, "/login?sso_error=busy");
-        return;
-      }
-      if (!state.acceptsMore()) {
-        response.setHeader("Retry-After", "60");
         SsoSignIn.redirect(request, response, "/login?sso_error=busy");
         return;
       }

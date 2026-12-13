@@ -158,12 +158,12 @@ class ConsentBannerTest extends ApiTestSupport {
     assertThat(body(refused).get("code").asString()).isEqualTo("consent_required");
 
     // Automatic certificate sign-in waits for the banner too.
-    JsonNode me = body(mvc.perform(get("/api/auth/me").with(x509(alice))).andReturn());
+    JsonNode me = body(mvc.perform(get("/api/auth/me").header("X-DSP-Request", "1").with(x509(alice))).andReturn());
     assertThat(me.get("user").isNull()).isTrue();
     assertThat(me.get("consentRequired").asBoolean()).isTrue();
 
     MockHttpSession session = acknowledge();
-    me = body(mvc.perform(get("/api/auth/me").session(session).with(x509(alice))).andReturn());
+    me = body(mvc.perform(get("/api/auth/me").header("X-DSP-Request", "1").session(session).with(x509(alice))).andReturn());
     assertThat(me.get("user").get("username").asString()).isEqualTo("alice");
   }
 }

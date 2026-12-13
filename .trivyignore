@@ -1,4 +1,5 @@
-# Accepted risks for the CI image scan (trivy image --severity HIGH,CRITICAL --ignore-unfixed).
+# Accepted risks for the CI scans with Trivy (--severity HIGH,CRITICAL --ignore-unfixed): the images
+# (ci.yml) and the API jar's Java libraries (dependencies.yml).
 # One CVE id per line, each with a comment giving the reason and a review date, e.g.
 #   # Reason: only reachable through X, which the portal never uses. Review by 2027-01-31.
 #   CVE-2026-00000
@@ -9,6 +10,10 @@
 # it. Reason: every one is in the KDC (krb5kdc) or the admin server (kadmind); neither image has
 # krb5-server or any Kerberos daemon, only the client library the operating system's tools link, and
 # the JVM does its own Kerberos. Remove these once UBI publishes el9_9.2. Review by 2026-12-15.
+# Reviewed 2026-12-13: the public UBI 9 BaseOS repository now has krb5-libs 1.21.1-10.el9_9.2, and
+# the API image's build runs `microdnf -y update`, so its next build installs it. Kept until an
+# image scan of such a build passes without them (the web image has no update step: its base
+# digest decides). The reason above is unchanged. Review by 2027-01-15.
 CVE-2026-107364
 CVE-2026-112315
 CVE-2026-112316

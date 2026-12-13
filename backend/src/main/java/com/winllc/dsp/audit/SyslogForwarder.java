@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SSLSocket;
 import javax.net.ssl.SSLSocketFactory;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Syslog (RFC 5424) over udp, tcp or tls: {@code <PRI>1 TIME HOST directory-portal - <action> - <json line>},
@@ -33,6 +35,8 @@ import javax.net.ssl.SSLSocketFactory;
  * so, tcp and tls are best effort; where no event may be missing use Splunk HEC or the pull API.
  */
 public class SyslogForwarder extends AuditForwarder {
+  private static final Logger log = LoggerFactory.getLogger(SyslogForwarder.class);
+
   private static final Map<String, Integer> FACILITIES = Map.ofEntries(
       Map.entry("kern", 0), Map.entry("user", 1), Map.entry("mail", 2), Map.entry("daemon", 3), Map.entry("auth", 4),
       Map.entry("syslog", 5), Map.entry("lpr", 6), Map.entry("news", 7), Map.entry("uucp", 8), Map.entry("cron", 9),
@@ -49,10 +53,16 @@ public class SyslogForwarder extends AuditForwarder {
   /** A connection unused this long is replaced before the next batch: a firewall may have dropped it. */
   static final long IDLE_RECONNECT_MILLIS = 30_000;
 
+  /** The largest UDP payload over IPv4 (65,535 less the IP and UDP headers). */
+  static final int MAX_UDP_BYTES = 65_507;
+
+  /** Ends a message cut to fit in one datagram. */
+  static final String TRUNCATED = " [truncated]";
+
   int timeoutMillis = 10_000;
   private Socket socket;
-  /** The TCP socket under {@link #socket} (the same one without tls). */
-  private Socket raw;
+  /** The TCP socket under {@link #socket} (the same one without tls); volatile for {@link #abort}. */
+  private volatile Socket raw;
   private OutputStream out;
   private DatagramSocket udp;
   private long lastUsed;
@@ -96,6 +106,22 @@ public class SyslogForwarder extends AuditForwarder {
     return "<" + pri + ">1 " + time + " " + hostname + " " + appName + " - " + msgid + " - " + s.line();
   }
 
+  /**
+   * A message as one datagram: one too large to send used to fail every time, so the forwarder
+   * retried the same batch for ever and retention stopped behind it (AUD-17). It is now cut, on a
+   * character boundary, and marked.
+   */
+  static byte[] datagram(byte[] b) {
+    if (b.length <= MAX_UDP_BYTES) return b;
+    byte[] marker = TRUNCATED.getBytes(StandardCharsets.UTF_8);
+    int end = MAX_UDP_BYTES - marker.length;
+    while (end > 0 && (b[end] & 0xC0) == 0x80) end--; // not inside a multi-byte character
+    byte[] out = new byte[end + marker.length];
+    System.arraycopy(b, 0, out, 0, end);
+    System.arraycopy(marker, 0, out, end, marker.length);
+    return out;
+  }
+
   private static String printable(String s, int max) {
     if (s == null || s.isBlank()) return "-";
     StringBuilder sb = new StringBuilder();
@@ -113,6 +139,11 @@ public class SyslogForwarder extends AuditForwarder {
       InetAddress address = InetAddress.getByName(host);
       for (AuditStore.Stored s : batch) {
         byte[] b = message(s).getBytes(StandardCharsets.UTF_8);
+        if (b.length > MAX_UDP_BYTES) {
+          log.warn("Audit event seq {} is {} bytes, too large for one syslog datagram; sent cut to fit (the store keeps it whole)",
+              s.seq(), b.length);
+          b = datagram(b);
+        }
         udp.send(new DatagramPacket(b, b.length, address, port));
       }
       return;
@@ -205,8 +236,13 @@ public class SyslogForwarder extends AuditForwarder {
     if (protocol.equals("tls")) {
       Socket plain = new Socket();
       raw = plain;
+      // Before the handshake: a peer that accepts the connection but never answers it (a plain-TCP
+      // port, a stuck load balancer) would otherwise block this thread for good.
+      plain.setSoTimeout(timeoutMillis);
+      plain.setKeepAlive(true);
       plain.connect(new InetSocketAddress(host, port), timeoutMillis);
       SSLSocket tls = (SSLSocket) ((SSLSocketFactory) SSLSocketFactory.getDefault()).createSocket(plain, host, port, true);
+      tls.setSoTimeout(timeoutMillis);
       var params = tls.getSSLParameters();
       params.setEndpointIdentificationAlgorithm("HTTPS");
       tls.setSSLParameters(params);
@@ -215,11 +251,18 @@ public class SyslogForwarder extends AuditForwarder {
     } else {
       s = new Socket();
       raw = s;
+      s.setKeepAlive(true);
       s.connect(new InetSocketAddress(host, port), timeoutMillis);
     }
     s.setSoTimeout(timeoutMillis);
     socket = s;
     out = s.getOutputStream();
+  }
+
+  /** Closes the TCP socket without waiting for a send in progress, which then fails at once. */
+  @Override
+  protected void abort() {
+    closeQuietly(raw);
   }
 
   @Override

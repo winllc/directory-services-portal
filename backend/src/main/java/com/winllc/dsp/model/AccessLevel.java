@@ -1,6 +1,7 @@
 package com.winllc.dsp.model;
 
 import com.fasterxml.jackson.annotation.JsonValue;
+import java.util.Locale;
 
 public enum AccessLevel {
   NONE,
@@ -9,7 +10,7 @@ public enum AccessLevel {
 
   @JsonValue
   public String json() {
-    return name().toLowerCase();
+    return name().toLowerCase(Locale.ROOT);
   }
 
   public boolean atLeast(AccessLevel other) {
@@ -21,6 +22,6 @@ public enum AccessLevel {
   }
 
   public static AccessLevel parse(String value) {
-    return value == null ? NONE : valueOf(value.toUpperCase());
+    return value == null ? NONE : valueOf(value.toUpperCase(Locale.ROOT));
   }
 }

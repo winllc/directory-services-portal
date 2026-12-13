@@ -460,6 +460,11 @@ export type EntryAttributes = Record<string, string[]>;
 export interface DirectoryEntry {
   dn: string;
   attributes: EntryAttributes;
+  /**
+   * The version of the values, on an entry read whole (an ETag of the same value is sent too).
+   * An API client sends it back as If-Match so a save made from an older read is refused.
+   */
+  version?: string;
 }
 
 export interface EntryListResponse {
@@ -467,7 +472,10 @@ export interface EntryListResponse {
   total: number;
   page: number;
   pageSize: number;
-  /** True when the directory size limit was hit and results are incomplete. */
+  /**
+   * True when more entries matched than the portal sorts itself (a directory without server-side
+   * sort and virtual list view): total is then how many were read and sorted.
+   */
   truncated: boolean;
 }
 
@@ -648,6 +656,21 @@ export interface LicenseDetails {
   boundTo?: string;
   /** Licensed size; shown, not counted (`used` is absent). */
   size?: { quantity: number; unit: string; used?: number; usage?: string };
+  /**
+   * Present while licenses are checked as of an earlier time than the server's clock, because the
+   * latest time the installation recorded (by a clock that ran ahead) is more than a day ahead of
+   * it. Reset with POST /api/admin/license/clock-reset once the clock is right.
+   */
+  clock?: { recorded: string; checkedAs: string };
+}
+
+/** POST /api/admin/license/clock-reset: the recorded time was lowered (409 when there was nothing to reset). */
+export interface LicenseClockResetResult {
+  reset: boolean;
+  recorded: string;
+  now: string;
+  message: string;
+  license: LicenseStatus;
 }
 
 /** POST /api/admin/license: the license was installed (refusals are 400 errors saying why). */
@@ -723,6 +746,12 @@ export interface AuditPage {
   headSeq: number;
   oldestSeq: number | null;
   oldestTime: string | null;
+  /**
+   * False when the server stopped counting a few pages past this one (asked with
+   * `exactTotal=false`): `total` is then a lower bound. Missing from older servers, whose total
+   * is always exact.
+   */
+  totalExact?: boolean;
 }
 
 export interface AuditActions {
@@ -777,9 +806,12 @@ export interface AuditToken {
   prefix: string;
   createdBy: string;
   createdAt: string;
+  /** Tokens expire; one made before expiry dates existed expires 90 days after the upgrade. */
+  expiresAt: string | null;
   lastUsedAt: string | null;
   revokedAt: string | null;
   revokedBy: string | null;
+  status: 'active' | 'expired' | 'revoked';
   active: boolean;
 }
 
@@ -1255,6 +1287,11 @@ export interface Job {
   error?: string;
   /** Its "ready" notification has been shown. */
   seen: boolean;
+  /**
+   * The directory definitions its result was computed from: the result is shown only while the
+   * user can still read all of them (otherwise 403; run it again).
+   */
+  reads?: string[];
 }
 
 /** 202 answer of an endpoint whose work continues in the background. */

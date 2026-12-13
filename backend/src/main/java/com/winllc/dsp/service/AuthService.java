@@ -12,8 +12,10 @@ import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.model.DirectoryEntry;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.web.ApiException;
+import java.text.Normalizer;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.regex.Pattern;
@@ -45,12 +47,18 @@ public class AuthService {
     this.throttle = throttle;
   }
 
-  /** Substitute placeholders with filter-escaped values and parse. */
+  private static final java.util.regex.Pattern PLACEHOLDER = java.util.regex.Pattern.compile("\\{\\{([A-Za-z0-9_]+)}}");
+
+  /**
+   * Substitute placeholders with filter-escaped values and parse. In one pass: a value that itself
+   * holds a placeholder ({@code {{dn}}} as a user name) is not expanded again (SEC-12); a
+   * placeholder without a value stays as written.
+   */
   public static Filter template(String template, Map<String, String> values) {
-    String f = template;
-    for (Map.Entry<String, String> e : values.entrySet()) {
-      f = f.replace("{{" + e.getKey() + "}}", Filter.encodeValue(e.getValue()));
-    }
+    String f = PLACEHOLDER.matcher(template).replaceAll(m -> {
+      String v = values.get(m.group(1));
+      return java.util.regex.Matcher.quoteReplacement(v == null ? m.group() : Filter.encodeValue(v));
+    });
     try {
       return Filter.create(f);
     } catch (LDAPException e) {
@@ -73,8 +81,11 @@ public class AuthService {
   /**
    * Audited as {@code auth.login} (method password): a failure names the attempted user as an
    * anonymous actor, and the failure that reaches the limit ({@code LOGIN_MAX_FAILURES} within
-   * {@code LOGIN_LOCKOUT_WINDOW}) also records {@code auth.lockout}. The success is recorded before
-   * the session exists, so a sign-in that can't be audited fails.
+   * {@code LOGIN_LOCKOUT_WINDOW}) also records {@code auth.lockout}. Of the attempts refused after
+   * that, only the first in the window is recorded. The success is recorded before the session
+   * exists, so a sign-in that can't be audited fails.
+   *
+   * <p>{@code clientKey}: whom the lockout counts against ({@link SignInLimiter#clientKey}).
    */
   public SessionUser login(String directoryId, String username, String password, String clientKey) {
     // The attempted name is recorded as typed (truncated): it is what an investigation searches for.
@@ -92,22 +103,36 @@ public class AuthService {
       throw ApiException.badRequest("That directory is not available for sign-in", Map.of("directory", "Not available"));
     }
     event.directory(dir.id());
+    // A name no directory user can have is never looked up, and not counted: counting it would
+    // keep a failure count for every string a client makes up.
+    if (!USERNAME.matcher(username).matches() || password.isEmpty()) {
+      event.anonymous(attempted).failed("Unknown user");
+      throw new ApiException(HttpStatus.UNAUTHORIZED, "Invalid username or password");
+    }
     // Per directory: the same name in two directories is two users.
-    String throttleKey = clientKey + "|" + dir.id() + "|" + username.toLowerCase();
+    String throttleKey = clientKey + "|" + dir.id() + "|" + throttleName(username);
     int maxFailures = Math.max(1, props.getLogin().getMaxFailures());
     // Counted before the password is tried, in one atomic step: concurrent attempts can't all
     // pass the check, so no more than LOGIN_MAX_FAILURES passwords are tried per window. A
     // success clears the count; an attempt the directory couldn't answer is not counted.
     int count = throttle.recordFailure(throttleKey, windowMs());
     if (count > maxFailures) {
-      event.anonymous(attempted).denied("Too many failed attempts");
+      // The first refusal in the window is recorded; the rest add nothing to the trail.
+      if (count == maxFailures + 1) event.anonymous(attempted).denied("Too many failed attempts");
       throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "Too many failed login attempts. Try again later.");
     }
     String dn;
     boolean ok;
     try {
-      dn = USERNAME.matcher(username).matches() && !password.isEmpty() ? findUserDn(dir, username) : null;
-      ok = dn != null && dir.ldap().authenticate(dn, password);
+      dn = findUserDn(dir, username);
+      if (dn != null) {
+        ok = dir.ldap().authenticate(dn, password);
+      } else {
+        // An unknown name costs what a wrong password does, a bind on a new connection (SEC-17):
+        // otherwise the time of the answer tells which names exist. No entry has this DN.
+        dir.ldap().authenticate(decoyDn(dir), password);
+        ok = false;
+      }
     } catch (RuntimeException e) {
       throttle.undo(throttleKey);
       throw e;
@@ -126,6 +151,23 @@ public class AuthService {
     SessionUser user = buildUser(dir, dn, username, "password", null);
     event.by(user).target("user", user.dn(), user.displayName()).success();
     return user;
+  }
+
+  /** The RDN of the DN an unknown user's password is tried against; random per process, so no entry has it. */
+  private static final String DECOY_RDN = "cn=dsp-no-such-user-" + java.util.UUID.randomUUID();
+
+  private static String decoyDn(Directories.Directory dir) {
+    String base = dir.config().effectiveUserSearchBase();
+    return base == null || base.isBlank() ? DECOY_RDN : DECOY_RDN + "," + base;
+  }
+
+  /**
+   * The user name as the lockout counts it: compatibility-normalized (NFKC) and lower-cased
+   * without regard to the server's locale, as directories compare names, so spellings the
+   * directory takes for one user share one count.
+   */
+  static String throttleName(String username) {
+    return Normalizer.normalize(username, Normalizer.Form.NFKC).toLowerCase(Locale.ROOT);
   }
 
   private long windowMs() {
@@ -166,13 +208,16 @@ public class AuthService {
     // A directory no longer configured or enabled (license) has no users: as if the entry were gone.
     Directories.Directory dir = directoryOf(user);
     if (dir == null) return null;
+    // Known by name alone (an audit API token of an earlier version): found as at sign-in.
+    String dn = user.dn() != null ? user.dn() : findUserDn(dir, user.username());
+    if (dn == null) return null;
     List<String> attrs = new java.util.ArrayList<>(userAttributes(dir));
     attrs.addAll(LOCK_ATTRIBUTES);
-    DirectoryEntry entry = dir.ldap().get(user.dn(), attrs);
+    DirectoryEntry entry = dir.ldap().get(dn, attrs);
     if (entry == null) return null;
     String locked = lockReason(entry);
     if (locked != null) return new Checked(null, locked);
-    return new Checked(toUser(dir, entry, user.dn(), user.username(), user.authMethod(), user.certificateSubject(), true), null);
+    return new Checked(toUser(dir, entry, dn, user.username(), user.authMethod(), user.certificateSubject(), true), null);
   }
 
   static String lockReason(DirectoryEntry entry) {

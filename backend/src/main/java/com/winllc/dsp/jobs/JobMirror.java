@@ -47,8 +47,18 @@ final class JobMirror {
     this.replica = cluster.replicaId();
   }
 
-  /** Writes a local job's view (and result, once it succeeded) when it changed since last time. */
-  synchronized void publish(Job job) {
+  /**
+   * Writes a local job's view (and result, once it succeeded) when it changed since last time. One
+   * write of the same job at a time; different jobs are written in parallel (before, one large
+   * result being written held up every other job's progress and every request that started one).
+   */
+  void publish(Job job) {
+    synchronized (job.publishing) {
+      publishNow(job);
+    }
+  }
+
+  private void publishNow(Job job) {
     Job.Snapshot snap = job.snapshot();
     Long last = published.get(job.id);
     if (last != null && last == snap.revision()) return;
@@ -57,7 +67,6 @@ final class JobMirror {
       Object value = snap.result();
       try {
         result = mapper.writeValueAsString(Map.of("type", value instanceof AnalysisResult ? "analysis" : "json", "value", value == null ? "" : value));
-        job.resultPublished = true;
       } catch (RuntimeException e) {
         log.warn("Could not share the result of job {}: {}", LogSafe.of(job.id), LogSafe.of(e.getMessage()));
       }
@@ -71,6 +80,8 @@ final class JobMirror {
           job.id, job.owner, replica, mapper.writeValueAsString(snap.view()), result, snap.status().name(), snap.background(),
           Timestamp.from(job.createdAt), snap.finishedAt() == null ? null : Timestamp.from(snap.finishedAt()));
       published.put(job.id, snap.revision());
+      // Only once it is written (JOB-06): before, a failed write left the shared result empty for good.
+      if (result != null) job.resultPublished = true;
     } catch (RuntimeException e) {
       log.warn("Could not share job {}: {}", LogSafe.of(job.id), LogSafe.of(e.getMessage()));
     }
@@ -96,9 +107,13 @@ final class JobMirror {
         .stream().map(this::toJob).toList();
   }
 
-  long activeOf(String owner) {
-    Long n = jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE owner = ? AND status IN ('QUEUED', 'RUNNING') AND updated_at >= now() - ? * interval '1 millisecond'",
-        Long.class, owner, STOPPED_AFTER.toMillis());
+  /**
+   * The user's unfinished jobs on the other replicas (those still running). This replica's own
+   * are counted from memory, foreground ones included, which the table doesn't hold (JOB-08).
+   */
+  long activeElsewhere(String owner) {
+    Long n = jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE owner = ? AND replica <> ? AND status IN ('QUEUED', 'RUNNING') AND updated_at >= now() - ? * interval '1 millisecond'",
+        Long.class, owner, replica, STOPPED_AFTER.toMillis());
     return n == null ? 0 : n;
   }
 
@@ -149,7 +164,7 @@ final class JobMirror {
       String id = (String) row.get("id");
       Job.View v = mapper.readValue((String) row.get("view_json"), Job.View.class);
       Job.View failed = new Job.View(v.id(), v.kind(), v.title(), "failed", v.target(), v.link(), v.entries(), v.expectedEntries(), null,
-          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen());
+          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen(), v.reads());
       // Conditional, so a replica that is still alive after all (its heartbeat came in meanwhile) keeps its job.
       int n = jdbc.update("UPDATE dsp_job SET status = 'FAILED', view_json = ?, finished_at = now() WHERE id = ? AND " + STALE,
           mapper.writeValueAsString(failed), id, STOPPED_AFTER.toMillis());

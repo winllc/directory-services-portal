@@ -2,7 +2,6 @@ package com.winllc.dsp.metrics;
 
 import com.unboundid.ldap.sdk.DN;
 import com.unboundid.util.StaticUtils;
-import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.util.SafeRegex;
 import java.text.ParseException;
 import java.time.DayOfWeek;
@@ -28,9 +27,15 @@ public final class ValueTransform {
   /** A value's bucket: {@code key} groups (case-insensitively), {@code label} is shown. */
   public record Bucket(String key, String label) {}
 
+  /** How long all of one widget's regex matches may take together, over every entry. */
+  static final long REGEX_BUDGET_NANOS = 2_000_000_000L;
+
   private final String type;
   private final int prefixLength;
   private final SafeRegex regex;
+  /** {@link #REGEX_BUDGET_NANOS}; tests shorten it. Each widget has its own transform, used by one thread at a time. */
+  long regexBudgetNanos = REGEX_BUDGET_NANOS;
+  private long regexSpentNanos;
 
   private ValueTransform(String type, int prefixLength, SafeRegex regex) {
     this.type = type;
@@ -61,6 +66,16 @@ public final class ValueTransform {
     return DateBucket.isDateUnit(type);
   }
 
+  /** {@code v} as a DN that isn't empty; null when it isn't one. */
+  private static DN parsed(String v) {
+    try {
+      DN dn = new DN(v);
+      return dn.isNullDN() ? null : dn;
+    } catch (com.unboundid.ldap.sdk.LDAPException e) {
+      return null;
+    }
+  }
+
   public Bucket apply(String raw) {
     if (raw == null) return null;
     String v = raw.trim();
@@ -73,18 +88,21 @@ public final class ValueTransform {
         if (at < 0 || at == v.length() - 1) return null;
         v = v.substring(at + 1).toLowerCase(Locale.ROOT);
       }
+      // Each value's DN parsed once (MET-16: twice before, to check it and to use it).
       case "dnRdn" -> {
-        if (Dns.isValid(v)) v = Dns.rdnValue(v);
+        DN dn = parsed(v);
+        if (dn != null) v = dn.getRDN().getAttributeValues()[0];
       }
       case "dnParent" -> {
-        if (!Dns.isValid(v)) return null;
-        DN parent = Dns.parse(v).getParent();
+        DN dn = parsed(v);
+        if (dn == null) return null;
+        DN parent = dn.getParent();
         if (parent == null || parent.isNullDN()) return new Bucket("", "(root)");
         return new Bucket(parent.toNormalizedString(), parent.toString());
       }
       case "prefix" -> v = v.substring(0, Math.min(prefixLength, v.length()));
       case "regex" -> {
-        v = regex.extract(v);
+        v = extract(v);
         if (v == null || v.isEmpty()) return null;
       }
       case "year", "quarter", "month", "week", "day" -> {
@@ -97,6 +115,33 @@ public final class ValueTransform {
       default -> {}
     }
     return new Bucket(v.toLowerCase(Locale.ROOT), v);
+  }
+
+  /**
+   * The regex transform of one value, within what is left of the widget's budget: once it is used
+   * up, the widget fails (each match also has its own, shorter budget). A value too long to match
+   * has no bucket.
+   */
+  private String extract(String v) {
+    long left = regexBudgetNanos - regexSpentNanos;
+    if (left <= 0) throw budgetUsedUp();
+    long start = System.nanoTime();
+    try {
+      return regex.extract(v, left);
+    } catch (SafeRegex.InputTooLongException e) {
+      return null;
+    } catch (SafeRegex.TimeoutException e) {
+      regexSpentNanos += System.nanoTime() - start;
+      start = System.nanoTime();
+      throw regexSpentNanos >= regexBudgetNanos ? budgetUsedUp() : e;
+    } finally {
+      regexSpentNanos += System.nanoTime() - start;
+    }
+  }
+
+  private SafeRegex.TimeoutException budgetUsedUp() {
+    return new SafeRegex.TimeoutException("The regular expression took too long over these entries (more than "
+        + Math.max(1, regexBudgetNanos / 1_000_000_000L) + " s in all); simplify it");
   }
 
   /** LDAP GeneralizedTime (20260314093000Z), an ISO date or an ISO timestamp, as a UTC date. */
@@ -120,6 +165,8 @@ public final class ValueTransform {
       }
     }
     if (s.length() >= 10 && Character.isDigit(s.charAt(0))) {
+      LocalDate utc = generalizedUtcDate(s);
+      if (utc != null) return utc;
       try {
         return StaticUtils.decodeGeneralizedTime(s).toInstant().atZone(ZoneOffset.UTC).toLocalDate();
       } catch (ParseException | RuntimeException e) {
@@ -127,6 +174,43 @@ public final class ValueTransform {
       }
     }
     return null;
+  }
+
+  /**
+   * The date of a UTC GeneralizedTime in its usual form ({@code 20260314093000Z},
+   * {@code 20260314093000.0Z}) read from its first eight digits (MET-09): no date-format object
+   * per value, and no JVM-wide time-zone lookup. Null for any other form (and for a date or time
+   * out of range, or before 1600), which the full parser decides.
+   */
+  static LocalDate generalizedUtcDate(String s) {
+    int n = s.length();
+    if (n < 15 || s.charAt(n - 1) != 'Z') return null;
+    for (int i = 0; i < 14; i++) if (!isAsciiDigit(s.charAt(i))) return null;
+    if (n > 15) {
+      if (s.charAt(14) != '.' || n == 16) return null;
+      for (int i = 15; i < n - 1; i++) if (!isAsciiDigit(s.charAt(i))) return null;
+    }
+    // Before 1600 the full parser reads dates on the Julian calendar: left to it.
+    if (num(s, 0, 4) < 1600) return null;
+    int hour = num(s, 8, 10);
+    int minute = num(s, 10, 12);
+    int second = num(s, 12, 14);
+    if (hour > 23 || minute > 59 || second > 59) return null;
+    try {
+      return LocalDate.of(num(s, 0, 4), num(s, 4, 6), num(s, 6, 8));
+    } catch (java.time.DateTimeException e) {
+      return null;
+    }
+  }
+
+  private static boolean isAsciiDigit(char c) {
+    return c >= '0' && c <= '9';
+  }
+
+  private static int num(String s, int from, int to) {
+    int v = 0;
+    for (int i = from; i < to; i++) v = v * 10 + (s.charAt(i) - '0');
+    return v;
   }
 
   /** Calendar periods used by date transforms and timelines. */
@@ -164,10 +248,21 @@ public final class ValueTransform {
       };
     }
 
+    /** The start of the period {@code n} periods before the one starting at {@code start}. */
+    public LocalDate back(LocalDate start, int n) {
+      return switch (this) {
+        case DAY -> start.minusDays(n);
+        case WEEK -> start.minusWeeks(n);
+        case MONTH -> start.minusMonths(n);
+        case QUARTER -> start.minusMonths(3L * n);
+        case YEAR -> start.minusYears(n);
+      };
+    }
+
     public String key(LocalDate start) {
       return switch (this) {
         case DAY -> start.toString();
-        case WEEK -> String.format("%d-W%02d", start.get(IsoFields.WEEK_BASED_YEAR), start.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR));
+        case WEEK -> String.format(Locale.ROOT, "%d-W%02d", start.get(IsoFields.WEEK_BASED_YEAR), start.get(IsoFields.WEEK_OF_WEEK_BASED_YEAR));
         case MONTH -> start.toString().substring(0, 7);
         case QUARTER -> start.getYear() + "-Q" + start.get(IsoFields.QUARTER_OF_YEAR);
         case YEAR -> String.valueOf(start.getYear());

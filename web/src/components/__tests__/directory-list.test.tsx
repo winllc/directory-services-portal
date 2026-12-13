@@ -70,7 +70,7 @@ const entries: DirectoryEntry[] = ['alice', 'bob', 'erin', 'frank'].map((uid, i)
 
 const features = ['directory-editor', 'self-service-profile'].map((id) => ({ id, enabled: true }));
 
-function server() {
+function server(list: { total?: number; truncated?: boolean } = {}) {
   const optionRequests: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
   vi.stubGlobal(
@@ -84,7 +84,7 @@ function server() {
       if (path === '/api/license') return json({ mode: 'FULL', state: 'VALID', message: '', evaluation: false, features });
       if (path === '/api/definitions') return json([staff]);
       if (path === '/api/definitions/staff') return json({ definition: staff, form });
-      if (path === '/api/directories/def-staff/entries') return json({ entries, total: entries.length, page: 1, pageSize: 25, truncated: false });
+      if (path === '/api/directories/def-staff/entries') return json({ entries, total: list.total ?? entries.length, page: 1, pageSize: 25, truncated: list.truncated ?? false });
       if (path === '/api/directories/def-staff/options/f-manager') {
         optionRequests.push(query);
         const values = new URLSearchParams(query).getAll('value');
@@ -118,5 +118,24 @@ describe('a directory list', () => {
     expect(screen.getAllByText('Dave Diaz').length).toBe(2);
     expect(api.optionRequests).toHaveLength(1);
     expect(new URLSearchParams(api.optionRequests[0]).getAll('value')).toEqual([person('carol'), person('dave')]);
+  });
+
+  it('says when more entries match than were sorted', async () => {
+    server({ total: 2500, truncated: true });
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={['/d/staff']}>
+          <ToastProvider>
+            <AuthProvider>
+              <App />
+            </AuthProvider>
+          </ToastProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    expect(await screen.findByText('2,500+ entries')).toBeInTheDocument();
+    expect(screen.getByText(/More than 2,500 entries match/)).toBeInTheDocument();
+    expect(screen.getByText('Page 1 of 100')).toBeInTheDocument();
   });
 });

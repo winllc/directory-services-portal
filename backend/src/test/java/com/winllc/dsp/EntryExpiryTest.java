@@ -2,10 +2,26 @@ package com.winllc.dsp;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest;
+import com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor;
+import com.unboundid.ldap.sdk.Attribute;
+import com.unboundid.ldap.sdk.Control;
+import com.unboundid.ldap.sdk.Entry;
 import com.unboundid.ldap.sdk.LDAPConnection;
+import com.unboundid.ldap.sdk.LDAPException;
 import com.unboundid.ldap.sdk.Modification;
 import com.unboundid.ldap.sdk.ModificationType;
+import com.unboundid.ldap.sdk.SearchRequest;
+import com.unboundid.ldap.sdk.controls.SimplePagedResultsControl;
+import com.winllc.dsp.audit.AuditLog;
+import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.expiry.EntryExpiryService;
+import com.winllc.dsp.ldap.Directories;
+import com.winllc.dsp.service.EntryService;
+import com.winllc.dsp.webhooks.WebhookService;
+import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
+import org.mockito.Mockito;
 import com.winllc.dsp.ldap.EmbeddedDirectory;
 import com.winllc.dsp.model.FormDefinition;
 import com.winllc.dsp.model.FormField;
@@ -37,6 +53,11 @@ class EntryExpiryTest extends ApiTestSupport {
   @Autowired EntryExpiryService expiry;
   @Autowired Mailer mailer;
   @Autowired com.winllc.dsp.service.LoginThrottle throttle;
+  @Autowired EntryService entries;
+  @Autowired Directories directories;
+  @Autowired WebhookService webhooks;
+  @Autowired AuditLog audit;
+  @Autowired Cluster cluster;
 
   @org.junit.jupiter.api.BeforeEach
   void noLockouts() {
@@ -86,6 +107,110 @@ class EntryExpiryTest extends ApiTestSupport {
     }
   }
 
+  LDAPConnection connection() throws LDAPException {
+    URI url = URI.create(embedded.url());
+    return new LDAPConnection(url.getHost(), url.getPort(), EmbeddedDirectory.SERVICE_DN, EmbeddedDirectory.SERVICE_PASSWORD);
+  }
+
+  /** Staff entries end on carLicense, sponsored by their manager, told 7 days ahead; today is TODAY. */
+  void staffEndOnADate() throws Exception {
+    addEndDate();
+    Map<String, Object> def = staffInput();
+    def.put("expiry", Map.of("dateAttribute", "carLicense", "sponsorAttribute", "manager", "warnDays", 7, "maxExtensionDays", 30));
+    MvcResult saved = login("admin").put("/api/admin/definitions/def-staff", def);
+    assertThat(status(saved)).as(saved.getResponse().getContentAsString()).isEqualTo(200);
+    expiry.useClock(Clock.fixed(Instant.parse("2026-11-25T08:00:00Z"), ZoneOffset.UTC));
+  }
+
+  /** {@code n} contractors, Temp 1 to Temp n, ending on {@code end}, sponsored by Carol. */
+  void contractors(int n, LocalDate end) throws LDAPException {
+    try (LDAPConnection c = connection()) {
+      for (int i = 1; i <= n; i++) {
+        c.add(new Entry("uid=temp" + i + ",ou=people," + B, new Attribute("objectClass", "top", "person", "organizationalPerson", "inetOrgPerson"),
+            new Attribute("uid", "temp" + i), new Attribute("cn", "Temp " + i), new Attribute("sn", "Temp"),
+            new Attribute("carLicense", end.toString()), new Attribute("manager", CAROL)));
+      }
+    }
+  }
+
+  /** Searches of the end date answered at most so many entries at a time. */
+  final AtomicInteger limited = new AtomicInteger();
+
+  /**
+   * As Active Directory (MaxPageSize) and OpenLDAP (sizelimit) do, a directory that answers
+   * searches of the end date with at most {@code n} entries at a time: a search in pages gets pages
+   * of {@code n}, one without stops at {@code n}.
+   */
+  InMemoryOperationInterceptor answeringAtMost(int n) {
+    return new InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(InMemoryInterceptedSearchRequest request) throws LDAPException {
+        if (!request.getRequest().getFilter().toString().toLowerCase(Locale.ROOT).contains("carlicense")) return;
+        limited.incrementAndGet();
+        SearchRequest r = request.getRequest().duplicate();
+        Control c = r.getControl(SimplePagedResultsControl.PAGED_RESULTS_OID);
+        if (c != null) {
+          SimplePagedResultsControl paged = new SimplePagedResultsControl(c.getOID(), c.isCritical(), c.getValue());
+          r.replaceControl(new SimplePagedResultsControl(Math.min(paged.getSize(), n), paged.getCookie(), c.isCritical()));
+        } else {
+          r.setSizeLimit(r.getSizeLimit() == 0 ? n : Math.min(r.getSizeLimit(), n));
+        }
+        request.setRequest(r);
+      }
+    };
+  }
+
+  @Test
+  void everyEntryEndingSoonIsNoticedWhenTheDirectoryAnswersAtMost100AtATime() throws Exception {
+    staffEndOnADate();
+    contractors(250, TODAY.plusDays(3));
+    AtomicInteger sponsorReads = new AtomicInteger();
+    InMemoryOperationInterceptor atMost100 = answeringAtMost(100);
+    embedded.intercept(new InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(InMemoryInterceptedSearchRequest request) throws LDAPException {
+        // A sponsor's address is read with a search based at their entry.
+        if (request.getRequest().getBaseDN().equalsIgnoreCase(CAROL)) sponsorReads.incrementAndGet();
+        atMost100.processSearchRequest(request);
+      }
+    });
+
+    EntryExpiryService.Run run = expiry.run();
+
+    // Before: the run read the first 100, noticed those, and said nothing of the rest.
+    assertThat(run.notified()).isEqualTo(250);
+    // The directory answered the run 100 entries at a time: three pages at least.
+    assertThat(limited.get()).isGreaterThanOrEqualTo(3);
+    assertThat(run.failed()).isZero();
+    assertThat(run.incomplete()).isZero();
+    // Carol's address is read once for the run, not once per entry she sponsors.
+    assertThat(sponsorReads.get()).isEqualTo(1);
+    // Carol's list of the entries she sponsors is read in pages too.
+    assertThat(body(login("carol").get("/api/sponsored"))).hasSize(250);
+  }
+
+  @Test
+  void aNoticeThatFailsDoesNotStopTheOthers() throws Exception {
+    staffEndOnADate();
+    contractors(5, TODAY.plusDays(2));
+    // The mail server drops the connection while one of the notices is sent.
+    Mailer failing = Mockito.mock(Mailer.class);
+    Mockito.when(failing.send(Mockito.anyList(), Mockito.anyString(), Mockito.anyString())).thenAnswer(call -> {
+      if (call.<String>getArgument(1).startsWith("Temp 3 ")) throw new IllegalStateException("Connection reset");
+      return true;
+    });
+    EntryExpiryService withFailingMail = new EntryExpiryService(store, entries, directories, failing, webhooks, audit, cluster);
+    withFailingMail.useClock(Clock.fixed(Instant.parse("2026-11-25T08:00:00Z"), ZoneOffset.UTC));
+
+    EntryExpiryService.Run run = withFailingMail.run();
+
+    // Before: the run stopped at the failure, and the entries after it were not noticed until the next day.
+    Mockito.verify(failing, Mockito.times(5)).send(Mockito.anyList(), Mockito.anyString(), Mockito.anyString());
+    assertThat(run.failed()).isEqualTo(1);
+    assertThat(run.notified()).isEqualTo(4);
+    assertThat(run.mailed()).isEqualTo(4);
+  }
+
   @Test
   void sponsorsAreToldAndExtendTheirEntriesWithinTheLimit() throws Exception {
     addEndDate();
@@ -108,7 +233,7 @@ class EntryExpiryTest extends ApiTestSupport {
     Mailer.Sent sent = mailer.recent().get(0);
     assertThat(sent.to()).containsExactly("carol@example.com");
     assertThat(sent.subject()).contains("in 3 days");
-    assertThat(Files.readString(AUDIT_FILE)).contains("\"action\":\"entry.expiring\"");
+    assertThat(auditOutput()).contains("\"action\":\"entry.expiring\"");
     // Ten days away: not yet.
     setAlice(TODAY.plusDays(10).toString());
     assertThat(expiry.run().notified()).isZero();
@@ -134,7 +259,7 @@ class EntryExpiryTest extends ApiTestSupport {
     assertThat(body(ok).get("endDate").asString()).isEqualTo(TODAY.plusDays(30).toString());
     JsonNode entry = body(admin.get("/api/directories/def-staff/entry" + q(ALICE)));
     assertThat(entry.toString()).contains(TODAY.plusDays(30).toString());
-    assertThat(Files.readString(AUDIT_FILE)).contains("\"via\":\"sponsor-renewal\"");
+    assertThat(auditOutput()).contains("\"via\":\"sponsor-renewal\"");
     // Thirty days away now: no notice.
     mailer.clear();
     assertThat(expiry.run().notified()).isZero();

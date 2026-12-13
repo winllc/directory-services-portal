@@ -13,6 +13,9 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import com.unboundid.ldap.sdk.Modification;
+import com.unboundid.ldap.sdk.ModificationType;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
@@ -39,6 +42,8 @@ class AuditLogTest extends ApiTestSupport {
   @Autowired AuditLog audit;
   @Autowired AccessDenials denials;
   @Autowired AuditLifecycle lifecycle;
+  @Autowired com.winllc.dsp.ldap.LdapDirectory directory;
+  @Autowired com.winllc.dsp.integration.ApiTokenOwners owners;
 
   private String since;
 
@@ -394,6 +399,42 @@ class AuditLogTest extends ApiTestSupport {
   // ---------------------------------------------------------------------------
 
   @Test
+  void anAuditTokenExpiresAndStopsWhenItsCreatorIsNoLongerAnAdministrator() throws Exception {
+    String admins = "cn=directory-admins,ou=groups," + B;
+    String erinDn = "uid=erin,ou=people," + B;
+    directory.modify(admins, List.of(new Modification(ModificationType.ADD, "member", erinDn)));
+    try {
+      Client erin = login("erin");
+      assertThat(status(erin.post("/api/admin/audit/tokens", Map.of("name", "x", "expiresInDays", 0)))).isEqualTo(400);
+      assertThat(status(erin.post("/api/admin/audit/tokens", Map.of("name", "x", "expiresInDays", 100_000)))).isEqualTo(400);
+      assertThat(body(erin.get("/api/admin/audit/tokens/settings")).get("maxTokenDays").asInt()).isEqualTo(365);
+      MvcResult created = erin.post("/api/admin/audit/tokens", Map.of("name", "Erin's SIEM", "expiresInDays", 7));
+      assertThat(status(created)).isEqualTo(201);
+      JsonNode view = body(created).get("token");
+      assertThat(Instant.parse(view.get("expiresAt").asString())).isCloseTo(Instant.now().plus(Duration.ofDays(7)),
+          org.assertj.core.api.Assertions.within(1, java.time.temporal.ChronoUnit.MINUTES));
+      assertThat(view.get("status").asString()).isEqualTo("active");
+      String token = body(created).get("secret").asString();
+      assertThat(status(anonymous(get("/api/audit/events?limit=1").header("Authorization", "Bearer " + token)))).isEqualTo(200);
+
+      // Removed from the administrators: within a minute (here, at once) the token stops working.
+      directory.modify(admins, List.of(new Modification(ModificationType.DELETE, "member", erinDn)));
+      owners.forget("audit-token:" + view.get("id").asString());
+      MvcResult refused = anonymous(get("/api/audit/events?limit=1").header("Authorization", "Bearer " + token));
+      assertThat(status(refused)).isEqualTo(401);
+      assertThat(body(refused).get("error").asString()).contains("no longer an administrator");
+      denials.flush();
+      assertThat(events(login("admin"), "&action=access.denied")).anySatisfy(e -> assertThat(e.toString()).contains("audit_token_owner_not_admin"));
+    } finally {
+      try {
+        directory.modify(admins, List.of(new Modification(ModificationType.DELETE, "member", erinDn)));
+      } catch (RuntimeException alreadyRemoved) {
+        // removed above
+      }
+    }
+  }
+
+  @Test
   void pullApiServesEventsAfterACursorToValidTokensOnly() throws Exception {
     Client admin = login("admin");
     MvcResult created = admin.post("/api/admin/audit/tokens", Map.of("name", "Splunk"));
@@ -430,6 +471,13 @@ class AuditLogTest extends ApiTestSupport {
 
     assertThat(status(anonymous(get("/api/audit/events")))).isEqualTo(401);
     assertThat(status(anonymous(get("/api/audit/events").header("Authorization", "Bearer ensat_wrong")))).isEqualTo(401);
+    // Only the pull is reachable on this chain (SEC-18): another path or method under /api/audit
+    // is refused, even with a valid token, not left to whatever handler might be added there.
+    assertThat(status(anonymous(get("/api/audit/other").header("Authorization", "Bearer " + token)))).isEqualTo(403);
+    assertThat(status(anonymous(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post("/api/audit/events")
+        .header("Authorization", "Bearer " + token)))).isEqualTo(403);
+    assertThat(status(anonymous(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.head("/api/audit/events?limit=1")
+        .header("Authorization", "Bearer " + token)))).isEqualTo(200);
     JsonNode refused = events(admin, "&action=auth.login&q=api-token").get(0);
     assertThat(refused.get("outcome").asString()).isEqualTo("failure");
     assertThat(detail(refused, "method")).isEqualTo("api-token");
@@ -495,7 +543,7 @@ class AuditLogTest extends ApiTestSupport {
 
     String pulled = anonymous(get("/api/audit/events?after=0&limit=1000").header("Authorization", "Bearer " + token))
         .getResponse().getContentAsString();
-    for (String sink : List.of(storeText(), Files.readString(AUDIT_FILE), output.getOut(), output.getAll(), pulled)) {
+    for (String sink : List.of(storeText(), auditOutput(), output.getOut(), output.getAll(), pulled)) {
       assertThat(sink).isNotEmpty().doesNotContain(password).doesNotContain(reset).doesNotContain(wrong).doesNotContain(token);
     }
     // The stdout output is raw JSON lines (no log prefix).

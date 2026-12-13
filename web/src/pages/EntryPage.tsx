@@ -67,7 +67,17 @@ export function EntryPage() {
               className="icon-btn icon-btn-sm"
               aria-label="Copy DN"
               title="Copy DN"
-              onClick={() => navigator.clipboard?.writeText(e.dn).then(() => toast.success('DN copied'))}
+              onClick={async () => {
+                // Without a clipboard (a page served over plain http) or with copying refused, say so:
+                // before, the button did nothing, and a refusal was an unhandled rejection.
+                try {
+                  if (!navigator.clipboard) throw new Error('No clipboard');
+                  await navigator.clipboard.writeText(e.dn);
+                  toast.success('DN copied');
+                } catch {
+                  toast.error('Copy failed: select the DN and copy it by hand.');
+                }
+              }}
             >
               <Copy size={14} />
             </button>
@@ -111,9 +121,9 @@ export function EntryPage() {
               update.reset();
               setEditing(false);
             }}
-            onSubmit={(values) =>
+            onSubmit={(values, expected) =>
               update.mutate(
-                { dn: e.dn, values },
+                { dn: e.dn, values, expected },
                 {
                   onSuccess: (updated) => {
                     toast.success('Changes saved');

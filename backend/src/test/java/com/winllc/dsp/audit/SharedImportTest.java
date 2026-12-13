@@ -1,6 +1,7 @@
 package com.winllc.dsp.audit;
 
 import com.winllc.dsp.SharedDatabaseSupport;
+import com.winllc.dsp.SharedDatabaseTest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -20,14 +21,13 @@ import org.springframework.beans.factory.support.StaticListableBeanFactory;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DataSourceTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.json.JsonMapper;
 
 /**
  * Upgrading a single instance to the shared database: on the first start its configuration file
  * and audit files are imported, and the audit chain carries on from the same head.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedImportTest {
   static final JsonMapper MAPPER = JsonMapper.builder().build();
 
@@ -37,8 +37,8 @@ class SharedImportTest {
   void importsTheConfigurationAndTheAuditChainOnce() throws Exception {
     try (HikariDataSource ds = new HikariDataSource()) {
       ds.setJdbcUrl(SharedDatabaseSupport.newDatabase());
-      ds.setUsername(SharedDatabaseSupport.postgres().getUsername());
-      ds.setPassword(SharedDatabaseSupport.postgres().getPassword());
+      ds.setUsername(SharedDatabaseSupport.username());
+      ds.setPassword(SharedDatabaseSupport.password());
       Flyway.configure().dataSource(ds).load().migrate();
       JdbcTemplate jdbc = new JdbcTemplate(ds);
       TransactionTemplate tx = new TransactionTemplate(new DataSourceTransactionManager(ds));

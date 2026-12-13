@@ -292,7 +292,15 @@ and, with the database and no ReadWriteOnce volume mounted, a `RollingUpdate` st
 refused), so
 upgrades and node drains don't interrupt the portal. It refuses `replicaCount > 1` without
 `database.url`, or with a ReadWriteOnce data or audit-file volume. Audit forwarding to Splunk and syslog runs on one elected
-replica at a time; retention runs on one replica.
+replica at a time; retention runs on one replica. With an audit-file volume (`audit.file.persistence`)
+that several API pods share, including the old and new pod during a rolling update, it refuses
+an `audit.file.path` without `{host}` (each pod writes and rolls `audit-<pod>.jsonl`; have the
+forwarder read `audit-*.jsonl`): pods appending to and rolling one file lose and mix lines.
+
+A stopping pod goes on serving for `preStopDelaySeconds` (5 s) before it is told to stop, while
+the Service's endpoints and the ingress controller stop sending it requests; then the API finishes
+the requests in progress (up to 30 s) and nginx stops gracefully. `terminationGracePeriodSeconds`
+(45 s for the API, 40 s for web) must cover both.
 
 ### Single sign-on
 
@@ -457,12 +465,14 @@ Existing claims (`existingClaim`) are never touched.
 | `api.replicaCount` | `1` | more than 1 needs `database.url` and no ReadWriteOnce data volume (see Several API replicas) |
 | `api.updateStrategy` | `""` | `""`: `RollingUpdate` with `database.url` and no ReadWriteOnce volume, else `Recreate`; `RollingUpdate` needs `database.url` |
 | `api.podDisruptionBudget.minAvailable` | `1` | rendered while `replicaCount > 1` |
-| `api.javaOpts` | `-XX:MaxRAMPercentage=75.0` | `JAVA_OPTS` |
+| `api.javaOpts` | `-XX:MaxRAMPercentage=75.0` | `JAVA_OPTS`; the chart adds `-XX:+ExitOnOutOfMemoryError` (a JVM out of heap stops and the pod restarts) unless the options mention `OutOfMemoryError` themselves (`-XX:-ExitOnOutOfMemoryError` turns it off) |
 | `api.javaToolOptions` | `""` | `JAVA_TOOL_OPTIONS` (printed at startup: no passwords) |
 | `api.resources` | requests 250m / 768Mi, limit 1536Mi | |
 | `api.podSecurityContext` | non-root 185/185, fsGroup 185, RuntimeDefault seccomp | |
 | `api.securityContext` | no privilege escalation, drop ALL, read-only root filesystem | `/tmp` is an emptyDir |
-| `api.startupProbe` | liveness, 10s + 36 × 5s | generous for the first start |
+| `api.startupProbe` | liveness, 10s + 36 × 5s | generous for the first start; converting original audit files and the first import of the audit files into the database run after it, while readiness is down |
+| `api.preStopDelaySeconds` / `web.preStopDelaySeconds` | `5` / `5` | a stopping pod serves this long first, while endpoints catch up; `0`: none |
+| `api.terminationGracePeriodSeconds` / `web.terminationGracePeriodSeconds` | `45` / `40` | must be longer than the pre-stop delay |
 | `api.livenessProbe`, `api.readinessProbe` | `/actuator/health/liveness` / `/readiness` on the metrics port (`/livez` / `/readyz` on 3001 without `metrics.enabled`) | `enabled`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`. Readiness needs the directory, a writable audit log and room on the data disk |
 | `api.service.port` / `.annotations` | `3001` / `{}` | the API's ClusterIP Service |
 | `web.image.repository` | `ghcr.io/winllc/directory-services-portal-web` | |
@@ -473,6 +483,7 @@ Existing claims (`existingClaim`) are never touched.
 | `web.securityContext` | no privilege escalation, drop ALL, read-only root filesystem | rendered config, `/tmp` and `/var/log/nginx` are emptyDirs |
 | `web.livenessProbe`, `web.readinessProbe` | `GET /` on 8080 (HTTPS 8443 with `tls.enabled`) | |
 | `web.trustedProxies` | `[]` | addresses or CIDRs of the proxies in front of the web pods (the ingress controller's pod CIDR, a load balancer) whose `X-Forwarded-For` names the client (`WEB_TRUSTED_PROXIES`, for the web tier and the API); see [Notes](#notes) |
+| `web.signInLimitPerMinute` | `60` | sign-in requests (login, certificate, consent) per client address a minute that the web tier passes on (`WEB_SIGN_IN_LIMIT_PER_MINUTE`); `0` = no limit there. Keep it at least twice `server.login.rateLimitPerMinute` |
 | `api.*` / `web.*`: `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | empty | scheduling and metadata |
 | `api.*` / `web.*`: `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | anything else |
 
@@ -491,6 +502,7 @@ Existing claims (`existingClaim`) are never touched.
 | `database.username` | `""` | |
 | `database.password.value` / `.existingSecret` / `.existingSecretKey` | `""` / `""` / `database-password` | mounted as `DSP_DATABASE_PASSWORD_FILE` |
 | `database.poolSize` / `.configRefresh` | `10` / `2s` | connections per pod; how soon other replicas see a configuration change |
+| `database.statementTimeout` | `30s` | `DSP_DATABASE_STATEMENT_TIMEOUT`: longest a database statement may run; `0` turns the database timeouts off |
 | `license.existingSecret` | `""` | Secret with key `license.lic` |
 | `license.file` | `""` | `--set-file license.file=./license.lic` |
 | `license.menuVisible` | `true` | `ENS_LICENSE_MENU_VISIBLE`: `false` hides the license page's entry in the navigation menu; the page (`/admin/license`) and the ways to it while the portal is unlicensed, expiring or read-only stay |
@@ -527,6 +539,8 @@ Existing claims (`existingClaim`) are never touched.
 | `ldap.tlsRejectUnauthorized` | `LDAP_TLS_REJECT_UNAUTHORIZED` | `true` |
 | `ldap.timeoutMs` | `LDAP_TIMEOUT_MS` | `10000` |
 | `ldap.poolSize` | `LDAP_POOL_SIZE` | `10` |
+| `ldap.listServerSort` | `LIST_SERVER_SORT` | `true`: a directory that offers server-side sort and the virtual list view sorts and pages the list view |
+| `ldap.listSortMaxEntries` | `LIST_SORT_MAX_ENTRIES` | `10000`: most matches the portal sorts itself otherwise |
 | `ldap.bindDn` | `LDAP_BIND_DN` | `cn=portal,ou=system,dc=example,dc=com` |
 | `ldap.bindPassword.value` / `.existingSecret` / `.existingSecretKey` | `LDAP_BIND_PASSWORD_FILE` (the Secret mounted at `/etc/dsp/ldap/bind-password`) | `""` / `""` / `ldap-bind-password` |
 | `ldap.baseDn` | `LDAP_BASE_DN` | `dc=example,dc=com` |
@@ -551,6 +565,7 @@ Existing claims (`existingClaim`) are never touched.
 | `server.session.maxPerUser` | `ENS_SESSION_MAX_PER_USER` | `0` (no limit; STIG suggests `3`) |
 | `server.groupRefreshInterval` | `GROUP_REFRESH_INTERVAL` | `5m` |
 | `server.login.maxFailures` / `.lockoutWindow` | `LOGIN_MAX_FAILURES` / `LOGIN_LOCKOUT_WINDOW` | `8` / `15m` |
+| `server.login.rateLimitPerMinute` | `LOGIN_RATE_LIMIT_PER_MINUTE` | `30` (sign-in attempts per client address a minute; `0` = no limit) |
 | `server.cookieSecure` | `ENS_COOKIE_SECURE` | `auto` (true with ingress TLS, a Route or `tls.enabled`) |
 | `server.cspReportOnly` | `ENS_CSP_REPORT_ONLY` (API and web tier) | `false` |
 | `server.seedDemoConfig` | `SEED_DEMO_CONFIG` | `false` |
@@ -581,7 +596,8 @@ Fixed by the chart: `DATA_DIR=/data`, `PORT=3001`, `SERVER_FORWARD_HEADERS_STRAT
 | `integrations.webhooks.maxAttempts` | `WEBHOOK_MAX_ATTEMPTS` | `8` |
 | `integrations.webhooks.runBudget` | `WEBHOOK_RUN_BUDGET` | `40s` (no attempt starts later in a delivery run) |
 | `integrations.webhooks.secretsKey.value` / `.existingSecret` / `.existingSecretKey` / `.generate` | `DSP_SECRETS_KEY_FILE` | `""` / `""` / `secrets-key` / `true`: the key webhook signing secrets are stored encrypted with (32 bytes, base64), mounted at `/etc/dsp/secrets/key`; with neither value nor existingSecret, generated by a new installation only and kept by upgrades |
-| `integrations.governance.url` | `GOVERNANCE_URL` | `""` (governed mode off) |
+| `integrations.governance.url` | `GOVERNANCE_URL` | `""` (governed mode off); must be https |
+| `integrations.governance.allowHttp` | `GOVERNANCE_ALLOW_HTTP` | `false`: an http `url` (other than loopback) is refused at start-up |
 | `integrations.governance.portalUrl` | `GOVERNANCE_PORTAL_URL` | `""` (the url) |
 | `integrations.governance.systems` | `GOVERNANCE_SYSTEMS` | `{}`: directory id (or `*`) to governance system id |
 | `integrations.governance.token.value` / `.existingSecret` / `.existingSecretKey` | `GOVERNANCE_TOKEN` | `""` / `""` / `governance-token`: a console API token with `governance:delegate` |
@@ -596,7 +612,7 @@ Fixed by the chart: `DATA_DIR=/data`, `PORT=3001`, `SERVER_FORWARD_HEADERS_STRAT
 | `audit.dir` | `AUDIT_DIR` | `""` (`/data/audit`) |
 | `audit.memoryEvents` | `AUDIT_MEMORY_EVENTS` | `10000` |
 | `audit.stdout` | `ENS_AUDIT_STDOUT` | `true` |
-| `audit.file.enabled` / `.path` | `ENS_AUDIT_FILE` | `false` / `/var/log/ens/directory-portal/audit.jsonl` |
+| `audit.file.enabled` / `.path` | `ENS_AUDIT_FILE` | `false` / `/var/log/ens/directory-portal/audit.jsonl` (`{host}`: the pod's name; required when pods share `audit.file.persistence`) |
 | `audit.file.keep` | `ENS_AUDIT_FILE_KEEP` | `30` |
 | `audit.file.persistence.*` | PVC at `/var/log/ens` (else an emptyDir) | disabled, `1Gi` |
 | `audit.retentionDays` | `ENS_AUDIT_RETENTION_DAYS` | `0` (keep everything) |
@@ -617,6 +633,7 @@ Fixed by the chart: `DATA_DIR=/data`, `PORT=3001`, `SERVER_FORWARD_HEADERS_STRAT
 | `x509.revocation.mode` | `ENS_X509_REVOCATION` | `""`: `ocsp-then-crl`, soft-fail (or `off`, `ocsp`, `crl`, `ocsp-then-crl`) |
 | `x509.revocation.ocspResponderUrl` / `.crlDir` | `ENS_X509_OCSP_RESPONDER_URL` / `ENS_X509_CRL_DIR` | `""` / `""` (mount CRL files with `api.extraVolumes`) |
 | `x509.revocation.fail` / `.cache` | `ENS_X509_REVOCATION_FAIL` / `ENS_X509_REVOCATION_CACHE` | `""` (`open` while `mode` is empty, `closed` once it is set) / `10m` |
+| `x509.revocation.allowedHosts` | `ENS_X509_REVOCATION_ALLOWED_HOSTS` | `[]`: hosts of certificates' responders and distribution points that may be loopback addresses |
 | `x509.revocation.egress.ports` / `.cidrs` | | `[80, 443]` / `[0.0.0.0/0]`: NetworkPolicy egress for OCSP and CRL fetches (with a mode other than `off`, the empty default included) |
 | `x509.allowedIssuers` | `ENS_X509_ALLOWED_ISSUERS` | `[]` (list, or DNs separated by `;`) |
 | `x509.checkRevocation` | `X509_CHECK_REVOCATION` | `false` (deprecated: `true` means `ocsp-then-crl`, failing closed, while the mode is `off`) |

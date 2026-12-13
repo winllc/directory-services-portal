@@ -39,17 +39,36 @@ public class ApiTokenOwners {
    * @throws RuntimeException when the directory can't be read
    */
   public Owner resolve(ApiTokens.Token token) {
+    return resolve(token.id(), token.createdBy(), token.createdByDn(), token.createdByDirectory());
+  }
+
+  /**
+   * As {@link #resolve(ApiTokens.Token)} for any token, cached under {@code key}: its creator's
+   * name, DN (null: found by name, as at sign-in) and directory (null: the primary one).
+   */
+  public Owner resolve(String key, String username, String dn, String directory) {
     long now = System.nanoTime();
-    Cached c = cache.get(token.id());
+    Cached c = cache.get(key);
     if (c != null && now - c.at() < TTL_NANOS) return new Owner(c.user(), null);
-    SessionUser stub = new SessionUser(token.createdBy(), token.createdByDn(), token.createdBy(), null, List.of(), false, AUTH_METHOD, null,
-        token.createdByDirectory());
-    AuthService.Checked fresh = auth.refreshActive(stub);
-    if (fresh == null || fresh.user() == null) {
-      cache.remove(token.id());
-      return new Owner(null, fresh == null ? "missing" : "disabled");
+    Owner fresh = current(username, dn, directory);
+    if (fresh.user() == null) {
+      cache.remove(key);
+    } else {
+      cache.put(key, new Cached(fresh.user(), now));
     }
-    cache.put(token.id(), new Cached(fresh.user(), now));
+    return fresh;
+  }
+
+  /**
+   * The user as the directory has them now, not cached: administrator only by the directory and
+   * ADMIN_USERS / ADMIN_GROUPS.
+   *
+   * @throws RuntimeException when the directory can't be read
+   */
+  public Owner current(String username, String dn, String directory) {
+    SessionUser stub = new SessionUser(username, dn, username, null, List.of(), false, AUTH_METHOD, null, directory);
+    AuthService.Checked fresh = auth.refreshActive(stub);
+    if (fresh == null || fresh.user() == null) return new Owner(null, fresh == null ? "missing" : "disabled");
     return new Owner(fresh.user(), null);
   }
 

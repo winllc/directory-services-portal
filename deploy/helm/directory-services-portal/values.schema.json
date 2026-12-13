@@ -220,6 +220,14 @@
               ]
             }
           }
+        },
+        "preStopDelaySeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
@@ -331,6 +339,10 @@
             }
           }
         },
+        "signInLimitPerMinute": {
+          "type": "integer",
+          "minimum": 0
+        },
         "extraEnv": {
           "type": "array"
         },
@@ -346,6 +358,14 @@
         "replicaCount": {
           "type": "integer",
           "minimum": 0
+        },
+        "preStopDelaySeconds": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "terminationGracePeriodSeconds": {
+          "type": "integer",
+          "minimum": 1
         }
       }
     },
@@ -470,6 +490,13 @@
         },
         "poolSize": {
           "type": "integer"
+        },
+        "listServerSort": {
+          "type": "boolean"
+        },
+        "listSortMaxEntries": {
+          "type": "integer",
+          "minimum": 1
         },
         "bindDn": {
           "type": "string"
@@ -786,6 +813,10 @@
             "lockoutWindow": {
               "type": "string",
               "pattern": "^([0-9]+(ns|us|ms|s|m|h|d)?)?$"
+            },
+            "rateLimitPerMinute": {
+              "type": "integer",
+              "minimum": 0
             }
           }
         },
@@ -1058,6 +1089,10 @@
             },
             "crlDir": {
               "type": "string"
+            },
+            "allowedHosts": {
+              "description": "ENS_X509_REVOCATION_ALLOWED_HOSTS: hosts of certificates' OCSP responders and CRL distribution points that may be loopback addresses.",
+              "type": ["array", "string"]
             },
             "fail": {
               "description": "ENS_X509_REVOCATION_FAIL. Empty: open while mode is empty, closed once mode is set.",
@@ -1411,6 +1446,9 @@
         },
         "configRefresh": {
           "type": "string"
+        },
+        "statementTimeout": {
+          "type": ["string", "integer"]
         }
       }
     },
@@ -1627,6 +1665,9 @@
           "properties": {
             "url": {
               "type": "string"
+            },
+            "allowHttp": {
+              "type": "boolean"
             },
             "portalUrl": {
               "type": "string"

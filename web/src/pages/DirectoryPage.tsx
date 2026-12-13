@@ -89,6 +89,14 @@ function DirectoryView({ slug }: { slug: string }) {
     );
   }, [debounced, setParams]);
 
+  useEffect(() => {
+    // The URL's search changed by navigation (a sidebar link, Back), not by typing: the box follows
+    // it. Before, it kept the old text, and the next keystroke searched for that text again.
+    if (q === pushed.current) return;
+    pushed.current = q;
+    setSearch(q);
+  }, [q]);
+
   const entries = useEntries(definition?.id, { q, page, pageSize: PAGE_SIZE, sort, order });
   const columns = useMemo(() => definition?.listAttributes ?? [], [definition]);
   // The labels of directory-search drop-down columns, for the whole page at once (not per row).
@@ -119,6 +127,8 @@ function DirectoryView({ slug }: { slug: string }) {
   if (def.error || !definition || !form) return <DirectoryNotFound slug={slug} error={def.error} />;
 
   const total = entries.data?.total ?? 0;
+  // More entries matched than the portal sorts (a directory that doesn't sort): total is how many it read.
+  const truncated = entries.data?.truncated ?? false;
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const entryLink = (dn: string) => `/d/${definition.slug}/entry?dn=${encodeURIComponent(dn)}`;
   const activeSort = (sort ?? definition.titleAttribute).toLowerCase();
@@ -184,11 +194,20 @@ function DirectoryView({ slug }: { slug: string }) {
           />
         </div>
         <div className="toolbar-meta muted">
-          {entries.isFetching ? <span className="spinner spinner-sm" /> : `${total} ${total === 1 ? 'entry' : 'entries'}`}
+          {entries.isFetching ? (
+            <span className="spinner spinner-sm" />
+          ) : (
+            `${total.toLocaleString()}${truncated ? '+' : ''} ${total === 1 && !truncated ? 'entry' : 'entries'}`
+          )}
         </div>
       </div>
 
-      {entries.data?.truncated && <Alert tone="warning">Only the first 1000 matches are shown. Refine your search to narrow the results.</Alert>}
+      {truncated && (
+        <Alert tone="warning">
+          More than {total.toLocaleString()} entries match, so the list holds the first {total.toLocaleString()} the directory returned, sorted
+          among themselves. Refine your search to narrow the results.
+        </Alert>
+      )}
       <ErrorAlert error={entries.error} />
 
       <div className="table-wrap">
@@ -233,7 +252,21 @@ function DirectoryView({ slug }: { slug: string }) {
           </tbody>
         </table>
         {entries.isLoading && <Spinner />}
-        {entries.data && entries.data.entries.length === 0 && (
+        {entries.data && entries.data.entries.length === 0 && page > 1 ? (
+          // A page past the end (an old link, or entries removed since): say so and offer a way back.
+          // Before, it read "This directory is empty", and with one page left there was no pager.
+          <EmptyState
+            icon={<SearchX size={28} />}
+            title="Nothing on this page"
+            action={
+              <Button size="sm" onClick={() => setParam({ page: total > 0 && pages > 1 ? String(pages) : undefined })}>
+                {total > 0 && pages > 1 ? `Go to page ${pages}` : 'Go to page 1'}
+              </Button>
+            }
+          >
+            {`Page ${page} is past the end of the list.`}
+          </EmptyState>
+        ) : entries.data && entries.data.entries.length === 0 && (
           <EmptyState icon={<SearchX size={28} />} title={q ? 'No matches' : 'No entries yet'}>
             {q ? `Nothing matches “${q}”.` : definition.access === 'write' ? 'Create the first entry with the button above.' : 'This directory is empty.'}
           </EmptyState>

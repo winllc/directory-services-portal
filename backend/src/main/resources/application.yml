@@ -41,6 +41,14 @@ spring:
   jackson:
     deserialization:
       fail-on-unknown-properties: false
+  # The @Scheduled tasks (expiry notices, audit retention, group access jobs, clean-ups): with
+  # Boot's default of one thread, one long task (mail to many sponsors, a large retention run)
+  # would delay all the others. SPRING_TASK_SCHEDULING_POOL_SIZE overrides it.
+  task:
+    scheduling:
+      pool:
+        size: 4
+      thread-name-prefix: scheduling-
 
 # Health probes and metrics. On the main port: /actuator/health with its liveness and readiness
 # groups (also /livez and /readyz), details for administrators only. MANAGEMENT_SERVER_PORT (Boot's
@@ -113,6 +121,12 @@ portal:
     tls-reject-unauthorized: ${LDAP_TLS_REJECT_UNAUTHORIZED:true}
     timeout-ms: ${LDAP_TIMEOUT_MS:10000}
     pool-size: ${LDAP_POOL_SIZE:10}
+  # The list view of a directory: a directory that offers server-side sort and the virtual list
+  # view (Active Directory, 389 Directory Server, OpenLDAP with the sssvlv overlay) sorts and pages
+  # it; otherwise the portal sorts up to sort-max-entries matches itself.
+  entries:
+    server-sort: ${LIST_SERVER_SORT:true}
+    sort-max-entries: ${LIST_SORT_MAX_ENTRIES:10000}
   base-dn: ${LDAP_BASE_DN:dc=example,dc=com}
   user-search-base: ${LDAP_USER_SEARCH_BASE:}
   user-filter: ${LDAP_USER_FILTER:(&(objectClass=inetOrgPerson)(uid={{username}}))}
@@ -127,9 +141,12 @@ portal:
   login-hint: ${LOGIN_HINT:}
   # Failed password sign-ins: after max-failures within lockout-window (from the first failure),
   # further attempts for that user name from that address are refused until the window ends.
+  # rate-limit-per-minute: sign-in attempts (password, certificate, consent) per client address
+  # (an IPv6 /64), whatever the user name; 0 = no limit.
   login:
     max-failures: ${LOGIN_MAX_FAILURES:8}
     lockout-window: ${LOGIN_LOCKOUT_WINDOW:15m}
+    rate-limit-per-minute: ${LOGIN_RATE_LIMIT_PER_MINUTE:30}
   # How often a signed-in user's groups and administrator status are read again from the
   # directory (checked on request; 0 = only at sign-in).
   group-refresh-interval: ${GROUP_REFRESH_INTERVAL:5m}
@@ -151,6 +168,8 @@ portal:
     analysis-threads: ${JOBS_ANALYSIS_THREADS:2}
     max-active-per-user: ${JOBS_MAX_ACTIVE_PER_USER:5}
     retain-minutes: ${JOBS_RETAIN_MINUTES:1440}
+    # A metrics computation (dashboard, overview, explorer) running longer than this is stopped.
+    metrics-timeout-minutes: ${JOBS_METRICS_TIMEOUT_MINUTES:10}
   # The optional shared database (PostgreSQL) that lets several API replicas run side by side:
   # sessions, the sign-in lockout, configuration, the audit store, jobs and cluster locks. Unset,
   # all of these stay in memory and DATA_DIR as before (a single instance). Prefer
@@ -162,6 +181,10 @@ portal:
     password-file: ${DSP_DATABASE_PASSWORD_FILE:}
     pool-size: ${DSP_DATABASE_POOL_SIZE:10}
     config-refresh: ${DSP_CONFIG_REFRESH:2s}
+    # PostgreSQL cancels a statement running longer than this; a transaction left idle twice as
+    # long is ended, and an answer awaited 15 s longer than this gives up the connection (a dead
+    # or partitioned server no longer hangs requests). 0 turns these off. See README.
+    statement-timeout: ${DSP_DATABASE_STATEMENT_TIMEOUT:30s}
   # The key secrets the portal stores itself (webhook signing secrets) are encrypted with: 32
   # random bytes in base64 (openssl rand -base64 32). Prefer DSP_SECRETS_KEY_FILE. Unset, they are
   # stored unencrypted (a warning at startup). Every replica needs the same key; keep a copy with
@@ -181,9 +204,10 @@ portal:
     # (the provider is asked again at the next sign-in); the absolute timeout applies if shorter.
     idp-admin-lifetime: ${SSO_IDP_ADMIN_SESSION_LIFETIME:1h}
     # Sign-ons one client address may start per minute (counted across replicas with the shared
-    # database): each keeps a sign-in request for 10 minutes. Without the shared database at most
-    # SSO_MAX_PENDING_REQUESTS are kept. The address is the one the web tier forwards: behind a proxy
-    # it can't see past (its WEB_TRUSTED_PROXIES), everyone's, hence the high default.
+    # database): each keeps a sign-in request for 5 minutes. At most SSO_MAX_PENDING_REQUESTS are kept;
+    # when full, the oldest request of the client holding the most goes. The address is the one the
+    # web tier forwards: behind a proxy it can't see past (its WEB_TRUSTED_PROXIES), everyone's, hence
+    # the high default.
     start-limit-per-minute: ${SSO_START_LIMIT_PER_MINUTE:600}
     max-pending-requests: ${SSO_MAX_PENDING_REQUESTS:10000}
     oidc:
@@ -232,6 +256,9 @@ portal:
     token-file: ${GOVERNANCE_TOKEN_FILE:}
     portal-url: ${GOVERNANCE_PORTAL_URL:}
     systems: ${GOVERNANCE_SYSTEMS:}
+    # GOVERNANCE_URL must be https (the token is sent to it); http is accepted for a loopback
+    # address, or with GOVERNANCE_ALLOW_HTTP=true where something else encrypts the traffic.
+    allow-http: ${GOVERNANCE_ALLOW_HTTP:false}
   # The integration API (/api/v1, API tokens), outbound webhooks, and entry import and export
   # (see README, Integration API).
   integration:
@@ -313,6 +340,9 @@ ens:
     revocation-fail: ${ENS_X509_REVOCATION_FAIL:}
     revocation-cache: ${ENS_X509_REVOCATION_CACHE:10m}
     allowed-issuers: ${ENS_X509_ALLOWED_ISSUERS:}
+    # Hosts of certificates' OCSP responders and CRL distribution points that may be loopback
+    # addresses (";"-separated); ENS_X509_OCSP_RESPONDER_URL always may.
+    revocation-allowed-hosts: ${ENS_X509_REVOCATION_ALLOWED_HOSTS:}
   # Audit outputs and retention: the shared ENS_AUDIT_* variables (see README, Audit logging).
   audit:
     stdout: ${ENS_AUDIT_STDOUT:true}
@@ -337,6 +367,9 @@ ens:
   # effect, or it is expiring or read-only, the portal still leads administrators to it. Not under
   # ens.license: ENS_LICENSE (the license token) maps there and would fail to bind.
   license-menu-visible: ${ENS_LICENSE_MENU_VISIBLE:true}
+  # A license check is reused this long; requests never wait for the license file or database
+  # (one background thread checks again). 0 checks on every request.
+  license-recheck: ${ENS_LICENSE_RECHECK:2s}
 
 # The ENS license itself is not a Spring property: ENS_LICENSE_FILE and ENS_LICENSE_STATE_DIR
 # (environment only; see README, Licensing). Without a license only sign-in and the license screen

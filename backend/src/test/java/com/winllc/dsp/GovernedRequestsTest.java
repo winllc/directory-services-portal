@@ -1,0 +1,304 @@
+package com.winllc.dsp;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+import com.sun.net.httpserver.HttpServer;
+import com.unboundid.ldap.sdk.Modification;
+import com.unboundid.ldap.sdk.ModificationType;
+import com.winllc.dsp.groups.AccessRequests;
+import com.winllc.dsp.groups.GovernanceClient;
+import com.winllc.dsp.groups.GroupAccessJobs;
+import com.winllc.dsp.groups.MembershipExpiries;
+import com.winllc.dsp.ldap.LdapDirectory;
+import com.winllc.dsp.model.SessionUser;
+import com.winllc.dsp.service.LoginThrottle;
+import java.net.InetSocketAddress;
+import java.nio.charset.StandardCharsets;
+import java.time.Duration;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.security.core.context.SecurityContext;
+import org.springframework.security.web.context.HttpSessionSecurityContextRepository;
+import org.springframework.test.web.servlet.MvcResult;
+import tools.jackson.databind.JsonNode;
+
+/**
+ * Requests to join groups stay in step with what happens to them (GRP-04, GRP-05, GRP-09,
+ * GRP-25): a governed request is recorded before the console has it, and followed after it, even
+ * when nobody looks; owners are found through every group they are in; and a request for a group
+ * deleted or renamed elsewhere doesn't wait for good.
+ */
+class GovernedRequestsTest extends ApiTestSupport {
+  static final String SALES = "cn=sales,ou=groups," + B;
+  static final String HR = "cn=hr,ou=groups," + B;
+  static final String GROUPS_OU = "ou=groups," + B;
+  static final String DAVE = "uid=dave,ou=people," + B;
+  static final String GEORGE = "uid=george,ou=people," + B;
+
+  @Autowired AccessRequests requests;
+  @Autowired GroupAccessJobs jobs;
+  @Autowired MembershipExpiries expiries;
+  @Autowired LdapDirectory directory;
+  @Autowired LoginThrottle throttle;
+  @Autowired GovernanceClient governance;
+
+  /** The stand-in governance console: what it was sent, and how it answers. */
+  HttpServer console;
+  final List<String> posted = new CopyOnWriteArrayList<>();
+  final List<String> keys = new CopyOnWriteArrayList<>();
+  final AtomicReference<String> remoteState = new AtomicReference<>("pending_approval");
+  final AtomicInteger submitStatus = new AtomicInteger(200);
+  /** The console forgot g-1 (it answers "not found" for it). */
+  final AtomicBoolean forgot = new AtomicBoolean();
+  /** Not the console at all: every path is "not found" (a wrong address). */
+  final AtomicBoolean wrongConsole = new AtomicBoolean();
+
+  @BeforeEach
+  void fresh() {
+    requests.clear();
+    expiries.clearAll();
+    throttle.sweep(-1);
+  }
+
+  @AfterEach
+  void noConsole() {
+    if (console == null) return;
+    var props = governance.properties();
+    props.setUrl(null);
+    props.setToken(null);
+    props.setPortalUrl(null);
+    props.setSystems(null);
+    governance.forget();
+    console.stop(0);
+    console = null;
+  }
+
+  void startConsole() throws Exception {
+    console = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+    console.createContext("/api/v1/governance/", ex -> {
+      String path = ex.getRequestURI().getPath();
+      String query = java.net.URLDecoder.decode(String.valueOf(ex.getRequestURI().getRawQuery()), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
+      int status = 200;
+      String answer;
+      if (wrongConsole.get()) {
+        status = 404;
+        answer = "{\"error\":\"not_found\",\"message\":\"no such path\"}";
+      } else if (path.endsWith("/entitlements/lookup")) {
+        answer = query.contains("cn=sales") ? "{\"id\":\"e-sales\",\"known\":true,\"requestable\":true,\"managed_by\":\"grant\"}"
+            : "{\"id\":null,\"known\":false,\"requestable\":false,\"managed_by\":\"\"}";
+      } else if (path.equals("/api/v1/governance/requests") && "POST".equals(ex.getRequestMethod())) {
+        posted.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
+        keys.add(String.valueOf(ex.getRequestHeaders().getFirst("Idempotency-Key")));
+        status = submitStatus.get();
+        answer = status == 200 ? "{\"id\":\"g-1\",\"state\":\"pending_approval\"}" : "{\"error\":\"invalid\",\"message\":\"Not now\"}";
+      } else if (path.equals("/api/v1/governance/requests/g-1/state") && !forgot.get()) {
+        answer = "{\"id\":\"g-1\",\"state\":\"" + remoteState.get() + "\",\"detail\":\"\"}";
+      } else {
+        status = 404;
+        answer = "{\"error\":\"not_found\",\"message\":\"no such request\"}";
+      }
+      byte[] b = answer.getBytes(StandardCharsets.UTF_8);
+      ex.getResponseHeaders().add("Content-Type", "application/json");
+      ex.sendResponseHeaders(status, b.length);
+      ex.getResponseBody().write(b);
+      ex.close();
+    });
+    console.start();
+    var props = governance.properties();
+    props.setUrl("http://127.0.0.1:" + console.getAddress().getPort());
+    props.setToken("sdt_portal-token");
+    props.setPortalUrl("https://governance.example");
+    props.setSystems("*=sys-1");
+    governance.forget();
+  }
+
+  MvcResult ask(Client c, String group) throws Exception {
+    return c.post("/api/groups/def-groups/requests" + q(group), Map.of("reason", "Quarterly forecast"));
+  }
+
+  String asked(Client c, String group) throws Exception {
+    MvcResult r = ask(c, group);
+    assertThat(status(r)).as(r.getResponse().getContentAsString()).isEqualTo(201);
+    return body(r).get("id").asString();
+  }
+
+  @Test
+  void aSecondClickOrOneRequestTooManyNeverReachesTheConsole() throws Exception {
+    startConsole();
+    Client dave = login("dave");
+    String id = asked(dave, SALES);
+    assertThat(posted).hasSize(1);
+    // The portal's id goes along, so a console that honours it makes one request of a retry.
+    assertThat(keys).containsExactly(id);
+    assertThat(requests.find(id).governanceId()).isEqualTo("g-1");
+
+    // Before: sent to the console first, then refused here; the console kept a request nobody sees.
+    MvcResult again = ask(dave, SALES);
+    assertThat(status(again)).isEqualTo(409);
+    assertThat(posted).hasSize(1);
+
+    // At the cap of open requests too.
+    requests.clear();
+    for (int i = 0; i < 25; i++) {
+      requests.add("def-groups", "cn=team-" + i + ",ou=groups," + B, "team-" + i, "dave", DAVE, "Dave", DAVE, null, null, 25, null, null);
+    }
+    assertThat(status(ask(dave, SALES))).isEqualTo(409);
+    assertThat(posted).hasSize(1);
+  }
+
+  @Test
+  void aRequestTheConsoleRefusesLeavesNothingBehind() throws Exception {
+    startConsole();
+    Client dave = login("dave");
+    submitStatus.set(400);
+    MvcResult refused = ask(dave, SALES);
+    assertThat(status(refused)).isEqualTo(400);
+    assertThat(requests.list()).isEmpty();
+    // Asking again works once the console takes it.
+    submitStatus.set(200);
+    asked(dave, SALES);
+    assertThat(requests.list()).hasSize(1);
+  }
+
+  @Test
+  void theConsolesDecisionIsFollowedThoughTheRequesterNeverLooks() throws Exception {
+    startConsole();
+    String id = asked(login("dave"), SALES);
+    assertThat(jobs.refreshRequests(Instant.now())).isZero();
+    assertThat(requests.find(id).governanceState()).isEqualTo("pending_approval");
+    remoteState.set("in_review");
+    assertThat(jobs.refreshRequests(Instant.now())).isZero();
+    assertThat(requests.find(id).governanceState()).isEqualTo("in_review");
+
+    // Before: approved in the console, still open here until Dave opened "My requests".
+    remoteState.set("completed");
+    assertThat(jobs.refreshRequests(Instant.now())).isEqualTo(1);
+    assertThat(requests.find(id).status()).isEqualTo(AccessRequests.APPROVED);
+    assertThat(requests.find(id).decidedBy()).isEqualTo("governance");
+  }
+
+  @Test
+  void aRequestTheConsoleNoLongerHasIsClosedOnlyOnceItIsTheRightConsole() throws Exception {
+    startConsole();
+    Client dave = login("dave");
+    String id = asked(dave, SALES);
+
+    // Every path "not found": a wrong address, not a forgotten request. Kept, whoever looks.
+    wrongConsole.set(true);
+    governance.forget();
+    assertThat(jobs.refreshRequests(Instant.now())).isZero();
+    assertThat(body(dave.get("/api/groups/requests?scope=mine")).get(0).get("request").get("status").asString()).isEqualTo(AccessRequests.PENDING);
+    assertThat(requests.find(id).pending()).isTrue();
+
+    // The console answers for the group but no longer has the request. Before: open for good.
+    wrongConsole.set(false);
+    forgot.set(true);
+    governance.forget();
+    assertThat(jobs.refreshRequests(Instant.now())).isEqualTo(1);
+    AccessRequests.Request closed = requests.find(id);
+    assertThat(closed.status()).isEqualTo(AccessRequests.CANCELLED);
+    assertThat(closed.note()).isEqualTo("The governance console no longer has this request.");
+    // Dave can ask again.
+    forgot.set(false);
+    asked(dave, SALES);
+  }
+
+  @Test
+  void aRequestNeverConfirmedByTheConsoleIsCancelledAfterAWhile() throws Exception {
+    startConsole();
+    Client dave = login("dave");
+    // As left when the portal stopped between recording a request and the console's answer.
+    AccessRequests.Request r = requests.add("def-groups", SALES, "sales", "dave", DAVE, "Dave", DAVE, "x", null, 25, "",
+        AccessRequests.SUBMITTING);
+    JsonNode mine = body(dave.get("/api/groups/requests?scope=mine")).get(0);
+    assertThat(mine.get("governanceUrl").isNull()).isTrue();
+    MvcResult cancel = dave.post("/api/groups/requests/" + r.id() + "/cancel", Map.of());
+    assertThat(status(cancel)).isEqualTo(409);
+    assertThat(cancel.getResponse().getContentAsString()).contains("still being sent");
+
+    assertThat(jobs.refreshRequests(Instant.now())).isZero();
+    assertThat(jobs.refreshRequests(Instant.now().plus(Duration.ofMinutes(11)))).isEqualTo(1);
+    assertThat(requests.find(r.id()).status()).isEqualTo(AccessRequests.CANCELLED);
+    assertThat(posted).isEmpty();
+  }
+
+  @Test
+  void anOwnerThroughTheirFiftyFirstGroupSeesAndDecidesTheRequest() throws Exception {
+    for (int i = 0; i < 60; i++) {
+      directory.add("cn=crew-" + i + "," + GROUPS_OU, Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of("crew-" + i), "member",
+          List.of(GEORGE)));
+    }
+    Client george = login("george");
+    SessionUser user = (SessionUser) ((SecurityContext) george.sessionAttribute(HttpSessionSecurityContextRepository.SPRING_SECURITY_CONTEXT_KEY))
+        .getAuthentication().getPrincipal();
+    List<String> crews = user.groups().stream().filter(g -> g.startsWith("cn=crew-")).toList();
+    assertThat(crews).hasSize(60);
+    assertThat(user.groups().indexOf(crews.get(55))).isGreaterThanOrEqualTo(50);
+    // Sales is owned by George's 56th group only (and its unit by his 57th).
+    directory.modify(SALES, List.of(new Modification(ModificationType.REPLACE, "owner", crews.get(55))));
+    String id = asked(login("dave"), SALES);
+
+    // Before: only his first 50 groups counted; he neither saw the request nor could decide it.
+    List<String> review = new ArrayList<>();
+    body(george.get("/api/groups/requests?scope=review")).forEach(v -> review.add(v.get("request").get("id").asString()));
+    assertThat(review).containsExactly(id);
+    assertThat(body(george.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(1);
+    MvcResult approved = george.post("/api/groups/requests/" + id + "/approve", Map.of());
+    assertThat(status(approved)).as(approved.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(directory.get(SALES, List.of("member")).values("member")).anyMatch(DAVE::equalsIgnoreCase);
+  }
+
+  @Test
+  void aGroupDeletedInTheEditorClosesItsRequestsAndOneRenamedKeepsThem() throws Exception {
+    String forSales = asked(login("dave"), SALES);
+    String forHr = asked(login("dave"), HR);
+    Client admin = login("admin");
+
+    MvcResult renamed = admin.put("/api/directories/groups/entry" + q(HR), Map.of("values", Map.of("cn", List.of("people-ops"))));
+    assertThat(status(renamed)).as(renamed.getResponse().getContentAsString()).isEqualTo(200);
+    String peopleOps = body(renamed).get("dn").asString();
+    // Before: left under the old name, a group that no longer exists.
+    assertThat(requests.find(forHr).pending()).isTrue();
+    assertThat(requests.find(forHr).groupDn()).isEqualTo(peopleOps);
+
+    assertThat(status(admin.del("/api/directories/groups/entry" + q(SALES)))).isEqualTo(204);
+    // Before: open for good.
+    AccessRequests.Request closed = requests.find(forSales);
+    assertThat(closed.status()).isEqualTo(AccessRequests.REJECTED);
+    assertThat(closed.note()).isEqualTo("The group was deleted.");
+    JsonNode event = body(admin.get("/api/admin/audit?action=group.access-rejected")).get("events").get(0);
+    assertThat(event.get("actor").get("type").asString()).isEqualTo("system");
+    assertThat(event.get("details").get("request").asString()).isEqualTo(forSales);
+    assertThat(event.get("details").get("via").asString()).isEqualTo("group-change");
+
+    // Carol, an owner of the renamed group, approves under its new name.
+    directory.modify(peopleOps, List.of(new Modification(ModificationType.REPLACE, "owner", "uid=carol,ou=people," + B)));
+    MvcResult approved = login("carol").post("/api/groups/requests/" + forHr + "/approve", Map.of());
+    assertThat(status(approved)).as(approved.getResponse().getContentAsString()).isEqualTo(200);
+  }
+
+  @Test
+  void approvingARequestForAGroupDeletedOutsideThePortalClosesIt() throws Exception {
+    String id = asked(login("dave"), SALES);
+    directory.delete(SALES);
+
+    MvcResult approved = login("admin").post("/api/groups/requests/" + id + "/approve", Map.of());
+    // Before: 404, and the request opened again, to fail the same way next time.
+    assertThat(status(approved)).as(approved.getResponse().getContentAsString()).isEqualTo(409);
+    assertThat(approved.getResponse().getContentAsString()).contains("no longer exists");
+    AccessRequests.Request closed = requests.find(id);
+    assertThat(closed.status()).isEqualTo(AccessRequests.REJECTED);
+    assertThat(closed.note()).isEqualTo("The group no longer exists.");
+  }
+}

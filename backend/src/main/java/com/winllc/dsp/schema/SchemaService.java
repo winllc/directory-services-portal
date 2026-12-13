@@ -12,6 +12,7 @@ import com.winllc.dsp.web.ApiException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -32,6 +33,17 @@ public class SchemaService {
   private final Directories directories;
   private final ConfigStore store;
   private final Map<String, Cached> cached = new ConcurrentHashMap<>();
+  /**
+   * After a failed read, a directory's schema isn't read again for this long, except when an
+   * administrator asks for it ({@link #refresh(String)}): before, every request that needed the
+   * schema tried again, each waiting for the directory to time out (ENT-13).
+   */
+  static final java.time.Duration RETRY_AFTER = java.time.Duration.ofSeconds(60);
+  /** When each directory's schema last failed to be read ({@link #clock}); gone once it is read. */
+  private final Map<String, Long> failedAt = new ConcurrentHashMap<>();
+  /** One read of a directory's schema at a time: callers that need it meanwhile wait for that one. */
+  private final Map<String, Object> reading = new ConcurrentHashMap<>();
+  java.util.function.LongSupplier clock = System::nanoTime;
 
   private record Cached(StoreData stamp, SchemaIndex index) {}
 
@@ -47,9 +59,20 @@ public class SchemaService {
 
   /** Read a directory's schema from its server and cache it (the primary one's in {@code schemaCache}). */
   public SchemaSnapshot refresh(String directoryId) {
+    return read(directoryId, true);
+  }
+
+  /**
+   * Reads a directory's schema and caches it. A first read ({@code replacing} false, the cache being
+   * empty) is not a configuration change: everything computed so far read the schema the same way,
+   * so results cached from it stay valid (MET-17). Reading it again on request replaces what may
+   * have been different: that is a change.
+   */
+  private SchemaSnapshot read(String directoryId, boolean replacing) {
     Directories.Directory dir = directories.require(directoryId);
     SchemaSnapshot schema = dir.ldap().readSchema();
-    store.update(d -> {
+    failedAt.remove(dir.id());
+    Function<StoreData, Object> put = d -> {
       if (dir.primary()) {
         d.schemaCache = schema;
       } else {
@@ -57,7 +80,12 @@ public class SchemaService {
         d.schemaCaches.put(dir.id(), schema);
       }
       return null;
-    });
+    };
+    if (replacing) {
+      store.update(put);
+    } else {
+      store.fill(put);
+    }
     return schema;
   }
 
@@ -72,14 +100,26 @@ public class SchemaService {
 
   public SchemaSnapshot serverSchema(String directoryId) {
     Directories.Directory dir = directories.find(directoryId).orElse(directories.primary());
-    if (cachedSchema(store.snapshot(), dir) == null && directories.enabled(dir)) {
-      try {
-        refresh(dir.id());
-      } catch (RuntimeException e) {
-        log.warn("Could not read the schema from directory {}: {}", dir.id(), e.getMessage());
+    if (cachedSchema(store.snapshot(), dir) == null && directories.enabled(dir) && !failedRecently(dir.id())) {
+      synchronized (reading.computeIfAbsent(dir.id(), k -> new Object())) {
+        // Read meanwhile by the caller this one waited for, or failed just now.
+        if (cachedSchema(store.snapshot(), dir) == null && !failedRecently(dir.id())) {
+          try {
+            read(dir.id(), false);
+          } catch (RuntimeException e) {
+            failedAt.put(dir.id(), clock.getAsLong());
+            log.warn("Could not read the schema from directory {} (not tried again for {} s): {}", dir.id(), RETRY_AFTER.toSeconds(),
+                e.getMessage());
+          }
+        }
       }
     }
     return cachedSchema(store.snapshot(), dir);
+  }
+
+  private boolean failedRecently(String directoryId) {
+    Long at = failedAt.get(directoryId);
+    return at != null && clock.getAsLong() - at < RETRY_AFTER.toNanos();
   }
 
   /** The primary directory's merged (server + custom) schema index. */
@@ -114,8 +154,8 @@ public class SchemaService {
 
   private static Set<String> keys(String oid, List<String> names) {
     Set<String> k = new HashSet<>();
-    k.add(oid.toLowerCase());
-    names.forEach(n -> k.add(n.toLowerCase()));
+    k.add(oid.toLowerCase(Locale.ROOT));
+    names.forEach(n -> k.add(n.toLowerCase(Locale.ROOT)));
     return k;
   }
 

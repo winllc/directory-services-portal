@@ -2,6 +2,7 @@ package com.winllc.dsp.web;
 
 import com.winllc.dsp.config.PortalProperties;
 import com.winllc.dsp.ldap.Directories;
+import com.winllc.dsp.ldap.DirectoryReachability;
 import com.winllc.dsp.model.ServerInfo;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.service.ConsentService;
@@ -20,17 +21,20 @@ public class InfoController {
   private final X509AuthService x509;
   private final ConsentService consent;
   private final com.winllc.dsp.sso.SsoSecurity sso;
-  /** Whether the primary directory answered, reused for {@link #REACH_TTL}: anyone may call /api/info. */
-  private volatile Reach reach;
+  private final DirectoryReachability reachability;
 
+  /**
+   * Whether the primary directory answered is reused for this long, counted from when the ping
+   * finished: anyone may call /api/info.
+   */
   static final java.time.Duration REACH_TTL = java.time.Duration.ofSeconds(10);
-
-  /** {@code error} is null when the directory answered. */
-  private record Reach(long at, String directory, String error) {}
+  /** The longest /api/info waits for the directory; one that has not answered by then is reported unreachable. */
+  static final java.time.Duration REACH_WAIT = java.time.Duration.ofSeconds(2);
 
   public InfoController(Directories directories, PortalProperties props, X509AuthService x509, ConsentService consent,
-      com.winllc.dsp.sso.SsoSecurity sso) {
+      com.winllc.dsp.sso.SsoSecurity sso, DirectoryReachability reachability) {
     this.sso = sso;
+    this.reachability = reachability;
     this.directories = directories;
     this.props = props;
     this.x509 = x509;
@@ -72,22 +76,8 @@ public class InfoController {
         sso.options().stream().map(o -> new ServerInfo.Sso(o.id(), o.label(), o.url())).toList(),
         directories.several() ? directories.enabled().stream().map(d -> new ServerInfo.DirectoryOption(d.id(), d.name())).toList() : null);
     ServerInfo.Consent notice = consent.enabled() ? new ServerInfo.Consent(consent.title(), consent.text()) : null;
-    Reach r = reach(primary);
-    return new ServerInfo(mode, url, baseDn, r.error() == null, admin ? r.error() : null, VERSION, auth, hint, banner, notice);
-  }
-
-  private Reach reach(Directories.Directory primary) {
-    Reach r = reach;
-    long now = System.nanoTime();
-    if (r != null && r.directory().equals(primary.id()) && now - r.at() < REACH_TTL.toNanos()) return r;
-    String error = null;
-    try {
-      primary.ldap().ping();
-    } catch (RuntimeException e) {
-      error = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
-    }
-    r = new Reach(now, primary.id(), error);
-    reach = r;
-    return r;
+    // Shared with the readiness check: one ping at a time, reused for REACH_TTL after it finishes.
+    DirectoryReachability.Result r = reachability.check(primary, REACH_WAIT, REACH_TTL, REACH_TTL);
+    return new ServerInfo(mode, url, baseDn, r.up(), admin ? r.error() : null, VERSION, auth, hint, banner, notice);
   }
 }

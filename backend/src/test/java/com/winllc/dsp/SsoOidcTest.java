@@ -227,9 +227,38 @@ class SsoOidcTest extends ApiTestSupport {
     // Still an administrator after groups are read again from the directory.
     session.setAttribute(SessionService.GROUPS_RESOLVED_AT, System.currentTimeMillis() - Duration.ofHours(1).toMillis());
     assertThat(status(mvc.perform(get("/api/admin/audit?pageSize=1").session(session)).andReturn())).isEqualTo(200);
+    // But no audit API token: it would outlive rights that are only checked at the provider's sign-in.
+    MvcResult token = mvc.perform(post("/api/admin/audit/tokens").session(session).header("X-DSP-Request", "1")
+        .contentType(org.springframework.http.MediaType.APPLICATION_JSON).content("{\"name\":\"siem\"}")).andReturn();
+    assertThat(status(token)).isEqualTo(403);
 
     MvcResult unmapped = callback(start(null), "code-g2", Map.of("preferred_username", "bob", "groups", List.of("admins", "Domain Admins")));
     assertThat(me(unmapped).get("isAdmin").asBoolean()).isFalse();
+  }
+
+  @Test
+  void aSignInInTheSameBrowserStartsACleanSession() throws Exception {
+    // Alice signs on with provider groups that make her an administrator, and walks away.
+    MvcResult mapped = callback(start(null), "code-c1", Map.of("preferred_username", "alice", "groups", List.of("portal-admins")));
+    MockHttpSession before = (MockHttpSession) mapped.getRequest().getSession(false);
+    assertThat(before.getAttribute(SessionService.IDP_ADMIN)).isEqualTo(Boolean.TRUE);
+    before.setAttribute("leftover", "alice's");
+
+    // Bob signs in with his password in the same browser, without signing her out.
+    MvcResult bob = mvc.perform(json(post("/api/auth/login"), Map.of("username", "bob", "password", "password")).session(before)).andReturn();
+    assertThat(status(bob)).isEqualTo(200);
+    MockHttpSession session = (MockHttpSession) bob.getRequest().getSession(false);
+    assertThat(session).isNotSameAs(before);
+    assertThat(before.isInvalid()).isTrue();
+    assertThat(session.getAttribute(SessionService.IDP_ADMIN)).isNull();
+    assertThat(session.getAttribute("leftover")).isNull();
+    // Not an administrator, before or after his groups are read again.
+    assertThat(status(mvc.perform(get("/api/admin/audit?pageSize=1").session(session)).andReturn())).isEqualTo(403);
+    session.setAttribute(SessionService.GROUPS_RESOLVED_AT, System.currentTimeMillis() - Duration.ofHours(1).toMillis());
+    assertThat(status(mvc.perform(get("/api/admin/audit?pageSize=1").session(session)).andReturn())).isEqualTo(403);
+    // Alice's session ended, on the record.
+    JsonNode ended = body(login("admin").get("/api/admin/audit?pageSize=20&action=auth.session-expired")).get("events");
+    assertThat(ended.toString()).contains("replaced-by-sign-in").contains("alice");
   }
 
   @Test

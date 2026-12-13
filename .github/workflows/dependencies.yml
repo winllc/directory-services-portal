@@ -1,0 +1,73 @@
+name: Dependencies
+
+# Known vulnerabilities in what ships, as soon as it is built and every week. CI's image job also
+# scans the API's libraries, but only inside the image, after every other job; and none of CI runs
+# when nothing is pushed, so an advisory published against a library that hasn't changed went
+# unnoticed until the next pull request. A failed weekly run is e-mailed by GitHub to whoever last
+# changed the schedule line below.
+on:
+  # Pushes to main only: a pull request's own run covers its branch (as in ci.yml and codeql.yml).
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "41 4 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dependencies-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  api-libraries:
+    # The Java libraries in the API's jar (BOOT-INF/lib, what the images and the native package
+    # run), built as the image builds it. Same rule as the image scan: HIGH and CRITICAL
+    # vulnerabilities with a fix available fail; accepted risks go in .trivyignore.
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          java-version: "21"
+          distribution: temurin
+          cache: maven
+
+      - name: Build the API jar
+        working-directory: backend
+        run: ./mvnw -B -q package -DskipTests
+
+      - name: Set up Trivy
+        uses: ./.github/actions/setup-trivy
+
+      - name: Scan the API's libraries
+        run: |
+          # The jar alone in a directory: target/ also holds the jar without its libraries.
+          mkdir -p "$RUNNER_TEMP/api-jar"
+          cp backend/target/directory-services-portal.jar "$RUNNER_TEMP/api-jar/"
+          trivy rootfs --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            --ignorefile .trivyignore --no-progress "$RUNNER_TEMP/api-jar"
+
+  web-runtime:
+    # The web client's runtime dependencies. CI audits them on every push and pull request; this is
+    # the weekly run, for advisories against packages that haven't changed.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Node 22
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+      - name: Audit the runtime dependencies
+        run: npm audit --omit=dev --audit-level=high

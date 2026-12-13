@@ -81,6 +81,9 @@ class X509RevocationTest extends ApiTestSupport {
     x.setCheckRevocation(false);
     server.revoked.clear();
     server.crl = null;
+    server.delayMs = 0;
+    // The test responder is on loopback, which certificates' responders may only be when listed (SEC-14).
+    ens.getX509().setRevocationAllowedHosts("127.0.0.1");
     revocation.clearCache();
   }
 
@@ -97,6 +100,7 @@ class X509RevocationTest extends ApiTestSupport {
     r.setCrlDir("");
     r.setRevocationCache(Duration.ofMinutes(10));
     r.setAllowedIssuers("");
+    r.setRevocationAllowedHosts("");
   }
 
   private MvcResult certLogin(X509Certificate cert) throws Exception {
@@ -359,5 +363,107 @@ class X509RevocationTest extends ApiTestSupport {
     props.getX509().setUserFilter("(&(objectClass=inetOrgPerson)(employeeNumber={edipi}))");
     MvcResult missing = certLogin(TestCertificates.client("CN=NoEdipi").issuedBy(ca));
     assertThat(error(missing)).isEqualTo("The certificate has no edipi value to identify the user");
+  }
+
+  // SEC-07: checks are shared, remembered when undetermined, and not repeated against a responder that just failed.
+
+  private List<Throwable> concurrently(int n, java.util.function.IntFunction<Runnable> task) throws Exception {
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(n);
+    java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+    List<java.util.concurrent.Future<?>> futures = new ArrayList<>();
+    for (int i = 0; i < n; i++) {
+      Runnable r = task.apply(i);
+      futures.add(pool.submit(() -> {
+        start.await();
+        r.run();
+        return null;
+      }));
+    }
+    start.countDown();
+    List<Throwable> errors = new ArrayList<>();
+    for (java.util.concurrent.Future<?> f : futures) {
+      try {
+        f.get(30, java.util.concurrent.TimeUnit.SECONDS);
+      } catch (java.util.concurrent.ExecutionException e) {
+        errors.add(e.getCause());
+      }
+    }
+    pool.shutdownNow();
+    return errors;
+  }
+
+  private static java.util.Set<java.security.cert.TrustAnchor> anchors() {
+    return java.util.Set.of(new java.security.cert.TrustAnchor(ca.cert(), null));
+  }
+
+  @Test
+  void signInsWithOneCertificateShareOneCheck() throws Exception {
+    ens.getX509().setRevocation("ocsp");
+    X509Certificate cert = TestCertificates.client("CN=alice").ocsp(server.url("/ocsp")).issuedBy(ca);
+    server.delayMs = 500;
+    int before = server.ocspRequests.get();
+    List<Throwable> errors = concurrently(8, i -> () -> revocation.check(List.of(cert), ca.cert(), anchors()));
+    assertThat(errors).isEmpty();
+    assertThat(server.ocspRequests.get()).isEqualTo(before + 1);
+  }
+
+  @Test
+  void aCrlIsDownloadedOnceForManyCertificates() throws Exception {
+    ens.getX509().setRevocation("crl");
+    server.crl = TestCertificates.crl(ca);
+    List<X509Certificate> certs = new ArrayList<>();
+    for (int i = 0; i < 6; i++) certs.add(TestCertificates.client("CN=user" + i).crl(server.url("/crl")).issuedBy(ca));
+    server.delayMs = 500;
+    int before = server.crlRequests.get();
+    List<Throwable> errors = concurrently(6, i -> () -> revocation.check(List.of(certs.get(i)), ca.cert(), anchors()));
+    assertThat(errors).isEmpty();
+    assertThat(server.crlRequests.get()).isEqualTo(before + 1);
+  }
+
+  @Test
+  void anUndeterminedStatusAndAFailedResponderAreRemembered(CapturedOutput output) throws Exception {
+    ens.getX509().setRevocation("ocsp");
+    ens.getX509().setRevocationFail("open");
+    X509Certificate a = TestCertificates.client("CN=alice").ocsp(server.url("/broken")).issuedBy(ca);
+    X509Certificate b = TestCertificates.client("CN=bob").ocsp(server.url("/broken")).issuedBy(ca);
+    int before = server.brokenRequests.get();
+    revocation.check(List.of(a), ca.cert(), anchors());
+    revocation.check(List.of(a), ca.cert(), anchors());
+    assertThat(server.brokenRequests.get()).isEqualTo(before + 1);
+    // Another certificate with the same responder: not asked again right away.
+    revocation.check(List.of(b), ca.cert(), anchors());
+    assertThat(server.brokenRequests.get()).isEqualTo(before + 1);
+    assertThat(output).contains("did not answer a moment ago");
+    // Failing closed, undetermined is still refused.
+    ens.getX509().setRevocationFail("closed");
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> revocation.check(List.of(b), ca.cert(), anchors()))
+        .isInstanceOf(com.winllc.dsp.x509.CertificateRejectedException.class);
+    // With no caching configured, nothing is remembered as undetermined either.
+    revocation.clearCache();
+    ens.getX509().setRevocationCache(Duration.ZERO);
+    ens.getX509().setRevocationFail("open");
+    revocation.check(List.of(a), ca.cert(), anchors());
+    assertThat(server.brokenRequests.get()).isEqualTo(before + 2);
+  }
+
+  @Test
+  void certificatesResponderOnLoopbackOnlyWhenAllowed() throws Exception {
+    ens.getX509().setRevocation("ocsp");
+    ens.getX509().setRevocationFail("closed");
+    ens.getX509().setRevocationAllowedHosts("");
+    X509Certificate cert = TestCertificates.client("CN=alice").ocsp(server.url("/ocsp")).issuedBy(ca);
+    int before = server.ocspRequests.get();
+    assertThat(status(certLogin(cert))).isEqualTo(401);
+    assertThat(server.ocspRequests.get()).isEqualTo(before);
+    // The configured responder may be a local relay.
+    revocation.clearCache();
+    ens.getX509().setOcspResponderUrl(server.url("/ocsp"));
+    assertThat(status(certLogin(cert))).isEqualTo(200);
+    assertThat(server.ocspRequests.get()).isEqualTo(before + 1);
+    // Or a certificate's, when its host is listed.
+    revocation.clearCache();
+    ens.getX509().setOcspResponderUrl("");
+    ens.getX509().setRevocationAllowedHosts("example.org; 127.0.0.1");
+    assertThat(status(certLogin(cert))).isEqualTo(200);
   }
 }

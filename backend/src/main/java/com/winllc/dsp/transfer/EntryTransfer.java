@@ -9,6 +9,7 @@ import com.unboundid.ldif.LDIFException;
 import com.unboundid.ldif.LDIFReader;
 import com.unboundid.ldif.LDIFRecord;
 import com.unboundid.ldif.LDIFWriter;
+import com.winllc.dsp.audit.AuditEvent;
 import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.integration.IntegrationProperties;
 import com.winllc.dsp.jobs.JobContext;
@@ -223,13 +224,14 @@ public class EntryTransfer {
     }
     List<Row> rows = new ArrayList<>();
     for (Csv.Record r : records.subList(1, records.size())) {
-      if (r.cells().size() > header.size()) {
+      // Empty cells past the header, as a trailing comma gives, are nothing (ENT-21).
+      if (r.cells().subList(Math.min(header.size(), r.cells().size()), r.cells().size()).stream().anyMatch(c -> !c.isBlank())) {
         rows.add(new Row(r.line(), null, Map.of(), List.of(), "The row has more cells than the header"));
         continue;
       }
       String dn = null;
       Map<String, Object> values = new LinkedHashMap<>();
-      for (int i = 0; i < r.cells().size(); i++) {
+      for (int i = 0; i < Math.min(header.size(), r.cells().size()); i++) {
         String cell = r.cells().get(i);
         if (i == dnColumn) {
           dn = cell.isBlank() ? null : cell.trim();
@@ -309,7 +311,10 @@ public class EntryTransfer {
         List<String> ignored = new ArrayList<>();
         for (Attribute a : entry.getAttributes()) {
           FormField f = fields.get(a.getBaseName().toLowerCase(Locale.ROOT));
-          if (f == null) {
+          // cn;lang-fr is another attribute than cn: it would overwrite cn's values (ENT-21). Only the
+          // ;binary transfer option names the attribute itself.
+          boolean otherOptions = a.getOptions().stream().anyMatch(o -> !o.equalsIgnoreCase("binary"));
+          if (f == null || otherOptions) {
             if (!a.getBaseName().equalsIgnoreCase("objectClass")) ignored.add(a.getName());
             continue;
           }
@@ -353,10 +358,15 @@ public class EntryTransfer {
       }
     }
     if (!dryRun) {
-      audit.event("data.imported").by(user).definition(def.id()).target("directory", def.id(), def.name()).source(ip, userAgent)
+      AuditLog.Draft imported = audit.event("data.imported").by(user).definition(def.id()).target("directory", def.id(), def.name()).source(ip, userAgent)
           .detail("format", format.name().toLowerCase(Locale.ROOT)).detail("mode", mode.name().toLowerCase(Locale.ROOT))
           .detail("rows", rows.size()).detail("created", created).detail("updated", updated).detail("unchanged", unchanged)
-          .detail("failed", failed).success();
+          .detail("failed", failed);
+      // Rows that failed don't make the import a failure (the rest were written), but they are not
+      // a plain success either: a warning, with the count as its reason (INF-08). The outcome stays
+      // one of the schema's three.
+      if (failed > 0) imported.severity(AuditEvent.WARNING).reason(failed + " of " + rows.size() + (rows.size() == 1 ? " row" : " rows") + " failed");
+      imported.success();
     }
     return new ImportResult(format.name().toLowerCase(Locale.ROOT), mode.name().toLowerCase(Locale.ROOT), dryRun, rows.size(), created, updated,
         unchanged, failed, results);
@@ -373,7 +383,14 @@ public class EntryTransfer {
         // The naming attribute may come from the DN alone.
         DN parsed = new DN(dn);
         if (!hasValue(values, rdnAttr) && parsed.getRDN().hasAttribute(rdnAttr)) {
-          values.put(rdnAttr, parsed.getRDN().getAttributeValues()[0]);
+          // The naming attribute's own value: in cn=Ann Lee+uid=alee, uid's is alee, not the first (ENT-21).
+          String[] names = parsed.getRDN().getAttributeNames();
+          for (int i = 0; i < names.length; i++) {
+            if (names[i].equalsIgnoreCase(rdnAttr)) {
+              values.put(rdnAttr, parsed.getRDN().getAttributeValues()[i]);
+              break;
+            }
+          }
         }
       } else {
         Object rdn = values.entrySet().stream().filter(e -> e.getKey().equalsIgnoreCase(rdnAttr)).map(Map.Entry::getValue).findFirst().orElse(null);

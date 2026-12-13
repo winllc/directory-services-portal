@@ -469,8 +469,6 @@ jobs:
       HAS_AWS: ${{ secrets.AWS_ACCESS_KEY_ID != '' }}
       AWS_ROLE_ARN: ${{ vars.AWS_RELEASE_ROLE_ARN }}
       S3_BUCKET: ${{ vars.RELEASE_S3_BUCKET }}
-      TRIVY_VERSION: "0.75.0"
-      TRIVY_SHA256: c6e65abddb348e25f10549df887045629cf28cc72453cd1c63acb717316b3f3f
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -564,6 +562,13 @@ jobs:
                 grep -qi '^cache-control: no-cache' <<<"$headers" || { echo "$path: no Cache-Control: no-cache"; exit 1; }
                 grep -qi '^x-frame-options: deny' <<<"$headers" || { echo "$path: no X-Frame-Options"; exit 1; }
               done
+              # The image's own nginx compresses the hashed scripts and has browsers keep them a year
+              # (FE-18): checked here because its MIME table may name .js differently from upstream's.
+              asset="$(curl -fsS http://localhost:8080/ | grep -o '/assets/index-[^"]*\.js' | head -n 1)"
+              [ -n "$asset" ] || { echo "no script in index.html"; exit 1; }
+              headers="$(curl -fsS -o /dev/null -D - -H 'Accept-Encoding: gzip' "http://localhost:8080$asset")"
+              grep -qi '^content-encoding: gzip' <<<"$headers" || { echo "$asset: not compressed"; exit 1; }
+              grep -qi '^cache-control: public, max-age=31536000, immutable' <<<"$headers" || { echo "$asset: not cached as immutable"; exit 1; }
               # Unlicensed (the image only trusts the production key and has no license): sign-in
               # works, everything else answers license_required.
               curl -fsS -c /tmp/jar -H 'X-DSP-Request: 1' -H 'Content-Type: application/json' \
@@ -573,7 +578,10 @@ jobs:
               docker exec api curl -fsS http://localhost:3001/readyz
               docker exec api curl -fsS http://localhost:3001/livez
               # The web tier publishes no actuator endpoint (the path is just the client's page).
-              ! curl -s http://localhost:8080/actuator/health | grep -q '"status"'
+              # An if, not "! curl ...": bash -e doesn't stop on a negated command, so that never failed.
+              if curl -s http://localhost:8080/actuator/health | grep -q '"status"'; then
+                echo "the web tier publishes /actuator/health"; exit 1
+              fi
               # Trusted proxies render into a configuration nginx accepts; a catch-all is refused.
               docker run --rm -e NGINX_LOCAL_RESOLVERS=127.0.0.11 -e 'WEB_TRUSTED_PROXIES=10.0.0.0/8, 192.0.2.1' dsp-web:ci nginx -t
               if docker run --rm -e NGINX_LOCAL_RESOLVERS=127.0.0.11 -e WEB_TRUSTED_PROXIES=0.0.0.0/0 dsp-web:ci nginx -t; then
@@ -633,18 +641,17 @@ jobs:
           done
           rm -f "$RUNNER_TEMP"/podman-pkg/*.tar.gz
 
+      # The pinned Trivy release (version and checksum in the action; the dependency scan uses it too).
+      - name: Set up Trivy
+        uses: ./.github/actions/setup-trivy
+
       - name: Scan the images
         run: |
           # HIGH and CRITICAL vulnerabilities with a fix available fail the build; accepted risks
           # are listed, with their reason and a review date, in .trivyignore.
-          curl -fsSLo "$RUNNER_TEMP/trivy.tar.gz" \
-            "https://github.com/aquasecurity/trivy/releases/download/v$TRIVY_VERSION/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
-          echo "$TRIVY_SHA256  $RUNNER_TEMP/trivy.tar.gz" | sha256sum -c -
-          mkdir -p "$RUNNER_TEMP/trivy"
-          tar -xzf "$RUNNER_TEMP/trivy.tar.gz" -C "$RUNNER_TEMP/trivy" trivy
           for image in dsp-api:ci dsp-web:ci; do
             echo "::group::trivy $image"
-            "$RUNNER_TEMP/trivy/trivy" image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
+            trivy image --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 \
               --ignorefile .trivyignore --no-progress "$image"
             echo "::endgroup::"
           done

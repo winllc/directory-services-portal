@@ -56,6 +56,12 @@ public class AdminDefinitionsController {
       throw ApiException.badRequest("Another directory already uses that slug", Map.of("slug", "Already in use"));
     }
     EntryService.assertDefinitionShape(in.baseDn(), in.scope(), in.createContainers());
+    // Password attributes are never shown, so never listed or searched: a search would test their values.
+    Map<String, String> hidden = new java.util.LinkedHashMap<>();
+    if (in.listAttributes().stream().anyMatch(EntryService::isHidden)) hidden.put("listAttributes", "Not a password attribute");
+    if (in.searchAttributes().stream().anyMatch(EntryService::isHidden)) hidden.put("searchAttributes", "Not a password attribute");
+    if (EntryService.isHidden(in.titleAttribute())) hidden.put("titleAttribute", "Not a password attribute");
+    if (!hidden.isEmpty()) throw ApiException.badRequest("A password attribute can't be listed or searched", hidden);
     if (directories.find(in.directory()).isEmpty()) {
       throw ApiException.badRequest("Unknown LDAP directory", Map.of("directory", "No directory \"" + in.directory() + "\" is configured"));
     }
@@ -173,7 +179,8 @@ public class AdminDefinitionsController {
           .orElseThrow(() -> ApiException.notFound("Definition not found"));
       d.definitions.remove(def);
       int before = d.grants.size();
-      d.grants.removeIf(g -> g.definitionId().equals(id));
+      // Also grants an earlier release stored under the slug (they never applied).
+      d.grants.removeIf(g -> g.definitionId().equals(def.id()) || g.definitionId().equals(def.slug()));
       grantsRemoved.set(before - d.grants.size());
       return def;
     });

@@ -19,10 +19,12 @@ import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.Supplier;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -59,7 +61,7 @@ public class AuditLog {
   /** Dedicated logger (own appenders, additivity off) so log shippers can route audit events on their own. */
   public static final String LOGGER = "ens.audit";
   private static final Logger auditLogger = LoggerFactory.getLogger(LOGGER);
-  static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'").withZone(ZoneOffset.UTC);
+  static final DateTimeFormatter TIME = DateTimeFormatter.ofPattern("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.ROOT).withZone(ZoneOffset.UTC);
   private static final String REQUEST_ID = AuditLog.class.getName() + ".requestId";
   /** Request attribute: the integration API token a request was made with ({@link ApiClient}). */
   public static final String API_CLIENT = AuditLog.class.getName() + ".apiClient";
@@ -67,10 +69,56 @@ public class AuditLog {
   /** The API token behind a request, recorded as {@code details.apiClientId} and {@code apiClientName}. */
   public record ApiClient(String id, String name) {}
 
+  /**
+   * Where a request came from (its address and user agent, request id, session hash and API
+   * client), for events recorded on its behalf on another thread: the per-entry events of an import
+   * job carried none of them (INF-07).
+   */
+  public record Origin(AuditEvent.Source source, String requestId, String session, ApiClient apiClient) {}
+
+  private static final ThreadLocal<Origin> ORIGIN = new ThreadLocal<>();
+
+  /** The current request's origin; on another thread, the one it was given; otherwise null. */
+  public static Origin origin() {
+    HttpServletRequest request = currentRequest();
+    if (request == null) return ORIGIN.get();
+    return new Origin(new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent"))), requestId(request),
+        sessionHash(request), request.getAttribute(API_CLIENT) instanceof ApiClient c ? c : null);
+  }
+
+  /**
+   * {@code work}, run with the origin of the request that calls this method, so that the events
+   * it records name that request (as if recorded during it). Outside a request, {@code work} itself.
+   */
+  public static <T> Supplier<T> carryOrigin(Supplier<T> work) {
+    Origin origin = origin();
+    if (origin == null) return work;
+    return () -> {
+      Origin before = ORIGIN.get();
+      ORIGIN.set(origin);
+      try {
+        return work.get();
+      } finally {
+        if (before == null) ORIGIN.remove();
+        else ORIGIN.set(before);
+      }
+    };
+  }
+
   private final JsonMapper mapper;
   private final AuditStore store;
+  private final FileAuditStore files;
+  private final AuditMigration migration;
+  /** The shared store, with the database; else null. */
+  private final JdbcAuditStore shared;
+  /** False until the original audit files are converted and the files copied into the database (see {@link #prepare}). */
+  private volatile boolean prepared;
+  /** What {@link #prepare} is doing, for the health details. */
+  private volatile String preparing;
   private final ObjectProvider<Licensing> licensing;
   private final ObjectProvider<MeterRegistry> meters;
+  /** Writes stored events to stdout and the rolling file, in seq order, off the store's writer (AUD-09). */
+  private final AuditEmitter outputs;
   private final String version;
   private final String host;
   private volatile String installationId;
@@ -80,23 +128,84 @@ public class AuditLog {
     this.mapper = mapper;
     this.licensing = licensing;
     this.meters = meters;
+    this.outputs = new AuditEmitter(AuditLog::emit, this::countDropped);
     BuildProperties b = build.getIfAvailable();
     this.version = b != null && b.getVersion() != null ? b.getVersion() : "dev";
     this.host = hostname();
     String configured = props.getAudit().getDir();
     Path dir = configured == null || configured.isBlank() ? Path.of(props.getDataDir()).resolve("audit") : Path.of(configured);
-    FileAuditStore files = new FileAuditStore(dir);
-    new AuditMigration(mapper, this).run(files);
+    this.files = new FileAuditStore(dir);
+    this.migration = new AuditMigration(mapper, this);
+    boolean legacy = migration.pending(files);
     if (cluster.shared()) {
       // Replicas share one chain in the database; the files of a single-instance past are copied in once.
-      JdbcAuditStore shared = new JdbcAuditStore(cluster, dir);
-      shared.importFrom(files);
+      this.shared = new JdbcAuditStore(cluster, dir);
       this.store = shared;
+      // A conflict with what the database holds stops the start here, as before; with original
+      // files still to convert, it is known only once they are (then prepare() stops it).
+      this.prepared = !legacy && !shared.importPending(files);
+    } else {
+      this.shared = null;
+      this.store = files;
+      this.prepared = !legacy;
+    }
+    if (prepared) {
+      logStore();
+    } else {
+      preparing = legacy ? CONVERTING : IMPORTING;
+      log.info("Audit store not ready yet: {} at startup", preparing.toLowerCase(java.util.Locale.ROOT));
+    }
+  }
+
+  private static final String CONVERTING = "Converting the original audit files";
+  private static final String IMPORTING = "Importing this instance's audit events into the shared database";
+
+  private void logStore() {
+    if (shared != null) {
       log.info("Audit store in the shared database; chain head seq {}", store.headSeq());
     } else {
-      this.store = files;
       log.info("Audit store at {}; chain head seq {}", store.dir(), store.headSeq());
     }
+  }
+
+  /**
+   * Converts the original audit files and copies this instance's files into the shared database,
+   * when there is any of that to do: at startup, once the server answers its liveness probe
+   * ({@link AuditPreparation}). Both can take long with years of events, and used to run while the
+   * application context was created, where a long run outlasted the startup probe: the pod was
+   * killed and the work started over, for ever (AUD-13). Meanwhile the server is not ready (the
+   * readiness check fails) and no event is stored here: they would come before the older ones.
+   *
+   * @throws IllegalStateException when this instance's audit files can't be imported (see {@link
+   *     JdbcAuditStore#importFrom}): the start fails, as it did before
+   */
+  public synchronized void prepare() {
+    if (prepared) return;
+    if (migration.pending(files)) {
+      preparing = CONVERTING;
+      migration.run(files);
+    }
+    if (shared != null) {
+      preparing = IMPORTING;
+      shared.importFrom(files);
+    }
+    prepared = true;
+    preparing = null;
+    logStore();
+  }
+
+  /** Why audit events can't be stored now (the readiness check's details); null when they can. */
+  public String unavailable() {
+    if (!prepared) {
+      String progress = shared == null ? null : shared.importProgress();
+      return (preparing != null ? preparing : "Preparing the audit trail") + (progress != null ? " (" + progress + " events)" : "")
+          + "; events are stored once this is done";
+    }
+    if (store.writable()) return null;
+    if (shared != null && shared.importUnderWay()) {
+      return "Another instance is importing its audit events into the shared database; events are stored once it is done";
+    }
+    return "The audit store is not writable or its disk is full";
   }
 
   public AuditStore store() {
@@ -128,7 +237,8 @@ public class AuditLog {
     return id;
   }
 
-  private static String hostname() {
+  /** The pod's (or machine's) name, as recorded in each event's {@code host}. */
+  static String hostname() {
     String env = System.getenv("HOSTNAME");
     if (env != null && !env.isBlank()) return env;
     try {
@@ -147,6 +257,7 @@ public class AuditLog {
    * security action that can't be undone, so it isn't performed unaudited.
    */
   public void requireWritable() {
+    if (!prepared) throw new AuditUnavailableException(unavailable());
     if (!store.writable()) throw new AuditUnavailableException("The audit log at " + store.dir() + " is not writable");
   }
 
@@ -293,6 +404,8 @@ public class AuditLog {
       String cat = category != null ? category : AuditCatalog.category(action);
       String sev = severity != null ? severity : AuditCatalog.severity(cat, action, outcome);
       HttpServletRequest request = currentRequest();
+      // On a thread working for a request (a job), that request's origin.
+      Origin carried = request == null ? ORIGIN.get() : null;
       AuditEvent.Actor who = actor;
       Map<String, Object> d = new LinkedHashMap<>();
       if (who == null) {
@@ -304,19 +417,24 @@ public class AuditLog {
           if (u.directory() != null) d.put("actorDirectory", u.directory());
           d.put("authMethod", u.authMethod());
         } else {
-          who = request != null ? new AuditEvent.Actor("anonymous", null, null, List.of()) : AuditEvent.Actor.SYSTEM;
+          who = request != null || carried != null ? new AuditEvent.Actor("anonymous", null, null, List.of()) : AuditEvent.Actor.SYSTEM;
         }
       }
-      if (request != null && request.getAttribute(API_CLIENT) instanceof ApiClient client) {
+      ApiClient client = request != null ? (request.getAttribute(API_CLIENT) instanceof ApiClient c ? c : null)
+          : carried != null ? carried.apiClient() : null;
+      if (client != null) {
         d.put("apiClientId", client.id());
         d.put("apiClientName", AuditDetails.truncate(client.name()));
       }
       d.putAll(details);
-      AuditEvent.Source src = sourceSet ? source : request == null ? null
-          : new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent")));
+      AuditEvent.Source src = sourceSet ? source
+          : request != null ? new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent")))
+          : carried != null ? carried.source() : null;
+      String requestId = request != null ? requestId(request) : carried != null ? carried.requestId() : null;
+      String session = request != null ? sessionHash(request) : carried != null ? carried.session() : null;
       return new AuditEvent(id != null ? id : UUID.randomUUID().toString(), 0, time != null ? time : now(), product(), version, host,
           installationId(), cat, action, outcome, sev, who, src, target, AuditDetails.truncate(reason), d,
-          request == null ? null : requestId(request), request == null ? null : sessionHash(request), null, null);
+          requestId, session, null, null);
     }
   }
 
@@ -331,7 +449,8 @@ public class AuditLog {
   private AuditStore.Stored record(AuditEvent event, Runnable alongside) {
     boolean required = AuditCatalog.mustBeRecorded(event.category(), event.action());
     try {
-      AuditStore.Stored stored = store.append(event, alongside, s -> emit(s.line()));
+      if (!prepared) throw new IOException(unavailable());
+      AuditStore.Stored stored = store.append(event, alongside, s -> outputs.submit(s.line()));
       count(event);
       return stored;
     } catch (IOException e) {
@@ -354,6 +473,31 @@ public class AuditLog {
       }
     } catch (RuntimeException e) {
       log.debug("Could not count audit event {}: {}", event.action(), e.getMessage());
+    }
+  }
+
+  /**
+   * Waits until the events stored so far are written to the outputs (stdout, {@code ENS_AUDIT_FILE}),
+   * which happens on a thread of their own; false when {@code timeout} passes first.
+   */
+  public boolean flushOutputs(java.time.Duration timeout) {
+    return outputs.flush(timeout);
+  }
+
+  /** On shutdown: what is queued for the outputs is written, and the store's open file synced and closed. */
+  @jakarta.annotation.PreDestroy
+  void close() {
+    if (!outputs.flush(java.time.Duration.ofSeconds(5))) {
+      log.warn("Not every audit event was written to the outputs before shutdown; they are all stored");
+    }
+    files.close();
+  }
+
+  private void countDropped() {
+    MeterRegistry registry = meters.getIfAvailable();
+    if (registry != null) {
+      Counter.builder("ens.audit.output.dropped").description("Audit events not written to stdout or ENS_AUDIT_FILE because they were blocked")
+          .register(registry).increment();
     }
   }
 

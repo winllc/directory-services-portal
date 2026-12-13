@@ -72,7 +72,9 @@ public class DirectoryOptions {
     Filter base = baseFilter(src);
     String q = query == null ? "" : query.trim();
     if (q.isEmpty()) return base;
-    List<String> attrs = src.effectiveSearchAttributes().stream().filter(a -> !"dn".equalsIgnoreCase(a)).toList();
+    // Never a password attribute (one saved before forms refused it): typed text would test its values.
+    List<String> attrs = src.effectiveSearchAttributes().stream().filter(a -> !"dn".equalsIgnoreCase(a) && !EntryService.isHidden(a)).toList();
+    if (attrs.isEmpty()) return Filter.createANDFilter(base, Filter.createNOTFilter(Filter.createPresenceFilter("objectClass")));
     List<Filter> parts = new ArrayList<>(List.of(base));
     for (String word : Arrays.stream(q.split("\\s+")).limit(MAX_WORDS).toList()) {
       List<Filter> any = new ArrayList<>();
@@ -194,19 +196,17 @@ public class DirectoryOptions {
     Filter base = baseFilter(src);
     Map<String, OptionItem> found = new LinkedHashMap<>();
     if (src.valueIsDn()) {
-      for (String v : wanted) {
-        if (!Dns.isValid(v)) continue;
+      List<String> inside = wanted.stream().filter(v -> {
+        if (!Dns.isValid(v)) return false;
         int depth = Dns.depthBelow(v, src.baseDn());
-        if (depth < 1 || ("one".equals(src.scope()) && depth != 1)) continue;
-        List<DirectoryEntry> hit;
-        try {
-          hit = directory.search(v, SearchScope.BASE, base, 1, attributes(src)).entries();
-        } catch (DirectoryException e) {
-          if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) continue;
-          throw e;
-        }
-        if (!hit.isEmpty()) {
-          OptionItem o = options(src, hit).get(0);
+        return depth >= 1 && !("one".equals(src.scope()) && depth != 1);
+      }).toList();
+      // A few searches for all of them, not one read per value (ENT-03).
+      Map<String, DirectoryEntry> hits = inside.isEmpty() ? Map.of() : directory.findByDn(inside, base, attributes(src));
+      for (String v : inside) {
+        DirectoryEntry hit = hits.get(LdapDirectory.normalDn(v));
+        if (hit != null) {
+          OptionItem o = options(src, List.of(hit)).get(0);
           found.put(v, new OptionItem(v, o.label(), o.description()));
         }
       }
@@ -215,17 +215,37 @@ public class DirectoryOptions {
     for (int from = 0; from < wanted.size(); from += MAX_LOOKUP) {
       List<String> chunk = wanted.subList(from, Math.min(wanted.size(), from + MAX_LOOKUP));
       Filter any = Filter.createORFilter(chunk.stream().map(v -> Filter.createEqualityFilter(src.valueAttribute(), v)).toList());
-      List<DirectoryEntry> entries = directory.search(src.baseDn(), scope(src), Filter.createANDFilter(base, any), chunk.size() * 2 + 10,
-          attributes(src)).entries();
-      // The directory matched with the attribute's matching rule (usually case-insensitive).
-      Map<String, OptionItem> byValue = new java.util.HashMap<>();
-      for (OptionItem o : options(src, entries)) byValue.putIfAbsent(o.value().toLowerCase(Locale.ROOT), o);
-      for (String v : chunk) {
-        OptionItem o = byValue.get(v.toLowerCase(Locale.ROOT));
-        if (o != null) found.put(v, new OptionItem(v, o.label(), o.description()));
+      LdapDirectory.Result result = directory.search(src.baseDn(), scope(src), Filter.createANDFilter(base, any), chunk.size() * 2 + 10,
+          attributes(src));
+      match(src, chunk, result.entries(), found);
+      if (result.truncated()) {
+        // Many entries share some of these values (a department, say), so the answer was cut short
+        // before every value appeared: look up each value still missing on its own; one entry is enough (ENT-18).
+        for (String v : chunk) {
+          if (found.containsKey(v)) continue;
+          Filter one = Filter.createANDFilter(base, Filter.createEqualityFilter(src.valueAttribute(), v));
+          match(src, List.of(v), directory.search(src.baseDn(), scope(src), one, 1, attributes(src)).entries(), found);
+        }
       }
     }
-    return new ArrayList<>(found.values());
+    // As submitted, whatever order the searches found them in.
+    Map<String, OptionItem> ordered = new LinkedHashMap<>();
+    for (String v : wanted) {
+      OptionItem o = found.get(v);
+      if (o != null) ordered.put(v, o);
+    }
+    return new ArrayList<>(ordered.values());
+  }
+
+  /** Adds to {@code found} the values of {@code chunk} that {@code entries} hold as options. */
+  private void match(DropdownSource.Ldap src, List<String> chunk, List<DirectoryEntry> entries, Map<String, OptionItem> found) {
+    // The directory matched with the attribute's matching rule (usually case-insensitive).
+    Map<String, OptionItem> byValue = new java.util.HashMap<>();
+    for (OptionItem o : options(src, entries)) byValue.putIfAbsent(o.value().toLowerCase(Locale.ROOT), o);
+    for (String v : chunk) {
+      OptionItem o = byValue.get(v.toLowerCase(Locale.ROOT));
+      if (o != null) found.put(v, new OptionItem(v, o.label(), o.description()));
+    }
   }
 
   public void clearCache() {

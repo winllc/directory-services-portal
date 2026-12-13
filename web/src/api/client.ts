@@ -42,7 +42,9 @@ export function setLicenseRefusalHandler(fn: ((code: string) => void) | undefine
 
 async function request<T>(method: Method, url: string, body?: unknown, contentType = 'application/json', options: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = { Accept: 'application/json' };
-  if (method !== 'GET') headers['X-DSP-Request'] = '1';
+  // Every request: the server checks it on changes (CSRF), and only signs in with a certificate on a
+  // GET of /api/auth/me that carries it (another site can't add it).
+  headers['X-DSP-Request'] = '1';
   if (options.background) headers['X-DSP-Background'] = '1';
   if (body !== undefined) headers['Content-Type'] = contentType;
   const res = await fetch(url, {
@@ -68,6 +70,22 @@ async function request<T>(method: Method, url: string, body?: unknown, contentTy
     throw new ApiError(res.status, err.error ?? `Request failed (${res.status})`, err.details, err.code);
   }
   return data as T;
+}
+
+/**
+ * The error a failed response stands for, for callers that fetch themselves (file downloads):
+ * with the same session-expiry and license handling as every other request (FE-08).
+ */
+export async function responseError(res: Response, fallback: string): Promise<ApiError> {
+  let err: { error?: string; details?: Record<string, string>; code?: string } = {};
+  try {
+    err = ((await res.json()) as typeof err | null) ?? {};
+  } catch {
+    // not JSON
+  }
+  if (res.status === 401) onUnauthorized?.(err.code === 'session_expired' ? err.error : undefined);
+  if (res.status === 403 && (err.code === 'license_required' || err.code === 'license_read_only')) onLicenseRefusal?.(err.code);
+  return new ApiError(res.status, err.error ?? `${fallback} (${res.status})`, err.details, err.code);
 }
 
 export const api = {

@@ -13,6 +13,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -97,6 +98,9 @@ public final class SchemaMapper {
 
   public record ParsedText(List<AttributeTypeDef> attributeTypes, List<ObjectClassDef> objectClasses, List<String> errors) {}
 
+  /** A line of LDIF that holds schema: {@code olcAttributeTypes: ( ... )}, {@code attributeTypes: ...} or a {@code dn:}. */
+  private static final Pattern LDIF = Pattern.compile("(?im)^(dn|olcAttributeTypes|olcObjectClasses|attributeTypes|objectClasses):");
+
   private static final Pattern DEFINITION_START = Pattern.compile(
       "(olcAttributeTypes|attributeTypes|attributetype|olcObjectClasses|objectClasses|objectclass)\\s*:?\\s*(\\{\\d+\\})?\\s*\\(",
       Pattern.CASE_INSENSITIVE);
@@ -111,9 +115,14 @@ public final class SchemaMapper {
     List<ObjectClassDef> classes = new ArrayList<>();
     List<String> errors = new ArrayList<>();
 
-    // Unfold LDIF continuation lines and drop comment lines.
+    // Unfold continuation lines and drop comment lines. In LDIF (RFC 2849) a line break and the one
+    // space after it are removed, as a long value may be folded anywhere, even inside a word or an
+    // OID (ENT-20). In slapd.conf-style .schema files a line that starts with white space continues
+    // the previous one between words, so the break becomes a space.
+    String lines = text.replace("\r\n", "\n");
+    String joined = LDIF.matcher(lines).find() ? lines.replace("\n ", "").replace("\n\t", " ") : lines.replaceAll("\n[ \t]", " ");
     String unfolded = String.join("\n",
-        Arrays.stream(text.replace("\r\n", "\n").replaceAll("\n[ \t]", " ").split("\n"))
+        Arrays.stream(joined.split("\n"))
             .filter(l -> !l.strip().startsWith("#"))
             .toList());
 
@@ -127,7 +136,7 @@ public final class SchemaMapper {
         break;
       }
       String body = unfolded.substring(open, end + 1);
-      boolean isAttr = m.group(1).toLowerCase().contains("attribute");
+      boolean isAttr = m.group(1).toLowerCase(Locale.ROOT).contains("attribute");
       try {
         if (isAttr) attrs.add(toDef(new AttributeTypeDefinition(body), source));
         else classes.add(toDef(new ObjectClassDefinition(body), source));

@@ -4,11 +4,13 @@ package com.enssolutions.license;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
 import java.time.Instant;
 import java.time.format.DateTimeParseException;
@@ -94,8 +96,45 @@ public final class FileLicenseStore implements LicenseStore {
         Path dir = licenseFile.toAbsolutePath().getParent();
         Files.createDirectories(dir);
         Path tmp = Files.createTempFile(dir, "license", ".tmp");
-        Files.writeString(tmp, text, StandardCharsets.UTF_8);
-        Files.move(tmp, licenseFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        replace(tmp, licenseFile, true, () -> Files.writeString(tmp, text, StandardCharsets.UTF_8));
+    }
+
+    /* ---- Writing a file so that a crash leaves the old content or the new ------ */
+
+    private interface Write {
+        void run() throws IOException;
+    }
+
+    /**
+     * Writes {@code tmp}, forces it to disk, moves it over {@code target} and forces the directory,
+     * so a crash or power loss can't leave an empty file in place of the license, the installation
+     * id or the anti-rollback state (LIC-04). The temporary file is removed if any step fails.
+     */
+    private static void replace(Path tmp, Path target, boolean overwrite, Write write) throws IOException {
+        try {
+            write.run();
+            try (FileChannel ch = FileChannel.open(tmp, StandardOpenOption.WRITE)) {
+                ch.force(true);
+            }
+            if (overwrite) {
+                Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } else {
+                Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE);
+            }
+        } catch (IOException | RuntimeException e) {
+            try {
+                Files.deleteIfExists(tmp);
+            } catch (IOException ignored) {
+                // the write failed already; a leftover temporary file is harmless
+            }
+            throw e;
+        }
+        Path dir = target.toAbsolutePath().getParent();
+        try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
+            ch.force(true);
+        } catch (IOException | UnsupportedOperationException e) {
+            // a platform that can't open a directory (Windows) leaves the move to the file system
+        }
     }
 
     /* ---- Installation id ------------------------------------------------------ */
@@ -116,8 +155,7 @@ public final class FileLicenseStore implements LicenseStore {
         if (existing.isPresent()) return existing.get();
         Files.createDirectories(stateDir);
         Path tmp = Files.createTempFile(stateDir, INSTALLATION_ID, ".tmp");
-        Files.writeString(tmp, candidate + "\n", StandardCharsets.UTF_8);
-        Files.move(tmp, stateDir.resolve(INSTALLATION_ID), StandardCopyOption.ATOMIC_MOVE);
+        replace(tmp, stateDir.resolve(INSTALLATION_ID), false, () -> Files.writeString(tmp, candidate + "\n", StandardCharsets.UTF_8));
         return candidate;
     }
 
@@ -173,10 +211,11 @@ public final class FileLicenseStore implements LicenseStore {
         p.setProperty(licenseId, Integer.toString(revision));
         Files.createDirectories(stateDir);
         Path tmp = Files.createTempFile(stateDir, "revisions", ".tmp");
-        try (OutputStream out = Files.newOutputStream(tmp)) {
-            p.store(out, "Highest ENS license revision accepted per license id. Do not edit.");
-        }
-        Files.move(tmp, revisionsFile(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        replace(tmp, revisionsFile(), true, () -> {
+            try (OutputStream out = Files.newOutputStream(tmp)) {
+                p.store(out, "Highest ENS license revision accepted per license id. Do not edit.");
+            }
+        });
         return revision;
     }
 
@@ -197,8 +236,7 @@ public final class FileLicenseStore implements LicenseStore {
         Instant t = time.truncatedTo(ChronoUnit.MILLIS);
         Files.createDirectories(stateDir);
         Path tmp = Files.createTempFile(stateDir, LATEST_TIME_SEEN, ".tmp");
-        Files.writeString(tmp, t + "\n", StandardCharsets.UTF_8);
-        Files.move(tmp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+        replace(tmp, file, true, () -> Files.writeString(tmp, t + "\n", StandardCharsets.UTF_8));
         return Optional.of(t);
     }
 

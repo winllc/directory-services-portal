@@ -75,6 +75,37 @@ class HelpersTest {
   }
 
   @Test
+  void filterPlaceholdersAreFilledInOnce() {
+    // A user name that is itself a placeholder stays a user name (SEC-12): before, {{dn}} in it was filled in too.
+    java.util.Map<String, String> values = new java.util.LinkedHashMap<>();
+    values.put("username", "{{dn}}");
+    values.put("dn", "uid=ann,ou=people,dc=example,dc=com");
+    assertThat(com.winllc.dsp.service.AuthService.template("(&(uid={{username}})(member={{dn}}))", values).toString())
+        .isEqualTo("(&(uid={{dn}})(member=uid=ann,ou=people,dc=example,dc=com))");
+    // Values are escaped, and a placeholder without a value stays as written.
+    assertThat(com.winllc.dsp.service.AuthService.template("(cn={{username}}{{other}})", Map.of("username", "a*(b)")).toString())
+        .isEqualTo("(cn=a\\2a\\28b\\29{{other}})");
+  }
+
+  @Test
+  void ldifFoldedInsideAWordIsJoinedWithoutASpace() {
+    // RFC 2849: a line break and the one space after it are removed, wherever the line was folded.
+    String ldif = "dn: cn=acme,cn=schema,cn=config\n"
+        + "olcAttributeTypes: {0}( 1.2.3.4.1 NAME 'fooAttr' DESC 'a long descri\n"
+        + " ption' SYNTAX 1.3.6.1.4.1.1466.115.121.1.1\n"
+        + " 5 )\n";
+    SchemaMapper.ParsedText parsed = SchemaMapper.parseText(ldif, "custom");
+    assertThat(parsed.errors()).isEmpty();
+    assertThat(parsed.attributeTypes().get(0).desc()).isEqualTo("a long description");
+    assertThat(parsed.attributeTypes().get(0).syntax()).isEqualTo("1.3.6.1.4.1.1466.115.121.1.15");
+    // In a .schema file, an indented line continues the previous one between words.
+    String schema = "attributetype ( 1.2.3.4.9 NAME 'barAttr'\n\tDESC 'bar'\n    SYNTAX 1.3.6.1.4.1.1466.115.121.1.15 )\n";
+    SchemaMapper.ParsedText file = SchemaMapper.parseText(schema, "custom");
+    assertThat(file.errors()).isEmpty();
+    assertThat(file.attributeTypes().get(0).desc()).isEqualTo("bar");
+  }
+
+  @Test
   void validatesRequiredSingleValueFormatsAndOptions() {
     FormValidator.Result r = FormValidator.validate(FORM,
         Map.of("uid", List.of("a", "b"), "mail", List.of("nope"), "departmentNumber", "C"), FormValidator.Mode.CREATE, null);
@@ -87,6 +118,28 @@ class HelpersTest {
         Map.of("uid", "x", "mail", List.of("a@b.co"), "acmeBadgeNumber", "1", "evil", "x"), FormValidator.Mode.SELF, null);
     assertThat(r.errors()).isEmpty();
     assertThat(r.values()).isEqualTo(Map.of("mail", List.of("a@b.co")));
+  }
+
+  private static FormField patterned(String pattern) {
+    return new FormField("code", "employeeNumber", "Code", null, "text", false, false, false, false, null, pattern, null, null, null, null,
+        null, null);
+  }
+
+  /** ENT-07: a form pattern is checked when the form is saved, compiled once, and matched with a budget. */
+  @Test
+  void formPatternsAreCheckedWhenSavedAndStoredOnesKeepWorking() {
+    FormField safe = patterned("[A-Z]{2}\\d{4}");
+    assertThat(FormValidator.validateField(safe, List.of("AB1234"), null)).isNull();
+    assertThat(FormValidator.validateField(safe, List.of("ab1234"), null)).contains("does not match");
+    assertThat(FormValidator.validateField(safe, List.of("A".repeat(5000)), null)).contains("too long to check");
+    // Saved before the checks existed: still used as written (with the budget), so entries can still be edited.
+    FormField stored = patterned("(\\w*)+");
+    assertThat(FormValidator.validateField(stored, List.of("abc"), null)).isNull();
+    assertThat(FormValidator.validateField(stored, List.of("a-b"), null)).contains("does not match");
+    // Saving the form again asks for a pattern the budget can stop.
+    FormLinter.Lint lint = FormLinter.lint("T", List.of("inetOrgPerson"), "uid", List.of(FORM.fields().get(0), stored), null);
+    assertThat(lint.errors()).anyMatch(e -> e.contains("Code") && e.contains("can match nothing"));
+    assertThat(FormLinter.lint("T", List.of("inetOrgPerson"), "uid", List.of(FORM.fields().get(0), safe), null).errors()).isEmpty();
   }
 
   @Test

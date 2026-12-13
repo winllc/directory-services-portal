@@ -39,6 +39,8 @@ data:
   LDAP_TLS_REJECT_UNAUTHORIZED: {{ include "dsp.str" $v.ldap.tlsRejectUnauthorized | quote }}
   LDAP_TIMEOUT_MS: {{ include "dsp.str" $v.ldap.timeoutMs | quote }}
   LDAP_POOL_SIZE: {{ include "dsp.str" $v.ldap.poolSize | quote }}
+  LIST_SERVER_SORT: {{ include "dsp.str" $v.ldap.listServerSort | quote }}
+  LIST_SORT_MAX_ENTRIES: {{ include "dsp.str" $v.ldap.listSortMaxEntries | quote }}
   LDAP_BIND_DN: {{ include "dsp.str" $v.ldap.bindDn | quote }}
   {{- if include "dsp.secretSet" (dict "v" $v.ldap.bindPassword) }}
   # The bind password, mounted from its Secret (ldap.bindPassword).
@@ -81,6 +83,7 @@ data:
   ENS_SESSION_MAX_PER_USER: {{ include "dsp.str" $v.server.session.maxPerUser | quote }}
   GROUP_REFRESH_INTERVAL: {{ include "dsp.str" $v.server.groupRefreshInterval | quote }}
   LOGIN_MAX_FAILURES: {{ include "dsp.str" $v.server.login.maxFailures | quote }}
+  LOGIN_RATE_LIMIT_PER_MINUTE: {{ include "dsp.str" $v.server.login.rateLimitPerMinute | quote }}
   # Integration API, webhooks, import and export
   API_RATE_LIMIT_PER_MINUTE: {{ include "dsp.str" $v.integrations.api.rateLimitPerMinute | quote }}
   API_TOKEN_MAX_DAYS: {{ include "dsp.str" $v.integrations.api.maxTokenDays | quote }}
@@ -89,6 +92,7 @@ data:
   WEBHOOK_MAX_ATTEMPTS: {{ include "dsp.str" $v.integrations.webhooks.maxAttempts | quote }}
   WEBHOOK_RUN_BUDGET: {{ $v.integrations.webhooks.runBudget | quote }}
   GOVERNANCE_URL: {{ $v.integrations.governance.url | quote }}
+  GOVERNANCE_ALLOW_HTTP: {{ $v.integrations.governance.allowHttp | default false | toString | quote }}
   GOVERNANCE_PORTAL_URL: {{ $v.integrations.governance.portalUrl | quote }}
   GOVERNANCE_SYSTEMS: {{ include "dsp.governanceSystems" . | quote }}
   DSP_SECRETS_KEY_FILE: {{ ternary "/etc/dsp/secrets/key" "" (eq (include "dsp.secretsKeySet" .) "true") | quote }}
@@ -118,6 +122,7 @@ data:
   {{- end }}
   DSP_DATABASE_POOL_SIZE: {{ include "dsp.str" $v.database.poolSize | quote }}
   DSP_CONFIG_REFRESH: {{ include "dsp.str" $v.database.configRefresh | quote }}
+  DSP_DATABASE_STATEMENT_TIMEOUT: {{ include "dsp.str" $v.database.statementTimeout | quote }}
   # Single sign-on
   PORTAL_PUBLIC_URL: {{ include "dsp.str" $v.server.publicUrl | quote }}
   SSO_IDP_ADMIN_SESSION_LIFETIME: {{ include "dsp.str" $v.sso.idpAdminSessionLifetime | quote }}
@@ -192,6 +197,7 @@ data:
   ENS_X509_CRL_DIR: {{ $rev.crlDir | quote }}
   ENS_X509_REVOCATION_FAIL: {{ $rev.fail | quote }}
   ENS_X509_REVOCATION_CACHE: {{ $rev.cache | quote }}
+  ENS_X509_REVOCATION_ALLOWED_HOSTS: {{ include "dsp.joinSemi" ($rev.allowedHosts | default list) | quote }}
   ENS_X509_ALLOWED_ISSUERS: {{ include "dsp.joinSemi" $v.x509.allowedIssuers | quote }}
   X509_MAPPING: {{ $v.x509.mapping | quote }}
   X509_USER_FILTER: {{ $v.x509.userFilter | quote }}

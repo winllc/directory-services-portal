@@ -2,6 +2,7 @@ package com.winllc.dsp;
 
 import com.enssolutions.license.LicenseManager;
 import com.enssolutions.license.LicenseVerifier;
+import com.winllc.dsp.license.LicenseManagerFactory;
 import java.io.IOException;
 import java.io.UncheckedIOException;
 import java.nio.file.Files;
@@ -39,10 +40,11 @@ final class TestLicensing {
 
   @TestConfiguration(proxyBeanMethods = false)
   static class Config {
+    /** A factory, so that Licensing can make a new manager after the recorded clock time is reset. */
     @Bean
     @Primary
-    LicenseManager testLicenseManager() {
-      return new LicenseManager("directory-portal", LicenseVerifier.trusting(TestLicenses.TEST_PUBLIC_KEY), FILE, STATE,
+    LicenseManagerFactory testLicenseManagers() {
+      return () -> new LicenseManager("directory-portal", LicenseVerifier.trusting(TestLicenses.TEST_PUBLIC_KEY), FILE, STATE,
           Optional.empty(), Clock.systemUTC());
     }
   }

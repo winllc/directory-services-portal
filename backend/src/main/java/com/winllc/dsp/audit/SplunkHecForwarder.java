@@ -13,6 +13,8 @@ import java.security.SecureRandom;
 import java.security.cert.X509Certificate;
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
+import javax.net.ssl.HostnameVerifier;
 import javax.net.ssl.HttpsURLConnection;
 import javax.net.ssl.SSLContext;
 import javax.net.ssl.SSLSocketFactory;
@@ -34,6 +36,15 @@ public class SplunkHecForwarder extends AuditForwarder {
   private final String index;
   private final boolean insecure;
   int timeoutMillis = 10_000;
+  /**
+   * AUD-19: built once. With {@code insecure}, each batch built its own trust-all TLS context, and
+   * the JDK reuses a kept-alive connection only for the same socket factory and hostname verifier,
+   * so every batch paid a new TCP and TLS handshake. (With the default trust, connections were
+   * already reused: a response read in full goes back to the JDK's keep-alive cache, and the
+   * disconnect after it doesn't close it.)
+   */
+  private SSLSocketFactory insecureFactory;
+  private static final HostnameVerifier ANY_HOST = (h, s) -> true;
 
   public SplunkHecForwarder(AuditProperties.Splunk cfg, String host, String source, AuditStore store, AuditState state,
       Listener listener) {
@@ -79,7 +90,7 @@ public class SplunkHecForwarder extends AuditForwarder {
         t = Instant.now();
       }
       long ms = t.toEpochMilli();
-      sb.append("{\"time\":").append(Math.floorDiv(ms, 1000)).append('.').append(String.format("%03d", Math.floorMod(ms, 1000)));
+      sb.append("{\"time\":").append(Math.floorDiv(ms, 1000)).append('.').append(String.format(Locale.ROOT, "%03d", Math.floorMod(ms, 1000)));
       sb.append(",\"host\":");
       AuditJson.str(sb, host);
       sb.append(",\"source\":");
@@ -102,8 +113,8 @@ public class SplunkHecForwarder extends AuditForwarder {
     HttpURLConnection c = (HttpURLConnection) endpoint.toURL().openConnection();
     try {
       if (insecure && c instanceof HttpsURLConnection https) {
-        https.setSSLSocketFactory(trustAll());
-        https.setHostnameVerifier((h, s) -> true);
+        https.setSSLSocketFactory(insecureFactory());
+        https.setHostnameVerifier(ANY_HOST);
       }
       c.setConnectTimeout(timeoutMillis);
       c.setReadTimeout(timeoutMillis);
@@ -129,6 +140,11 @@ public class SplunkHecForwarder extends AuditForwarder {
     } finally {
       c.disconnect();
     }
+  }
+
+  private synchronized SSLSocketFactory insecureFactory() throws IOException {
+    if (insecureFactory == null) insecureFactory = trustAll();
+    return insecureFactory;
   }
 
   private static SSLSocketFactory trustAll() throws IOException {

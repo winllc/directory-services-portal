@@ -54,6 +54,7 @@ import type {
   FindingsFilters,
   FindingsPage,
   FormDefinition,
+  LicenseClockResetResult,
   LicenseInstallResult,
   LicenseStatus,
   ObjectClassDef,
@@ -65,9 +66,21 @@ import type {
   SubjectSearchResult,
 } from '@dsp/shared';
 import { isPending, jobActive } from '@dsp/shared';
-import { api, dnParam, qs } from './client';
+import { ApiError, api, dnParam, qs, responseError } from './client';
 import { watchJob } from '../lib/jobWatch';
 import { saveBlob } from '../lib/csv';
+
+/**
+ * What ad-hoc chart results depend on (FE-14): each chart's query, by id, whatever the charts'
+ * order, titles, descriptions, chart types or widths (the server reads none of them). Before, the key
+ * was the whole list: moving a chart in the dashboard editor, or renaming one, asked the server for
+ * every chart again.
+ */
+function evaluationKey(widgets: MetricWidget[]) {
+  return widgets
+    .map(({ title: _title, description: _description, chart: _chart, width: _width, ...query }) => query)
+    .sort((a, b) => (a.id ?? '').localeCompare(b.id ?? ''));
+}
 
 export const keys = {
   info: ['info'] as const,
@@ -96,7 +109,7 @@ export const keys = {
   dashboards: ['metrics', 'dashboards'] as const,
   dashboard: (id: string) => ['metrics', 'dashboard', id] as const,
   dashboardResults: (id: string) => ['metrics', 'dashboard-results', id] as const,
-  evaluate: (widgets: MetricWidget[]) => ['metrics', 'evaluate', widgets] as const,
+  evaluate: (widgets: MetricWidget[]) => ['metrics', 'evaluate', evaluationKey(widgets)] as const,
   analyses: ['admin', 'analyses'] as const,
   analysis: (id: string) => ['admin', 'analysis', id] as const,
   analysisResult: (id: string) => ['admin', 'analysis-result', id] as const,
@@ -131,6 +144,18 @@ export function useLicenseUpload() {
     onSuccess: (result) => {
       qc.setQueryData(keys.license, result.license);
       // What the license unlocks may have changed: read everything again.
+      qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'license' });
+    },
+  });
+}
+
+/** Resets the license's recorded clock time (after a clock that ran ahead was put right). */
+export function useLicenseClockReset() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => api.post<LicenseClockResetResult>('/api/admin/license/clock-reset'),
+    onSuccess: (result) => {
+      qc.setQueryData(keys.license, result.license);
       qc.invalidateQueries({ predicate: (q) => q.queryKey[0] !== 'license' });
     },
   });
@@ -290,9 +315,11 @@ export function useEntryMutations(definitionId: string) {
       onSuccess: invalidate,
     }),
     update: useMutation({
-      mutationFn: (input: { dn: string; values: Values }) =>
-        api.put<DirectoryEntry>(`${base}/entry?${dnParam(input.dn)}`, { values: input.values }),
+      mutationFn: (input: { dn: string; values: Values; expected?: Values }) =>
+        api.put<DirectoryEntry>(`${base}/entry?${dnParam(input.dn)}`, { values: input.values, expected: input.expected }),
       onSuccess: invalidate,
+      // Changed by someone else meanwhile: show the entry as it is now once the form is closed.
+      onError: (e) => changedMeanwhile(e) && invalidate(),
     }),
     remove: useMutation({
       mutationFn: (dn: string) => api.del(`${base}/entry?${dnParam(dn)}`),
@@ -301,18 +328,29 @@ export function useEntryMutations(definitionId: string) {
   };
 }
 
+/**
+ * A save refused because a field it changes was changed by someone else after the form opened
+ * (412), or while the save was written (409). `expected`, sent with a save, is what each changed
+ * field held when the form opened (ENT-11).
+ */
+export const changedMeanwhile = (e: unknown) =>
+  e instanceof ApiError && ((e.status === 412 && e.code === 'entry_changed') || (e.status === 409 && e.code === 'CHANGED'));
+
 export function useSelfUpdate() {
   const qc = useQueryClient();
+  const invalidate = () => {
+    qc.invalidateQueries({ queryKey: keys.me });
+    qc.invalidateQueries({ queryKey: ['entries'] });
+    qc.invalidateQueries({ queryKey: ['entry'] });
+  };
   return useMutation({
-    mutationFn: (input: { definitionId: string; dn: string; values: Values }) =>
+    mutationFn: (input: { definitionId: string; dn: string; values: Values; expected?: Values }) =>
       api.put<DirectoryEntry>(`/api/me/${encodeURIComponent(input.definitionId)}/entry?${dnParam(input.dn)}`, {
         values: input.values,
+        expected: input.expected,
       }),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: keys.me });
-      qc.invalidateQueries({ queryKey: ['entries'] });
-      qc.invalidateQueries({ queryKey: ['entry'] });
-    },
+    onSuccess: invalidate,
+    onError: (e) => changedMeanwhile(e) && invalidate(),
   });
 }
 
@@ -355,6 +393,15 @@ export const useForms = () => useQuery({ queryKey: keys.forms, queryFn: () => ap
 
 export type FormInput = Omit<FormDefinition, 'id' | 'createdAt' | 'updatedAt'>;
 
+/**
+ * Puts a saved item into its cached list before the list is read again (FE-09). The editor
+ * navigates to a new item's page as soon as it is created; that page looked for it in the list
+ * still cached, found nothing and showed "not found" until the list came back.
+ */
+function seedList<T extends { id: string }>(qc: ReturnType<typeof useQueryClient>, key: readonly unknown[], item: T) {
+  qc.setQueryData<T[]>(key, (list) => (list ? [...list.filter((x) => x.id !== item.id), item] : list));
+}
+
 export function useFormMutations() {
   const qc = useQueryClient();
   const onSuccess = () => {
@@ -363,11 +410,15 @@ export function useFormMutations() {
     qc.invalidateQueries({ queryKey: ['definition'] });
     qc.invalidateQueries({ queryKey: keys.me });
   };
+  const onSaved = (r: { form: FormDefinition }) => {
+    seedList(qc, keys.forms, r.form);
+    onSuccess();
+  };
   return {
-    create: useMutation({ mutationFn: (f: FormInput) => api.post<{ form: FormDefinition; warnings: string[] }>('/api/admin/forms', f), onSuccess }),
+    create: useMutation({ mutationFn: (f: FormInput) => api.post<{ form: FormDefinition; warnings: string[] }>('/api/admin/forms', f), onSuccess: onSaved }),
     update: useMutation({
       mutationFn: ({ id, form }: { id: string; form: FormInput }) => api.put<{ form: FormDefinition; warnings: string[] }>(`/api/admin/forms/${id}`, form),
-      onSuccess,
+      onSuccess: onSaved,
     }),
     remove: useMutation({ mutationFn: (id: string) => api.del(`/api/admin/forms/${id}`), onSuccess }),
   };
@@ -387,11 +438,15 @@ export function useDefinitionMutations() {
     qc.invalidateQueries({ queryKey: keys.grants });
     qc.invalidateQueries({ queryKey: keys.me });
   };
+  const onSaved = (r: DirectoryDefinition) => {
+    seedList(qc, keys.adminDefinitions, r);
+    onSuccess();
+  };
   return {
-    create: useMutation({ mutationFn: (d: DefinitionInput) => api.post<DirectoryDefinition>('/api/admin/definitions', d), onSuccess }),
+    create: useMutation({ mutationFn: (d: DefinitionInput) => api.post<DirectoryDefinition>('/api/admin/definitions', d), onSuccess: onSaved }),
     update: useMutation({
       mutationFn: ({ id, def }: { id: string; def: DefinitionInput }) => api.put<DirectoryDefinition>(`/api/admin/definitions/${id}`, def),
-      onSuccess,
+      onSuccess: onSaved,
     }),
     remove: useMutation({ mutationFn: (id: string) => api.del(`/api/admin/definitions/${id}`), onSuccess }),
   };
@@ -477,7 +532,9 @@ export interface AuditQuery extends AuditFilters {
 export const useAudit = (params: AuditQuery) =>
   useQuery({
     queryKey: keys.audit(params),
-    queryFn: () => api.get<AuditPage>(`/api/admin/audit${qs({ ...params })}`),
+    // The page needs only to know there are more pages, so the server may stop counting a few
+    // pages ahead instead of reading the whole history for an exact total (AUD-02).
+    queryFn: () => api.get<AuditPage>(`/api/admin/audit${qs({ ...params, exactTotal: 'false' })}`),
     placeholderData: (prev) => prev,
   });
 
@@ -493,6 +550,10 @@ export const useAuditStatus = () =>
 
 export const useAuditTokens = () => useQuery({ queryKey: keys.auditTokens, queryFn: () => api.get<AuditToken[]>('/api/admin/audit/tokens') });
 
+/** The longest an audit API token may last (API_TOKEN_MAX_DAYS). */
+export const useAuditTokenSettings = () =>
+  useQuery({ queryKey: ['admin', 'audit-token-settings'], queryFn: () => api.get<{ maxTokenDays: number }>('/api/admin/audit/tokens/settings') });
+
 export function useVerifyAudit() {
   const qc = useQueryClient();
   return useMutation({
@@ -504,7 +565,7 @@ export function useVerifyAudit() {
 export function useCreateAuditToken() {
   const qc = useQueryClient();
   return useMutation({
-    mutationFn: (name: string) => api.post<{ token: AuditToken; secret: string }>('/api/admin/audit/tokens', { name }),
+    mutationFn: (req: { name: string; expiresInDays: number }) => api.post<{ token: AuditToken; secret: string }>('/api/admin/audit/tokens', req),
     // The answer holds the token's value: never kept in the mutation cache once the page let go of it.
     gcTime: 0,
     onSuccess: () => qc.invalidateQueries({ queryKey: keys.auditTokens }),
@@ -522,15 +583,7 @@ export function useRevokeAuditToken() {
 /** Download the events matching the filters (up to 100,000) as CSV or NDJSON. The server records the export. */
 export async function downloadAuditExport(format: 'csv' | 'ndjson', filters: AuditFilters) {
   const res = await fetch(`/api/admin/audit/export${qs({ ...filters, format })}`, { credentials: 'same-origin' });
-  if (!res.ok) {
-    let message = `Export failed (${res.status})`;
-    try {
-      message = ((await res.json()) as { error?: string }).error ?? message;
-    } catch {
-      // not JSON
-    }
-    throw new Error(message);
-  }
+  if (!res.ok) throw await responseError(res, 'Export failed');
   saveBlob(await res.blob(), `audit-${new Date().toISOString().slice(0, 10)}.${format}`);
   return Number(res.headers.get('X-Audit-Count') ?? 0);
 }
@@ -545,10 +598,15 @@ export const useJobs = (enabled = true) =>
     queryKey: keys.jobs,
     queryFn: () => api.get<Job[]>('/api/jobs', { background: true }),
     enabled,
-    refetchInterval: (q) => (q.state.data?.some(jobActive) ? 1500 : 15_000),
+    // A hidden tab keeps asking only while a job runs (FE-02); it asks again when shown.
+    refetchInterval: (q) => (q.state.data?.some(jobActive) ? 1500 : typeof document !== 'undefined' && document.hidden ? false : 15_000),
     refetchIntervalInBackground: true,
+    refetchOnWindowFocus: true,
     staleTime: 1000,
   });
+
+/** The server doesn't know the job (or won't show it): asking again won't help. */
+const jobGone = (e: unknown) => e instanceof ApiError && e.status >= 400 && e.status < 500;
 
 /** One job, polled every second until it finishes. */
 export const useJob = (id: string | undefined) =>
@@ -556,7 +614,11 @@ export const useJob = (id: string | undefined) =>
     queryKey: keys.job(id ?? ''),
     queryFn: () => api.get<Job>(`/api/jobs/${encodeURIComponent(id!)}`, { background: true }),
     enabled: !!id,
-    refetchInterval: (q) => (q.state.data && !jobActive(q.state.data) ? false : 1000),
+    // Until it finishes, or until the server no longer knows it (a restart, eviction: FE-02); slower while the server fails.
+    refetchInterval: (q) => {
+      if (q.state.status === 'error') return jobGone(q.state.error) ? false : 5000;
+      return q.state.data && !jobActive(q.state.data) ? false : 1000;
+    },
     refetchIntervalInBackground: true,
   });
 
@@ -605,11 +667,21 @@ export function useBackgroundQuery<T>(
     placeholderData: (prev) => prev,
     retry: false,
   });
-  const pending = isPending(query.data) ? query.data.job : undefined;
+  // A previous key's pending answer shown while this key loads is not this key's job (FE-06).
+  const pending = isPending(query.data) && !query.isPlaceholderData ? query.data.job : undefined;
   const job = useJob(pending?.id);
   const current = job.data ?? pending;
-  const keyRef = useRef(queryKey);
-  keyRef.current = queryKey;
+  // The key each job answers: its result goes there, whatever key the page shows by then.
+  const jobKeys = useRef(new Map<string, QueryKey>());
+  if (pending && !jobKeys.current.has(pending.id)) jobKeys.current.set(pending.id, queryKey);
+  // A job the server no longer knows (a restart, eviction): ask for the answer again, once per job.
+  const restarted = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (!pending || !jobGone(job.error) || restarted.current === pending.id) return;
+    restarted.current = pending.id;
+    qc.invalidateQueries({ queryKey: jobKeys.current.get(pending.id) ?? queryKey, exact: true });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending?.id, job.error, qc]);
 
   useEffect(() => (pending ? watchJob(pending.id) : undefined), [pending]);
   useEffect(() => {
@@ -620,7 +692,9 @@ export function useBackgroundQuery<T>(
       .get<{ result: T }>(`/api/jobs/${encodeURIComponent(current.id)}/result`, { background: true })
       .then((r) => {
         if (!alive) return;
-        qc.setQueryData(keyRef.current, r.result);
+        const key = jobKeys.current.get(current.id);
+        jobKeys.current.delete(current.id);
+        if (key) qc.setQueryData(key, r.result);
         api.post('/api/jobs/seen', { ids: [current.id] }, { background: true }).then(() => qc.invalidateQueries({ queryKey: keys.jobs }));
       })
       .catch(() => undefined);
@@ -630,15 +704,19 @@ export function useBackgroundQuery<T>(
   }, [current?.id, current?.status, qc]);
 
   const data = isPending(query.data) ? undefined : (query.data as T | undefined);
-  const jobError = current && (current.status === 'failed' || current.status === 'cancelled')
-    ? new Error(current.status === 'cancelled' ? 'The computation was cancelled.' : `The computation failed: ${current.error ?? 'unknown error'}`)
-    : null;
+  // Asked again and given the same job, which still can't be read: say so rather than spin.
+  const lost = !!pending && jobGone(job.error) && restarted.current === pending.id && !query.isFetching;
+  const jobError = lost
+    ? new Error("The computation's progress can't be read. Refresh to try again.")
+    : current && (current.status === 'failed' || current.status === 'cancelled')
+      ? new Error(current.status === 'cancelled' ? 'The computation was cancelled.' : `The computation failed: ${current.error ?? 'unknown error'}`)
+      : null;
   return {
     data,
-    job: current && jobActive(current) ? current : undefined,
+    job: current && jobActive(current) && !lost ? current : undefined,
     error: query.error ?? jobError,
     isLoading: query.isLoading,
-    isFetching: query.isFetching || (!!current && jobActive(current)),
+    isFetching: query.isFetching || (!!current && jobActive(current) && !lost),
     /** When the answer shown was received (0 while there is none). */
     updatedAt: data === undefined ? 0 : query.dataUpdatedAt,
     /** Recompute on the server (bypassing caches); the answer may again be a job. */
@@ -770,15 +848,7 @@ export const useAnalysisFindings = <T,>(source: FindingsSource | undefined, filt
 /** Download every finding matching the filters as CSV (built on the server). */
 export async function downloadFindingsCsv(source: FindingsSource, filters: FindingsFilters, filename: string) {
   const res = await fetch(`${source.url}.csv${qs(findingParams(filters))}`, { credentials: 'same-origin' });
-  if (!res.ok) {
-    let message = `Download failed (${res.status})`;
-    try {
-      message = ((await res.json()) as { error?: string }).error ?? message;
-    } catch {
-      // not JSON
-    }
-    throw new Error(message);
-  }
+  if (!res.ok) throw await responseError(res, 'Download failed');
   saveBlob(await res.blob(), filename);
 }
 
@@ -896,15 +966,7 @@ export function useWebhookMutations() {
  */
 async function download(url: string, fallbackName: string) {
   const res = await fetch(url, { method: 'POST', headers: { 'X-DSP-Request': '1' }, credentials: 'same-origin' });
-  if (!res.ok) {
-    let message = `Export failed (${res.status})`;
-    try {
-      message = ((await res.json()) as { error?: string }).error ?? message;
-    } catch {
-      // not JSON
-    }
-    throw new Error(message);
-  }
+  if (!res.ok) throw await responseError(res, 'Export failed');
   const disposition = res.headers.get('Content-Disposition') ?? '';
   const name = /filename="?([^";]+)"?/.exec(disposition)?.[1] ?? fallbackName;
   saveBlob(await res.blob(), name);

@@ -20,13 +20,15 @@ public class StartupChecks {
   private final PortalProperties props;
   private final ObjectProvider<EnsProperties> ens;
   private final ObjectProvider<com.winllc.dsp.sso.SsoProperties> sso;
+  private final ObjectProvider<com.winllc.dsp.groups.GovernanceProperties> governance;
   private final Environment env;
 
   public StartupChecks(PortalProperties props, ObjectProvider<EnsProperties> ens, ObjectProvider<com.winllc.dsp.sso.SsoProperties> sso,
-      Environment env) {
+      ObjectProvider<com.winllc.dsp.groups.GovernanceProperties> governance, Environment env) {
     this.props = props;
     this.ens = ens;
     this.sso = sso;
+    this.governance = governance;
     this.env = env;
   }
 
@@ -88,6 +90,7 @@ public class StartupChecks {
             + " from X-Forwarded-For.", single.getStartLimitPerMinute());
       }
     }
+    checkGovernance(governance.getIfAvailable());
     EnsProperties shared = ens.getIfAvailable();
     if (shared != null) checkRevocation(shared.getX509());
     if (shared != null && shared.getConsentBanner().isEnabled()) {
@@ -135,6 +138,20 @@ public class StartupChecks {
         + " sign-in lockout) count all clients behind it together, and the audit trail records the proxy as source.ip. Set"
         + " SERVER_FORWARD_HEADERS_STRATEGY=framework, with a proxy that overwrites X-Forwarded-For (the packaged web tier does).",
         headerCertificates ? "X509_SOURCE=header" : "SERVER_ADDRESS is a loopback address");
+  }
+
+  /**
+   * Governed mode sends the console's API token as a bearer token: GOVERNANCE_URL must be https,
+   * or http to a loopback address, or http with GOVERNANCE_ALLOW_HTTP=true (GRP-20).
+   */
+  static void checkGovernance(com.winllc.dsp.groups.GovernanceProperties g) {
+    if (g == null) return;
+    List<String> problems = g.problems();
+    if (!problems.isEmpty()) throw new IllegalStateException("Refusing to start: governed mode: " + String.join("; ", problems));
+    if (g.plainHttpAllowed()) {
+      log.warn("GOVERNANCE_ALLOW_HTTP is true and GOVERNANCE_URL is http: the governance console's API token and the requests"
+          + " go unencrypted unless something else (a service mesh, a tunnel) encrypts the traffic.");
+    }
   }
 
   /** A literal loopback address or "localhost" (no name is looked up). */

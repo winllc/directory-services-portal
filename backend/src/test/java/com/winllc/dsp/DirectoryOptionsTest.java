@@ -6,6 +6,7 @@ import com.winllc.dsp.ldap.LdapDirectory;
 import com.winllc.dsp.model.DropdownSource;
 import com.winllc.dsp.model.FormDefinition;
 import com.winllc.dsp.model.FormField;
+import com.winllc.dsp.service.DirectoryOptions;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -21,6 +22,7 @@ class DirectoryOptionsTest extends ApiTestSupport {
   static final String PEOPLE = "ou=people," + B;
 
   @Autowired LdapDirectory directory;
+  @Autowired DirectoryOptions options;
 
   static Map<String, Object> source(Object... extra) {
     Map<String, Object> s = new LinkedHashMap<>(Map.of("type", "ldap", "baseDn", PEOPLE, "scope", "one",
@@ -113,11 +115,91 @@ class DirectoryOptionsTest extends ApiTestSupport {
     assertThat(status(outside)).isEqualTo(400);
   }
 
+  @Test
+  void valuesManyEntriesShareAreStillFoundByLookup() throws Exception {
+    // 30 people in Sales, then one in Legal: one search for both values is cut short by the Sales entries.
+    for (int i = 0; i < 30; i++) addPerson("d" + (10 + i), "Sales");
+    addPerson("z-legal", "Legal");
+    DropdownSource.Ldap src = new DropdownSource.Ldap(PEOPLE, "one", "(objectClass=inetOrgPerson)", "departmentNumber", "departmentNumber", "list",
+        null, null, null, 5, null, null, null, 0);
+    List<String> found = options.lookup(directory, src, List.of("legal", "Sales", "Nowhere")).stream().map(o -> o.value()).toList();
+    // As submitted (the directory matches case-insensitively), and only the values that are options.
+    assertThat(found).containsExactly("legal", "Sales");
+  }
+
+  void addPerson(String uid, String department) {
+    Map<String, List<String>> a = new LinkedHashMap<>();
+    a.put("objectClass", List.of("top", "person", "organizationalPerson", "inetOrgPerson"));
+    a.put("uid", List.of(uid));
+    a.put("cn", List.of("Person " + uid));
+    a.put("sn", List.of("P" + uid));
+    a.put("departmentNumber", List.of(department));
+    directory.add("uid=" + uid + "," + PEOPLE, a);
+  }
+
   static FormDefinition withManagerSource(FormDefinition f, DropdownSource source) {
     List<FormField> fields = f.fields().stream().map(x -> !x.id().equals("f-manager") ? x
         : new FormField(x.id(), x.attribute(), x.label(), x.helpText(), x.widget(), x.multiValued(), x.required(), x.readOnly(), x.selfEditable(),
             x.format(), x.pattern(), x.maxLength(), x.placeholder(), source, x.allowCustomValues(), x.section(), x.defaultValues())).toList();
     return new FormDefinition(f.id(), f.name(), f.description(), f.objectClasses(), f.rdnAttribute(), fields, f.createdAt(), f.updatedAt());
+  }
+
+  @Test
+  void onlyThoseWhoCanSetAFieldListOrSearchItsDirectoryOptions() throws Exception {
+    // Alice can read the staff directory (engineering), not change it, and manager is not hers to edit.
+    Client alice = login("alice");
+    assertThat(status(alice.get("/api/directories/staff/options/f-manager"))).isEqualTo(403);
+    assertThat(status(alice.get("/api/directories/staff/options/f-manager?q=a"))).isEqualTo(403);
+    // The labels of values she is shown still come back.
+    JsonNode named = body(alice.get("/api/directories/staff/options/f-manager?value=" + java.net.URLEncoder.encode("uid=bob," + PEOPLE,
+        java.nio.charset.StandardCharsets.UTF_8)));
+    assertThat(labels(named)).containsExactly("Bob Baker");
+    // Options listed in the form itself are no secret.
+    assertThat(status(alice.get("/api/directories/staff/options/f-departmentnumber"))).isEqualTo(200);
+    // Erin (hr) changes staff entries: she lists and searches.
+    Client erin = login("erin");
+    assertThat(status(erin.get("/api/directories/staff/options/f-manager"))).isEqualTo(200);
+    assertThat(labels(body(erin.get("/api/directories/staff/options/f-manager?q=Bob")))).contains("Bob Baker");
+  }
+
+  @Test
+  void passwordAttributesCantBeListedOrSearched() throws Exception {
+    Client admin = login("admin");
+    FormDefinition person = store.snapshot().forms.stream().filter(f -> f.id().equals("form-person")).findFirst().orElseThrow();
+    for (DropdownSource.Ldap src : List.of(
+        new DropdownSource.Ldap(PEOPLE, "one", null, "dn", "cn", "search", List.of("cn", "userPassword;x"), null, null, null, null, null, null, null),
+        new DropdownSource.Ldap(PEOPLE, "one", null, "dn", "cn", "list", null, null, null, null, null, null, "{cn} {2.5.4.35}", null),
+        new DropdownSource.Ldap(PEOPLE, "one", null, "userPassword", "cn", "list", null, null, null, null, null, null, null, null))) {
+      FormDefinition f = withManagerSource(person, src);
+      JsonNode lint = body(admin.post("/api/admin/forms/lint", Map.of("name", f.name(), "objectClasses", f.objectClasses(),
+          "rdnAttribute", f.rdnAttribute(), "fields", f.fields())));
+      assertThat(lint.get("errors").toString()).as(src.toString()).contains("password attribute");
+    }
+    // A drop down saved before forms refused it: typed text never searches the password attribute.
+    store.update(d -> {
+      d.forms.replaceAll(f -> !f.id().equals("form-person") ? f : withManagerSource(f,
+          new DropdownSource.Ldap(PEOPLE, "one", "(objectClass=inetOrgPerson)", "dn", "cn", "search", List.of("userPassword"), null, null, null,
+              null, null, null, 0)));
+      return null;
+    });
+    assertThat(body(admin.get("/api/directories/staff/options/f-manager?q=e")).get("options")).isEmpty();
+    assertThat(DirectoryOptions_searchFilter("e")).doesNotContain("userPassword");
+
+    // Nor a directory's list, search or title attribute.
+    Map<String, Object> def = new HashMap<>(Map.of("name", "Leaky", "slug", "leaky", "formId", "form-person", "baseDn", PEOPLE, "scope", "one",
+        "mode", "readonly", "listAttributes", List.of("cn"), "searchAttributes", List.of("cn", "userPassword"), "titleAttribute", "cn",
+        "createContainers", List.of()));
+    def.put("selfMatch", Map.of("type", "none"));
+    def.put("everyoneCanRead", false);
+    MvcResult refused = admin.post("/api/admin/definitions", def);
+    assertThat(status(refused)).as(refused.getResponse().getContentAsString()).isEqualTo(400);
+    assertThat(body(refused).get("details").get("searchAttributes").asString()).contains("password");
+  }
+
+  static String DirectoryOptions_searchFilter(String q) {
+    return com.winllc.dsp.service.DirectoryOptions.searchFilter(
+        new DropdownSource.Ldap(PEOPLE, "one", null, "dn", "cn", "search", List.of("userPassword", "unicodePwd;x"), null, null, null, null, null,
+            null, null), q).toString();
   }
 
   @Test

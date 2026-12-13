@@ -69,6 +69,12 @@ public class EmbeddedDirectory implements AutoCloseable {
     }
 
     @Override
+    public void processModifyResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedModifyResult result) {
+      var i = interceptor;
+      if (i != null) i.processModifyResult(result);
+    }
+
+    @Override
     public void processModifyDNRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedModifyDNRequest request) throws LDAPException {
       var i = interceptor;
       if (i != null) i.processModifyDNRequest(request);
@@ -84,6 +90,12 @@ public class EmbeddedDirectory implements AutoCloseable {
     public void processSearchEntry(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry entry) {
       var i = interceptor;
       if (i != null) i.processSearchEntry(entry);
+    }
+
+    @Override
+    public void processSearchResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchResult result) {
+      var i = interceptor;
+      if (i != null) i.processSearchResult(result);
     }
   }
 

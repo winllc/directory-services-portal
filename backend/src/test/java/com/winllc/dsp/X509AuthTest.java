@@ -16,6 +16,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.cert.X509Certificate;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.bouncycastle.asn1.x509.KeyPurposeId;
 import org.junit.jupiter.api.AfterEach;
@@ -294,7 +295,7 @@ class X509AuthTest extends ApiTestSupport {
     assertThat(status(missing)).isEqualTo(401);
     assertThat(error(missing)).isEqualTo("The client certificate was not forwarded by the portal's proxy");
 
-    for (String wrong : new String[] {"", "wrong", PROXY_SECRET.substring(1), PROXY_SECRET + "0", PROXY_SECRET.toUpperCase()}) {
+    for (String wrong : new String[] {"", "wrong", PROXY_SECRET.substring(1), PROXY_SECRET + "0", PROXY_SECRET.toUpperCase(Locale.ROOT)}) {
       MvcResult r = mvc.perform(post("/api/auth/x509").header("X-DSP-Request", "1").header("X-SSL-Client-Cert", header)
           .header("X-DSP-Proxy-Secret", wrong)).andReturn();
       assertThat(status(r)).as(wrong).isEqualTo(401);
@@ -303,7 +304,8 @@ class X509AuthTest extends ApiTestSupport {
 
     // Auto sign-in ignores it too.
     props.getX509().setAutoLogin(true);
-    MvcResult me = mvc.perform(get("/api/auth/me").header("X-SSL-Client-Cert", header).header("X-DSP-Proxy-Secret", "wrong")).andReturn();
+    MvcResult me = mvc.perform(get("/api/auth/me").header("X-DSP-Request", "1").header("X-SSL-Client-Cert", header)
+        .header("X-DSP-Proxy-Secret", "wrong")).andReturn();
     assertThat(status(me)).isEqualTo(200);
     assertThat(body(me).get("user").isNull()).isTrue();
 
@@ -360,7 +362,7 @@ class X509AuthTest extends ApiTestSupport {
     props.getX509().setAutoLogin(true);
     X509Certificate c = cert("CN=alice");
 
-    MvcResult me = mvc.perform(get("/api/auth/me").with(x509(c))).andReturn();
+    MvcResult me = mvc.perform(get("/api/auth/me").header("X-DSP-Request", "1").with(x509(c))).andReturn();
     assertThat(body(me).get("user").get("username").asString()).isEqualTo("alice");
     MockHttpSession session = (MockHttpSession) me.getRequest().getSession(false);
 
@@ -368,12 +370,52 @@ class X509AuthTest extends ApiTestSupport {
     Cookie suppress = logout.getResponse().getCookie("DSP_X509_SIGNED_OUT");
     assertThat(suppress).isNotNull();
 
-    MvcResult afterLogout = mvc.perform(get("/api/auth/me").with(x509(c)).cookie(suppress)).andReturn();
+    MvcResult afterLogout = mvc.perform(get("/api/auth/me").header("X-DSP-Request", "1").with(x509(c)).cookie(suppress)).andReturn();
     assertThat(body(afterLogout).get("user").isNull()).isTrue();
 
     MvcResult explicit = mvc.perform(post("/api/auth/x509").header("X-DSP-Request", "1").with(x509(c)).cookie(suppress)).andReturn();
     assertThat(status(explicit)).isEqualTo(200);
     assertThat(explicit.getResponse().getCookie("DSP_X509_SIGNED_OUT").getMaxAge()).isZero();
+  }
+
+  @Test
+  void anotherSitesPageCannotSignInWithTheCertificate() throws Exception {
+    props.getX509().setAutoLogin(true);
+    X509Certificate c = cert("CN=alice");
+    // An image or link on another site: the browser sends the certificate, but no session starts.
+    MvcResult crossSite = mvc.perform(get("/api/auth/me").header("Sec-Fetch-Site", "cross-site").with(x509(c))).andReturn();
+    assertThat(status(crossSite)).isEqualTo(200);
+    assertThat(body(crossSite).get("user").isNull()).isTrue();
+    assertThat(crossSite.getRequest().getSession(false)).isNull();
+    // Nor with a browser that doesn't say where the request comes from.
+    assertThat(body(mvc.perform(get("/api/auth/me").with(x509(c))).andReturn()).get("user").isNull()).isTrue();
+    // The portal's own page: by the browser's word, or the web client's header.
+    MvcResult own = mvc.perform(get("/api/auth/me").header("Sec-Fetch-Site", "same-origin").with(x509(c))).andReturn();
+    assertThat(body(own).get("user").get("username").asString()).isEqualTo("alice");
+  }
+
+  @Test
+  void autoLoginOverTheSignInLimitSaysWhyInsteadOfSigningIn() throws Exception {
+    props.getX509().setAutoLogin(true);
+    props.getLogin().setRateLimitPerMinute(1);
+    try {
+      X509Certificate c = cert("CN=alice");
+      MvcResult first = mvc.perform(get("/api/auth/me").header("X-DSP-Request", "1").with(x509(c)).with(r -> {
+        r.setRemoteAddr("10.67.1.1");
+        return r;
+      })).andReturn();
+      assertThat(body(first).get("user").get("username").asString()).isEqualTo("alice");
+      // A new browser from the same address: over the limit, no sign-in and no failure; the page says why.
+      MvcResult second = mvc.perform(get("/api/auth/me").header("X-DSP-Request", "1").with(x509(c)).with(r -> {
+        r.setRemoteAddr("10.67.1.1");
+        return r;
+      })).andReturn();
+      assertThat(status(second)).isEqualTo(200);
+      assertThat(body(second).get("user").isNull()).isTrue();
+      assertThat(body(second).get("certificateError").asString()).startsWith("Too many sign-in attempts from this address");
+    } finally {
+      props.getLogin().setRateLimitPerMinute(0);
+    }
   }
 
   @Test

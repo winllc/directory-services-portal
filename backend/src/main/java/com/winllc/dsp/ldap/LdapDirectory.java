@@ -15,6 +15,7 @@ import com.unboundid.ldap.sdk.LDAPException;
 import com.unboundid.ldap.sdk.LDAPSearchException;
 import com.unboundid.ldap.sdk.LDAPURL;
 import com.unboundid.ldap.sdk.Modification;
+import com.unboundid.ldap.sdk.ModificationType;
 import com.unboundid.ldap.sdk.PostConnectProcessor;
 import com.unboundid.ldap.sdk.RDN;
 import com.unboundid.ldap.sdk.ResultCode;
@@ -70,8 +71,13 @@ import org.slf4j.LoggerFactory;
  */
 public class LdapDirectory implements AutoCloseable {
   private static final Logger log = LoggerFactory.getLogger(LdapDirectory.class);
-  private static final Set<String> BINARY_ATTRIBUTES =
-      Set.of("jpegphoto", "thumbnailphoto", "usercertificate", "usercertificate;binary", "objectguid", "objectsid", "photo");
+  /**
+   * Attributes whose values are bytes, not text: read base64-encoded ({@link #toEntry}) and, written
+   * through this class, given base64-encoded and written as the bytes they encode.
+   */
+  private static final Set<String> BINARY_ATTRIBUTES = Set.of("jpegphoto", "thumbnailphoto", "photo", "audio", "usercertificate",
+      "usercertificate;binary", "usersmimecertificate", "userpkcs12", "cacertificate", "crosscertificatepair",
+      "certificaterevocationlist", "authorityrevocationlist", "deltarevocationlist", "objectguid", "objectsid");
 
   /**
    * Connection settings. {@code urls}: one or more servers holding the same data, tried in order
@@ -116,6 +122,21 @@ public class LdapDirectory implements AutoCloseable {
   /** After a failed attempt to connect, calls fail at once for this long instead of each trying again. */
   static final java.time.Duration RETRY_AFTER = java.time.Duration.ofSeconds(5);
 
+  /**
+   * Pooled connections are replaced after this long: below Active Directory's default idle limit
+   * (MaxConnIdleTime, 900 s), and so that a round-robin pool spreads out again after a restart.
+   */
+  static final long MAX_CONNECTION_AGE_MILLIS = 600_000L;
+  /** How often idle pooled connections are checked (a root DSE read), which also keeps them open. */
+  static final long HEALTH_CHECK_INTERVAL_MILLIS = 60_000L;
+
+  /**
+   * Scans hold a pooled connection for as long as they read, which can be minutes: they may take all
+   * but two of the pool's connections (one, with a pool of two; all, with a pool of one), so that
+   * page views and saves still get one. The others wait their turn.
+   */
+  private final java.util.concurrent.Semaphore scanPermits;
+
   private record Failure(long at, DirectoryException error) {
     boolean recent() {
       return System.nanoTime() - at < RETRY_AFTER.toNanos();
@@ -133,9 +154,21 @@ public class LdapDirectory implements AutoCloseable {
   public LdapDirectory(Settings settings, MeterRegistry meters) {
     this.settings = settings;
     this.meters = meters;
+    this.scanPermits = new java.util.concurrent.Semaphore(scanPermits(settings.poolSize()), true);
     if (meters != null) {
       Gauge.builder("ens.dsp.ldap.pool.available", this, d -> d.pool == null ? 0 : Math.max(0, d.pool.getCurrentAvailableConnections()))
           .description("Idle connections in the LDAP connection pool").tag("directory", settings.id()).register(meters);
+      Gauge.builder("ens.dsp.ldap.pool.max", this, d -> Math.max(1, d.settings.poolSize()))
+          .description("Most connections the LDAP connection pool opens").tag("directory", settings.id()).register(meters);
+      poolCounter(meters, "ens.dsp.ldap.pool.connections.opened", "Connections the pool opened", s -> s.getNumSuccessfulConnectionAttempts());
+      poolCounter(meters, "ens.dsp.ldap.pool.connections.closed.defunct", "Pooled connections closed as broken",
+          s -> s.getNumConnectionsClosedDefunct());
+      poolCounter(meters, "ens.dsp.ldap.pool.connections.closed.expired", "Pooled connections closed for their age",
+          s -> s.getNumConnectionsClosedExpired());
+      poolCounter(meters, "ens.dsp.ldap.pool.checkouts.waited", "Times a caller waited for a pooled connection",
+          s -> s.getNumSuccessfulCheckoutsAfterWaiting());
+      poolCounter(meters, "ens.dsp.ldap.pool.checkouts.failed", "Times no pooled connection could be had in time",
+          s -> s.getNumFailedCheckouts());
     }
     if (settings.urls() == null || settings.urls().isEmpty()) throw new IllegalArgumentException("No LDAP server URL for directory " + settings.id());
     try {
@@ -145,6 +178,8 @@ public class LdapDirectory implements AutoCloseable {
       LDAPConnectionOptions options = new LDAPConnectionOptions();
       options.setConnectTimeoutMillis(settings.timeoutMs());
       options.setResponseTimeoutMillis(settings.timeoutMs());
+      // A request that times out is abandoned, so the server stops working on it.
+      options.setAbandonOnTimeout(true);
       boolean anyLdaps = urls.stream().anyMatch(u -> "ldaps".equalsIgnoreCase(u.getScheme()));
       if ((anyLdaps || settings.startTls()) && settings.tlsRejectUnauthorized()) {
         options.setSSLSocketVerifier(new HostNameSSLSocketVerifier(true));
@@ -192,6 +227,20 @@ public class LdapDirectory implements AutoCloseable {
       if (tm instanceof X509TrustManager x509) return x509;
     }
     throw new GeneralSecurityException("The JVM has no X.509 trust manager");
+  }
+
+  /** Scans that may hold pooled connections at once (see {@link #scanPermits}). */
+  static int scanPermits(int poolSize) {
+    int size = Math.max(1, poolSize);
+    return size <= 2 ? 1 : size - 2;
+  }
+
+  private void poolCounter(MeterRegistry registry, String name, String description,
+      java.util.function.ToLongFunction<com.unboundid.ldap.sdk.LDAPConnectionPoolStatistics> value) {
+    io.micrometer.core.instrument.FunctionCounter.builder(name, this, d -> {
+      LDAPConnectionPool p = d.pool;
+      return p == null ? 0 : value.applyAsLong(p.getConnectionPoolStatistics());
+    }).description(description).tag("directory", settings.id()).register(registry);
   }
 
   public String id() {
@@ -258,6 +307,16 @@ public class LdapDirectory implements AutoCloseable {
         LDAPConnectionPool created = new LDAPConnectionPool(serverSet, bind, 1, Math.max(1, settings.poolSize()), track);
         created.setRetryFailedOperationsDueToInvalidConnections(true);
         created.setConnectionPoolName("portal-" + settings.id());
+        // The pool size is a real limit: with every connection in use a caller waits (at most the
+        // timeout) for one to come back, instead of opening, binding and closing an extra one.
+        created.setCreateIfNecessary(false);
+        created.setMaxWaitTimeMillis(Math.max(1, settings.timeoutMs()));
+        created.setMaxConnectionAgeMillis(MAX_CONNECTION_AGE_MILLIS);
+        // Idle connections are checked in the background, and a connection an operation failed on
+        // is checked before it goes back: servers and load balancers close idle ones unannounced.
+        created.setHealthCheck(new com.unboundid.ldap.sdk.GetEntryLDAPConnectionPoolHealthCheck("", Math.max(1, settings.timeoutMs()),
+            false, false, false, false, true, true));
+        created.setHealthCheckIntervalMillis(HEALTH_CHECK_INTERVAL_MILLIS);
         pool = created;
         lastFailure = null;
         return created;
@@ -377,46 +436,101 @@ public class LdapDirectory implements AutoCloseable {
         @Override
         public void searchReferenceReturned(SearchResultReference reference) {}
       };
-      LDAPConnection connection;
+      int timeLimit = Math.max(1, settings.timeoutMs() / 1000) * 6;
+      boolean permitted;
       try {
-        connection = pool().getConnection();
-      } catch (LDAPException e) {
-        throw wrap(e);
+        permitted = scanPermits.tryAcquire(timeLimit, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+        throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "Interrupted while waiting for the directory");
       }
-      boolean healthy = false;
+      if (!permitted) {
+        throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "The directory is busy with other long reads; try again shortly");
+      }
       try {
-        ASN1OctetString cookie = null;
-        while (true) {
-          SearchRequest request = new SearchRequest(listener, base, scope, filter, attrs);
-          // One more than still wanted, so "exactly max" and "more than max" can be told apart.
-          request.setSizeLimit(Math.max(1, max - seen[0] + 1));
-          request.setTimeLimitSeconds(Math.max(1, settings.timeoutMs() / 1000) * 6);
-          request.addControl(new SimplePagedResultsControl(SCAN_PAGE_SIZE, cookie, false));
-          SearchResult result;
+        // A connection the server closed while it sat idle fails on first use: tried once more on a
+        // new one, as pooled operations are, while nothing has been passed on yet.
+        for (int attempt = 1; ; attempt++) {
+          LDAPConnection connection;
           try {
-            result = connection.search(request);
-          } catch (LDAPSearchException e) {
-            if (e.getResultCode() != ResultCode.SIZE_LIMIT_EXCEEDED) throw e;
-            over[0] = true;
-            healthy = true;
-            break;
+            connection = pool().getConnection();
+          } catch (LDAPException e) {
+            // None to be had within the wait: not worth waiting again.
+            throw wrap(e);
           }
-          SimplePagedResultsControl paged = SimplePagedResultsControl.get(result);
-          if (failure[0] != null || over[0] || paged == null || !paged.moreResultsToReturn()) {
-            healthy = true;
+          try {
+            scanOnce(connection, base, scope, filter, attrs, listener, max, timeLimit, seen, over, failure);
             break;
+          } catch (LDAPException e) {
+            if (attempt == 1 && seen[0] == 0 && !ResultCode.isConnectionUsable(e.getResultCode())) {
+              log.debug("Scan of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
+              continue;
+            }
+            throw wrap(e);
           }
-          cookie = paged.getCookie();
         }
-      } catch (LDAPException e) {
-        throw wrap(e);
       } finally {
-        if (healthy) pool().releaseConnection(connection);
-        else pool().releaseDefunctConnection(connection);
+        scanPermits.release();
       }
       if (failure[0] != null) throw failure[0];
       return new ScanResult(seen[0], over[0]);
     });
+  }
+
+  /**
+   * One paged search on a pooled connection, which it gives back. When the scan stops before the server has sent
+   * everything (enough entries, or the consumer failed), the server's paging state is released with
+   * a last request of size 0 (RFC 2696), instead of staying on the pooled connection.
+   */
+  private void scanOnce(LDAPConnection connection, String base, SearchScope scope, Filter filter, String[] attrs, SearchResultListener listener,
+      int max, int timeLimit, int[] seen, boolean[] over, RuntimeException[] failure) throws LDAPException {
+    boolean healthy = false;
+    try {
+      ASN1OctetString cookie = null;
+      while (true) {
+        SearchRequest request = new SearchRequest(listener, base, scope, filter, attrs);
+        // One more than wanted, so "exactly max" and "more than max" can be told apart. The same on
+        // every page: some directories (OpenLDAP) count it over the whole paged search, others per
+        // request; the listener stops at max either way. (A limit lowered by what earlier pages
+        // returned made OpenLDAP stop at about half of max.)
+        request.setSizeLimit(max == Integer.MAX_VALUE ? 0 : max + 1);
+        request.setTimeLimitSeconds(timeLimit);
+        // The server's own time limit answers first.
+        request.setResponseTimeoutMillis(timeLimit * 1000L + 2000L);
+        request.addControl(new SimplePagedResultsControl(SCAN_PAGE_SIZE, cookie, false));
+        SearchResult result;
+        try {
+          result = connection.search(request);
+        } catch (LDAPSearchException e) {
+          if (e.getResultCode() != ResultCode.SIZE_LIMIT_EXCEEDED) throw e;
+          over[0] = true;
+          healthy = true;
+          return;
+        }
+        SimplePagedResultsControl paged = SimplePagedResultsControl.get(result);
+        boolean more = paged != null && paged.moreResultsToReturn();
+        if (failure[0] != null || over[0] || !more) {
+          if (more) releasePaging(connection, base, scope, filter, paged.getCookie());
+          healthy = true;
+          return;
+        }
+        cookie = paged.getCookie();
+      }
+    } finally {
+      if (healthy) pool().releaseConnection(connection);
+      else pool().releaseDefunctConnection(connection);
+    }
+  }
+
+  /** Ends a paged search early: a request of size 0 with its cookie. A failure is only logged. */
+  private void releasePaging(LDAPConnection connection, String base, SearchScope scope, Filter filter, ASN1OctetString cookie) {
+    try {
+      SearchRequest done = new SearchRequest(base, scope, filter, "1.1");
+      done.addControl(new SimplePagedResultsControl(0, cookie, false));
+      connection.search(done);
+    } catch (LDAPException e) {
+      log.debug("Could not end a paged search on {}: {}", settings.id(), e.getMessage());
+    }
   }
 
   /** Base-scope read; null when the entry does not exist. */
@@ -430,6 +544,93 @@ public class LdapDirectory implements AutoCloseable {
         throw wrap(e);
       }
     });
+  }
+
+  /** DNs read per search by {@link #findByDn}. */
+  public static final int DN_BATCH = 100;
+
+  /** {@code dn} normalized as {@link #findByDn} keys it (as {@link Dns#equal} compares); null when it isn't a DN. */
+  public static String normalDn(String dn) {
+    if (dn == null) return null;
+    try {
+      return new DN(dn).toNormalizedString();
+    } catch (LDAPException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Those of {@code dns} that exist and match {@code filter} (null: any entry), keyed by
+   * {@link #normalDn}. Instead of one read per DN, the DNs are grouped by parent and each group is
+   * read by one-level searches under the parent for an OR of their RDNs, {@value #DN_BATCH} DNs a
+   * search. Values that aren't DNs, or have no parent, are read one by one; so is a group whose
+   * search the server cuts short or refuses (an access rule on the parent, say).
+   */
+  public Map<String, DirectoryEntry> findByDn(java.util.Collection<String> dns, Filter filter, List<String> attributes) {
+    Map<String, DirectoryEntry> out = new LinkedHashMap<>();
+    // Parent (normalized) -> its DNs, each once.
+    Map<String, Map<String, DN>> byParent = new LinkedHashMap<>();
+    Map<String, DN> parents = new java.util.HashMap<>();
+    for (String s : dns) {
+      DN dn;
+      try {
+        dn = s == null || s.isBlank() ? null : new DN(s);
+      } catch (LDAPException e) {
+        continue;
+      }
+      if (dn == null || dn.isNullDN()) continue;
+      DN parent = dn.getParent();
+      String p = parent == null ? "" : parent.toNormalizedString();
+      if (parent != null && !parent.isNullDN()) parents.putIfAbsent(p, parent);
+      byParent.computeIfAbsent(p, k -> new LinkedHashMap<>()).putIfAbsent(dn.toNormalizedString(), dn);
+    }
+    Filter any = filter == null ? Filter.createPresenceFilter("objectClass") : filter;
+    for (Map.Entry<String, Map<String, DN>> group : byParent.entrySet()) {
+      DN parent = parents.get(group.getKey());
+      List<Map.Entry<String, DN>> all = new ArrayList<>(group.getValue().entrySet());
+      for (int from = 0; from < all.size(); from += DN_BATCH) {
+        List<Map.Entry<String, DN>> chunk = all.subList(from, Math.min(all.size(), from + DN_BATCH));
+        Set<String> left = new java.util.HashSet<>();
+        chunk.forEach(c -> left.add(c.getKey()));
+        if (parent != null) {
+          List<Filter> rdns = new ArrayList<>();
+          for (Map.Entry<String, DN> c : chunk) rdns.add(rdnFilter(c.getValue().getRDN()));
+          Filter f = Filter.createANDFilter(any, rdns.size() == 1 ? rdns.get(0) : Filter.createORFilter(rdns));
+          try {
+            // An RDN's value can also be held by a sibling (a second cn): room for some of those.
+            Result r = search(parent.toString(), SearchScope.ONE, f, chunk.size() * 2 + 10, attributes);
+            for (DirectoryEntry e : r.entries()) {
+              String key = normalDn(e.dn());
+              if (key != null && left.remove(key)) out.put(key, e);
+            }
+            if (!r.truncated()) left.clear();
+          } catch (DirectoryException e) {
+            if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) continue;
+            if (e.code() == DirectoryException.Code.UNAVAILABLE) throw e;
+            log.debug("Reading {} DNs under {} at once failed ({}); reading them one by one", chunk.size(), parent, e.getMessage());
+          }
+        }
+        for (Map.Entry<String, DN> c : chunk) {
+          if (!left.contains(c.getKey())) continue;
+          try {
+            List<DirectoryEntry> hit = search(c.getValue().toString(), SearchScope.BASE, any, 1, attributes).entries();
+            if (!hit.isEmpty()) out.put(c.getKey(), hit.get(0));
+          } catch (DirectoryException e) {
+            if (e.code() != DirectoryException.Code.NO_SUCH_OBJECT) throw e;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  private static Filter rdnFilter(RDN rdn) {
+    String[] names = rdn.getAttributeNames();
+    byte[][] values = rdn.getByteArrayAttributeValues();
+    if (names.length == 1) return Filter.createEqualityFilter(names[0], values[0]);
+    List<Filter> parts = new ArrayList<>();
+    for (int i = 0; i < names.length; i++) parts.add(Filter.createEqualityFilter(names[i], values[i]));
+    return Filter.createANDFilter(parts);
   }
 
   /** Most ranges {@link #withAllValues} reads (Active Directory's are 1,500 values: 15 million). */
@@ -474,11 +675,12 @@ public class LdapDirectory implements AutoCloseable {
     return null;
   }
 
+  /** Values of binary attributes ({@link #isBinary}) are given base64-encoded, as {@link #toEntry} returns them. */
   public void add(String dn, Map<String, List<String>> attributes) {
     timed("add", () -> {
       List<Attribute> attrs = new ArrayList<>();
       attributes.forEach((k, v) -> {
-        if (!v.isEmpty()) attrs.add(new Attribute(k, v));
+        if (!v.isEmpty()) attrs.add(isBinary(k) ? new Attribute(k, decode(k, v)) : new Attribute(k, v));
       });
       try {
         pool().add(new Entry(dn, attrs));
@@ -488,6 +690,7 @@ public class LdapDirectory implements AutoCloseable {
     });
   }
 
+  /** Values as given: build binary ones with {@link #modification} from the base64 an entry is read with. */
   public void modify(String dn, List<Modification> changes) {
     timed("modify", () -> {
       if (changes.isEmpty()) return;
@@ -506,16 +709,251 @@ public class LdapDirectory implements AutoCloseable {
    * retrieval) or one racing another change never fails on them, and never replaces the attribute.
    */
   public void modifyValues(String dn, List<Modification> changes) {
+    modifyValues(dn, changes, null);
+  }
+
+  /**
+   * As {@link #modifyValues(String, List)}, applied only if the entry still matches
+   * {@code assertion} when the directory makes the change (RFC 4528 assertion control, critical):
+   * otherwise nothing changes and this throws {@link DirectoryException.Code#CHANGED}. This closes
+   * the gap between reading an entry and writing it back (ENT-11). A directory that doesn't offer
+   * the control gets the change without it.
+   */
+  public void modifyValues(String dn, List<Modification> changes, Filter assertion) {
     timed("modify", () -> {
       if (changes.isEmpty()) return;
+      boolean asserted = assertion != null && supportsAssertions();
       try {
-        com.unboundid.ldap.sdk.ModifyRequest request = new com.unboundid.ldap.sdk.ModifyRequest(dn, changes);
-        request.addControl(new com.unboundid.ldap.sdk.controls.PermissiveModifyRequestControl(false));
-        pool().modify(request);
+        pool().modify(modifyRequest(dn, changes, asserted ? assertion : null));
       } catch (LDAPException e) {
-        throw wrap(e);
+        if (!asserted || e.getResultCode() != ResultCode.UNAVAILABLE_CRITICAL_EXTENSION) throw wrap(e);
+        // One server of a failover set that doesn't know the control after all: the change was
+        // refused whole, so it is made again without it.
+        assertionSupport = new Support(false, System.nanoTime());
+        try {
+          pool().modify(modifyRequest(dn, changes, null));
+        } catch (LDAPException again) {
+          throw wrap(again);
+        }
       }
     });
+  }
+
+  private static com.unboundid.ldap.sdk.ModifyRequest modifyRequest(String dn, List<Modification> changes, Filter assertion) {
+    com.unboundid.ldap.sdk.ModifyRequest request = new com.unboundid.ldap.sdk.ModifyRequest(dn, changes);
+    request.addControl(new com.unboundid.ldap.sdk.controls.PermissiveModifyRequestControl(false));
+    if (assertion != null) request.addControl(new com.unboundid.ldap.sdk.controls.AssertionRequestControl(assertion, true));
+    return request;
+  }
+
+  /** RFC 4528: apply an operation only if the entry matches a filter. */
+  static final String ASSERTION_CONTROL = "1.3.6.1.1.12";
+  /** How long the root DSE's answer on the assertion control is trusted. */
+  private static final long SUPPORT_TTL_NANOS = TimeUnit.MINUTES.toNanos(10);
+
+  private record Support(boolean supported, long checkedAt) {}
+
+  private volatile Support assertionSupport;
+
+  /** Whether the directory advertises the assertion control (its root DSE, read at most every 10 minutes). */
+  public boolean supportsAssertions() {
+    Support known = assertionSupport;
+    long now = System.nanoTime();
+    if (known != null && now - known.checkedAt() < SUPPORT_TTL_NANOS) return known.supported();
+    try {
+      com.unboundid.ldap.sdk.RootDSE dse = pool().getRootDSE();
+      boolean supported = dse != null && dse.supportsControl(ASSERTION_CONTROL);
+      assertionSupport = new Support(supported, now);
+      return supported;
+    } catch (LDAPException e) {
+      // Not known now: keep the last answer, or write without the control.
+      return known != null && known.supported();
+    }
+  }
+
+  /** RFC 2891: the server sorts the results. */
+  static final String SORT_CONTROL = "1.2.840.113556.1.4.473";
+  /** draft-ietf-ldapext-ldapv3-vlv: the server returns one window of the sorted results. */
+  static final String VIEW_CONTROL = "2.16.840.1.113730.3.4.9";
+
+  private volatile Support sortedPageSupport;
+
+  /**
+   * Whether the directory advertises both server-side sort and the virtual list view, so that
+   * {@link #sortedPage} can be tried (its root DSE, read at most every 10 minutes).
+   */
+  public boolean supportsSortedPages() {
+    Support known = sortedPageSupport;
+    long now = System.nanoTime();
+    if (known != null && now - known.checkedAt() < SUPPORT_TTL_NANOS) return known.supported();
+    try {
+      com.unboundid.ldap.sdk.RootDSE dse = pool().getRootDSE();
+      boolean supported = dse != null && dse.supportsControl(SORT_CONTROL) && dse.supportsControl(VIEW_CONTROL);
+      sortedPageSupport = new Support(supported, now);
+      return supported;
+    } catch (LDAPException e) {
+      return known != null && known.supported();
+    }
+  }
+
+  /** One window of a search sorted by the directory, and how many entries the whole search matched. */
+  public record SortedPage(List<DirectoryEntry> entries, int total) {}
+
+  /** Searches whose sorted window the directory refused lately (attribute and filter), until when. */
+  private final Map<String, Long> refusedSorts = new LinkedHashMap<>();
+
+  private static final int MAX_REFUSED_SORTS = 1_000;
+
+  /**
+   * The entries at positions {@code from + 1} to {@code from + count} of the search, sorted on
+   * {@code attribute} by the directory (server-side sort, RFC 2891) and cut by it (virtual list
+   * view), with the number of entries the search matches (the directory's count). Both controls
+   * are critical, so a directory never answers with an unsorted list. Entries without the attribute
+   * are placed by the directory's own rule. Null when the directory refused the sort or
+   * the window for this search, for instance for an attribute it has no ordering for, a search
+   * larger than it sorts, or an account it doesn't let use the controls: the caller sorts instead.
+   * The refusal is remembered for 10 minutes: for the attribute when it has no ordering rule
+   * (inappropriate matching), otherwise for the attribute, direction and filter; a busy directory
+   * (OpenLDAP holding as many sorted lists as it allows) for a minute. A window past the end is an
+   * empty page with the count, also from a directory that answers it with a view error (OpenLDAP).
+   * The connection is closed after a page whose answer carries a context ID, since the directory
+   * may keep the sorted list for it until it closes. A directory that is unreachable, times out or
+   * doesn't hold the base still fails with a {@link DirectoryException}.
+   */
+  public SortedPage sortedPage(String base, SearchScope scope, Filter filter, String attribute, boolean reverse, int from, int count,
+      List<String> attributes) {
+    String attributeKey = attribute.toLowerCase(Locale.ROOT);
+    String refusal = attributeKey + (reverse ? " desc " : " asc ") + filter;
+    synchronized (refusedSorts) {
+      // Refused for this search, or for the attribute whatever the search (no ordering rule).
+      for (String key : new String[] {refusal, attributeKey}) {
+        Long until = refusedSorts.get(key);
+        if (until != null && System.nanoTime() - until < 0) return null;
+        if (until != null) refusedSorts.remove(key);
+      }
+    }
+    return timed("search", () -> {
+      String[] attrs = attributes == null || attributes.isEmpty() ? new String[0] : attributes.toArray(String[]::new);
+      SearchRequest request = new SearchRequest(base, scope, filter, attrs);
+      request.setTimeLimitSeconds(Math.max(1, settings.timeoutMs() / 1000));
+      request.addControl(new com.unboundid.ldap.sdk.controls.ServerSideSortRequestControl(true,
+          new com.unboundid.ldap.sdk.controls.SortKey(attribute, reverse)));
+      // The window starts at the target (offset from + 1; a content count of 0 means "use yours").
+      request.addControl(new com.unboundid.ldap.sdk.controls.VirtualListViewRequestControl(from + 1, 0, Math.max(0, count - 1), 0, null, true));
+      SearchResult result;
+      com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl view;
+      // A connection the server closed while it sat idle fails on first use: tried once more on a
+      // new one, as pooled operations are.
+      for (int attempt = 1; ; attempt++) {
+        LDAPConnection connection;
+        try {
+          connection = pool().getConnection();
+        } catch (LDAPException e) {
+          throw wrap(e);
+        }
+        boolean keep = false;
+        try {
+          result = connection.search(request);
+          view = com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl.get(result);
+          // A directory that answers with a context ID may keep the sorted list for this connection
+          // until the connection closes. OpenLDAP does, and holds only a few such lists at a time
+          // for all its clients (sssvlv-max, half its threads by default); when they are all held
+          // it refuses every new sorted window as busy. So the connection is closed (the pool opens
+          // another) instead of going back to the pool with the list held.
+          keep = view == null || view.getContextID() == null;
+          com.unboundid.ldap.sdk.controls.ServerSideSortResponseControl sorted =
+              com.unboundid.ldap.sdk.controls.ServerSideSortResponseControl.get(result);
+          if (view == null || view.getResultCode() != ResultCode.SUCCESS || (sorted != null && sorted.getResultCode() != ResultCode.SUCCESS)) {
+            refuseSort(refusal, view == null ? "no view in the answer" : "view " + view.getResultCode()
+                + (sorted == null ? "" : ", sort " + sorted.getResultCode()), SUPPORT_TTL_NANOS);
+            return null;
+          }
+          break;
+        } catch (LDAPException e) {
+          ResultCode rc = e.getResultCode();
+          if (rc == ResultCode.BUSY) {
+            // Too many sorted lists held already (OpenLDAP), or a directory too busy to sort now:
+            // the portal sorts this search for a minute. This connection is closed, which lets go
+            // of any list the directory still held for it.
+            refuseSort(refusal, rc + ": " + e.getMessage(), BUSY_REFUSAL_NANOS);
+            return null;
+          }
+          keep = ResultCode.isConnectionUsable(rc);
+          if (rc == ResultCode.VIRTUAL_LIST_VIEW_ERROR && e instanceof LDAPSearchException failed) {
+            // OpenLDAP answers a window past the end with this error and the count: an empty page
+            // (a page number from before entries went away), not a refusal.
+            com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl past = null;
+            try {
+              past = com.unboundid.ldap.sdk.controls.VirtualListViewResponseControl.get(failed.getSearchResult());
+            } catch (LDAPException undecodable) {
+              // No count to go by: a refusal as any other.
+            }
+            if (past != null && past.getContentCount() > 0 && from >= past.getContentCount()) {
+              keep = past.getContextID() == null;
+              return new SortedPage(List.of(), past.getContentCount());
+            }
+          }
+          if (attempt == 1 && !keep && rc != ResultCode.TIMEOUT) {
+            log.debug("Sorted page of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
+            continue;
+          }
+          if (!refusedView(rc)) throw wrap(e);
+          // The attribute has no ordering rule (OpenLDAP's core schema gives none to cn, sn, uid,
+          // mail, title...): no search will sort on it.
+          refuseSort(rc == ResultCode.INAPPROPRIATE_MATCHING ? attributeKey : refusal, rc + ": " + e.getMessage(), SUPPORT_TTL_NANOS);
+          return null;
+        } finally {
+          if (keep) pool().releaseConnection(connection);
+          else pool().releaseDefunctConnection(connection);
+        }
+      }
+      int total = Math.max(0, view.getContentCount());
+      int position = view.getTargetPosition();
+      if (!result.getSearchEntries().isEmpty() && (total == 0 || position <= 0)) {
+        // Entries without a usable count or position: their place in the list is unknown.
+        refuseSort(refusal, "count " + view.getContentCount() + ", position " + position, SUPPORT_TTL_NANOS);
+        return null;
+      }
+      List<DirectoryEntry> entries = new ArrayList<>();
+      for (SearchResultEntry e : result.getSearchEntries()) {
+        // A directory asked for a window past the end may answer with the last entries instead.
+        if (position > from && position <= total && entries.size() < count) entries.add(toEntry(e));
+        position++;
+      }
+      return new SortedPage(entries, total);
+    });
+  }
+
+  /**
+   * Whether a sorted window failed because of the request (the controls, the attribute, a limit of
+   * the directory, its access rules) rather than the directory or the base: worth sorting otherwise.
+   */
+  private static boolean refusedView(ResultCode rc) {
+    if (!ResultCode.isConnectionUsable(rc)) return false;
+    return rc != ResultCode.TIMEOUT && rc != ResultCode.TIME_LIMIT_EXCEEDED && rc != ResultCode.NO_SUCH_OBJECT
+        && rc != ResultCode.INVALID_CREDENTIALS && rc != ResultCode.UNAVAILABLE && rc != ResultCode.CANCELED;
+  }
+
+  private volatile long lastRefusalLogged = System.nanoTime() - TimeUnit.MINUTES.toNanos(2);
+
+  /** How long a busy refusal is remembered: the lists the directory held may be let go soon. */
+  private static final long BUSY_REFUSAL_NANOS = TimeUnit.MINUTES.toNanos(1);
+
+  private void refuseSort(String key, String why, long forNanos) {
+    long now = System.nanoTime();
+    long minutes = Math.max(1, TimeUnit.NANOSECONDS.toMinutes(forNanos));
+    // At most one line a minute at INFO: every search text is a search of its own.
+    if (now - lastRefusalLogged > TimeUnit.MINUTES.toNanos(1)) {
+      lastRefusalLogged = now;
+      log.info("Directory {} refused a sorted page ({}); the portal sorts such searches itself for {} minute{}", settings.id(), why,
+          minutes, minutes == 1 ? "" : "s");
+    } else {
+      log.debug("Directory {} refused a sorted page ({})", settings.id(), why);
+    }
+    synchronized (refusedSorts) {
+      if (refusedSorts.size() >= MAX_REFUSED_SORTS) refusedSorts.clear();
+      refusedSorts.put(key, now + forNanos);
+    }
   }
 
   /** Change the entry's RDN (keeping its parent). Returns the new DN. */
@@ -586,9 +1024,42 @@ public class LdapDirectory implements AutoCloseable {
     });
   }
 
+  /**
+   * The bytes a binary attribute's values encode (base64, as {@link #toEntry} returns them;
+   * whitespace is ignored).
+   *
+   * @throws IllegalArgumentException when a value is not base64
+   */
+  public static byte[][] decode(String attribute, List<String> values) {
+    byte[][] out = new byte[values.size()][];
+    for (int i = 0; i < out.length; i++) out[i] = decodeValue(attribute, values.get(i));
+    return out;
+  }
+
+  /** One value of a binary attribute: its bytes. @throws IllegalArgumentException when it is not base64 */
+  public static byte[] decodeValue(String attribute, String value) {
+    try {
+      return Base64.getDecoder().decode(value.replaceAll("\\s+", ""));
+    } catch (IllegalArgumentException e) {
+      throw new IllegalArgumentException(attribute + " values are binary and must be base64-encoded", e);
+    }
+  }
+
+  /**
+   * A change of {@code values} as entries are read ({@link #toEntry}): for a binary attribute the
+   * bytes its base64 values encode, otherwise the text. The way to build a change from values read
+   * or typed, for {@link #modify} and {@link #modifyValues}.
+   *
+   * @throws IllegalArgumentException when a binary attribute's value is not base64
+   */
+  public static Modification modification(ModificationType type, String attribute, List<String> values) {
+    return isBinary(attribute) ? new Modification(type, attribute, decode(attribute, values))
+        : new Modification(type, attribute, values.toArray(String[]::new));
+  }
+
   /** Attributes whose values are binary (returned base64-encoded). */
   public static boolean isBinary(String attribute) {
-    String a = attribute.toLowerCase();
+    String a = attribute.toLowerCase(Locale.ROOT);
     int semi = a.indexOf(';');
     return BINARY_ATTRIBUTES.contains(a) || (semi > 0 && BINARY_ATTRIBUTES.contains(a.substring(0, semi)));
   }
@@ -596,9 +1067,9 @@ public class LdapDirectory implements AutoCloseable {
   static DirectoryEntry toEntry(Entry entry) {
     Map<String, List<String>> attributes = new LinkedHashMap<>();
     for (Attribute a : entry.getAttributes()) {
-      String name = a.getName().toLowerCase();
+      String name = a.getName().toLowerCase(Locale.ROOT);
       List<String> values = attributes.computeIfAbsent(name, k -> new ArrayList<>());
-      if (BINARY_ATTRIBUTES.contains(name) || BINARY_ATTRIBUTES.contains(a.getBaseName().toLowerCase())) {
+      if (isBinary(name)) {
         for (byte[] b : a.getValueByteArrays()) values.add(Base64.getEncoder().encodeToString(b));
       } else {
         values.addAll(List.of(a.getValues()));

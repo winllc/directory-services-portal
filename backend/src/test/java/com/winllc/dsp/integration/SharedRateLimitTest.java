@@ -3,6 +3,7 @@ package com.winllc.dsp.integration;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.winllc.dsp.SharedDatabaseSupport;
+import com.winllc.dsp.SharedDatabaseTest;
 import com.zaxxer.hikari.HikariDataSource;
 import java.util.ArrayList;
 import java.util.List;
@@ -16,13 +17,12 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
  * Per-client-address limits (failed API tokens, single sign-on starts) with the shared database
  * (PostgreSQL): counted in dsp_rate_limit, so they hold across replicas.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedRateLimitTest {
   HikariDataSource ds;
   JdbcTemplate jdbc;
@@ -31,8 +31,8 @@ class SharedRateLimitTest {
   void database() {
     ds = new HikariDataSource();
     ds.setJdbcUrl(SharedDatabaseSupport.newDatabase());
-    ds.setUsername(SharedDatabaseSupport.postgres().getUsername());
-    ds.setPassword(SharedDatabaseSupport.postgres().getPassword());
+    ds.setUsername(SharedDatabaseSupport.username());
+    ds.setPassword(SharedDatabaseSupport.password());
     Flyway.configure().dataSource(ds).load().migrate();
     jdbc = new JdbcTemplate(ds);
   }
@@ -48,8 +48,9 @@ class SharedRateLimitTest {
 
   @Test
   void theLimitHoldsAcrossReplicasPerKey() {
-    ApiRateLimiter a = replica();
-    ApiRateLimiter b = replica();
+    java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+    ApiRateLimiter a = new ApiRateLimiter(clock::get, jdbc);
+    ApiRateLimiter b = new ApiRateLimiter(clock::get, jdbc);
     int allowed = 0;
     for (int i = 0; i < 10; i++) {
       if ((i % 2 == 0 ? a : b).acquireShared("bad-token:192.0.2.1", 5) == 0) allowed++;
@@ -62,8 +63,9 @@ class SharedRateLimitTest {
     assertThat(b.acquireShared("bad-token:192.0.2.2", 5)).isZero();
     assertThat(b.acquireShared("sso-start:192.0.2.1", 5)).isZero();
 
-    // A minute later (the database's clock) the bucket is full again.
+    // A minute later (the database's clock, and the replicas', which remember the refusal) the bucket is full again.
     jdbc.update("UPDATE dsp_rate_limit SET updated_at = updated_at - interval '1 minute'");
+    clock.addAndGet(60_000_000_000L);
     allowed = 0;
     for (int i = 0; i < 10; i++) {
       if ((i % 2 == 0 ? a : b).acquireShared("bad-token:192.0.2.1", 5) == 0) allowed++;
@@ -101,6 +103,40 @@ class SharedRateLimitTest {
     } finally {
       pool.shutdownNow();
     }
+  }
+
+  @Test
+  void aRefusedKeyIsRefusedWithoutTheDatabaseUntilItHasATokenAgain() {
+    // DB-03: every refused request wrote the key's row; a flood of them on one address kept writing it.
+    java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+    java.util.concurrent.atomic.AtomicInteger statements = new java.util.concurrent.atomic.AtomicInteger();
+    JdbcTemplate counting = new JdbcTemplate(jdbc.getDataSource()) {
+      @Override
+      public <T> T queryForObject(String sql, org.springframework.jdbc.core.RowMapper<T> mapper, Object... args) {
+        statements.incrementAndGet();
+        return super.queryForObject(sql, mapper, args);
+      }
+    };
+    ApiRateLimiter a = new ApiRateLimiter(clock::get, counting);
+    for (int i = 0; i < 6; i++) a.acquireShared("bad-token:192.0.2.20", 6);
+    assertThat(statements.get()).isEqualTo(6);
+    long wait = a.acquireShared("bad-token:192.0.2.20", 6);
+    assertThat(wait).isBetween(1L, 10L);
+    for (int i = 0; i < 1_000; i++) assertThat(a.acquireShared("bad-token:192.0.2.20", 6)).isPositive();
+    assertThat(statements.get()).as("one statement for the first refusal, none for the next 1,000").isEqualTo(7);
+    // Another replica learns of the refusal from the database, once.
+    ApiRateLimiter b = new ApiRateLimiter(clock::get, counting);
+    assertThat(b.acquireShared("bad-token:192.0.2.20", 6)).isPositive();
+    assertThat(b.acquireShared("bad-token:192.0.2.20", 6)).isPositive();
+    assertThat(statements.get()).isEqualTo(8);
+    // A changed limit is asked of the database again.
+    assertThat(a.acquireShared("bad-token:192.0.2.20", 12)).isZero();
+    assertThat(statements.get()).isEqualTo(9);
+    // Ten seconds on, the bucket of 6 a minute has a token again: asked, and allowed.
+    jdbc.update("UPDATE dsp_rate_limit SET updated_at = updated_at - interval '10 seconds', per_minute = 6, tokens = 0");
+    clock.addAndGet(10_000_000_000L);
+    assertThat(a.acquireShared("bad-token:192.0.2.20", 6)).isZero();
+    a.sweep();
   }
 
   @Test

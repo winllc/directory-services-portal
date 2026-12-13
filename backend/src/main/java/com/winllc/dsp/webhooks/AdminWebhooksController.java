@@ -66,6 +66,9 @@ public class AdminWebhooksController {
         props.getWebhooks().getMaxAttempts());
   }
 
+  /** The longest a save waits for the URL's host name to resolve. */
+  static final java.time.Duration SAVE_LOOKUP_TIMEOUT = java.time.Duration.ofSeconds(5);
+
   private record Valid(String name, String url, List<String> events, List<String> definitionIds, boolean enabled) {}
 
   private Valid validate(WebhookRequest body) {
@@ -74,7 +77,8 @@ public class AdminWebhooksController {
     String url = body.url() == null ? "" : body.url().trim();
     try {
       URI uri = UrlGuard.parse(url);
-      service.guard().resolve(uri);
+      // Bounded, so a name server that never answers doesn't hold the request (HOOK-05).
+      service.guard().resolve(uri, SAVE_LOOKUP_TIMEOUT);
     } catch (UrlGuard.Refused e) {
       throw ApiException.badRequest("Invalid request", Map.of("url", e.getMessage()));
     }

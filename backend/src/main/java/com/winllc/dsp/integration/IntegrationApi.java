@@ -1,5 +1,8 @@
 package com.winllc.dsp.integration;
 
+import org.springframework.web.bind.annotation.RequestHeader;
+import org.springframework.http.HttpHeaders;
+import com.winllc.dsp.web.EntityTags;
 import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.license.LicensedFeature;
 import com.winllc.dsp.license.RequiresFeature;
@@ -151,7 +154,10 @@ public class IntegrationApi {
   @Tag(name = "Entries")
   @Operation(summary = "Search a directory's entries",
       description = "Scope entries:read. Every word of q must match one of the directory's search attributes (substring). "
-          + "Pages of up to 200; at most the first 1000 matches are returned (truncated is then true).")
+          + "Pages of up to 200. A directory that offers server-side sort and the virtual list view sorts and pages the whole search, "
+          + "and total counts every match. Otherwise the portal sorts the first LIST_SORT_MAX_ENTRIES matches (10,000) itself, and "
+          + "truncated is true when more matched (total is then how many were sorted). sort is an attribute the list shows or the "
+          + "form holds, or dn; any other sorts by the title attribute.")
   @GetMapping("/directories/{id}/entries")
   public EntryListResponse search(@AuthenticationPrincipal SessionUser owner, @PathVariable String id,
       @RequestParam(required = false) String q, @RequestParam(required = false) Integer page,
@@ -167,11 +173,12 @@ public class IntegrationApi {
   }
 
   @Tag(name = "Entries")
-  @Operation(summary = "Read one entry", description = "Scope entries:read.")
+  @Operation(summary = "Read one entry", description = "Scope entries:read. The entry's version is its `version` and the response's `ETag`: "
+      + "send it as `If-Match` when changing the entry to refuse overwriting a change made after you read it.")
   @GetMapping("/directories/{id}/entry")
-  public DirectoryEntry read(@AuthenticationPrincipal SessionUser owner, @PathVariable String id, @Parameter(description = "The entry's DN", required = true) @RequestParam(required = false) String dn) {
+  public ResponseEntity<DirectoryEntry> read(@AuthenticationPrincipal SessionUser owner, @PathVariable String id, @Parameter(description = "The entry's DN", required = true) @RequestParam(required = false) String dn) {
     token().require(ApiScope.ENTRIES_READ);
-    return entries.get(owner, definition(owner, id), dn(dn));
+    return EntityTags.withEtag(entries.get(owner, definition(owner, id), dn(dn)));
   }
 
   @Tag(name = "Entries")
@@ -184,12 +191,13 @@ public class IntegrationApi {
   }
 
   @Tag(name = "Entries")
-  @Operation(summary = "Change an entry", description = "Scope entries:write. Only the attributes given change; an empty list clears one.")
+  @Operation(summary = "Change an entry", description = "Scope entries:write. Only the attributes given change; an empty list clears one. "
+      + "With `If-Match` (the version or `ETag` read), the change is refused with 412 if the entry has changed since.")
   @PatchMapping("/directories/{id}/entry")
-  public DirectoryEntry update(@AuthenticationPrincipal SessionUser owner, @PathVariable String id, @Parameter(description = "The entry's DN", required = true) @RequestParam(required = false) String dn,
-      @Valid @RequestBody UpdateEntry body) {
+  public ResponseEntity<DirectoryEntry> update(@AuthenticationPrincipal SessionUser owner, @PathVariable String id, @Parameter(description = "The entry's DN", required = true) @RequestParam(required = false) String dn,
+      @RequestHeader(value = HttpHeaders.IF_MATCH, required = false) String ifMatch, @Valid @RequestBody UpdateEntry body) {
     token().require(ApiScope.ENTRIES_WRITE);
-    return entries.update(owner, definition(owner, id), dn(dn), body.values(), false);
+    return EntityTags.withEtag(entries.update(owner, definition(owner, id), dn(dn), body.values(), false, EntityTags.ifMatch(ifMatch)));
   }
 
   @Tag(name = "Entries")

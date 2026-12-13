@@ -52,9 +52,9 @@ function SelfEntry({ result, entry }: { result: SelfEntryResult; entry: Director
             update.reset();
             setEditing(false);
           }}
-          onSubmit={(values) =>
+          onSubmit={(values, expected) =>
             update.mutate(
-              { definitionId: definition.id, dn: entry.dn, values },
+              { definitionId: definition.id, dn: entry.dn, values, expected },
               {
                 onSuccess: () => {
                   toast.success('Your details were updated');

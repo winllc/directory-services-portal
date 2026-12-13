@@ -7,6 +7,7 @@ import com.enssolutions.license.JdbcLicenseStore;
 import com.enssolutions.license.LicenseManager;
 import com.enssolutions.license.LicenseVerifier;
 import com.winllc.dsp.SharedDatabaseSupport;
+import com.winllc.dsp.SharedDatabaseTest;
 import com.zaxxer.hikari.HikariDataSource;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -18,14 +19,13 @@ import org.flywaydb.core.api.MigrationVersion;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.jdbc.core.JdbcTemplate;
-import org.testcontainers.junit.jupiter.Testcontainers;
 
 /**
  * License state in the shared database (PostgreSQL): the first use imports the installation id from
  * the state directory, replicas share one id, and an upgraded database with nothing to import
  * refuses to make a new id.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class LicenseDatabaseTest {
   static final String PRODUCT = Licensing.PRODUCT;
   static final LicenseVerifier VERIFIER = LicenseVerifier.trusting("MCowBQYDK2VwAyEA6kpsY+KcUgq+9VB7Ey7F+ZVHdq6+vnuSQh7qaRRG0iw=");
@@ -35,8 +35,8 @@ class LicenseDatabaseTest {
   static HikariDataSource database(String target) {
     HikariDataSource ds = new HikariDataSource();
     ds.setJdbcUrl(SharedDatabaseSupport.newDatabase());
-    ds.setUsername(SharedDatabaseSupport.postgres().getUsername());
-    ds.setPassword(SharedDatabaseSupport.postgres().getPassword());
+    ds.setUsername(SharedDatabaseSupport.username());
+    ds.setPassword(SharedDatabaseSupport.password());
     var config = Flyway.configure().dataSource(ds);
     if (target != null) config.target(MigrationVersion.fromVersion(target));
     config.load().migrate();

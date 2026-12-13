@@ -226,6 +226,9 @@ package_native() {
       -e 's|"\${DSP_FORWARDED_HOST}"|"$http_host"|' \
       -e 's|\${DSP_MAX_BODY_SIZE}|5m|' \
       -e 's|\${DSP_REAL_IP}|# WEB_TRUSTED_PROXIES in portal.env: none (install.sh writes them here)|' \
+      -e 's|(WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh)|(60 a minute, as the container default)|' \
+      -e 's|^\${DSP_SIGN_IN_ZONE}$|limit_req_zone $binary_remote_addr zone=dsp_sign_in:10m rate=60r/m;|' \
+      -e 's|\${DSP_SIGN_IN_LIMIT}|limit_req zone=dsp_sign_in burst=60 nodelay; limit_req_status 429;|' \
       -e 's|CSP is only reported with ENS_CSP_REPORT_ONLY=true (see entrypoint.sh)|CSP is only reported with the header name Content-Security-Policy-Report-Only|' \
       -e '/X509_EDGE_TERMINATION, see entrypoint.sh/d' \
       "$ROOT/web/nginx/templates/default.conf.template" | cat -s > "$dir/nginx/directory-services-portal.conf"

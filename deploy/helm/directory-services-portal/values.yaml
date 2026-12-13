@@ -69,7 +69,9 @@ api:
   podDisruptionBudget:
     minAvailable: 1
 
-  # JVM options for the API (the image's entrypoint passes JAVA_OPTS to java).
+  # JVM options for the API (the image's entrypoint passes JAVA_OPTS to java). The chart adds
+  # -XX:+ExitOnOutOfMemoryError (a JVM out of heap stops and the pod restarts) unless these options
+  # mention OutOfMemoryError themselves, e.g. -XX:-ExitOnOutOfMemoryError to turn it off.
   javaOpts: "-XX:MaxRAMPercentage=75.0"
   # JAVA_TOOL_OPTIONS (env.template: extra JVM options). Printed by the JVM at startup, so never
   # put a password here; use ldap.truststore for an LDAPS trust store.
@@ -106,11 +108,22 @@ api:
     readOnlyRootFilesystem: true
     runAsNonRoot: true
 
+  # Seconds a stopping pod goes on serving before the API is told to stop: time for the Service's
+  # endpoints and the ingress controller to stop sending it requests. Without it, a rolling update
+  # answers a few requests with 502 while they catch up. 0: none.
+  preStopDelaySeconds: 5
+  # How long Kubernetes waits for the pod to stop before killing it: preStopDelaySeconds, then up
+  # to 30 s for requests in progress to finish (the API's graceful shutdown) and the rest of its
+  # shutdown (the system.stopped audit event, closing connections).
+  terminationGracePeriodSeconds: 45
+
   # Spring Boot's probes, no license or sign-in needed: liveness (the API itself) for the startup
   # and liveness probes, readiness (the directory answers, the audit log is writable, the data disk
   # has room) for the readiness probe. On the management port with metrics.enabled
   # (/actuator/health/liveness, /readiness), else on 3001 (/livez, /readyz). The startup probe
-  # allows 3 minutes for the first start (configuration seeding, audit store check).
+  # allows 3 minutes for the first start (configuration seeding, audit store check). Converting
+  # original audit files and the first import of the audit files into the database run after it
+  # has passed, while readiness is down, so they may take longer.
   startupProbe:
     enabled: true
     initialDelaySeconds: 10
@@ -182,6 +195,11 @@ web:
     readOnlyRootFilesystem: true
     runAsNonRoot: true
 
+  # As api.preStopDelaySeconds: a stopping pod goes on serving while the ingress controller
+  # catches up. Then nginx stops gracefully, finishing the requests in progress.
+  preStopDelaySeconds: 5
+  terminationGracePeriodSeconds: 40
+
   # GET / on 8080 (or HTTPS on 8443 with tls.enabled).
   livenessProbe:
     enabled: true
@@ -200,6 +218,10 @@ web:
   # failed API tokens, the sign-in lockout) count them together. List only proxies: X-Forwarded-For
   # from a listed address is believed.
   trustedProxies: []
+  # WEB_SIGN_IN_LIMIT_PER_MINUTE: sign-in requests (login, certificate, consent) per client address
+  # a minute that the web tier passes to the API; 0 = no limit here. Keep it at least twice
+  # server.login.rateLimitPerMinute, so the API (which audits refusals) normally answers first.
+  signInLimitPerMinute: 60
 
   extraEnv: []
   extraEnvFrom: []
@@ -251,6 +273,9 @@ database:
   poolSize: 10
   # How soon a configuration change made on one replica is seen by the others.
   configRefresh: 2s
+  # Longest a database statement may run (DSP_DATABASE_STATEMENT_TIMEOUT); a transaction left
+  # idle ends after twice this. 0: no limits.
+  statementTimeout: 30s
 
 # --- Single sign-on (SSO_*) ---------------------------------------------------------------------
 # OpenID Connect and SAML 2.0, each off until configured; password and certificate sign-in work as
@@ -353,6 +378,11 @@ ldap:
   tlsRejectUnauthorized: true
   timeoutMs: 10000
   poolSize: 10
+  # The list view of a directory: sorted and paged by a directory that offers server-side sort and
+  # the virtual list view (LIST_SERVER_SORT); otherwise the portal sorts up to listSortMaxEntries
+  # matches itself (LIST_SORT_MAX_ENTRIES).
+  listServerSort: true
+  listSortMaxEntries: 10000
   # Service account used for all directory operations (the portal enforces its own permissions).
   bindDn: cn=portal,ou=system,dc=example,dc=com
   # The bind password: inline (rendered into the chart's Secret) or from an existing Secret,
@@ -439,9 +469,13 @@ server:
   groupRefreshInterval: 5m
   # LOGIN_MAX_FAILURES / LOGIN_LOCKOUT_WINDOW: failed password sign-ins per user name and address
   # before further attempts are refused, and the window they are counted in.
+  # LOGIN_RATE_LIMIT_PER_MINUTE: sign-in attempts (password, certificate, consent) per client
+  # address (an IPv6 /64) a minute, whatever the user name; 0 = no limit. Behind a proxy set
+  # web.trustedProxies, or every user shares the proxy's limit.
   login:
     maxFailures: 8
     lockoutWindow: 15m
+    rateLimitPerMinute: 30
   # ENS_COOKIE_SECURE. "auto": true when browsers use HTTPS (tls.enabled, ingress.tls or an
   # edge/passthrough/reencrypt route), else false. Or true / false.
   cookieSecure: auto
@@ -507,6 +541,9 @@ audit:
   # ENS_AUDIT_STDOUT: each event as one JSON line on the API's stdout (kubectl logs, log collectors).
   stdout: true
   # ENS_AUDIT_FILE: a rolling file under /var/log/ens for a log forwarder (sidecar) to read.
+  # {host} in the path is replaced with the pod's name: with persistence shared by several pods
+  # (more than one replica, or a rolling update), each needs a file of its own, e.g.
+  # /var/log/ens/directory-portal/audit-{host}.jsonl, read by the forwarder as audit-*.jsonl.
   file:
     enabled: false
     path: /var/log/ens/directory-portal/audit.jsonl
@@ -593,6 +630,9 @@ x509:
     # a warning. Empty: open while mode is empty, closed once mode is set.
     fail: ""
     cache: 10m
+    # Hosts of certificates' OCSP responders and CRL distribution points that may be loopback
+    # addresses (a list, or ";"-separated). ocspResponderUrl always may.
+    allowedHosts: []
     # Egress for OCSP and CRL fetches, with networkPolicy.enabled and a mode other than off (empty
     # included).
     egress:
@@ -687,7 +727,8 @@ integrations:
     # API_RATE_LIMIT_PER_MINUTE: requests per minute per API token, unless the token sets its own
     # (counted per API replica).
     rateLimitPerMinute: 120
-    # API_TOKEN_MAX_DAYS: the longest lifetime an administrator may give a token.
+    # API_TOKEN_MAX_DAYS: the longest lifetime an administrator may give a token (an audit pull
+    # token too).
     maxTokenDays: 365
   webhooks:
     # WEBHOOKS_ENABLED: false stops sending and creating webhooks; queued deliveries stay queued,
@@ -721,8 +762,12 @@ integrations:
   # mode). Off while url or the token is empty. systems maps directory ids to governance system
   # ids ("*" for every directory). The token is a console API token with governance:delegate.
   governance:
-    # GOVERNANCE_URL, e.g. https://syncd.example.com
+    # GOVERNANCE_URL, e.g. https://syncd.example.com. Must be https: the API refuses to start
+    # with an http address other than loopback, unless allowHttp is true.
     url: ""
+    # GOVERNANCE_ALLOW_HTTP: accept an http url, where something else (a service mesh) encrypts
+    # the traffic; the token and requests are otherwise sent unencrypted.
+    allowHttp: false
     # GOVERNANCE_PORTAL_URL: where people follow their requests (default: url).
     portalUrl: ""
     # GOVERNANCE_SYSTEMS, e.g. {"*": "8d2c...-uuid"}

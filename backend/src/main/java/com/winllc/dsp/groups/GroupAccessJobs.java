@@ -13,8 +13,9 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 /**
- * Group access's scheduled work: closing the requests nobody answered in time, and removing the
- * members whose end date has passed. With the shared database one replica runs each at a time (a
+ * Group access's scheduled work: closing the requests nobody answered in time, following
+ * governed requests' decisions in the governance console, and removing the members whose end date
+ * has passed. With the shared database one replica runs each at a time (a
  * cluster lock), and each request or membership is closed by one caller only. Like the portal's other scheduled work it pauses while the license is not in full
  * effect or doesn't cover group access.
  */
@@ -53,6 +54,19 @@ public class GroupAccessJobs {
     });
   }
 
+  /** Governed requests follow the console's decisions even when nobody opens "My requests" (GRP-05). */
+  @Scheduled(fixedDelay = 15 * 60_000, initialDelay = 4 * 60_000)
+  void scheduledGovernedRefresh() {
+    cluster.runLocked("governed-request-refresh", Duration.ofMinutes(10), Duration.ofMinutes(1), () -> {
+      try {
+        int n = refreshRequests(Instant.now());
+        if (n > 0) log.info("Closed {} governed group access request(s) the governance console had decided or no longer has", n);
+      } catch (RuntimeException e) {
+        log.error("Could not refresh governed group access requests: {}", LogSafe.of(e.getMessage()));
+      }
+    });
+  }
+
   /** Hourly: end dates are whole days, so a membership ends within the hour after its last day (UTC). */
   @Scheduled(fixedDelay = 60 * 60_000, initialDelay = 3 * 60_000)
   void scheduledMembershipExpiry() {
@@ -69,6 +83,11 @@ public class GroupAccessJobs {
   /** Removes the members whose end date has passed at {@code now} (see {@link GroupService#expireMemberships}); nothing while the license pauses jobs. */
   public int expireMemberships(Instant now) {
     return licensed() ? groups.expireMemberships(now) : 0;
+  }
+
+  /** Brings governed requests in step with the console (see {@link GroupService#refreshRequests}); nothing while the license pauses jobs. */
+  public int refreshRequests(Instant now) {
+    return licensed() ? groups.refreshRequests(now) : 0;
   }
 
   /** Expires the requests due at {@code now} (see {@link GroupService#expireRequests}); nothing while the license pauses jobs. */

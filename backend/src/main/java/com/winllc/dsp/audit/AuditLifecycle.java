@@ -7,6 +7,7 @@ import jakarta.annotation.PreDestroy;
 import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -98,6 +99,28 @@ public class AuditLifecycle {
   }
 
   /**
+   * Records {@code audit.retention-blocked} when the oldest event kept is older than the cutoff
+   * (AUD-11): an output that stopped delivering, or a long run of events stamped ahead of their
+   * time, used to stop retention without a word while the store kept growing.
+   */
+  private void reportIfBlocked(String cut, long delivered) {
+    AuditStore store = audit.store();
+    AuditStore.Stored oldest = store.first();
+    if (oldest == null || oldest.time() == null || oldest.time().compareTo(cut) >= 0 || oldest.seq() >= store.headSeq()) return;
+    List<String> behind = delivery.behind(oldest.seq());
+    String why = oldest.seq() > delivered && !behind.isEmpty()
+        ? "Events older than the retention period are kept because " + String.join(" and ", behind)
+            + (behind.size() == 1 ? " has" : " have") + " not delivered them."
+        : "Events older than the retention period are kept because events recorded after them carry later times"
+            + " (the clock was ahead when they were recorded).";
+    log.warn("Audit retention is blocked at seq {} ({}): {}", oldest.seq(), oldest.time(), why);
+    audit.event("audit.retention-blocked").system().target("audit-log", Licensing.PRODUCT, "Audit log")
+        .detail("oldestSeq", oldest.seq()).detail("oldestTime", oldest.time()).detail("deliveredSeq", delivered)
+        .detail("outputsBehind", behind.isEmpty() ? null : String.join(",", behind))
+        .detail("retentionDays", props.getRetentionDays()).failed(why);
+  }
+
+  /**
    * Deletes events older than {@code cutoff} that every enabled output has delivered, never the
    * newest one; records {@code audit.pruned} (when anything went) and {@code job.completed}.
    */
@@ -115,6 +138,7 @@ public class AuditLifecycle {
       }
       audit.event("job.completed").system().target("job", "audit-retention", "Audit retention")
           .detail("count", p.count()).detail("durationMs", (System.nanoTime() - began) / 1_000_000).success();
+      reportIfBlocked(cut, delivered);
       return p;
     } catch (IOException | RuntimeException e) {
       log.error("Audit retention failed: {}", e.getMessage(), e);

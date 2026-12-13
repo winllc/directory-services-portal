@@ -84,6 +84,45 @@ class JobsTest extends ApiTestSupport {
   }
 
   @Test
+  void aResultIsShownOnlyWhileItsDirectoriesCanStillBeRead() throws Exception {
+    Client bob = login("bob"); // reads the partners directory through a grant of his own
+    Map<String, Object> body = Map.of("widgets", List.of(Map.of("id", "n", "title", "Partners", "definitionId", "def-partners", "kind", "count",
+        "chart", "stat")));
+    MvcResult started = bob.post("/api/metrics/evaluate", body);
+    assertThat(status(started)).isEqualTo(202);
+    String id = body(started).get("job").get("id").asString();
+    assertThat(body(started).get("job").get("reads").get(0).asString()).isEqualTo("def-partners");
+    assertThat(awaitResult(bob, started).get("n").get("result").get("total").asLong()).isPositive();
+
+    store.update(d -> {
+      d.grants.removeIf(g -> g.id().equals("g-bob-partners"));
+      return null;
+    });
+    // From the job list: refused, not the result computed while he could read the directory.
+    MvcResult fetched = bob.get("/api/jobs/" + id + "/result");
+    assertThat(status(fetched)).isEqualTo(403);
+    assertThat(body(fetched).get("error").asString()).contains("no longer have access");
+    // Asking again doesn't reuse it either (it would have, for the next 15 minutes): the chart is refused.
+    JsonNode again = awaitResult(bob, bob.post("/api/metrics/evaluate", body));
+    assertThat(again.get("n").get("forbidden").asBoolean()).isTrue();
+    assertThat(again.get("n").get("result")).isNull();
+    for (JsonNode j : body(bob.get("/api/jobs"))) bob.del("/api/jobs/" + j.get("id").asString());
+  }
+
+  @Test
+  void anAnalysisResultIsForAdministratorsOnly() throws Exception {
+    SessionUser former = new SessionUser("alice", ALICE, "Alice", null, List.of(), false, "password", null);
+    Job job = jobs.submit(former, new JobService.Spec("analysis", "Quality", new Job.Target("analysis", "an-1"), "/admin/analysis/an-1", null,
+        JobService.Pool.ANALYSIS, null), () -> "summary");
+    for (int i = 0; i < 200 && !job.status().finished(); i++) Thread.sleep(50);
+    assertThat(job.status()).isEqualTo(Job.Status.SUCCEEDED);
+    // Started while Alice was an administrator, say: now that she isn't, its result is out of reach.
+    Client alice = login("alice");
+    assertThat(status(alice.get("/api/jobs/" + job.view().id() + "/result"))).isEqualTo(403);
+    alice.del("/api/jobs/" + job.view().id());
+  }
+
+  @Test
   void overviewsAndDashboardsAnswerWithTheirJob() throws Exception {
     Client admin = login("admin");
     MvcResult overview = admin.get("/api/metrics/overview/staff?refresh=true");

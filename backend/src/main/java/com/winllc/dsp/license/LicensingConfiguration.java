@@ -1,9 +1,13 @@
 package com.winllc.dsp.license;
 
+import com.enssolutions.license.JdbcLicenseStore;
 import com.enssolutions.license.LicenseCheck;
 import com.enssolutions.license.LicenseManager;
 import com.enssolutions.license.LicenseVerifier;
+import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Instant;
+import java.util.Map;
 import java.util.Optional;
 import javax.sql.DataSource;
 import org.slf4j.Logger;
@@ -29,7 +33,8 @@ import org.springframework.web.servlet.config.annotation.WebMvcConfigurer;
  * Spring Boot's build-info.
  *
  * <p>Every {@code /api} request goes through {@link LicenseInterceptor}, except sign-in/out
- * ({@code /api/auth/**}), {@code /api/info}, {@code /api/health}, the license endpoints and the
+ * ({@code /api/auth/**}), {@code /api/info}, {@code /api/health}, the license endpoints (with the
+ * recorded clock time's reset) and the
  * audit trail (the admin audit page's API and the SIEM pull API {@code /api/audit/events}), which
  * must stay available while the portal is unlicensed or read-only.
  */
@@ -39,6 +44,7 @@ public class LicensingConfiguration implements WebMvcConfigurer {
 
   /** Reachable whatever the license says. */
   static final String[] OPEN_PATHS = {"/api/auth/**", "/api/info", "/api/health", "/api/license", "/api/admin/license",
+      "/api/admin/license/clock-reset",
       "/api/admin/audit", "/api/admin/audit/**", "/api/audit/**",
       "/api/v1/openapi", "/api/v1/openapi.yaml"};
 
@@ -60,17 +66,38 @@ public class LicensingConfiguration implements WebMvcConfigurer {
    * (DSP_DATABASE_URL): the license state in its tables, shared by every replica; the first use
    * imports the installation id, the revisions seen and the license from ENS_LICENSE_STATE_DIR and
    * ENS_LICENSE_FILE, so an existing installation keeps its id ({@link LicenseStateGuard} refuses
-   * to start where it would get a new one instead).
+   * to start where it would get a new one instead). The database store records the latest time
+   * seen no further than an hour past the database's clock ({@link ClockBoundLicenseStore}, LIC-01).
+   *
+   * <p>A factory, because {@link Licensing} makes a new manager after the recorded time is reset.
    */
   @Bean
-  LicenseManager licenseManager(ObjectProvider<DataSource> dataSource) {
+  LicenseManagerFactory licenseManagerFactory(ObjectProvider<DataSource> dataSource) {
     Optional<Instant> released = releaseDate();
     LicenseVerifier verifier = LicenseVerifier.trusting(EnsKeys.PUBLIC_KEYS);
     DataSource shared = dataSource.getIfAvailable();
-    if (shared == null) return LicenseManager.fromEnvironment(Licensing.PRODUCT, verifier, released);
+    if (shared == null) return () -> LicenseManager.fromEnvironment(Licensing.PRODUCT, verifier, released);
     LicenseStateGuard.check(shared, Licensing.PRODUCT, System.getenv());
+    Map<String, String> env = System.getenv();
+    // As LicenseManager.fromEnvironment(..., dataSource), with the store held to the database's clock.
+    Path licenseFile = Path.of(env.getOrDefault("ENS_LICENSE_FILE", "/etc/ens/" + Licensing.PRODUCT + ".lic"));
+    Path stateDir = Path.of(env.getOrDefault("ENS_LICENSE_STATE_DIR", "/var/lib/ens/" + Licensing.PRODUCT));
+    Optional<String> environmentLicense = Optional.ofNullable(env.get("ENS_LICENSE"));
     // The pool itself, not a transaction-aware proxy: the store manages its own transactions.
-    return LicenseManager.fromEnvironment(Licensing.PRODUCT, verifier, released, shared);
+    return () -> new LicenseManager(Licensing.PRODUCT, verifier,
+        new ClockBoundLicenseStore(new JdbcLicenseStore(shared, Licensing.PRODUCT).importingFileStateOnFirstUse(licenseFile, stateDir),
+            shared, Licensing.PRODUCT),
+        released, Clock.systemUTC(), environmentLicense);
+  }
+
+  @Bean
+  LicenseManager licenseManager(LicenseManagerFactory factory) {
+    return factory.create();
+  }
+
+  @Bean
+  LicenseClock licenseClock() {
+    return new LicenseClock(Clock.systemUTC(), releaseDate());
   }
 
   @Override

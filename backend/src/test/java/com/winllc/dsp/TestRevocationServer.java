@@ -33,6 +33,9 @@ final class TestRevocationServer implements AutoCloseable {
   final Set<BigInteger> revoked = ConcurrentHashMap.newKeySet();
   final AtomicInteger ocspRequests = new AtomicInteger();
   final AtomicInteger crlRequests = new AtomicInteger();
+  final AtomicInteger brokenRequests = new AtomicInteger();
+  /** How long each answer is held back (a slow responder). */
+  volatile long delayMs;
   volatile X509CRL crl;
   private final TestCertificates.Ca ca;
   private final HttpServer server;
@@ -42,6 +45,14 @@ final class TestRevocationServer implements AutoCloseable {
     server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
     server.createContext("/ocsp", this::ocsp);
     server.createContext("/crl", this::crl);
+    server.createContext("/broken", e -> {
+      brokenRequests.incrementAndGet();
+      try (e) {
+        e.sendResponseHeaders(500, -1);
+      }
+    });
+    // Answers in parallel, as a real responder does.
+    server.setExecutor(java.util.concurrent.Executors.newCachedThreadPool());
     server.start();
   }
 
@@ -49,8 +60,17 @@ final class TestRevocationServer implements AutoCloseable {
     return "http://127.0.0.1:" + server.getAddress().getPort() + path;
   }
 
+  private void pause() {
+    try {
+      if (delayMs > 0) Thread.sleep(delayMs);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    }
+  }
+
   private void ocsp(HttpExchange exchange) throws IOException {
     ocspRequests.incrementAndGet();
+    pause();
     try (exchange) {
       OCSPReq request = new OCSPReq(exchange.getRequestBody().readAllBytes());
       Instant now = Instant.now();
@@ -72,6 +92,7 @@ final class TestRevocationServer implements AutoCloseable {
 
   private void crl(HttpExchange exchange) throws IOException {
     crlRequests.incrementAndGet();
+    pause();
     try (exchange) {
       if (crl == null) {
         exchange.sendResponseHeaders(404, -1);

@@ -40,14 +40,18 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.Base64;
+import java.util.Collection;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
-import java.util.function.Function;
 import java.util.function.Supplier;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
@@ -64,7 +68,13 @@ public class EntryService {
   /** Attributes that are never returned to clients, by name and by their standard OIDs. */
   private static final Set<String> HIDDEN = Set.of("userpassword", "unicodepwd", "sambantpassword", "sambalmpassword", "krbprincipalkey",
       "2.5.4.35", "1.2.840.113556.1.4.90", "1.3.6.1.4.1.7165.2.1.25", "1.3.6.1.4.1.7165.2.1.24", "2.16.840.1.113719.1.301.4.9.1");
-  private static final int LIST_LIMIT = 1000;
+  /** The order of list searches the portal sorted itself, so paging through them doesn't search again. */
+  private final EntryListCache lists;
+  /** Whether a directory that offers server-side sort and virtual list view sorts and cuts lists (LIST_SERVER_SORT). */
+  private final boolean serverSort;
+  /** Most matches the portal reads to sort a list itself (LIST_SORT_MAX_ENTRIES). */
+  private final int sortMax;
+  private static final java.util.regex.Pattern SPACES = java.util.regex.Pattern.compile("\\s+");
   /** Most new values of one directory-backed drop down a save looks up (each may be a directory search). */
   static final int MAX_NEW_VALUES = 5_000;
   /** Group member attributes: changed value by value, never replaced as a whole (see {@link #changeValues}). */
@@ -83,7 +93,12 @@ public class EntryService {
   public record ListQuery(String q, Integer page, Integer pageSize, String sort, String order) {}
 
   public EntryService(Directories directories, ConfigStore store, SchemaService schema, AuditLog audit, DirectoryOptions options,
-      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events) {
+      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events, EntryListCache lists,
+      @Value("${portal.entries.server-sort:true}") boolean serverSort,
+      @Value("${portal.entries.sort-max-entries:10000}") int sortMax) {
+    this.lists = lists;
+    this.serverSort = serverSort;
+    this.sortMax = Math.max(1, sortMax);
     this.directories = directories;
     this.events = events;
     this.meters = meters;
@@ -100,7 +115,7 @@ public class EntryService {
 
   /** Password-like attributes that are never returned, aggregated or searched on. */
   public static boolean isHidden(String attribute) {
-    String a = attribute.toLowerCase();
+    String a = attribute.toLowerCase(Locale.ROOT);
     int semi = a.indexOf(';');
     return HIDDEN.contains(a) || (semi > 0 && HIDDEN.contains(a.substring(0, semi)));
   }
@@ -139,6 +154,15 @@ public class EntryService {
         .filter(d -> d.id().equals(idOrSlug) || d.slug().equals(idOrSlug))
         .findFirst()
         .orElseThrow(() -> ApiException.notFound("Directory definition not found"));
+  }
+
+  /** Whether the directory's schema gives {@code attribute} the Generalized Time syntax (dates are then written as one). */
+  public boolean isGeneralizedTime(DirectoryDefinition def, String attribute) {
+    try {
+      return Dates.GENERALIZED_TIME_SYNTAX.equals(schema.mergedIndex(def.directory()).syntax(attribute));
+    } catch (RuntimeException e) {
+      return false; // no schema: the current value's form decides
+    }
   }
 
   public FormDefinition form(DirectoryDefinition def) {
@@ -241,14 +265,15 @@ public class EntryService {
     List<String> all = new ArrayList<>(List.of("objectClass", def.titleAttribute()));
     all.addAll(def.listAttributes());
     form.fields().forEach(f -> all.add(f.attribute()));
-    for (String a : all) if (a != null) set.putIfAbsent(a.toLowerCase(), a);
+    for (String a : all) if (a != null) set.putIfAbsent(a.toLowerCase(Locale.ROOT), a);
     return new ArrayList<>(set.values());
   }
 
   private static DirectoryEntry sanitize(DirectoryEntry e) {
     Map<String, List<String>> attrs = new LinkedHashMap<>();
     e.attributes().forEach((k, v) -> {
-      if (!HIDDEN.contains(k.toLowerCase())) attrs.put(k.toLowerCase(), v);
+      // isHidden: also with an attribute option (userPassword;x), which a directory may return.
+      if (!isHidden(k)) attrs.put(k.toLowerCase(Locale.ROOT), v);
     });
     return new DirectoryEntry(e.dn(), attrs);
   }
@@ -353,7 +378,11 @@ public class EntryService {
     Filter filter = baseFilter(def, form);
     String q = query == null ? "" : query.trim();
     if (q.isEmpty()) return filter;
-    List<String> attrs = def.searchAttributes().isEmpty() ? List.of(def.titleAttribute()) : def.searchAttributes();
+    // Never a password attribute (one saved before definitions refused it): the search would test its values.
+    List<String> attrs = (def.searchAttributes().isEmpty() ? List.of(def.titleAttribute()) : def.searchAttributes()).stream()
+        .filter(a -> !isHidden(a)).toList();
+    // Nothing to search: no match (not the empty OR filter, which not every directory accepts).
+    if (attrs.isEmpty()) return Filter.createANDFilter(filter, Filter.createNOTFilter(Filter.createPresenceFilter("objectClass")));
     List<Filter> terms = new ArrayList<>(List.of(filter));
     // Every term must match at least one searchable attribute (substring match).
     for (String term : Arrays.stream(q.split("\\s+")).limit(5).toList()) {
@@ -378,29 +407,134 @@ public class EntryService {
     }).truncated();
   }
 
+  /**
+   * One page of the definition's entries matching {@code q}, sorted (ENT-08). A directory that
+   * offers server-side sort and the virtual list view sorts the whole search and returns only the
+   * page, with its count of every match as the total. Otherwise (or when the directory refuses the
+   * sort for this search, or the search also matches the base entry) the portal reads the sort
+   * attribute of up to {@link #sortMax} matches, sorts them, keeps that order for the pages after
+   * the first ({@link EntryListCache}), and reads each page's entries; {@code truncated} then says
+   * that more entries matched than were sorted.
+   *
+   * <p>Only the attributes the definition shows or its form holds (never a secret) and {@code dn}
+   * sort; any other sort attribute sorts by the title attribute.
+   */
   public EntryListResponse list(SessionUser user, DirectoryDefinition def, ListQuery query) {
     require(user, def, AccessLevel.READ);
     FormDefinition form = form(def);
     Filter filter = searchFilter(def, form, query.q());
-    Set<String> attrs = new LinkedHashSet<>(List.of("objectClass", def.titleAttribute()));
-    attrs.addAll(def.listAttributes());
-    LdapDirectory.Result result = ldap(def).search(def.baseDn(), scope(def.scope()), filter, LIST_LIMIT, new ArrayList<>(attrs));
-
-    String sortAttr = (query.sort() == null || query.sort().isBlank() ? def.titleAttribute() : query.sort()).toLowerCase();
-    Function<DirectoryEntry, String> key = e -> ("dn".equals(sortAttr) ? e.dn() : e.values(sortAttr).stream().findFirst().orElse("")).toLowerCase();
-    Comparator<DirectoryEntry> cmp = Comparator.comparing(key);
-    if ("desc".equals(query.order())) cmp = cmp.reversed();
-    List<DirectoryEntry> sorted = result.entries().stream()
-        .filter(e -> !Dns.equal(e.dn(), def.baseDn()))
-        .map(EntryService::sanitize)
-        .sorted(cmp)
-        .toList();
-
+    String sortAttr = sortAttribute(def, form, query.sort());
+    boolean desc = "desc".equals(query.order());
     int pageSize = Math.min(Math.max(query.pageSize() == null ? 25 : query.pageSize(), 1), 200);
     int page = Math.max(query.page() == null ? 1 : query.page(), 1);
-    int from = Math.min((page - 1) * pageSize, sorted.size());
-    int to = Math.min(from + pageSize, sorted.size());
-    return new EntryListResponse(sorted.subList(from, to), sorted.size(), page, pageSize, result.truncated());
+    int from = (int) Math.min(Integer.MAX_VALUE - 200L, (page - 1L) * pageSize);
+    Set<String> attrs = new LinkedHashSet<>(List.of("objectClass", def.titleAttribute()));
+    attrs.addAll(def.listAttributes());
+    List<String> wanted = new ArrayList<>(attrs);
+    LdapDirectory ldap = ldap(def);
+    SearchScope scope = scope(def.scope());
+
+    // A search the portal sorted keeps its order for the pages after the first.
+    EntryListCache.Key cacheKey = new EntryListCache.Key(user.key(), def, filter.toString(), sortAttr, desc ? "desc" : "asc");
+    EntryListCache.Sorted kept = page > 1 ? lists.get(cacheKey) : null;
+    if (kept == null && serverSort && !"dn".equals(sortAttr) && ldap.supportsSortedPages() && baseOutside(ldap, def, scope, filter)) {
+      LdapDirectory.SortedPage sorted = ldap.sortedPage(def.baseDn(), scope, filter, sortAttr, desc, from, pageSize, wanted);
+      if (sorted != null) {
+        listed("directory");
+        return new EntryListResponse(sorted.entries().stream().map(EntryService::sanitize).toList(), sorted.total(), page, pageSize, false);
+      }
+    }
+    if (kept == null) {
+      kept = sortHere(ldap, def, scope, filter, sortAttr, desc);
+      lists.put(cacheKey, kept.dns(), kept.truncated(), directoryId(def));
+    }
+    listed("portal");
+    List<String> order = kept.dns();
+    List<String> window = order.subList(Math.min(from, order.size()), Math.min(from + pageSize, order.size()));
+    Map<String, DirectoryEntry> found = window.isEmpty() ? Map.of() : ldap.findByDn(window, filter, wanted);
+    List<DirectoryEntry> entries = new ArrayList<>(window.size());
+    for (String dn : window) {
+      // An entry deleted or changed out of the search since the order was read is left out.
+      DirectoryEntry e = found.get(LdapDirectory.normalDn(dn));
+      if (e != null) entries.add(sanitize(e));
+    }
+    return new EntryListResponse(entries, order.size(), page, pageSize, kept.truncated());
+  }
+
+  private void listed(String sortedBy) {
+    if (meters != null) {
+      Counter.builder("ens.dsp.entry.list.pages").description("Entry list pages, by who sorted them (directory or portal)")
+          .tag("sorted", sortedBy).register(meters).increment();
+    }
+  }
+
+  /**
+   * The attribute a list sorts on (lower case): the requested one when the definition shows it or
+   * its form holds it and it isn't secret, or {@code dn}; otherwise the title attribute. Sorting on
+   * any other attribute would let a reader learn the order of values the list doesn't show.
+   */
+  private static String sortAttribute(DirectoryDefinition def, FormDefinition form, String requested) {
+    String title = def.titleAttribute().toLowerCase(Locale.ROOT);
+    if (requested == null || requested.isBlank()) return title;
+    String wanted = requested.toLowerCase(Locale.ROOT);
+    if ("dn".equals(wanted)) return wanted;
+    for (String a : returnAttributes(def, form)) {
+      if (a.toLowerCase(Locale.ROOT).equals(wanted) && !isHidden(a)) return wanted;
+    }
+    return title;
+  }
+
+  /**
+   * Whether the search cannot return its base entry (which the list leaves out), so that a window
+   * the directory cuts holds only entries of the list: always for a one-level search, otherwise
+   * checked (and remembered for a minute).
+   */
+  private boolean baseOutside(LdapDirectory ldap, DirectoryDefinition def, SearchScope scope, Filter filter) {
+    if (scope == SearchScope.ONE) return true;
+    EntryListCache.Search search = new EntryListCache.Search(def, filter.toString());
+    if (lists.baseOutside(search)) return true;
+    boolean outside = ldap.search(def.baseDn(), SearchScope.BASE, filter, 1, List.of("1.1")).entries().isEmpty();
+    if (outside) lists.markBaseOutside(search);
+    return outside;
+  }
+
+  /**
+   * The DNs of up to {@link #sortMax} matches, sorted on {@code sortAttr} as a directory's
+   * case-insensitive ordering does: by the smallest value ascending and the largest descending,
+   * entries without a value last either way, ties by DN.
+   */
+  private EntryListCache.Sorted sortHere(LdapDirectory ldap, DirectoryDefinition def, SearchScope scope, Filter filter, String sortAttr, boolean desc) {
+    record Keyed(String dn, String key, String tie) {}
+    boolean byDn = "dn".equals(sortAttr);
+    // Only a subtree search can return its base.
+    boolean subtree = scope != SearchScope.ONE;
+    List<Keyed> keyed = new ArrayList<>();
+    // The scan may call back on the connection's reader thread.
+    boolean truncated = ldap.scan(def.baseDn(), scope, filter, List.of(byDn ? "1.1" : sortAttr), sortMax, e -> {
+      if (subtree && Dns.equal(e.dn(), def.baseDn())) return;
+      String tie = e.dn().toLowerCase(Locale.ROOT);
+      Keyed k = new Keyed(e.dn(), byDn ? tie : sortKey(e.values(sortAttr), desc), tie);
+      synchronized (keyed) {
+        keyed.add(k);
+      }
+    }).truncated();
+    List<Keyed> all;
+    synchronized (keyed) {
+      all = new ArrayList<>(keyed);
+    }
+    Comparator<String> values = desc ? Comparator.reverseOrder() : Comparator.naturalOrder();
+    all.sort(Comparator.comparing(Keyed::key, Comparator.nullsLast(values)).thenComparing(Keyed::tie));
+    return new EntryListCache.Sorted(all.stream().map(Keyed::dn).toList(), truncated, System.nanoTime(), directoryId(def));
+  }
+
+  /** The value an entry sorts by: its smallest (ascending) or largest (descending), case and spacing ignored; null without one. */
+  static String sortKey(List<String> values, boolean desc) {
+    String best = null;
+    for (String v : values) {
+      String k = SPACES.matcher(v.strip()).replaceAll(" ").toLowerCase(Locale.ROOT);
+      if (best == null || (desc ? k.compareTo(best) > 0 : k.compareTo(best) < 0)) best = k;
+    }
+    return best;
   }
 
   /**
@@ -427,6 +561,22 @@ public class EntryService {
   }
 
   /**
+   * Of {@code dns}, those ({@link LdapDirectory#normalDn normalized}) that belong to the definition
+   * and match {@code extra}, as {@link #matchesInNamespace} decides for one, in a few searches
+   * ({@link LdapDirectory#findByDn}). DNs outside the definition, invalid or missing don't match.
+   */
+  public Set<String> matchingInNamespace(DirectoryDefinition def, Collection<String> dns, Filter extra) {
+    List<String> inside = dns.stream().filter(dn -> {
+      if (!Dns.isValid(dn)) return false;
+      int depth = Dns.depthBelow(dn, def.baseDn());
+      return depth >= 1 && !("one".equals(def.scope()) && depth != 1);
+    }).toList();
+    if (inside.isEmpty()) return Set.of();
+    Filter f = extra == null ? baseFilter(def, form(def)) : Filter.createANDFilter(baseFilter(def, form(def)), extra);
+    return ldap(def).findByDn(inside, f, List.of("1.1")).keySet();
+  }
+
+  /**
    * Entries of the definition matching {@code q} (as the directory's search box) and {@code extra},
    * without checking the user's access: for callers that apply rules of their own (group access).
    */
@@ -438,9 +588,56 @@ public class EntryService {
         r.truncated());
   }
 
+  /**
+   * As {@link #searchInNamespace}, without {@code q}, streaming every match to {@code consumer} in
+   * pages, so a directory that answers at most so many entries at a time (Active Directory's
+   * MaxPageSize, OpenLDAP's sizelimit) is read whole, up to {@code max} (ENT-04).
+   */
+  public LdapDirectory.ScanResult scanInNamespace(DirectoryDefinition def, Filter extra, int max, List<String> attributes,
+      java.util.function.Consumer<DirectoryEntry> consumer) {
+    Filter filter = searchFilter(def, form(def), null);
+    if (extra != null) filter = Filter.createANDFilter(filter, extra);
+    return ldap(def).scan(def.baseDn(), scope(def.scope()), filter, attributes.stream().filter(a -> !isHidden(a)).toList(), max, e -> {
+      if (!Dns.equal(e.dn(), def.baseDn())) consumer.accept(sanitize(e));
+    });
+  }
+
   public DirectoryEntry get(SessionUser user, DirectoryDefinition def, String dn) {
     require(user, def, AccessLevel.READ);
-    return loadEntry(def, form(def), dn);
+    return versioned(loadEntry(def, form(def), dn));
+  }
+
+  /**
+   * The entry's version: a digest of the values the portal reads for it (as {@link #loadEntry}
+   * returns them, so the attributes of the definition's form and list, without passwords). It
+   * changes whenever one of those values does, and not when the directory updates an attribute the
+   * portal doesn't show (a last-logon time). Sent as the entry's {@code ETag}; a save naming it in
+   * {@code If-Match} is refused when the entry has changed since (ENT-11).
+   */
+  public static String version(DirectoryEntry e) {
+    java.security.MessageDigest digest;
+    try {
+      digest = java.security.MessageDigest.getInstance("SHA-256");
+    } catch (java.security.NoSuchAlgorithmException impossible) {
+      throw new IllegalStateException(impossible);
+    }
+    new java.util.TreeMap<>(e.attributes()).forEach((name, values) -> {
+      feed(digest, name);
+      values.stream().sorted().forEach(v -> feed(digest, "\u0001" + v));
+      feed(digest, "\u0002");
+    });
+    return Base64.getUrlEncoder().withoutPadding().encodeToString(Arrays.copyOf(digest.digest(), 18));
+  }
+
+  /** Adds {@code s} to the digest, length first, so that no two lists of values hash alike. */
+  private static void feed(java.security.MessageDigest digest, String s) {
+    byte[] b = s.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+    digest.update(java.nio.ByteBuffer.allocate(4).putInt(b.length).array());
+    digest.update(b);
+  }
+
+  static DirectoryEntry versioned(DirectoryEntry e) {
+    return e == null ? null : e.withVersion(version(e));
   }
 
   // ---------------------------------------------------------------------------
@@ -481,8 +678,27 @@ public class EntryService {
       own.forEach(e -> held.addAll(e.values(field.attribute())));
       values = values.stream().filter(held::contains).toList();
       if (values.isEmpty()) return new DirectoryOptions.Page(List.of(), false, null);
+    } else if (canRead && (values == null || values.isEmpty()) && field.dropdown() instanceof DropdownSource.Ldap && !mayChoose(user, def, form, field)) {
+      // Reading the directory is not choosing a value: listing or searching a directory source
+      // (possibly over a subtree outside the definition) is for those who can set the field.
+      throw ApiException.forbidden("You can't change this field");
     }
     return fieldOptionPage(def, field, q, values);
+  }
+
+  /**
+   * Whether the user may set the field, and so list and search its options: write access and a
+   * field writable on create or update, or self service on their own entry and a self-editable
+   * field. Others with read access only get the labels of given values.
+   */
+  private boolean mayChoose(SessionUser user, DirectoryDefinition def, FormDefinition form, FormField field) {
+    if (def.readOnly()) return false;
+    if (access(user, def).atLeast(AccessLevel.WRITE)
+        && (FormValidator.isWritable(form, field, FormValidator.Mode.CREATE) || FormValidator.isWritable(form, field, FormValidator.Mode.UPDATE))) {
+      return true;
+    }
+    return FormValidator.isWritable(form, field, FormValidator.Mode.SELF) && def.selfMatch() != null && !(def.selfMatch() instanceof SelfMatch.None)
+        && !findSelf(user, def, form).isEmpty();
   }
 
   /**
@@ -514,10 +730,10 @@ public class EntryService {
   private Map<String, List<OptionItem>> resolveOptions(DirectoryDefinition def, FormDefinition form, Map<String, Object> input, DirectoryEntry current) {
     Map<String, List<OptionItem>> out = new HashMap<>();
     Map<String, Object> byAttr = new HashMap<>();
-    if (input != null) input.forEach((k, v) -> byAttr.put(k.toLowerCase(), v));
+    if (input != null) input.forEach((k, v) -> byAttr.put(k.toLowerCase(Locale.ROOT), v));
     for (FormField f : form.fields()) {
       if (!f.dropdownWidget() || !(f.dropdown() instanceof DropdownSource.Ldap src) || f.allowsCustomValues()) continue;
-      String key = f.attribute().toLowerCase();
+      String key = f.attribute().toLowerCase(Locale.ROOT);
       List<String> submitted = FormValidator.normalize(byAttr.get(key));
       List<OptionItem> resolved = new ArrayList<>();
       List<String> lookUp = submitted;
@@ -565,7 +781,39 @@ public class EntryService {
       DirectoryEntry current) {
     FormValidator.Result result = FormValidator.validate(form, values, mode, resolveOptions(def, form, values, current));
     if (!result.errors().isEmpty()) throw ApiException.badRequest("Some fields are invalid", result.errors());
-    return result.values();
+    Map<String, List<String>> out = new LinkedHashMap<>(result.values());
+    Map<String, String> errors = new LinkedHashMap<>();
+    for (FormField f : form.fields()) {
+      String key = f.attribute().toLowerCase(Locale.ROOT);
+      if (!out.containsKey(key) || !LdapDirectory.isBinary(f.attribute())) continue;
+      try {
+        out.put(key, binaryValues(f, out.get(key)));
+      } catch (ApiException e) {
+        errors.put(key, f.label() + " must be base64-encoded");
+      }
+    }
+    if (!errors.isEmpty()) throw ApiException.badRequest("Some fields are invalid", errors);
+    return out;
+  }
+
+  /**
+   * A binary field's values (base64, as entries are read) in the form the directory returns them,
+   * so an unchanged value compares equal and the directory is given the bytes they encode
+   * ({@link LdapDirectory#add}); other fields' values as they are.
+   *
+   * @throws ApiException (400) when a value is not base64
+   */
+  static List<String> binaryValues(FormField field, List<String> values) {
+    if (values == null || values.isEmpty() || !LdapDirectory.isBinary(field.attribute())) return values;
+    List<String> out = new ArrayList<>(values.size());
+    for (String v : values) {
+      try {
+        out.add(Base64.getEncoder().encodeToString(LdapDirectory.decodeValue(field.attribute(), v)));
+      } catch (IllegalArgumentException e) {
+        throw ApiException.badRequest("Some fields are invalid", Map.of(field.attribute().toLowerCase(Locale.ROOT), field.label() + " must be base64-encoded"));
+      }
+    }
+    return out;
   }
 
   // ---------------------------------------------------------------------------
@@ -610,7 +858,7 @@ public class EntryService {
   /** Checks an update as {@link #update} would, writing nothing; operation "unchanged" when it would change nothing. */
   public Preview previewUpdate(SessionUser user, DirectoryDefinition def, String dn, Map<String, Object> input) {
     PreviewHolder p = new PreviewHolder();
-    doUpdate(audit.event("entry.update"), user, def, dn, input, false, p);
+    doUpdate(audit.event("entry.update"), user, def, dn, input, false, p, null, null);
     return p.result;
   }
 
@@ -645,7 +893,7 @@ public class EntryService {
     }
 
     Map<String, List<String>> values = validate(def, form, input, FormValidator.Mode.CREATE, null);
-    String rdnKey = form.rdnAttribute().toLowerCase();
+    String rdnKey = form.rdnAttribute().toLowerCase(Locale.ROOT);
     List<String> rdnValues = values.getOrDefault(rdnKey, List.of());
     if (rdnValues.isEmpty()) throw ApiException.badRequest("Missing naming attribute", Map.of(rdnKey, "Required"));
 
@@ -653,13 +901,13 @@ public class EntryService {
     Map<String, List<String>> attributes = new LinkedHashMap<>();
     attributes.put("objectClass", form.objectClasses());
     for (FormField f : form.fields()) {
-      List<String> v = values.get(f.attribute().toLowerCase());
+      List<String> v = values.get(f.attribute().toLowerCase(Locale.ROOT));
       if (v != null && !v.isEmpty()) attributes.put(f.attribute(), v);
     }
     extra.forEach((attribute, v) -> {
       if (!v.isEmpty() && attributes.keySet().stream().noneMatch(a -> a.equalsIgnoreCase(attribute))) attributes.put(attribute, v);
     });
-    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(), List.of());
+    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(Locale.ROOT), List.of());
     event.target("entry", dn, titles.isEmpty() ? rdnValues.get(0) : titles.get(0));
     event.changes(attributes.entrySet().stream().map(e -> change(e.getKey(), List.of(), e.getValue())).toList());
     requireStillInDefinition(def, form, schema.mergedIndex(def.directory()), attributes, "The new entry would not belong to this directory");
@@ -675,7 +923,7 @@ public class EntryService {
     List<AuditEvent.Change> created = attributes.entrySet().stream().map(e -> change(e.getKey(), List.of(), e.getValue())).toList();
     event.alongside(changed(user, EntryChanged.CREATE, def, form, dn, null, titles.isEmpty() ? rdnValues.get(0) : titles.get(0), created, false))
         .success();
-    return loadWritten(def, form, dn);
+    return versioned(loadWritten(def, form, dn));
   }
 
   private static boolean sameSet(List<String> a, List<String> b) {
@@ -683,26 +931,85 @@ public class EntryService {
   }
 
   public DirectoryEntry update(SessionUser user, DirectoryDefinition def, String dn, Map<String, Object> input, boolean self) {
+    return update(user, def, dn, input, self, null);
+  }
+
+  /**
+   * As above; with {@code expectedVersion} (the {@code If-Match} of the request: the
+   * {@link #version} of the entry as the editor read it), the save is refused with 412 when the
+   * entry has changed since, instead of putting back the values the editor saw (ENT-11).
+   */
+  public DirectoryEntry update(SessionUser user, DirectoryDefinition def, String dn, Map<String, Object> input, boolean self,
+      String expectedVersion) {
+    return update(user, def, dn, input, self, expectedVersion, null);
+  }
+
+  /**
+   * As above; {@code openedWith}, optional, holds for attributes of {@code input} the values they
+   * had when the editor opened the entry (the portal's own form sends them). A save over an
+   * attribute someone else changed since is refused with 412, naming it, while changes to other
+   * attributes are kept; a member list is changed by the editor's own additions and removals
+   * only, so members someone else added or removed meanwhile stay as they made them (ENT-11).
+   */
+  public DirectoryEntry update(SessionUser user, DirectoryDefinition def, String dn, Map<String, Object> input, boolean self,
+      String expectedVersion, Map<String, List<String>> openedWith) {
     AuditLog.Draft event = audit.event(self ? "entry.self_update" : "entry.update").by(user).definition(def.id()).directory(directoryId(def)).target("entry", dn, null);
-    return audited("update", event, () -> doUpdate(event, user, def, dn, input, self, null));
+    return audited("update", event, () -> doUpdate(event, user, def, dn, input, self, null, expectedVersion, openedWith));
+  }
+
+  /** The answer to a save whose {@code If-Match} names a version the entry no longer has. */
+  public static ApiException changedSinceRead() {
+    return new ApiException(HttpStatus.PRECONDITION_FAILED, "This entry was changed by someone else after you opened it, so your changes were not saved. "
+        + "Open the entry again to see the current values, then make your changes again.", "entry_changed");
+  }
+
+  /** The answer to a save over fields someone else changed after the editor opened the entry. */
+  private static ApiException fieldsChangedSinceRead(FormDefinition form, Collection<String> keys) {
+    Map<String, String> details = new LinkedHashMap<>();
+    List<String> labels = new ArrayList<>();
+    for (String key : keys) {
+      String label = form.fields().stream().filter(f -> f.attribute().equalsIgnoreCase(key)).map(FormField::label).findFirst().orElse(key);
+      labels.add(label);
+      details.put(key, "Changed by someone else after you opened the entry");
+    }
+    return new ApiException(HttpStatus.PRECONDITION_FAILED, "Someone else changed " + String.join(", ", labels)
+        + " after you opened this entry, so your changes were not saved. Load the current entry and make your changes again.", details, "entry_changed");
+  }
+
+  /** {@code openedWith} for the attributes being saved, keyed as {@code values} is (lower case). */
+  private static Map<String, List<String>> openedWith(Map<String, List<String>> openedWith, Map<String, List<String>> values) {
+    if (openedWith == null || openedWith.isEmpty()) return Map.of();
+    Map<String, List<String>> out = new HashMap<>();
+    openedWith.forEach((k, v) -> {
+      String key = k == null ? null : k.toLowerCase(Locale.ROOT);
+      if (key != null && values.containsKey(key)) out.put(key, v == null ? List.of() : v.stream().filter(Objects::nonNull).toList());
+    });
+    return out;
   }
 
   private DirectoryEntry doUpdate(AuditLog.Draft event, SessionUser user, DirectoryDefinition def, String dn, Map<String, Object> input, boolean self,
-      PreviewHolder preview) {
+      PreviewHolder preview, String expectedVersion, Map<String, List<String>> openedWith) {
     if (def.readOnly()) throw ApiException.forbidden("This directory is read only");
     if (!self) require(user, def, AccessLevel.WRITE);
     FormDefinition form = form(def);
     DirectoryEntry current = loadEntry(def, form, dn);
     event.target("entry", current.dn(), title(def, current));
     if (self) assertSelf(user, def, form, current.dn());
+    if (expectedVersion != null && !expectedVersion.equals(version(current))) throw changedSinceRead();
 
     Map<String, List<String>> values = validate(def, form, input, self ? FormValidator.Mode.SELF : FormValidator.Mode.UPDATE, current);
+    // What the editor's form started from: an attribute changed since is not saved over (members
+    // are merged instead, below).
+    Map<String, List<String>> opened = openedWith(openedWith, values);
+    List<String> changedSince = values.keySet().stream()
+        .filter(k -> opened.containsKey(k) && !MEMBER_ATTRIBUTES.contains(k) && !sameSet(opened.get(k), current.values(k))).toList();
+    if (!changedSince.isEmpty()) throw fieldsChangedSinceRead(form, changedSince);
     SchemaIndex index = schema.mergedIndex(def.directory());
 
     // A new value of the naming attribute renames the entry: done last, after the other changes,
     // so a refused change never leaves the entry renamed (see the end of this method).
     String targetDn = current.dn();
-    String rdnKey = form.rdnAttribute().toLowerCase();
+    String rdnKey = form.rdnAttribute().toLowerCase(Locale.ROOT);
     RDN currentRdn = Dns.parse(current.dn()).getRDN();
     String rdnPrimary = index.primaryAttributeName(form.rdnAttribute());
     String[] rdnNames = currentRdn.getAttributeNames();
@@ -723,10 +1030,13 @@ public class EntryService {
 
     List<Modification> changes = new ArrayList<>();
     List<AuditEvent.Change> recorded = new ArrayList<>();
+    // What the write assumes of the entry: in the definition, and each attribute it replaces or
+    // clears still as read. The directory checks it when it makes the change (ENT-11).
+    List<Filter> asRead = new ArrayList<>();
     // Ensure the entry carries the form's object classes (e.g. auxiliary extensions).
     Set<String> currentClasses = new LinkedHashSet<>();
-    current.values("objectClass").forEach(c -> currentClasses.add(c.toLowerCase()));
-    List<String> missingClasses = form.objectClasses().stream().filter(c -> !currentClasses.contains(c.toLowerCase())).toList();
+    current.values("objectClass").forEach(c -> currentClasses.add(c.toLowerCase(Locale.ROOT)));
+    List<String> missingClasses = form.objectClasses().stream().filter(c -> !currentClasses.contains(c.toLowerCase(Locale.ROOT))).toList();
     boolean writesSomething = values.entrySet().stream().anyMatch(e -> !sameSet(e.getValue(), current.values(e.getKey())));
     // The entry as it will be, for the attributes this update writes (checked against the definition's filter).
     Map<String, List<String>> written = new LinkedHashMap<>(values);
@@ -749,7 +1059,7 @@ public class EntryService {
       if (newRdn != null && key.equals(rdnKey)) {
         // The rename sets the new value and removes the old one; anything more is set after it.
         renameChange = change(attr, prev, next);
-        if (next.size() > 1) afterRename.add(new Modification(ModificationType.REPLACE, attr, next.toArray(String[]::new)));
+        if (next.size() > 1) afterRename.add(LdapDirectory.modification(ModificationType.REPLACE, attr, next));
         continue;
       }
       if (MEMBER_ATTRIBUTES.contains(key)) {
@@ -763,20 +1073,29 @@ public class EntryService {
         boolean dnValued = !key.equals("memberuid");
         Set<String> prevKeys = valueKeys(prev, dnValued);
         Set<String> nextKeys = valueKeys(next, dnValued);
-        List<String> added = next.stream().filter(v -> !prevKeys.contains(valueKey(v, dnValued))).toList();
-        List<String> removed = prev.stream().filter(p -> !nextKeys.contains(valueKey(p, dnValued))).toList();
+        // The editor's own changes are measured from the list their form started from, when known:
+        // a member someone else added or removed since is neither removed nor put back.
+        Set<String> baseKeys = opened.containsKey(key) ? valueKeys(opened.get(key), dnValued) : prevKeys;
+        List<String> added = next.stream().filter(v -> !baseKeys.contains(valueKey(v, dnValued)) && !prevKeys.contains(valueKey(v, dnValued))).toList();
+        List<String> removed = prev.stream().filter(p -> baseKeys.contains(valueKey(p, dnValued)) && !nextKeys.contains(valueKey(p, dnValued))).toList();
         if (added.isEmpty() && removed.isEmpty()) continue;
-        recorded.add(change(attr, prev, next));
+        Set<String> removedKeys = valueKeys(removed, dnValued);
+        List<String> after = new ArrayList<>(prev.stream().filter(p -> !removedKeys.contains(valueKey(p, dnValued))).toList());
+        after.addAll(added);
+        written.put(key, after);
+        recorded.add(change(attr, prev, after));
         if (!added.isEmpty()) changes.add(new Modification(ModificationType.ADD, attr, added.toArray(String[]::new)));
         if (!removed.isEmpty()) changes.add(new Modification(ModificationType.DELETE, attr, removed.toArray(String[]::new)));
         continue;
       }
       if (sameSet(prev, next)) continue;
       recorded.add(change(attr, prev, next));
+      asRead.add(asRead(index, attr, prev));
       if (next.isEmpty()) {
         if (!prev.isEmpty()) changes.add(new Modification(ModificationType.DELETE, attr));
       } else {
-        changes.add(new Modification(ModificationType.REPLACE, attr, next.toArray(String[]::new)));
+        // A binary attribute's base64 values are written as the bytes they encode.
+        changes.add(LdapDirectory.modification(ModificationType.REPLACE, attr, next));
       }
     }
     if (!recorded.isEmpty() || newRdn != null) requireStillInDefinition(def, form, index, written, "The entry would no longer belong to this directory");
@@ -792,7 +1111,7 @@ public class EntryService {
     if (!changes.isEmpty() || newRdn != null) audit.requireWritable();
     try {
       // Permissive: value-level member changes skip values another change already added or removed.
-      ldap(def).modifyValues(current.dn(), changes);
+      writeAsRead(def, form, current, changes, asRead);
     } catch (DirectoryException e) {
       if (renameChange != null) event.changes(List.of(renameChange));
       throw e;
@@ -826,21 +1145,74 @@ public class EntryService {
       }
     }
     recordUpdate(event, user, def, form, current, values, targetDn, all, self);
-    return loadWritten(def, form, targetDn);
+    return versioned(loadWritten(def, form, targetDn));
+  }
+
+  /** Most values of one attribute asserted by value; beyond that, or longer values, only presence is. */
+  private static final int MAX_ASSERTED_VALUES = 32;
+  private static final int MAX_ASSERTED_LENGTH = 512;
+
+  /**
+   * A filter true while {@code attribute} still has the values {@code read}: absent when it had
+   * none; each value, by the attribute's equality rule, when it has one and the values are short
+   * and few; otherwise present. Values added meanwhile are not detected.
+   */
+  static Filter asRead(SchemaIndex index, String attribute, List<String> read) {
+    if (read.isEmpty()) return Filter.createNOTFilter(Filter.createPresenceFilter(attribute));
+    if (LdapDirectory.isBinary(attribute) || read.size() > MAX_ASSERTED_VALUES || read.stream().anyMatch(v -> v.length() > MAX_ASSERTED_LENGTH)
+        || !hasEquality(index, attribute)) {
+      return Filter.createPresenceFilter(attribute);
+    }
+    List<Filter> each = read.stream().map(v -> Filter.createEqualityFilter(attribute, v)).toList();
+    return each.size() == 1 ? each.get(0) : Filter.createANDFilter(each);
+  }
+
+  /** Whether the schema gives the attribute (or one it inherits from) an equality matching rule. */
+  static boolean hasEquality(SchemaIndex index, String attribute) {
+    String name = attribute;
+    for (int depth = 0; name != null && depth < 10; depth++) {
+      com.winllc.dsp.model.AttributeTypeDef t = index.attribute(name);
+      if (t == null) return false;
+      if (t.equality() != null && !t.equality().isBlank()) return true;
+      name = t.sup();
+    }
+    return false;
+  }
+
+  /**
+   * Writes {@code changes} on condition that the entry is still in the definition and still has the
+   * values {@code asRead} describes. A refusal is checked by reading the entry again: if the values
+   * the portal reads are as before, the directory's matching rules disagreed with a value assertion
+   * (no one changed anything), and the change is made on condition of the definition alone.
+   * Otherwise the save is refused (409, {@link DirectoryException.Code#CHANGED}).
+   */
+  private void writeAsRead(DirectoryDefinition def, FormDefinition form, DirectoryEntry current, List<Modification> changes, List<Filter> asRead) {
+    if (changes.isEmpty()) return;
+    Filter inDefinition = baseFilter(def, form);
+    List<Filter> all = new ArrayList<>(List.of(inDefinition));
+    all.addAll(asRead);
+    try {
+      ldap(def).modifyValues(current.dn(), changes, Filter.createANDFilter(all));
+    } catch (DirectoryException e) {
+      if (e.code() != DirectoryException.Code.CHANGED || asRead.isEmpty()) throw e;
+      DirectoryEntry now = loadEntry(def, form, current.dn());
+      if (!version(now).equals(version(current))) throw e;
+      ldap(def).modifyValues(current.dn(), changes, inDefinition);
+    }
   }
 
   /** Records (audit and webhook) an update that changed the entry; a save that changed nothing is not worth a line. */
   private void recordUpdate(AuditLog.Draft event, SessionUser user, DirectoryDefinition def, FormDefinition form, DirectoryEntry current,
       Map<String, List<String>> values, String targetDn, List<AuditEvent.Change> recorded, boolean self) {
     if (recorded.isEmpty()) return;
-    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(), current.values(def.titleAttribute()));
+    List<String> titles = values.getOrDefault(def.titleAttribute().toLowerCase(Locale.ROOT), current.values(def.titleAttribute()));
     String name = titles.isEmpty() ? Dns.rdnValue(targetDn) : titles.get(0);
     event.target("entry", targetDn, name)
         .alongside(changed(user, EntryChanged.UPDATE, def, form, targetDn, Dns.equal(targetDn, current.dn()) ? null : current.dn(), name,
             recorded, self))
         .success();
     // A password set through a form: the user's own change, or an administrator's reset.
-    List<String> secrets = recorded.stream().map(AuditEvent.Change::attribute).filter(a -> HIDDEN.contains(a.toLowerCase())).toList();
+    List<String> secrets = recorded.stream().map(AuditEvent.Change::attribute).filter(a -> HIDDEN.contains(a.toLowerCase(Locale.ROOT))).toList();
     if (!secrets.isEmpty()) {
       audit.event(self ? "auth.password-changed" : "auth.password-reset").by(user).definition(def.id()).directory(directoryId(def)).target("user", targetDn, name)
           .detail("attributes", String.join(",", secrets)).success();
@@ -873,6 +1245,16 @@ public class EntryService {
    */
   public ValueChange changeValues(SessionUser user, DirectoryDefinition def, String dn, FormField field, List<String> add, List<String> remove,
       boolean dnValued, String reason) {
+    return changeValues(user, def, dn, field, add, remove, dnValued, reason, false);
+  }
+
+  /**
+   * As above; with {@code keepOne} the attribute must keep at least one value (a group's owners),
+   * also against a concurrent removal: the directory removes values only while one of those this
+   * change keeps is still there (GRP-15).
+   */
+  public ValueChange changeValues(SessionUser user, DirectoryDefinition def, String dn, FormField field, List<String> add, List<String> remove,
+      boolean dnValued, String reason, boolean keepOne) {
     AuditLog.Draft event = audit.event("entry.update").by(user).definition(def.id()).directory(directoryId(def)).target("entry", dn, null);
     if (reason != null) event.detail("via", reason);
     // Without a user the portal itself makes the change (a scheduled job).
@@ -886,15 +1268,29 @@ public class EntryService {
       String name = title(def, current);
       event.target("entry", current.dn(), name);
       String attr = field.attribute();
-      String key = attr.toLowerCase();
+      String key = attr.toLowerCase(Locale.ROOT);
+      // Binary values as the directory returns them, so they compare with the present ones.
+      List<String> adding = binaryValues(field, add);
+      List<String> removing = binaryValues(field, remove);
       boolean partial = current.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range="));
       List<String> present = current.values(attr);
-      Set<String> presentKeys = valueKeys(present, dnValued);
-      Set<String> removeKeys = valueKeys(remove, dnValued);
-      List<String> toAdd = partial ? List.copyOf(add) : add.stream().filter(v -> !presentKeys.contains(valueKey(v, dnValued))).toList();
-      List<String> toRemove = partial ? List.copyOf(remove) : present.stream().filter(p -> removeKeys.contains(valueKey(p, dnValued))).toList();
+      // Each present value's key, worked out once: a DN is parsed for it, and a group's members
+      // were parsed three times on every change (GRP-11).
+      List<String> presentKeyList = present.stream().map(v -> valueKey(v, dnValued)).toList();
+      Set<String> presentKeys = new java.util.HashSet<>(presentKeyList);
+      Set<String> removeKeys = valueKeys(removing, dnValued);
+      List<String> toAdd = partial ? List.copyOf(adding) : adding.stream().filter(v -> !presentKeys.contains(valueKey(v, dnValued))).toList();
       Set<String> addKeys = valueKeys(toAdd, dnValued);
-      toRemove = toRemove.stream().filter(v -> !addKeys.contains(valueKey(v, dnValued))).toList();
+      List<String> toRemove;
+      if (partial) {
+        toRemove = removing.stream().filter(v -> !addKeys.contains(valueKey(v, dnValued))).toList();
+      } else {
+        toRemove = new ArrayList<>();
+        for (int i = 0; i < present.size(); i++) {
+          String k = presentKeyList.get(i);
+          if (removeKeys.contains(k) && !addKeys.contains(k)) toRemove.add(present.get(i));
+        }
+      }
       if (!toAdd.isEmpty()) {
         List<OptionItem> resolved = field.dropdownWidget() && field.dropdown() instanceof DropdownSource.Ldap src && !field.allowsCustomValues()
             ? options.lookup(ldap(def), src, toAdd) : null;
@@ -905,16 +1301,66 @@ public class EntryService {
         throw ApiException.badRequest("Some fields are invalid", Map.of(key, field.label() + " is required"));
       }
       if (toAdd.isEmpty() && toRemove.isEmpty()) return new ValueChange(current.dn(), attr, List.of(), List.of(), partial);
+      SchemaIndex index = schema.mergedIndex(def.directory());
+      // The values after the change, checked against the definition's filter as an update is (ENT-23).
+      // A ranged read doesn't give them all, so it is left to the directory.
+      Set<String> removedKeys = valueKeys(toRemove, dnValued);
+      List<String> kept = new ArrayList<>();
+      for (int i = 0; i < present.size(); i++) if (!removedKeys.contains(presentKeyList.get(i))) kept.add(present.get(i));
+      if (!partial) {
+        List<String> after = new ArrayList<>(kept);
+        after.addAll(toAdd);
+        requireStillInDefinition(def, form, index, Map.of(key, after), "The entry would no longer belong to this directory");
+      }
+      // Removing values only: one of those kept must still be there when the directory removes them.
+      Filter keeping = (keepOne || field.required()) && toAdd.isEmpty() && !toRemove.isEmpty() && !partial ? oneOf(index, attr, kept) : null;
       List<Modification> changes = new ArrayList<>();
-      if (!toAdd.isEmpty()) changes.add(new Modification(ModificationType.ADD, attr, toAdd.toArray(String[]::new)));
-      if (!toRemove.isEmpty()) changes.add(new Modification(ModificationType.DELETE, attr, toRemove.toArray(String[]::new)));
+      if (!toAdd.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.ADD, attr, toAdd));
+      if (!toRemove.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.DELETE, attr, toRemove));
       AuditEvent.Change recorded = change(attr, toRemove, toAdd);
       event.changes(List.of(recorded)).detail("change", "values");
       audit.requireWritable();
-      ldap(def).modifyValues(current.dn(), changes);
+      writeKeeping(def, form, current.dn(), attr, dnValued, changes, keeping, toRemove, field);
       event.alongside(changed(user, EntryChanged.UPDATE, def, form, current.dn(), null, name, List.of(recorded), false)).success();
       return new ValueChange(current.dn(), attr, toAdd, toRemove, partial);
     });
+  }
+
+  /** Most kept values one {@link #oneOf} names: with more, a concurrent removal of them all is not guarded against. */
+  private static final int MAX_KEPT_ASSERTED = 100;
+
+  /** True while {@code attribute} has one of {@code values}; null when that can't be asserted. */
+  private static Filter oneOf(SchemaIndex index, String attribute, List<String> values) {
+    if (values.isEmpty() || values.size() > MAX_KEPT_ASSERTED || LdapDirectory.isBinary(attribute) || !hasEquality(index, attribute)
+        || values.stream().anyMatch(v -> v.length() > MAX_ASSERTED_LENGTH)) {
+      return null;
+    }
+    List<Filter> each = values.stream().map(v -> Filter.createEqualityFilter(attribute, v)).toList();
+    return each.size() == 1 ? each.get(0) : Filter.createORFilter(each);
+  }
+
+  /**
+   * Writes a value change on condition that the entry is still in the definition and, with
+   * {@code keeping}, still has one of the values the change keeps. Refused, the entry is read again:
+   * when the removal would now leave no value, the change is refused (400); otherwise the condition
+   * is recomputed from what is there now and the change made once more.
+   */
+  private void writeKeeping(DirectoryDefinition def, FormDefinition form, String dn, String attr, boolean dnValued, List<Modification> changes,
+      Filter keeping, List<String> toRemove, FormField field) {
+    Filter inDefinition = baseFilter(def, form);
+    try {
+      ldap(def).modifyValues(dn, changes, keeping == null ? inDefinition : Filter.createANDFilter(inDefinition, keeping));
+    } catch (DirectoryException e) {
+      if (e.code() != DirectoryException.Code.CHANGED || keeping == null) throw e;
+      Set<String> removing = valueKeys(toRemove, dnValued);
+      List<String> left = loadEntry(def, form, dn).values(attr).stream().filter(v -> !removing.contains(valueKey(v, dnValued))).toList();
+      if (left.isEmpty()) {
+        throw ApiException.badRequest("Some fields are invalid", Map.of(attr.toLowerCase(Locale.ROOT), field.label() + " must keep at least one value: "
+            + "someone else removed the others meanwhile"));
+      }
+      Filter now = oneOf(schema.mergedIndex(def.directory()), attr, left);
+      ldap(def).modifyValues(dn, changes, now == null ? inDefinition : Filter.createANDFilter(inDefinition, now));
+    }
   }
 
   public void remove(SessionUser user, DirectoryDefinition def, String dn) {
@@ -1037,6 +1483,12 @@ public class EntryService {
    * one entry: several mean the value doesn't identify the user.
    */
   public List<DirectoryEntry> findSelf(SessionUser user, DirectoryDefinition def, FormDefinition form) {
+    return findSelf(user, def, form, attribute -> userAttributeValues(user, attribute));
+  }
+
+  /** As above, with the user's own values of an attribute from {@code ownValues}. */
+  private List<DirectoryEntry> findSelf(SessionUser user, DirectoryDefinition def, FormDefinition form,
+      java.util.function.Function<String, List<String>> ownValues) {
     SelfMatch match = def.selfMatch();
     if (match == null || match instanceof SelfMatch.None) return List.of();
     // A user's own entries are in the directory they signed in to: a definition of another directory
@@ -1058,7 +1510,18 @@ public class EntryService {
       throw ApiException.forbidden("Self service is turned off for \"" + def.name() + "\": " + problem + ". Ask an administrator.");
     }
     boolean byDn = "dn".equalsIgnoreCase(am.userAttribute());
-    List<String> values = userAttributeValues(user, am.userAttribute());
+    // A user who can change the attribute on their own entry by an ordinary write grant elsewhere
+    // could set it to a colleague's value and be matched to the colleague's entry here. Unless they
+    // may write this directory anyway, self service by that attribute is refused for them.
+    if (!byDn && !access(user, def).atLeast(AccessLevel.WRITE)) {
+      DirectoryDefinition via = ownAttributeWritableVia(user, am.userAttribute(), def, config);
+      if (via != null) {
+        throw ApiException.forbidden("Self service in \"" + def.name() + "\" finds your entry by \"" + am.userAttribute()
+            + "\", which you can change on your own entry in \"" + via.name() + "\", so it is not available to you. Ask an"
+            + " administrator to match by an attribute users can't change, such as the DN or entryUUID.");
+      }
+    }
+    List<String> values = ownValues.apply(am.userAttribute());
     if (values.isEmpty()) return List.of();
     Filter filter = Filter.createANDFilter(
         baseFilter(def, form),
@@ -1075,6 +1538,36 @@ public class EntryService {
     return found;
   }
 
+  /**
+   * A definition other than {@code matching} where {@code user} may write their own entry (a write
+   * grant, their entry within its base, scope and filter) and its form lets them change
+   * {@code attribute}; null when there is none. Self service itself is {@link SelfMatchCheck}'s.
+   * Should the directory not answer whether the entry is in it, it is taken to be.
+   */
+  private DirectoryDefinition ownAttributeWritableVia(SessionUser user, String attribute, DirectoryDefinition matching,
+      com.winllc.dsp.store.StoreData config) {
+    for (DirectoryDefinition d : config.definitions) {
+      if (d.id().equals(matching.id()) || d.readOnly() || !directories.same(d.directory(), user.directory())) continue;
+      int depth = Dns.depthBelow(user.dn(), d.baseDn());
+      if (depth < 1 || ("one".equals(d.scope()) && depth != 1)) continue;
+      FormDefinition form = config.forms.stream().filter(f -> f.id().equals(d.formId())).findFirst().orElse(null);
+      if (form == null) continue;
+      SchemaIndex index = schema.mergedIndex(d.directory());
+      String wanted = index.primaryAttributeName(attribute);
+      boolean editable = form.fields().stream()
+          .anyMatch(f -> FormValidator.isWritable(form, f, FormValidator.Mode.UPDATE) && index.primaryAttributeName(f.attribute()).equalsIgnoreCase(wanted));
+      if (!editable || !access(user, d).atLeast(AccessLevel.WRITE)) continue;
+      try {
+        if (ldap(d).search(user.dn(), SearchScope.BASE, baseFilter(d, form), 1, List.of("1.1")).entries().isEmpty()) continue;
+      } catch (RuntimeException e) {
+        org.slf4j.LoggerFactory.getLogger(EntryService.class).debug("Could not tell whether {} is in \"{}\": taken to be",
+            com.winllc.dsp.util.LogSafe.of(user.dn()), com.winllc.dsp.util.LogSafe.of(d.name()));
+      }
+      return d;
+    }
+    return null;
+  }
+
   private void assertSelf(SessionUser user, DirectoryDefinition def, FormDefinition form, String dn) {
     if (findSelf(user, def, form).stream().noneMatch(e -> Dns.equal(e.dn(), dn))) {
       throw ApiException.forbidden("You can only edit your own entry");
@@ -1083,6 +1576,7 @@ public class EntryService {
 
   public List<SelfEntryResult> selfOverview(SessionUser user) {
     List<SelfEntryResult> results = new ArrayList<>();
+    OwnValues own = new OwnValues(user, store.snapshot().definitions);
     for (DirectoryDefinition def : store.snapshot().definitions) {
       if (def.selfMatch() == null || def.selfMatch() instanceof SelfMatch.None) continue;
       // Only the user's own directory holds their entries (and only while it is enabled).
@@ -1093,12 +1587,50 @@ public class EntryService {
           : form.fields().stream().filter(f -> f.selfEditable() && !f.readOnly()).map(FormField::attribute).toList();
       DefinitionSummary summary = summarize(user, def);
       try {
-        results.add(new SelfEntryResult(summary, form, findSelf(user, def, form), editable, null));
+        results.add(new SelfEntryResult(summary, form, findSelf(user, def, form, own).stream().map(EntryService::versioned).toList(), editable, null));
       } catch (RuntimeException e) {
         results.add(new SelfEntryResult(summary, form, List.of(), editable, e.getMessage()));
       }
     }
     return results;
+  }
+
+  /**
+   * ENT-17: the user's own values of the attributes self service matches by, for one overview. The
+   * user's entry was read once per definition matched by an attribute; it is now read once, with
+   * every such attribute, the first time one is needed. A failed read isn't kept: the next
+   * definition tries again, and reports its own error as before.
+   */
+  private final class OwnValues implements java.util.function.Function<String, List<String>> {
+    private final SessionUser user;
+    private final List<String> attributes;
+    private DirectoryEntry entry;
+    private boolean read;
+
+    OwnValues(SessionUser user, List<DirectoryDefinition> definitions) {
+      this.user = user;
+      java.util.Set<String> seen = new java.util.HashSet<>();
+      List<String> wanted = new ArrayList<>();
+      for (DirectoryDefinition d : definitions) {
+        if (d.selfMatch() instanceof SelfMatch.Attribute am && !"dn".equalsIgnoreCase(am.userAttribute())
+            && seen.add(am.userAttribute().toLowerCase(Locale.ROOT))) {
+          wanted.add(am.userAttribute());
+        }
+      }
+      this.attributes = wanted;
+    }
+
+    @Override
+    public List<String> apply(String attribute) {
+      if ("dn".equalsIgnoreCase(attribute) || attributes.stream().noneMatch(attribute::equalsIgnoreCase)) {
+        return userAttributeValues(user, attribute);
+      }
+      if (!read) {
+        entry = directories.forUser(user).ldap().get(user.dn(), attributes);
+        read = true;
+      }
+      return entry == null ? List.of() : entry.values(attribute);
+    }
   }
 
   /** Validate a definition's DN-related fields (used by the admin API). */

@@ -176,7 +176,7 @@ class WebhooksTest extends ApiTestSupport {
     // The secret is shown once: never listed, logged or audited; the URL's key isn't audited either.
     String listed = admin.get("/api/admin/webhooks").getResponse().getContentAsString();
     assertThat(listed).contains(h.id()).doesNotContain(h.secret()).doesNotContain("secret");
-    for (String sink : List.of(Files.readString(AUDIT_FILE), output.getAll())) {
+    for (String sink : List.of(auditOutput(), output.getAll())) {
       assertThat(sink).doesNotContain(h.secret()).doesNotContain("receiver-key");
     }
   }
@@ -201,8 +201,8 @@ class WebhooksTest extends ApiTestSupport {
       }
 
       @Override
-      public int postpone(String webhookId, Instant until) {
-        return real.postpone(webhookId, until);
+      public int postpone(String webhookId, String triedId, Instant until) {
+        return real.postpone(webhookId, triedId, until);
       }
 
       @Override
@@ -343,8 +343,8 @@ class WebhooksTest extends ApiTestSupport {
       }
 
       @Override
-      public int postpone(String webhookId, Instant until) {
-        return real.postpone(webhookId, until);
+      public int postpone(String webhookId, String triedId, Instant until) {
+        return real.postpone(webhookId, triedId, until);
       }
 
       @Override
@@ -442,6 +442,36 @@ class WebhooksTest extends ApiTestSupport {
   }
 
   @Test
+  void everyCloudMetadataAndCredentialAddressIsRefusedEvenWhenAllowListed() throws Exception {
+    List<String> metadata = List.of("169.254.169.254", "169.254.170.2", "169.254.170.23", "100.100.100.200", "192.0.0.192", "168.63.129.16",
+        "fd00:ec2::254", "fd00:ec2::23", "fd20:ce::254", "::ffff:169.254.170.23", "64:ff9b::a83f:8110");
+    for (String ip : metadata) {
+      UrlGuard guard = new UrlGuard(List.of("hook.example"), host -> new InetAddress[] {InetAddress.getByName(ip)});
+      assertThatThrownBy(() -> guard.resolve(URI.create("https://hook.example/"))).as(ip).hasMessageContaining("metadata");
+    }
+  }
+
+  @Test
+  void savingAWebhookDoesNotWaitForeverOnANameServer() throws Exception {
+    Client admin = login("admin");
+    UrlGuard silent = new UrlGuard(List.of(), host -> {
+      try {
+        Thread.sleep(60_000);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      throw new UnknownHostException(host);
+    });
+    service.use(silent, new WebhookSender(clientTls, Duration.ofSeconds(2), Duration.ofSeconds(5)));
+    long start = System.nanoTime();
+    MvcResult r = admin.post("/api/admin/webhooks", Map.of("name", "slow", "url", "https://slow-dns.example/hook", "events", List.of("entry.changed")));
+    long millis = (System.nanoTime() - start) / 1_000_000;
+    assertThat(status(r)).isEqualTo(400);
+    assertThat(body(r).get("details").get("url").asString()).contains("did not resolve within");
+    assertThat(millis).isLessThan(15_000);
+  }
+
+  @Test
   void theGuardClassifiesAddressesAndHonoursTheAllowList() throws Exception {
     Map<String, String> dns = Map.of("public.example", "93.184.216.34", "internal.example", "10.0.0.5", "meta.example", "169.254.169.254",
         "v6meta.example", "fd00:ec2::254", "loop.example", "::1");
@@ -515,7 +545,7 @@ class WebhooksTest extends ApiTestSupport {
     List<String> actions = new ArrayList<>();
     body(admin.get("/api/admin/audit?category=configuration&pageSize=50")).get("events").forEach(e -> actions.add(e.get("action").asString()));
     assertThat(actions).contains("webhook.created", "webhook.secret-rotated", "webhook.updated", "webhook.deleted");
-    String auditText = Files.readString(AUDIT_FILE);
+    String auditText = auditOutput();
     assertThat(auditText).doesNotContain(h.secret()).doesNotContain(secret);
     assertThat(service.deliveries().recent(h.id(), 10)).allMatch(d -> !Deliveries.PENDING.equals(d.status()));
   }

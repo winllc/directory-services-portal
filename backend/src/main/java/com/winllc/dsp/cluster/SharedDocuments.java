@@ -1,5 +1,6 @@
 package com.winllc.dsp.cluster;
 
+import java.time.Duration;
 import java.util.List;
 import java.util.function.UnaryOperator;
 import org.springframework.jdbc.core.JdbcTemplate;
@@ -23,10 +24,23 @@ public class SharedDocuments {
 
   private final JdbcTemplate jdbc;
   private final TransactionTemplate tx;
+  private final Duration refresh;
 
+  /** Documents whose readers check for another replica's change on every read. */
   public SharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx) {
+    this(jdbc, tx, Duration.ZERO);
+  }
+
+  /** {@code refresh}: how often readers of a kept copy check whether another replica changed it ({@code DSP_CONFIG_REFRESH}). */
+  public SharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx, Duration refresh) {
     this.jdbc = jdbc;
     this.tx = tx;
+    this.refresh = refresh == null || refresh.isNegative() ? Duration.ZERO : refresh;
+  }
+
+  /** How often a copy kept in memory is checked against the database. */
+  public Duration refresh() {
+    return refresh;
   }
 
   public Doc get(String name) {
@@ -48,6 +62,22 @@ public class SharedDocuments {
   public Doc createIfAbsent(String name, String content) {
     jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", name, content);
     return get(name);
+  }
+
+  /**
+   * As above, and when this call creates the document it also creates {@code marker} with
+   * {@code markerContent}, in the same transaction: a crash between the two can't leave the
+   * document without its marker (CLU-07).
+   */
+  public Doc createIfAbsent(String name, String content, String marker, String markerContent) {
+    return tx.execute(status -> {
+      Cluster.advisoryXactLock(jdbc, "dsp_document:" + name);
+      int created = jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", name, content);
+      if (created == 1) {
+        jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", marker, markerContent);
+      }
+      return get(name);
+    });
   }
 
   /**
@@ -75,12 +105,26 @@ public class SharedDocuments {
     });
   }
 
-  /** Replaces a document whatever its version (for values with one writer, e.g. a result). */
+  /**
+   * Replaces a document whatever its version (for values with one writer, e.g. a result), under
+   * the same lock as {@link #update}. The current content isn't read: for a large result that was
+   * a download of the old one with every save (ANA-05).
+   */
   public void put(String name, String content) {
-    update(name, current -> content);
+    tx.executeWithoutResult(status -> {
+      Cluster.advisoryXactLock(jdbc, "dsp_document:" + name);
+      jdbc.update("""
+          INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?)
+          ON CONFLICT (name) DO UPDATE SET content = EXCLUDED.content, version = dsp_document.version + 1, updated_at = now()""",
+          name, content);
+    });
   }
 
+  /**
+   * Deletes a document, under the same lock as {@link #update}: a change running at the same time
+   * either comes before (and is deleted) or after, never writes the document back half way (CLU-06).
+   */
   public void delete(String name) {
-    jdbc.update("DELETE FROM dsp_document WHERE name = ?", name);
+    update(name, current -> null);
   }
 }

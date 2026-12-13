@@ -33,6 +33,12 @@ public class EnsProperties {
    * fail to bind it.
    */
   private boolean licenseMenuVisible = true;
+  /**
+   * How long a license check is reused before it is made again (ENS_LICENSE_RECHECK, default 2s):
+   * requests take it without waiting, and one background thread makes the next (LIC-02). 0 checks
+   * on every call, as before.
+   */
+  private java.time.Duration licenseRecheck = java.time.Duration.ofSeconds(2);
 
   public Csp getCsp() { return csp; }
   public Cookie getCookie() { return cookie; }
@@ -41,6 +47,8 @@ public class EnsProperties {
   public X509 getX509() { return x509; }
   public boolean isLicenseMenuVisible() { return licenseMenuVisible; }
   public void setLicenseMenuVisible(boolean licenseMenuVisible) { this.licenseMenuVisible = licenseMenuVisible; }
+  public java.time.Duration getLicenseRecheck() { return licenseRecheck; }
+  public void setLicenseRecheck(java.time.Duration licenseRecheck) { this.licenseRecheck = licenseRecheck; }
 
   /** Content-Security-Policy. */
   public static class Csp {
@@ -169,6 +177,11 @@ public class EnsProperties {
     private Duration revocationCache = Duration.ofMinutes(10);
     /** Issuer DNs certificates must come from, separated by ";" or new lines (DNs contain commas). Empty: any trusted CA. */
     private String allowedIssuers = "";
+    /**
+     * Hosts of certificates' OCSP responders and CRL distribution points that may be loopback
+     * addresses (a local relay), separated by ";", "," or spaces. Empty: none may (SEC-14).
+     */
+    private String revocationAllowedHosts = "";
 
     /** What an unset ENS_X509_REVOCATION means: a live check, OCSP and then the CRL. */
     public static final String DEFAULT_MODE = "ocsp-then-crl";
@@ -236,6 +249,21 @@ public class EnsProperties {
     public void setRevocationFail(String revocationFail) { this.revocationFail = revocationFail; }
     public Duration getRevocationCache() { return revocationCache; }
     public void setRevocationCache(Duration revocationCache) { this.revocationCache = revocationCache; }
+    public String getRevocationAllowedHosts() { return revocationAllowedHosts; }
+    public void setRevocationAllowedHosts(String revocationAllowedHosts) { this.revocationAllowedHosts = revocationAllowedHosts; }
+
+    /** {@link #revocationAllowedHosts} as lower-case host names (IPv6 literals without brackets). */
+    public java.util.Set<String> revocationAllowedHostSet() {
+      if (revocationAllowedHosts == null || revocationAllowedHosts.isBlank()) return java.util.Set.of();
+      java.util.Set<String> out = new java.util.HashSet<>();
+      for (String h : revocationAllowedHosts.split("[;,\\s]+")) {
+        String t = h.trim().toLowerCase(Locale.ROOT);
+        if (t.startsWith("[") && t.endsWith("]")) t = t.substring(1, t.length() - 1);
+        if (!t.isEmpty()) out.add(t);
+      }
+      return out;
+    }
+
     public String getAllowedIssuers() { return allowedIssuers; }
     public void setAllowedIssuers(String allowedIssuers) { this.allowedIssuers = allowedIssuers; }
   }

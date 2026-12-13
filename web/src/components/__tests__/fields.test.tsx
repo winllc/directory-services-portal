@@ -1,6 +1,6 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { useState } from 'react';
-import { render, screen } from '@testing-library/react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { FormDefinition, FormField } from '@dsp/shared';
@@ -100,6 +100,59 @@ describe('EntryForm', () => {
     await user.clear(screen.getByLabelText('E-mail'));
     await user.type(screen.getByLabelText('E-mail'), 'x@y.co');
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
-    expect(onSubmit).toHaveBeenCalledWith({ mail: ['x@y.co'] });
+    // With what the changed field held when the form opened, so a save over someone else's change is refused.
+    expect(onSubmit).toHaveBeenCalledWith({ mail: ['x@y.co'] }, { mail: ['a@b.co'] });
+  });
+
+  describe('a directory drop down', () => {
+    const carol = 'uid=carol,ou=people,dc=example,dc=com';
+    const manager = (readOnly: boolean): FormDefinition => ({
+      ...form,
+      fields: [
+        ...form.fields,
+        {
+          ...base,
+          id: 'm',
+          attribute: 'manager',
+          label: 'Manager',
+          widget: 'dropdown',
+          multiValued: false,
+          readOnly,
+          dropdown: { type: 'ldap', baseDn: 'ou=people,dc=example,dc=com', scope: 'one', filter: '', valueAttribute: 'dn', labelAttribute: 'cn' },
+        },
+      ],
+    });
+    function server() {
+      const queries: string[] = [];
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (url: string) => {
+          const [path, query = ''] = url.split('?');
+          if (path === '/api/directories/d/options/m') {
+            queries.push(query);
+            const values = new URLSearchParams(query).getAll('value');
+            const listed = values.length ? values : [carol];
+            return new Response(JSON.stringify({ options: listed.map((v) => ({ value: v, label: 'Carol Chen' })), truncated: false }));
+          }
+          return new Response('[]');
+        }),
+      );
+      return queries;
+    }
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('only asks for the labels of its values when the user cannot change it', async () => {
+      const queries = server();
+      wrap(<EntryForm definitionId="d" form={manager(true)} mode="update" entry={{ uid: ['jd'], manager: [carol] }} onSubmit={vi.fn()} />);
+      await waitFor(() => expect(queries).toHaveLength(1));
+      expect(new URLSearchParams(queries[0]).getAll('value')).toEqual([carol]);
+      expect(queries.every((q) => new URLSearchParams(q).has('value'))).toBe(true);
+    });
+
+    it('lists the options when the user can change it', async () => {
+      const queries = server();
+      wrap(<EntryForm definitionId="d" form={manager(false)} mode="update" entry={{ uid: ['jd'], manager: [carol] }} onSubmit={vi.fn()} />);
+      await waitFor(() => expect(queries.some((q) => !new URLSearchParams(q).has('value'))).toBe(true));
+    });
   });
 });

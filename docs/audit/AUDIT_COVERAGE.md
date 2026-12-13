@@ -1,0 +1,267 @@
+# Audit Coverage
+
+Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision `5792c26` (merge of PR #78), branch `claude/hopeful-curie-57fx5r`. The working tree was clean at the start and no pre-existing uncommitted changes existed. The only repository change made by the audit is this `docs/audit/` directory.
+
+## 1. Method
+
+1. **Discovery and baseline (lead auditor):**
+   - Read the build files, configuration, deployment artifacts, CI workflows, README and package structure.
+   - Built and tested the backend and frontend, and ran the dependency tree and `npm audit`.
+2. **Static review in seven parallel slices.** Each slice was read in full by a dedicated reviewer, who also read the callers and callees involved:
+   1. security and authentication;
+   2. LDAP and entries;
+   3. groups;
+   4. audit and licensing;
+   5. webhooks, jobs, cluster and database;
+   6. metrics and analysis;
+   7. frontend.
+3. **Runtime analysis (lead):**
+   - Demo server with JFR and GC logging; synthetic data (about 27.5k people).
+   - Latency and throughput runs, thread dumps, LDAP pool observation.
+   - Playwright browser session.
+4. **Verification (lead):**
+   - Every Critical and High finding was re-checked against the code by the lead. Where practical it was also reproduced at runtime (see §5).
+   - Findings that could not be verified keep the reviewer's confidence label and are listed in §8.
+5. **Reporting:** the nine deliverables in this directory.
+
+## 2. Progress checklist
+
+| Stage | Status |
+|---|---|
+| 1 Discovery: inventory, architecture, critical paths | Done (ARCHITECTURE_REVIEW) |
+| 2 Baseline: build, tests, dependency audit, initial measurements | Done (§4) |
+| 3 Static analysis: backend, frontend, DB, config, dependencies, security | Done (all packages; §3) |
+| 4 Runtime analysis: profiling, load, browser, functional reproductions | Done within environmental limits (§6) |
+| 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
+| 6 Reporting | Done (this directory) |
+| 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9), Batch F (items 3.3, 3.6, 3.7), Batch G (item 2.4) Batch H (nine findings of item 3.11: SEC-05, SEC-06, SEC-09, SEC-10, SEC-16, ENT-05, ENT-14, MET-15, GRP-18) and Batch I (the other six of item 3.11: SEC-07, SEC-14, HOOK-05, GRP-20, GRP-21, LIC-05) approved on 2026-12-12; Batch J (items 3.1 and 3.2: DB-01, CLU-03, DB-04, JOB-01, CLU-01, LIC-02, LIC-03, SEC-15/AUD-18, AUD-08) approved on 2026-12-13; Batch K (item 3.8: CLU-02, AUD-13, AUD-14, INF-05) approved on 2026-12-13; Batch L (items 4.5, 4.6 and 4.7: Java dependency scanning, INF-04, LIC-01) approved on 2026-12-13; Batch M (items 4.2 and 4.4: AUD-09, AUD-20, AUD-21, FE-04, FE-12, ENT-22) approved on 2026-12-13; Batch N (item 4.3: FE-07, FE-18) approved on 2026-12-13; Batch O (item 4.1: GRP-13/CLU-05, GRP-03, GRP-24) approved on 2026-12-13; Batch P (item 5.2: ENT-15, ENT-16, ENT-18, ENT-20, ENT-21, GRP-16, GRP-17, GRP-19, MET-12, MET-13, SEC-08, SEC-11, SEC-12, SEC-13, SEC-17) approved on 2026-12-13; Batch Q (item 5.1: ENT-13, ENT-17, MET-10/ENT-19, MET-16, ANA-05, ANA-07, ANA-08, GRP-11, GRP-22, DB-02, DB-03, AUD-19, JOB-08) approved on 2026-12-13; Batch R (item 5.3: FE-09, FE-10, FE-11, FE-14, FE-15, FE-17, duplicate first-load requests) approved on 2026-12-13; Batch S (item 5.4: INF-06, INF-07, INF-08, MET-17, MET-18, ANA-10, HOOK-07, AUD-22, SEC-18 items, GRP-26, INF-09, INF-10) approved on 2026-12-13. The plan is complete |
+| 8 Implementation | Batches A to O done: all of Phases 1 to 4 (REMEDIATION_PLAN, Implementation log) |
+| 9 Final verification | Done for each of Batches A to O (REMEDIATION_PLAN, Implementation log, Verification); still to do for Phase 5 |
+
+## 3. Modules and files reviewed
+
+### Backend (`backend/src/main/java`, 206 Java files)
+
+| Package (file count) | Slice | Depth |
+|---|---|---|
+| `config` (10) | Security | All files read in full |
+| `service` (15) | Security (AuthService, SessionService, LoginThrottle, PermissionService, ConsentService); LDAP/entries (EntryService, DirectoryOptions, FormValidator, DataSources, EntryValues, Dates) | All files read in full |
+| `web` (27 incl. `dto`, `validation`) | Split by controller: Auth, Info, ApiErrorHandler, AuditEvents and AdminAudit (security/audit); Directory, Transfer and AdminPermissions (entries); Metrics, AdminAnalysis, AdminDashboards and Jobs (metrics); License (audit); remaining Admin* controllers (entries/security) | All controllers read in full |
+| `ldap` (7) | LDAP/entries | All files read in full; `LdapDirectory` also by the metrics and security slices |
+| `schema` (4), `transfer` (2), `store` (3), `expiry` (2), `model` (23) | LDAP/entries | All files read in full (`model` records skimmed) |
+| `groups` (7) | Groups | All files read in full |
+| `audit` (21) | Audit | All 21 files read in full |
+| `license` (9) and `com.enssolutions.license` (12) | Audit | All files read in full; license schemas for H2, MySQL and PostgreSQL |
+| `webhooks` (8), `jobs` (5), `cluster` (7) | Webhooks/jobs/cluster | All files read in full |
+| `metrics` (7), `analysis` (5), `util` (2) | Metrics/analysis | All files read in full |
+| `sso` (8), `x509` (9), `integration` (10), `secrets` (2) | Security | All files read in full |
+| `PortalApplication` | Lead | Read |
+
+### Database
+
+Flyway migrations `V1`, `V2`, `V3`, `V4`, `V12` and `V13` were read in full. The V5–V11 gap was checked against git history: those versions never existed.
+
+### Frontend (`web/src`, `shared/src`)
+
+- **Read in full:**
+  - app shell, API layer and `lib/`: `main.tsx`, `App.tsx`, `api/client.ts`, `api/hooks.ts`, `lib/*`;
+  - components: `ui`, `Layout`, `MembersCard`, `ImportDialog`, `FieldInput`, `DirectorySearchSelect`, `EntryForm`, `EntryDetails`, `DnBrowser`, `SiteBanners`, `ConsentNotice`, `TagSelect`, `groups/GroupParts`;
+  - component folders: `jobs/*`, `charts` (format, frame, Bar, Line, index), `metrics/*`;
+  - top-level pages: Directory, Entry, Groups, Group, Sponsored, Login, Home, MyProfile, NotLicensed, NewGroup;
+  - metrics pages: MetricsHome, Overview, Dashboard, DashboardEditor, Explorer;
+  - admin pages: Audit, Schema, FormEditor, DefinitionEditor, Integrations, AnalysisResults, AnalysisList, LdapDirectories;
+  - shared: `shared/src/dn.ts`, `validation.ts`, `index.ts`, and the lint and index code in `schema.ts`.
+- **Skimmed:** WidgetEditor; StackedBar, Donut and Column charts; QualityResults, CompareResults, `analysis/common`, DirectorySearchConfig; admin AnalysisEditor, Permissions, License, Forms and Definitions; `shared/src/types.ts`; `app.css` (grep).
+- **Build and serving:** `vite.config.ts`, `package.json` files, `package-lock.json`, `web/nginx/templates/*`, `web/nginx/entrypoint.sh`, `web/Dockerfile`.
+
+### Deployment and CI
+
+- **Read:**
+  - `backend/Dockerfile`, `web/Dockerfile`;
+  - `docker-compose.yml`, `docker-compose.demo.yml`, `docker-compose.mtls.yml`;
+  - Helm chart: `values.yaml` (probes, resources, cookies, trustedProxies, audit persistence), `_helpers.tpl` and the configmap;
+  - the native systemd unit;
+  - `.github/workflows/ci.yml` and `codeql.yml`, `.trivyignore`;
+  - `backend/src/main/resources/application.yml`.
+- **Skimmed:** `deploy/package/docker/*` (install and upgrade scripts), `scripts/package.sh`.
+
+### Tests
+
+The test suites were executed (§4). Test sources were read only to find coverage gaps around specific findings. No test-quality review was done for every test.
+
+## 4. Tests and tools executed
+
+| Tool | Command | Result |
+|---|---|---|
+| Maven tests | `./mvnw -B test` | 476 run, 0 failures, 0 errors, 40 skipped (Testcontainers, no Docker) |
+| Maven dependency tree | `./mvnw -B dependency:tree` | Inventory in ARCHITECTURE_REVIEW §2 |
+| TypeScript | `npm run typecheck` | Pass |
+| Vitest | `npm test -w web` | 18 files, 111 tests pass |
+| Vite build | `npm run build -w web` and a module-size analysis build | One 665.23 kB chunk (188.16 kB gzip) |
+| npm audit | `npm audit --json`; `npm audit --omit=dev --audit-level=high` | 3 high (2 react-router, 1 ws dev); the CI gate fails (BUILD-01) |
+| Demo server + JFR + GC log | `spring-boot:test-run` with `A11yDemoServer` | Profiles and GC summary in PERFORMANCE_REPORT §2 |
+| `jfr print` / summary | Hot-method aggregation, `--stack-depth 64` | CPU attribution |
+| `jcmd Thread.print` | Thread inventory; stack of the stuck metrics threads | JOB-07, MET-01 evidence |
+| Python load scripts | `load.py`, `populate.py`, `flood.py`, `met01*.py`, `ent01b.py` (TESTING plan §3) | Measurements and reproductions |
+| UnboundID paged-search probe | Standalone Java (`Probe.java`) | Identified the embedded-server paging artifact |
+| SafeRegex probe | Standalone Java against `target/classes` | MET-01 standalone confirmation |
+| Playwright Chromium | Scripted navigation (150 SPA navigations), request logging, heap sampling | No leaks or console errors; request counts |
+| Vitest scratch tests | Real components with user-event | FE-01 confirmation |
+| `javap` (reviewers) | JDK `Pattern$GroupCurly`, UnboundID pool defaults, Spring Boot scheduler default | Supporting evidence for MET-01, ENT-06, JOB-07 |
+
+Added for remediation (Batch F): the same `git worktree` comparison against the previous commit, with new methods the tests call stubbed out; multi-threaded local HTTPS webhook receivers that count requests at once per path; `WeakReference` checks that a cancelled job's payload is collected; a heap benchmark in a temporary test class (not committed) that samples the heap after a full GC every 20 ms while an analysis runs, and after 30 runs.
+
+Added for remediation (Batch G): OpenLDAP 2.6.10 (`slapd`, `ldap-utils`) installed in the container from the distribution's package mirror and run on the loopback interface only, with the `sssvlv` overlay at its defaults and 20,028 synthetic entries, then stopped; small Java probes against it with the LDAP SDK (sorted windows on one and on many connections, what frees a sorted list, answers past the end, scan counts, 4/8/32-thread sorted pages); the B-1 driver against it and against the embedded directory, for the code before the batch (a temporary `git worktree` of `dec8d85`) and after.
+
+Added for remediation (Batch H): a throwaway PostgreSQL 16.15 cluster (the server already in the container image; a new data directory, loopback only, `fsync=off`), reached by the PostgreSQL tests through the new `DSP_TEST_DATABASE_URL` switch instead of Testcontainers; it was stopped and its data directory deleted afterwards. The same `git worktree` comparison against the previous commit, for the API-level and web tests.
+
+Added for remediation (Batch E): the same `git worktree` comparison against the previous commit, with calls to methods the old code lacks stubbed out; UnboundID operation interceptors that cap search and page sizes, lose a modify's answer after the directory made the change, or refuse a modify; a Mockito mail sender that fails for one entry; a governance console stub that can answer 404 for one request or for every path; the old web form files swapped in for one run and restored (checked with `cmp`).
+
+Added for remediation (Batch D): a `git worktree` of the previous commit again, running the new backend tests against the old code; a JDK `HttpServer` stub of the governance console; UnboundID operation interceptors counting searches and entries read; for the web tests, the previous file swapped in for one run and restored (checked with `cmp`).
+
+Added for remediation (Batch C): a `git worktree` of the previous commit to measure old and new code back to back on the same machine (B-1), the new pool metrics on the management port, `jstack` on the old rename search, and a standalone UnboundID probe (`Probe2.java`) timing the paging release on the embedded server.
+
+Added for remediation (Batch B): `nginx` 1.24 and `gettext-base` (apt) to render and check the web templates; `shellcheck`; Helm 3.16.4 (in the scratch folder) for `helm lint` and `helm template`; the demo server again for B-10 and B-12.
+
+Added for remediation (Batch L): Trivy 0.75.0 (the version CI pins, checksum checked) with its public vulnerability databases, on the API jar and on a stand-in jar; `actionlint` 1.7.7 (checksum checked) with `shellcheck` on the workflows; `systemd-analyze verify` on the unit; a small JVM program for the out-of-memory exit.
+
+Added for remediation (Batch M): `jshell` probes of Java 21's `Pattern`, `java.net.URI` and UnboundID's DN parser and `decodeGeneralizedTime`, set side by side with Node, to settle each case in the parity fixture; a small store benchmark (B-2) compiled with `javac` against the old and the new `target/classes`; the new DN tests and the new shared-store test run against the previous files to show that they fail there.
+
+Added for remediation (Batch N): the local nginx 1.24 (Ubuntu) serving the built client with the container's template, before and after; Playwright with the preinstalled Chromium for B-9, with Lighthouse's mobile throttling applied through the DevTools protocol (Lighthouse itself is not installed), and for two release scenarios; `curl` for the headers; `shellcheck` and `nginx -t` on the native package's generated site. nginx 1.24.0's and 1.26.0's `conf/mime.types` were read from nginx's public repository.
+
+Added for remediation (Batch O): a temporary test calling the request and end-date stores (B-6), run on the code before and after against a local PostgreSQL 16 cluster with `fsync` on; one deliberate change to the new code (the lock on the requester removed) run against the concurrency tests, then put back.
+
+Added for remediation (Batch P): the whole backend suite run a second time with a Turkish default locale (`-DargLine="-Duser.language=tr -Duser.country=TR"`), on the code before and after; a `git worktree` of the previous commit running the new tests against the old code (removed afterwards); two temporary probes in `SsoStateStore` (not committed) that printed the classes inside the stored sign-on requests of the OpenID Connect and SAML tests, and then read each back through the new filter; the local PostgreSQL 16 cluster for the PostgreSQL tests, with its statement log switched on for two test runs (reset afterwards) and temporary prints in `SessionService` and `SharedStoreTest` (not committed), to find why the simultaneous sign-in test failed now and then; the source of Spring Session JDBC 4.1.1, downloaded from Maven Central, to read its session queries.
+
+Added for remediation (Batch Q): `EXPLAIN (ANALYZE, BUFFERS)` on a throwaway database of the local PostgreSQL 16 cluster filled with synthetic jobs, webhook deliveries and failed sign-ins (DB-02); temporary benchmark tests, never committed (a 5,000-member group, the access check, the analysis normalization, the findings search); JFR on the group benchmark; the changed classes swapped for their previous versions one at a time to run the new tests against the old code, then put back.
+
+Added for remediation (Batch R): a Playwright probe counting API requests on sign-in and on full reloads, against the production build of the current client and of the audited revision `5792c26` (built from a temporary `git worktree`, removed afterwards); the B-13 typing benchmark (Event Timing and long tasks in Chromium with the CPU slowed 4×), on two builds served side by side by `vite preview`; the web tests run against the previous version of each changed file.
+
+Added for remediation (Batch S): `mvn dependency:tree` (which Jackson 2 artifacts come in, and through what, INF-09); the public UBI 9 BaseOS repository's metadata (`repomd.xml` and the package list) read over HTTPS to see which `krb5-libs` it offers (INF-10; nothing about the project sent); each new test run on the code before the batch.
+
+Not available: OWASP Dependency-Check, k6/JMeter/Gatling, Lighthouse, async-profiler, Docker. (Trivy was not available during the audit itself; it was run in Batch L.)
+
+## 5. Findings verified by the lead auditor
+
+| Finding | How verified |
+|---|---|
+| MET-01 | Runtime: standalone probe (> 10 s against a 50 ms budget); API as the non-admin `alice` (4 threads pinned, cancel ineffective, benign job queued); stack captured |
+| ENT-01 | Runtime: LDIF import of `jpegPhoto` stored ASCII base64 instead of bytes |
+| AUD-04 | Runtime: 500 distinct-path anonymous POSTs gave +500 audit lines; same path gave +1 |
+| SEC-01 | Runtime (partial): +300 audit lines for 300 distinct-name logins; +201 for 200 same-name attempts (192 were 429). The consent-audit claim was **not** reproduced |
+| FE-01 | Component tests with the real components (both dialogs fail as described) |
+| ENT-06 | Runtime: connection ids 78 → 273 in 10 s at 32 users with pool size 10 |
+| ENT-08 | Runtime: `total=1000`, `truncated=true`, empty pages past 20; latency series |
+| AUD-02 | Runtime: linear latency growth with history size |
+| JOB-07 | Runtime thread dump: one `scheduling-1` thread for 11 `@Scheduled` methods |
+| BUILD-01 | The exact CI command exits 1 |
+| SEC-02, SEC-04, AUD-01, AUD-03, AUD-05, LIC-01, CLU-01, DB-01, JOB-01, JOB-05, HOOK-01, MET-03, MET-07, MET-08, ENT-02, ENT-03, ENT-04, GRP-01 | Code re-read by the lead (excerpts in the reports) |
+
+Every other finding carries the confidence assigned by its reviewer, who traced it in the code. None of them was dropped as false, but one reviewer claim was corrected:
+
+- "Each consent call writes an audit record" (SEC-01) was not reproduced, and the report says so.
+
+## 6. Environmental limitations
+
+1. **No Docker daemon.** During the audit and Batches A to G the PostgreSQL Testcontainers tests (40, then 41) were skipped, and no shared-database (multi-replica) runtime behaviour was exercised. CLU, DB, AUD-03/08/15, JOB-01/04 and LIC-03 are code-based only. From Batch H the PostgreSQL tests (43, 55 after Batch J) run against a local PostgreSQL 16 instead (`DSP_TEST_DATABASE_URL`), all passing; they cover two replicas in one JVM against one database, not separate processes under load. Batch J added a database that stops answering (an in-test TCP proxy) and a held audit lock, and measured lock release after a vanished host with `iptables`; a real failover was not tested.
+2. **Embedded directory in the same JVM.** Absolute latencies include directory CPU (64.8% of samples), and the in-memory server's paged-results implementation is pathologically slow (13.6 s for 27.5k entries at page size 500), which distorts metrics recount times. No real OpenLDAP or AD was available, so server size limits, ranged retrieval and the LDAPS handshake cost are unmeasured.
+3. **C1-only JIT** (`spring-boot:test-run` adds `-XX:TieredStopAtLevel=1`) and a 4-vCPU container: throughput numbers are lower bounds.
+4. **No k6, JMeter, Gatling, Lighthouse or async-profiler.** Python closed-loop scripts and JFR were used instead. Core Web Vitals (LCP, INP) were not measured.
+5. **No offline vulnerability databases for Java dependencies.** Only npm advisories were checked during the audit. CI's Trivy image scan is the existing control, and it does read the libraries in the API image's jar. In Batch L the pinned Trivy was run here, with its public databases, on the jar: no known vulnerability.
+6. **No clock manipulation.** LIC-01 was verified by code only during the audit. Batch L tested it with a shifted `Clock` in tests, not by changing a server's time.
+7. **No real IdP, governance console, SMTP or SIEM endpoints.** SSO, governance, mail and forwarding paths were verified by code only.
+
+## 7. Components not reviewed or only partly reviewed
+
+| Component | Status | Reason |
+|---|---|---|
+| `deploy/openldap/*` (demo OpenLDAP image, schema, LDIF) | Skimmed | Demo and test asset, not part of the product runtime |
+| `docs/accessibility` and the README prose | Not reviewed for correctness | Documentation, except where cited |
+| `scripts/generate-dev-certs.sh`, `scripts/release-bundle.sh` | Not reviewed | Developer and release tooling |
+| `backend/src/test` | Executed; read only around findings | Out of scope for code-quality review |
+| `web/e2e` (Playwright a11y specs) | Not executed as a suite | Same tooling exercised manually; CI runs it |
+| Accessibility audit (axe) | Not repeated | Covered by the existing CI job |
+
+## 8. Findings requiring further validation
+
+| Finding | What is needed |
+|---|---|
+| ENT-02 | A multi-definition test configuration (People with WRITE plus HR matched by mail) to demonstrate the takeover end to end |
+| GRP-02 | Depends on configuration: check whether any production group-access definition's open or request filter matches a configured admin group |
+| LIC-01 | Batch L tested two-year jumps with a shifted `Clock` (file mode, and two license managers on one local PostgreSQL). Still to see: a real server's clock changed, an NTP fault or a virtual machine restored from a snapshot |
+| INF-04 (Batch L) | A container reaching its memory limit (no Docker here; the exit and restart were shown on a plain JVM), and whether the JVM reads the systemd unit's `MemoryMax` on a cgroup v2 host (this one has v1) |
+| Item 4.5 (Batch L) | The new `dependencies.yml` workflow running in GitHub Actions: linted and its commands run here, not yet run there |
+| AUD-09 (Batch M) | Audit throughput on real network storage (NFS, EFS); Batch M measured this disk and a sync modelled as a 2 ms sleep, on the store rather than over HTTP |
+| AUD-20 (Batch M) | A container's stdout pipe filling up under Docker or Kubernetes; the test blocks the output sink inside the JVM |
+| FE-04 (Batch M) | Patterns unlike those in the fixture, and browsers other than Chromium and Node: the translation was settled case by case against Java 21 |
+| FE-07 (Batch N) | First load on real phones and slow networks, and in browsers other than Chromium; B-9 used Chromium's emulated throttling. Interaction to Next Paint was not measured |
+| GRP-13 (Batch O) | A real rolling upgrade and rollback with two releases serving at once: the older release was represented by its own shared-list code writing the document, not by a running older build. The import of a production-size document on a remote database, and the table under hundreds of users' 60 s summary polls |
+| GRP-03 (Batch O) | End-date files larger than 21,000 records; the index costs memory in proportion (four maps of keys) and was not measured |
+| MET-12, SEC-17 (Batch P) | Active Directory: ranged attribute values were tested with the embedded directory answering in ranges, and the decoy bind on the embedded directory; neither against Active Directory or a directory with a slow password hash |
+| GRP-19 (Batch P) | The governance console's API for naming a user's directory: not available, so requests still name the user by login alone and the API only warns |
+| SEC-11 (Batch P) | Several replicas behind a load balancer: simultaneous sign-ins were tested through one application on one PostgreSQL server |
+| DB-02 (Batch Q) | Index build time and plan choice on a production-size `dsp_job` table and other PostgreSQL versions; measured on 20,006 synthetic rows on PostgreSQL 16 |
+| JOB-08, DB-03 (Batch Q) | Several replicas behind a load balancer: two replicas were represented by two services on one PostgreSQL server in one JVM. Other replicas' foreground jobs are still not counted |
+| GRP-11, ENT-17 (Batch Q) | Large groups and many group memberships on Active Directory or OpenLDAP: measured on the embedded directory and in a microbenchmark |
+| AUD-19 (Batch Q) | A real Splunk HEC endpoint and its keep-alive timeout: the connections were counted at a local stub |
+| FE-09, FE-10, FE-14, FE-15, FE-17 (Batch R) | Browsers other than Chromium, and real phones: the tests run in jsdom, and the accessibility suite in Chromium |
+| FE-11 (Batch R) | A real Active Directory schema (B-13 used the demo directory's schema copied up to that size) and slow machines without CPU throttling |
+| Duplicate first-load requests (Batch R) | The development server (`npm run dev`), where the audit's count was probably taken: not counted. The production build asked for each endpoint once |
+| INF-10 (Batch S) | The image scan with the krb5 exceptions removed (no Docker here): CI's scan of the next API image build decides; the web image depends on its base image digest |
+| INF-08, AUD-22 (Batch S) | A real SIEM reading the import warning and the `X-Audit-Pruned-Through` header |
+| MET-17 (Batch S) | Several replicas: a configuration change on one reaches another's chart cache when that replica reads the configuration (`DSP_CONFIG_REFRESH`); not tested across processes |
+| SEC-02 | A black-holed second directory against a real Kubernetes probe |
+| DB-01, CLU-03 (Batch J) | A real primary-to-standby failover, PgBouncer (in transaction mode the per-session settings don't stay with the connection) and a cloud load balancer that drops idle connections. Batch J tested a database that stops answering through an in-test proxy and a vanished host with `iptables` |
+| DB-01 (Batch J) | Whether any legitimate statement (an audit export or verification on a large history, a prune chunk) takes more than the 30 s statement timeout on a loaded production database |
+| JOB-01, CLU-01, LIC-02, SEC-15, AUD-08 (Batch J) | Several API instances behind a load balancer under load; Batch J tested the locks with threads in one JVM and a second service on the same database |
+| CLU-02 (Batch K) | Two real releases serving traffic against one database during a rolling upgrade; Batch K tested documents written as a newer release would write them |
+| AUD-13 (Batch K) | The audit import's speed against a remote database with `fsync` on (Batch K measured a local PostgreSQL with `fsync` off: about 33 s for 2,000,000 events) |
+| INF-05 (Batch K) | A real Kubernetes rolling update: the `preStop` sleep and the order in which a pod leaves the Service, and the web image built with `STOPSIGNAL SIGQUIT` (no Docker here; checked with a local nginx) |
+| AUD-03, AUD-15, DB-02 | `EXPLAIN ANALYZE` on a populated PostgreSQL before adding indexes. The Batch C changes for AUD-03 (early stop) and AUD-15 (chunked prune), and the batched delivery insert of HOOK-01, ran only as far as the existing PostgreSQL tests reach them (Batch H, local server); they have no test of their own |
+| GRP-01, GRP-14 | Group search against a real governance console under load (Batch D measured a loopback stub) |
+| ENT-03, GRP-12, ANA-03 | Batched one-level reads (OR of up to 100 RDNs) against real OpenLDAP and AD size and filter limits; the time to save a 5,000-member group (B-4) |
+| ENT-06 | The pool limit, the paging release and silently dropped connections against a real OpenLDAP or AD (Batch C changed the pool; the "503 after idle" failure was not reproduced with the in-memory server) |
+| ENT-04, MET-12 | Real AD and OpenLDAP size limits and ranged retrieval (Batch E pages the expiry scan; tested against the embedded server with a 100-entry cap) |
+| ENT-11, GRP-15 | Which production directories list the assertion control (`1.3.6.1.1.12`) and the permissive-modify control, and how each compares asserted values; without the assertion control the gap between read and write stays open |
+| GRP-07, GRP-25 (shared database) | The `EntryChanged` follow-ups that run after the audit event's transaction with PostgreSQL: `SharedGroupAccessTest.whatFollowsAChangeInTheEditorCommitsAfterItsAuditEvent` (added in Batch E; first run in Batch H against a local PostgreSQL, passes) |
+| GRP-04, GRP-05 | A real governance console: whether it honours `Idempotency-Key`, and what it answers for a request it no longer has |
+| MET-04, ANA-01, ANA-02, JOB-02 | Heap measurement at 100k-entry scale. Batch F measured B-8 at 1,000 entries of 500 values per source on the embedded server (REMEDIATION_PLAN, Batch F) |
+| CLU-06, CLU-07, HOOK-03, JOB-04, JOB-05, JOB-06 | Batch F changes. Batch H ran the existing PostgreSQL tests against a local server: the webhook cases of `SharedStoreTest` (HOOK-03; one failed on the Batch F code and was fixed), `SharedImportTest` (the first import, CLU-07) and the job cases of `SharedStoreTest` (the job mirror) pass. Still without a test of their own: CLU-06 (the delete lock), the import cut short (CLU-07), and JOB-04/05/06 (`JobMirrorTest`, TESTING_AND_BENCHMARK_PLAN §2) |
+| ENT-08 (Batch G) | Server-side sort and VLV on Active Directory and 389 Directory Server (count accuracy, refusals for large searches, whether a context ID is returned, and so the cost of a reconnect per directory-sorted page); OpenLDAP 2.6 with `sssvlv` was tested locally, a tuned OpenLDAP with ordering rules added to its schema was not |
+| SEC-07, SEC-14 (Batch I) | Real CAs' OCSP responders and CRL distribution points from inside the deployment's network, through its proxy if it has one (Batch I used a loopback test responder, public CA CRLs through this environment's proxy and a local https server); a production-size CRL (tens of MB) under concurrent first sign-ins, for heap |
+| GRP-20 (Batch I) | A real governance console over https, its error answers and its token file rotation (Batch I used a loopback stub and a temporary file) |
+| GRP-21 (Batch I) | Production group definitions where owners nest groups: they lose that ability (only editors may add non-people) |
+| FE-18 | The UBI9 `nginx-126` web image's own MIME table and headers (no Docker here). Batch N checked a local nginx 1.24 with upstream's table and added a CI step that fetches the main script from the built image and fails unless it is gzipped and sent with `immutable` |
+| FE-11 | React Profiler with an AD-sized schema |
+| SEC-12, GRP-19 | Marked Potential; need specific inputs or configurations |
+| All "High confidence" items | Regression tests in TESTING_AND_BENCHMARK_PLAN §2 will confirm or refute them during implementation |
+
+## 9. Side effects of the audit
+
+- **Reproductions on the local demo server:** the demo server ran locally with synthetic data, and some reproductions changed its (throwaway) state:
+  - a `jpegPhoto` field was added to the demo `form-partner`;
+  - one entry `uid=binprobe` was imported;
+  - 27.5k synthetic people were imported.
+- **Cleanup:** the demo server was stopped, and its data directory (`backend/data`, created by the run because of INF-06) was deleted. `vite preview` was also stopped.
+- **Batch S:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards); scratch copies of the changed files for the runs on the old code (deleted); the downloaded repository metadata (deleted); one demo-server session for the accessibility suite (stopped; its data went to a temporary folder, and no `backend/data` was created).
+- **Batch R:** three demo-server sessions (the first-load counts, the first B-13 set and the accessibility suite; the reload count on `/d/staff`, the first probe having used a path that isn't a route; the B-13 script run as documented and the alternating set) with `backend/data` deleted after each; `vite preview` instances on loopback ports serving builds from the scratch directory (stopped afterwards); one temporary `git worktree` of `5792c26` (removed). Nothing was fetched or sent.
+- **Batch Q:** one local PostgreSQL cluster for the PostgreSQL tests and the `EXPLAIN` measurements (as in Batch H; a throwaway database of synthetic data; stopped and deleted afterwards); temporary benchmark and probe test classes, never committed and deleted afterwards; one demo-server session for the accessibility suite (`backend/data` deleted afterwards). Nothing was fetched or sent.
+- **Batch P:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards), one temporary `git worktree` of the previous commit (removed), two temporary probes in the SSO state store and temporary prints in the session code and its test, never committed, and one download of a library's source from Maven Central (nothing about the project was sent). The demo server ran for the accessibility suite and was stopped; `backend/data` was deleted.
+- **Batch O:** one local PostgreSQL cluster for the PostgreSQL tests and the B-6 measurements (as in Batch H; stopped and deleted afterwards); a temporary benchmark test class, never committed and deleted afterwards; one demo-server session for the accessibility suite (`backend/data` deleted afterwards).
+- **Batch N:** one demo-server session for B-9, the release scenarios and the accessibility suite (`backend/data` deleted afterwards); local nginx instances on loopback ports serving copies of the built client from the scratch directory (stopped afterwards); a second client build with two changed sentences, made for the release scenario (the source put back with `git checkout`, and the client rebuilt); a native package built into the scratch directory. The scratch files were deleted afterwards. Two files were fetched (nginx's MIME tables); nothing was sent.
+- **Batch M:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards); one demo-server session for the accessibility suite (`backend/data` deleted afterwards; a demo server left running from earlier in the session was stopped first); benchmark audit stores under `backend/target` and the benchmark's classes in the scratch directory (deleted afterwards). Nothing was fetched or sent.
+- **Batch L:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards), one demo-server session for the accessibility suite (`backend/data` deleted afterwards), and in the scratch directory the Trivy and actionlint downloads, Trivy's databases, a stand-in jar and a small out-of-memory program (deleted afterwards). Trivy downloaded its public databases and the jar build fetched Maven's jar plugin libraries from Maven Central; nothing from the repository was sent anywhere.
+- **Batch K:** one local PostgreSQL cluster for the PostgreSQL tests and the startup measurements (as in Batch H; two extra throwaway databases for the measurements; stopped and deleted afterwards), 2,000,000 synthetic audit events (1.3 GB of files in the scratch directory, deleted afterwards) generated by a temporary test class that was deleted and never committed, one temporary `git worktree` of the previous commit (removed), a local nginx with a stand-in upstream for the stop-signal check (stopped and deleted), and demo-server sessions for the startup measurements and the accessibility suite (`backend/data` deleted afterwards). No external system was contacted.
+- **Batch J:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards), `iptables` rules dropping the packets of two `psql` sessions for the lock-release measurement (removed afterwards; none left), one temporary `git worktree` of the previous commit (removed), and one demo-server session for the accessibility suite (`backend/data` deleted afterwards). On the old code, three tests hung on purpose-blocked connections; they were released by ending their sessions on the local test server (`pg_terminate_backend`).
+- **Batch I:** one local PostgreSQL cluster for the PostgreSQL tests (as in Batch H; stopped and deleted afterwards), one temporary `git worktree` of the previous commit (removed), and one demo-server session for the accessibility suite (`backend/data` deleted afterwards). To check the new revocation fetcher's TLS and proxy paths, a throwaway program fetched four public resources through this environment's proxy (the Maven Central index page, `wrong.host.badssl.com` to see host-name verification refuse it, and two CA root CRLs from GlobalSign and DigiCert) and one from a local https server with a temporary self-signed certificate; nothing was sent but the requests themselves, and the program and its key stores were deleted.
+- **Batch H:** one local PostgreSQL cluster for the PostgreSQL tests (synthetic data; stopped and deleted afterwards; the container image's own cluster untouched), one temporary `git worktree` of the previous commit (removed), and one demo-server session for the accessibility suite (`backend/data` deleted afterwards). No external system was contacted.
+- **Batch G measurements:** five demo-server sessions (two against the local OpenLDAP, three against the embedded directory with 20,000 synthetic people; one from a temporary `git worktree` of the previous commit), and one more for the accessibility suite. The OpenLDAP server, its data and the worktree were removed afterwards, and `backend/data` deleted.
+- **Batch F measurements:** all in tests against the embedded directory and local receivers, and one temporary heap benchmark class run on both versions and then deleted; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
+- **Batch E measurements:** all in tests against the embedded directory and a loopback console stub; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
+- **Batch D measurements:** all in tests against the embedded directory and a loopback console stub; one demo-server session for the accessibility suite. The temporary worktree was removed and `backend/data` deleted afterwards.
+- **Batch C measurements:** four demo-server sessions with 20,000 synthetic people each, and one more for the accessibility suite (one from a temporary `git worktree` of the previous commit, removed afterwards). For one session a temporary flag in `LdapDirectory` turned the paging release off; it was removed, and the committed code never had it. `backend/data` was deleted again afterwards.
+- **External systems:** no external system was contacted except npm advisories through `npm audit`, and, in Batch G, the distribution's package mirror to install OpenLDAP (no application data was sent).
+- **Repository and secrets:**
+  - no repository source, configuration or test file was modified;
+  - no secrets were read, printed or included in these reports;
+  - demo credentials are referenced by file location only.

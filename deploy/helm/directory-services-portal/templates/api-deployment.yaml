@@ -51,6 +51,7 @@ spec:
       {{- with $v.api.priorityClassName }}
       priorityClassName: {{ . }}
       {{- end }}
+      terminationGracePeriodSeconds: {{ $v.api.terminationGracePeriodSeconds }}
       securityContext:
         {{- include "dsp.podSecurityContext" (dict "ctx" $v.api.podSecurityContext "root" .) | nindent 8 }}
       {{- if and $licenseGiven (include "dsp.licensePvcMounted" .) }}
@@ -102,6 +103,13 @@ spec:
           imagePullPolicy: {{ $v.api.image.pullPolicy }}
           securityContext:
             {{- include "dsp.containerSecurityContext" (dict "ctx" $v.api.securityContext "root" .) | nindent 12 }}
+          {{- if gt (int $v.api.preStopDelaySeconds) 0 }}
+          # Goes on serving while the endpoints catch up, then Spring Boot shuts down gracefully.
+          lifecycle:
+            preStop:
+              exec:
+                command: ["sleep", "{{ int $v.api.preStopDelaySeconds }}"]
+          {{- end }}
           ports:
             - name: http
               containerPort: 3001

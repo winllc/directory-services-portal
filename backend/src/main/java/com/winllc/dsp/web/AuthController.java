@@ -6,6 +6,7 @@ import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.service.AuthService;
 import com.winllc.dsp.service.ConsentService;
 import com.winllc.dsp.service.SessionService;
+import com.winllc.dsp.service.SignInLimiter;
 import com.winllc.dsp.sso.SsoSecurity;
 import com.winllc.dsp.web.dto.LoginRequest;
 import com.winllc.dsp.x509.CertificateRejectedException;
@@ -43,10 +44,12 @@ public class AuthController {
   private final ConsentService consent;
   private final SessionService sessions;
   private final SsoSecurity sso;
+  private final SignInLimiter signIn;
 
   public AuthController(AuthService auth, X509AuthService x509, SecurityContextRepository contexts, AuditLog audit, EnsProperties ens,
-      ConsentService consent, SessionService sessions, SsoSecurity sso) {
+      ConsentService consent, SessionService sessions, SsoSecurity sso, SignInLimiter signIn) {
     this.sso = sso;
+    this.signIn = signIn;
     this.auth = auth;
     this.x509 = x509;
     this.contexts = contexts;
@@ -56,19 +59,25 @@ public class AuthController {
     this.sessions = sessions;
   }
 
-  /** Acknowledge the notice-and-consent banner for this browser session (needed before any sign-in). */
+  /**
+   * Acknowledge the notice-and-consent banner for this browser session (needed before any sign-in).
+   * Each call may start a session, so calls are limited per client ({@link SignInLimiter}).
+   */
   @PostMapping("/consent")
-  public Map<String, Boolean> acknowledgeConsent(HttpServletRequest request) {
+  public Map<String, Boolean> acknowledgeConsent(HttpServletRequest request, HttpServletResponse response) {
+    signIn.require(request, response, "consent");
     consent.acknowledge(request);
     return Map.of("consentRequired", consent.required(request));
   }
 
   @PostMapping("/login")
   public Map<String, SessionUser> login(@Valid @RequestBody LoginRequest body, HttpServletRequest request, HttpServletResponse response) {
+    // Before anything is recorded or the directory is asked.
+    signIn.require(request, response, "password");
     String attempted = body.username().trim();
     consent.requireAcknowledged(request, audit.event("auth.login").anonymous(attempted)
         .target("user", attempted.length() > 128 ? attempted.substring(0, 128) : attempted, null).detail("method", "password"));
-    SessionUser user = auth.login(body.directory(), attempted, body.password(), request.getRemoteAddr());
+    SessionUser user = auth.login(body.directory(), attempted, body.password(), SignInLimiter.clientKey(request.getRemoteAddr()));
     establishSession(user, request, response);
     return Map.of("user", user);
   }
@@ -76,6 +85,7 @@ public class AuthController {
   /** Sign in with the client certificate presented on this request. */
   @PostMapping("/x509")
   public Map<String, SessionUser> loginWithCertificate(HttpServletRequest request, HttpServletResponse response) {
+    signIn.require(request, response, "x509");
     consent.requireAcknowledged(request, audit.event("auth.login").anonymous(null).detail("method", "x509"));
     SessionUser user = x509.authenticate(request);
     establishSession(user, request, response);
@@ -119,25 +129,43 @@ public class AuthController {
   /**
    * Current session; {@code user} is null when signed out. With certificate auto-login enabled,
    * a browser presenting a valid certificate is signed in here transparently, once the
-   * notice-and-consent banner (if enabled) has been acknowledged. {@code consentRequired}: the
-   * banner must be acknowledged before signing in.
+   * notice-and-consent banner (if enabled) has been acknowledged, and only when the portal's own
+   * page asks ({@link #ownPage}). {@code consentRequired}: the banner must be acknowledged before
+   * signing in.
    */
   @GetMapping("/me")
   public Map<String, Object> me(@AuthenticationPrincipal SessionUser user, HttpServletRequest request, HttpServletResponse response) {
     Map<String, Object> body = new HashMap<>();
     SessionUser current = user;
     boolean consentRequired = current == null && consent.required(request);
-    if (current == null && !consentRequired && x509.available() && autoLoginAllowed(request) && x509.hasCertificate(request)) {
-      try {
-        current = x509.authenticate(request);
-        establishSession(current, request, response);
-      } catch (CertificateRejectedException e) {
-        body.put("certificateError", e.getMessage());
+    if (current == null && !consentRequired && ownPage(request) && x509.available() && autoLoginAllowed(request) && x509.hasCertificate(request)) {
+      // Counted as a certificate sign-in; over the limit the page shows why, instead of failing.
+      long wait = signIn.admit(request, "x509");
+      if (wait > 0) {
+        body.put("certificateError", SignInLimiter.refusal(wait));
+      } else {
+        try {
+          current = x509.authenticate(request);
+          establishSession(current, request, response);
+        } catch (CertificateRejectedException e) {
+          body.put("certificateError", e.getMessage());
+        }
       }
     }
     body.put("user", current);
     body.put("consentRequired", consentRequired);
     return body;
+  }
+
+  /**
+   * Whether a GET of {@code /me} comes from the portal's own page: only then may it sign in with a
+   * certificate. A request another site's page makes (an image, a link, a form) must not start a
+   * session, which would also end the user's real one under the per-user session limit. The web
+   * client marks its requests with {@code X-DSP-Request}, which another site can't add without a
+   * CORS preflight the portal never grants; browsers also say {@code Sec-Fetch-Site: same-origin}.
+   */
+  static boolean ownPage(HttpServletRequest request) {
+    return "1".equals(request.getHeader("X-DSP-Request")) || "same-origin".equals(request.getHeader("Sec-Fetch-Site"));
   }
 
   private boolean autoLoginAllowed(HttpServletRequest request) {

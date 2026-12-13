@@ -20,6 +20,7 @@ import jakarta.validation.Valid;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -29,6 +30,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
@@ -86,9 +88,10 @@ public class DirectoryController {
   }
 
   @GetMapping("/directories/{id}/entry")
-  public DirectoryEntry get(@AuthenticationPrincipal SessionUser user, @PathVariable String id, @RequestParam(required = false) String dn) {
-    return entries.get(user, entries.definition(id), dnParam(dn));
+  public ResponseEntity<DirectoryEntry> get(@AuthenticationPrincipal SessionUser user, @PathVariable String id, @RequestParam(required = false) String dn) {
+    return EntityTags.withEtag(entries.get(user, entries.definition(id), dnParam(dn)));
   }
+
 
   @PostMapping("/directories/{id}/entries")
   public ResponseEntity<DirectoryEntry> create(
@@ -97,12 +100,13 @@ public class DirectoryController {
   }
 
   @PutMapping("/directories/{id}/entry")
-  public DirectoryEntry update(
+  public ResponseEntity<DirectoryEntry> update(
       @AuthenticationPrincipal SessionUser user,
       @PathVariable String id,
       @RequestParam(required = false) String dn,
+      @RequestHeader(value = HttpHeaders.IF_MATCH, required = false) String ifMatch,
       @Valid @RequestBody EntryRequests.Update body) {
-    return entries.update(user, entries.definition(id), dnParam(dn), body.values(), false);
+    return EntityTags.withEtag(entries.update(user, entries.definition(id), dnParam(dn), body.values(), false, EntityTags.ifMatch(ifMatch), body.expected()));
   }
 
   @DeleteMapping("/directories/{id}/entry")
@@ -135,11 +139,12 @@ public class DirectoryController {
 
   @RequiresFeature(LicensedFeature.SELF_SERVICE_PROFILE)
   @PutMapping("/me/{id}/entry")
-  public DirectoryEntry updateSelf(
+  public ResponseEntity<DirectoryEntry> updateSelf(
       @AuthenticationPrincipal SessionUser user,
       @PathVariable String id,
       @RequestParam(required = false) String dn,
+      @RequestHeader(value = HttpHeaders.IF_MATCH, required = false) String ifMatch,
       @Valid @RequestBody EntryRequests.Update body) {
-    return entries.update(user, entries.definition(id), dnParam(dn), body.values(), true);
+    return EntityTags.withEtag(entries.update(user, entries.definition(id), dnParam(dn), body.values(), true, EntityTags.ifMatch(ifMatch), body.expected()));
   }
 }

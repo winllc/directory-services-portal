@@ -10,7 +10,6 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
-import javax.sql.DataSource;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.ObjectProvider;
@@ -19,9 +18,11 @@ import org.springframework.stereotype.Component;
 
 /**
  * Elects the one replica that runs continuous background work (the audit forwarders to Splunk and
- * syslog): the holder of a PostgreSQL session-level advisory lock on a dedicated connection. The
- * lock goes with the connection, so a replica that stops or loses the database hands over to
- * another within {@link #CHECK_SECONDS}. Alone (no shared database) this API is always the leader.
+ * syslog): the holder of a PostgreSQL session-level advisory lock on a dedicated connection, outside
+ * the pool. The lock goes with the connection, so a replica that stops or loses the database hands
+ * over to another within {@link #CHECK_SECONDS}; one that crashes or is cut off from the network,
+ * once the server has dropped its session (about a minute: {@link DatabaseConnections}' keepalives,
+ * CLU-03). Alone (no shared database) this API is always the leader.
  */
 @Component
 public class ClusterLeader implements SmartLifecycle {
@@ -29,16 +30,16 @@ public class ClusterLeader implements SmartLifecycle {
   static final long CHECK_SECONDS = 5;
   private static final String LOCK_KEY = "dsp-leader";
 
-  private final DataSource dataSource;
+  private final DatabaseConnections connections;
   private final String replicaId;
   private final List<Consumer<Boolean>> listeners = new CopyOnWriteArrayList<>();
   private ScheduledExecutorService timer;
-  private Connection connection;
+  private volatile Connection connection;
   private volatile boolean leader;
   private volatile boolean running;
 
-  public ClusterLeader(ObjectProvider<DataSource> dataSource, Cluster cluster) {
-    this.dataSource = dataSource.getIfAvailable();
+  public ClusterLeader(ObjectProvider<DatabaseConnections> connections, Cluster cluster) {
+    this.connections = connections.getIfAvailable();
     this.replicaId = cluster.replicaId();
   }
 
@@ -59,7 +60,7 @@ public class ClusterLeader implements SmartLifecycle {
   @Override
   public synchronized void start() {
     running = true;
-    if (dataSource == null) {
+    if (connections == null) {
       changed(true);
       return;
     }
@@ -72,19 +73,28 @@ public class ClusterLeader implements SmartLifecycle {
   }
 
   @Override
-  public synchronized void stop() {
+  public void stop() {
     running = false;
-    if (timer != null) {
-      timer.shutdownNow();
+    ScheduledExecutorService t;
+    synchronized (this) {
+      t = timer;
+      timer = null;
+    }
+    if (t != null) {
+      t.shutdownNow();
+      // A check waiting on a database that stopped answering holds this object's lock until the
+      // driver gives up; closing its socket now ends the wait, and with the session the lock.
+      abortConnection();
       try {
-        timer.awaitTermination(5, TimeUnit.SECONDS);
+        t.awaitTermination(5, TimeUnit.SECONDS);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
-      timer = null;
     }
-    if (leader) changed(false);
-    closeConnection();
+    synchronized (this) {
+      if (leader) changed(false);
+      closeConnection();
+    }
   }
 
   @Override
@@ -110,7 +120,7 @@ public class ClusterLeader implements SmartLifecycle {
       }
       if (connection == null || !connection.isValid(3)) {
         closeConnection();
-        connection = dataSource.getConnection();
+        connection = connections.open();
         connection.setAutoCommit(true);
       }
       try (PreparedStatement ps = connection.prepareStatement("SELECT pg_try_advisory_lock(hashtextextended(?, 0))")) {
@@ -140,19 +150,26 @@ public class ClusterLeader implements SmartLifecycle {
     }
   }
 
+  /** Closes the connection, which ends its session and with it the lock (it is not pooled). */
   private void closeConnection() {
-    if (connection == null) return;
+    Connection c = connection;
+    connection = null;
+    if (c == null) return;
     try {
-      // Returned to the pool: the lock (session-level) must not stay with the pooled connection.
-      try (PreparedStatement ps = connection.prepareStatement("SELECT pg_advisory_unlock_all()")) {
-        ps.execute();
-      } catch (SQLException e) {
-        // The connection is gone, and with it the lock.
-      }
-      connection.close();
+      c.close();
     } catch (SQLException e) {
       // Ignored: closing.
     }
-    connection = null;
+  }
+
+  /** Closes the connection's socket from another thread, ending a check that is waiting on it. */
+  private void abortConnection() {
+    Connection c = connection;
+    if (c == null) return;
+    try {
+      c.abort(Runnable::run);
+    } catch (SQLException | RuntimeException e) {
+      // Ignored: closing.
+    }
   }
 }

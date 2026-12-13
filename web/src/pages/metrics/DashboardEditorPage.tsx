@@ -69,7 +69,9 @@ export function DashboardEditorPage() {
       setName(existing.data.name);
       setDescription(existing.data.description ?? '');
       setShared(existing.data.shared);
-      setWidgets(existing.data.widgets);
+      // Each chart gets its id once: a chart without one got a new id at every change (and so a new
+      // preview request).
+      setWidgets(existing.data.widgets.map((w) => (w.id ? w : { ...w, id: draftId() })));
       setLoaded(true);
     }
   }, [existing.data, loaded]);

@@ -2,7 +2,7 @@
 # Renders ${NGINX_ENVSUBST_TEMPLATE_DIR}/*.template into /opt/app-root/etc/dsp.d/*.conf, then runs
 # the command (nginx). Only the variables below are substituted, so nginx's own $variables are
 # left alone. Settings: API_URL, HTTPS_PORT_SUFFIX, NGINX_LOCAL_RESOLVERS, ENS_CSP_REPORT_ONLY,
-# PUBLIC_HOST, WEB_TRUSTED_PROXIES and,
+# PUBLIC_HOST, WEB_TRUSTED_PROXIES, WEB_SIGN_IN_LIMIT_PER_MINUTE and,
 # for X.509 sign-in, X509_PROXY_SECRET_FILE / X509_PROXY_SECRET, X509_HEADER and X509_EDGE_TERMINATION.
 set -eu
 
@@ -62,6 +62,8 @@ export DSP_FORWARDED_HOST
 # nothing a client can reach this server from.
 nl4='
     '
+nl12='
+            '
 DSP_REAL_IP="# WEB_TRUSTED_PROXIES is empty: the client address is the connecting peer's"
 case "${WEB_TRUSTED_PROXIES:-}" in
     *[!0-9A-Fa-f.:/,\ ]*)
@@ -82,6 +84,27 @@ if [ -n "$(echo "$trusted" | tr -d ' ')" ]; then
     DSP_REAL_IP="${DSP_REAL_IP}real_ip_header X-Forwarded-For;${nl4}real_ip_recursive on;"
 fi
 export DSP_REAL_IP
+
+# Sign-in requests (/api/auth/login, /x509, /consent) per client address a minute, in a burst of
+# as many: WEB_SIGN_IN_LIMIT_PER_MINUTE (default 60; 0 = no limit here). Keep it at least twice the
+# API's LOGIN_RATE_LIMIT_PER_MINUTE (a sign-in is a consent and a login, which the API counts
+# apart), so the API, which records refusals in the audit trail, normally answers first.
+sign_in_limit="${WEB_SIGN_IN_LIMIT_PER_MINUTE:-60}"
+case "$sign_in_limit" in
+    ''|*[!0-9]*)
+        echo "dsp-entrypoint: WEB_SIGN_IN_LIMIT_PER_MINUTE must be a whole number (0 = no limit)" >&2
+        exit 1 ;;
+esac
+sign_in_limit=$(printf '%s' "$sign_in_limit" | sed 's/^0*//')
+sign_in_limit="${sign_in_limit:-0}"
+if [ "$sign_in_limit" -eq 0 ]; then
+    DSP_SIGN_IN_ZONE="# WEB_SIGN_IN_LIMIT_PER_MINUTE=0: no sign-in limit in the web tier"
+    DSP_SIGN_IN_LIMIT="# no sign-in limit (WEB_SIGN_IN_LIMIT_PER_MINUTE=0)"
+else
+    DSP_SIGN_IN_ZONE="limit_req_zone \$binary_remote_addr zone=dsp_sign_in:10m rate=${sign_in_limit}r/m;"
+    DSP_SIGN_IN_LIMIT="limit_req zone=dsp_sign_in burst=${sign_in_limit} nodelay;${nl12}limit_req_status 429;"
+fi
+export DSP_SIGN_IN_ZONE DSP_SIGN_IN_LIMIT
 
 # The proxy secret, sent to the API in X-DSP-Proxy-Secret with every request in place of any
 # value a client sent: from X509_PROXY_SECRET_FILE (preferred) or X509_PROXY_SECRET. The API
@@ -146,7 +169,7 @@ for template in "$template_dir"/*.template; do
     name=$(basename "$template" .template)
     # Owner-only: the rendered config holds the proxy secret.
     # shellcheck disable=SC2016 # the variables envsubst may replace
-    (umask 077 && envsubst '${API_URL} ${HTTPS_PORT_SUFFIX} ${NGINX_LOCAL_RESOLVERS} ${DSP_CSP_HEADER} ${DSP_PROXY_SECRET} ${DSP_CERT_HEADERS_HTTP} ${DSP_CERT_HEADERS_HTTPS} ${DSP_FORWARDED_HOST} ${DSP_MAX_BODY_SIZE} ${DSP_REAL_IP}' \
+    (umask 077 && envsubst '${API_URL} ${HTTPS_PORT_SUFFIX} ${NGINX_LOCAL_RESOLVERS} ${DSP_CSP_HEADER} ${DSP_PROXY_SECRET} ${DSP_CERT_HEADERS_HTTP} ${DSP_CERT_HEADERS_HTTPS} ${DSP_FORWARDED_HOST} ${DSP_MAX_BODY_SIZE} ${DSP_REAL_IP} ${DSP_SIGN_IN_ZONE} ${DSP_SIGN_IN_LIMIT}' \
         < "$template" > "$output_dir/$name")
     echo "dsp-entrypoint: rendered $template -> $output_dir/$name" >&2
     found=1

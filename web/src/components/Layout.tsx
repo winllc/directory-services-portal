@@ -37,6 +37,7 @@ import { useAuth, useUser } from '../lib/auth';
 import { AUDIT_PATH, featureEnabled, LICENSE_PATH, licenseMenuVisible, LicenseNotices, licenseSummary } from '../lib/license';
 import { Badge, Button, cx } from './ui';
 import { JobsMenu } from './jobs/JobsMenu';
+import { PageFrame } from './PageFrame';
 
 export const DEFINITION_ICONS: Record<string, typeof Users> = {
   users: Users,
@@ -257,7 +258,9 @@ export function Layout() {
         </header>
         <LicenseNotices />
         <main className="content" id="main" tabIndex={-1}>
-          <Outlet />
+          <PageFrame>
+            <Outlet />
+          </PageFrame>
         </main>
       </div>
     </div>
@@ -306,7 +309,7 @@ export function UnlicensedLayout({ children }: { children: ReactNode }) {
         </div>
       </header>
       <main className="content" id="main">
-        {children}
+        <PageFrame>{children}</PageFrame>
       </main>
     </div>
   );

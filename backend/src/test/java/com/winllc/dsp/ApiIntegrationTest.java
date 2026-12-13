@@ -7,6 +7,7 @@ import static org.springframework.test.web.servlet.request.MockMvcRequestBuilder
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import org.junit.jupiter.api.Nested;
 import org.junit.jupiter.api.Test;
@@ -145,6 +146,33 @@ class ApiIntegrationTest extends ApiTestSupport {
       assertThat(status(create)).isEqualTo(201);
       assertThat(status(admin.del("/api/admin/grants/" + body(g).get("id").asString()))).isEqualTo(204);
       assertThat(status(bob.get("/api/directories/def-devices/entries"))).isEqualTo(403);
+    }
+
+    @Test
+    void aGrantGivenWithTheSlugIsStoredUnderTheIdAndApplies() throws Exception {
+      Client admin = login("admin");
+      // An earlier release stored this one under the slug, where it never applied.
+      store.update(d -> {
+        d.grants.add(new com.winllc.dsp.model.PermissionGrant("grant-old", "devices", "user", "erin", null, "read", "2026-01-01T00:00:00Z"));
+        return null;
+      });
+      assertThat(status(login("erin").get("/api/directories/def-devices/entries"))).isEqualTo(403);
+
+      MvcResult g = admin.post("/api/admin/grants", Map.of("definitionId", "devices", "subjectType", "user", "subject", "bob", "access", "write"));
+      assertThat(status(g)).isEqualTo(201);
+      assertThat(body(g).get("definitionId").asString()).isEqualTo("def-devices");
+      Client bob = login("bob");
+      assertThat(status(bob.get("/api/directories/def-devices/entries"))).isEqualTo(200);
+      // Listed by either name.
+      assertThat(body(admin.get("/api/admin/grants?definitionId=devices")).toString()).contains(body(g).get("id").asString());
+      assertThat(body(admin.get("/api/admin/grants?definitionId=def-devices")).toString()).contains(body(g).get("id").asString());
+
+      // Saving the old one again moves it to the id, and it applies.
+      MvcResult again = admin.post("/api/admin/grants", Map.of("definitionId", "devices", "subjectType", "user", "subject", "erin", "access", "read"));
+      assertThat(body(again).get("id").asString()).isEqualTo("grant-old");
+      assertThat(body(again).get("definitionId").asString()).isEqualTo("def-devices");
+      assertThat(status(login("erin").get("/api/directories/def-devices/entries"))).isEqualTo(200);
+      assertThat(store.snapshot().grants.stream().filter(x -> x.definitionId().equals("devices"))).isEmpty();
     }
 
     @Test
@@ -340,8 +368,13 @@ class ApiIntegrationTest extends ApiTestSupport {
       assertThat(own.get("options").get(0).get("value").asString()).isEqualTo(carol);
       JsonNode other = body(frank.get("/api/directories/partners/options/f-acmesponsor" + q(ALICE).replace("?dn=", "?value=")));
       assertThat(other.get("options").size()).isZero();
-      // Readers are not affected.
-      assertThat(status(login("bob").get("/api/directories/partners/options/f-acmesponsor?q=an"))).isEqualTo(200);
+      // A reader gets the labels of the values he is shown, but can't list or search the people
+      // either (ENT-05); someone who can change the field can.
+      Client bob = login("bob");
+      assertThat(status(bob.get("/api/directories/partners/options/f-acmesponsor?q=an"))).isEqualTo(403);
+      assertThat(body(bob.get("/api/directories/partners/options/f-acmesponsor" + q(carol).replace("?dn=", "?value="))).get("options").size())
+          .isEqualTo(1);
+      assertThat(status(login("carol").get("/api/directories/partners/options/f-acmesponsor?q=an"))).isEqualTo(200);
     }
 
     @Test
@@ -542,7 +575,7 @@ class ApiIntegrationTest extends ApiTestSupport {
         assertThat(preview.get("entries").size()).isEqualTo(1);
         JsonNode attrs = preview.get("entries").get(0).get("attributes");
         assertThat(attrs.has("uid")).isTrue();
-        assertThat(attrs.propertyNames()).noneMatch(n -> n.toLowerCase().startsWith("userpassword") || n.startsWith("2.5.4.35"));
+        assertThat(attrs.propertyNames()).noneMatch(n -> n.toLowerCase(Locale.ROOT).startsWith("userpassword") || n.startsWith("2.5.4.35"));
       }
       // Only hidden attributes asked for: none are returned, not all of them.
       JsonNode only = body(admin.post("/api/admin/preview",

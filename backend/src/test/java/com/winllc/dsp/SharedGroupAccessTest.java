@@ -1,6 +1,7 @@
 package com.winllc.dsp;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -22,9 +23,13 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.ZoneOffset;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Random;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -39,7 +44,6 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -47,7 +51,7 @@ import tools.jackson.databind.JsonNode;
  * replica runs it, and the end dates of memberships are rows every replica reads. A second
  * "replica" is simulated with components built on the same database.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedGroupAccessTest extends ApiTestSupport {
   static final String ENGINEERING = "cn=engineering,ou=groups," + B;
   static final String SALES = "cn=sales,ou=groups," + B;
@@ -157,7 +161,7 @@ class SharedGroupAccessTest extends ApiTestSupport {
 
     // Another replica reads it, by group and by member, whatever the DN's spelling.
     MembershipExpiries otherExpiries = new MembershipExpiries(props, mapper, otherReplica());
-    assertThat(otherExpiries.find("def-groups", ENGINEERING.toUpperCase(), GEORGE).until()).isEqualTo(last.toString());
+    assertThat(otherExpiries.find("def-groups", ENGINEERING.toUpperCase(Locale.ROOT), GEORGE).until()).isEqualTo(last.toString());
     assertThat(otherExpiries.ofGroup("def-groups", ENGINEERING)).hasSize(1);
     assertThat(otherExpiries.ofMember("def-groups", GEORGE)).extracting(MembershipExpiries.Expiry::groupDn).containsExactly(ENGINEERING);
     assertThat(otherExpiries.ofMember("def-groups", DAVE)).isEmpty();
@@ -179,6 +183,37 @@ class SharedGroupAccessTest extends ApiTestSupport {
     assertThat(auditEvents("entry.update", "\"via\":\"group-membership-expired\"")).isEqualTo(1);
     JsonNode members = body(send(get(java.net.URI.create("/api/groups/def-groups/members" + q(ENGINEERING)))));
     assertThat(members.get("total").asInt()).isEqualTo(3);
+  }
+
+  /**
+   * What follows a change in the directory editor is done once the change's audit event has
+   * committed, and commits itself (GRP-07, GRP-25): deleting a group there drops its end dates
+   * and closes its open requests, as read back through other connections.
+   */
+  @Test
+  void whatFollowsAChangeInTheEditorCommitsAfterItsAuditEvent() throws Exception {
+    setGroups(Map.of());
+    LocalDate last = LocalDate.now(ZoneOffset.UTC).plusDays(5);
+    MvcResult added = send(json(post(java.net.URI.create("/api/groups/def-groups/members" + q(SALES))),
+        Map.of("add", List.of(GEORGE), "remove", List.of(), "until", last.toString())));
+    assertThat(status(added)).as(added.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_group_membership_expiry", Long.class)).isEqualTo(1);
+    String open = requests.add("def-groups", SALES, "sales", "dave", DAVE, "Dave", DAVE, null, 25).id();
+
+    MvcResult deleted = send(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete(
+        java.net.URI.create("/api/directories/groups/entry" + q(SALES))).header("X-DSP-Request", "1"));
+    assertThat(status(deleted)).as(deleted.getResponse().getContentAsString()).isEqualTo(204);
+
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_group_membership_expiry", Long.class)).isZero();
+    AccessRequests.Request closed = new AccessRequests(props, mapper, otherReplica()).find(open);
+    assertThat(closed.status()).isEqualTo(AccessRequests.REJECTED);
+    assertThat(closed.note()).isEqualTo("The group was deleted.");
+    assertThat(auditEvents("group.access-rejected", open)).isEqualTo(1);
+    // Nothing was left holding the audit trail: the next change is recorded too.
+    MvcResult next = send(json(post(java.net.URI.create("/api/groups/def-groups/members" + q(ENGINEERING))),
+        Map.of("add", List.of(GEORGE), "remove", List.of())));
+    assertThat(status(next)).as(next.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(auditEvents("entry.update", GEORGE)).isPositive();
   }
 
   @Test
@@ -217,5 +252,82 @@ class SharedGroupAccessTest extends ApiTestSupport {
     assertThat(expiries.all()).hasSize(1);
     expiries.clear("def-groups", SALES, "uid=bob,ou=people," + B);
     assertThat(new MembershipExpiries(moved, mapper, otherReplica()).all()).isEmpty();
+  }
+
+  @Test
+  void endDatesAreWrittenTogetherOrNotAtAll() {
+    String at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();
+    // The last record can't be stored (no time it was granted): before, the ones ahead of it were.
+    List<MembershipExpiries.Expiry> records = List.of(
+        new MembershipExpiries.Expiry("def-groups", SALES, "sales", DAVE, "2031-01-31", "admin", at, null),
+        new MembershipExpiries.Expiry("def-groups", SALES, "sales", GEORGE, "2031-01-31", "admin", at, null),
+        new MembershipExpiries.Expiry("def-groups", SALES, "sales", "uid=bob,ou=people," + B, "2031-01-31", "admin", null, null));
+    assertThatThrownBy(() -> expiries.set(records)).isInstanceOf(RuntimeException.class);
+    assertThat(expiries.all()).isEmpty();
+  }
+
+  /** A DN as it may be written: its case and the spaces after its commas vary. */
+  static String spelled(String dn, Random random) {
+    StringBuilder out = new StringBuilder();
+    for (String part : dn.split(",")) {
+      if (!out.isEmpty()) out.append(random.nextBoolean() ? ", " : ",");
+      out.append(random.nextBoolean() ? part.toUpperCase(Locale.ROOT) : part);
+    }
+    return out.toString();
+  }
+
+  @Test
+  void theTableHoldsTheEndDatesAFileWouldAfterTheSameChanges() throws Exception {
+    Path dir = Files.createTempDirectory("dsp-expiries-alone");
+    PortalProperties alone = new PortalProperties();
+    alone.setDataDir(dir.toString());
+    MembershipExpiries file = new MembershipExpiries(alone, mapper, Cluster.standalone());
+    Random random = new Random(31);
+    List<String> definitions = List.of("def-groups", "def-teams");
+    List<String> groupDns = List.of(ENGINEERING, SALES, "cn=hr,ou=groups," + B);
+    List<String> members = List.of(DAVE, GEORGE, "uid=bob,ou=people," + B, "uid=erin,ou=people," + B, "frank");
+    String at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();
+    for (int step = 0; step < 400; step++) {
+      String def = definitions.get(random.nextInt(definitions.size()));
+      String group = spelled(groupDns.get(random.nextInt(groupDns.size())), random);
+      switch (random.nextInt(4)) {
+        case 0, 1 -> {
+          List<MembershipExpiries.Expiry> batch = new ArrayList<>();
+          for (int i = random.nextInt(4); i >= 0; i--) {
+            batch.add(new MembershipExpiries.Expiry(def, group, "g", spelled(members.get(random.nextInt(members.size())), random),
+                "2031-0" + (1 + random.nextInt(9)) + "-15", "admin", at, null));
+          }
+          expiries.set(batch);
+          file.set(batch);
+        }
+        case 2 -> {
+          List<String> gone = List.of(spelled(members.get(random.nextInt(members.size())), random),
+              spelled(members.get(random.nextInt(members.size())), random));
+          expiries.clear(def, group, gone);
+          file.clear(def, group, gone);
+        }
+        default -> {
+          MembershipExpiries.Expiry e = new MembershipExpiries.Expiry(def, group, "g", spelled(members.get(random.nextInt(members.size())), random),
+              "2031-0" + (1 + random.nextInt(9)) + "-15", "admin", at, null);
+          assertThat(expiries.remove(e)).as("step %d", step).isEqualTo(file.remove(e));
+        }
+      }
+    }
+    assertThat(new HashSet<>(expiries.all())).isEqualTo(new HashSet<>(file.all()));
+    assertThat(expiries.all()).hasSameSizeAs(file.all()).isNotEmpty();
+    for (String def : definitions) {
+      for (String group : groupDns) {
+        assertThat(new HashSet<>(expiries.ofGroup(def, spelled(group, random))))
+            .isEqualTo(new HashSet<>(file.ofGroup(def, group)));
+      }
+      for (String member : members) {
+        assertThat(new HashSet<>(expiries.ofMember(def, spelled(member, random))))
+            .isEqualTo(new HashSet<>(file.ofMember(def, member)));
+      }
+    }
+    for (String member : members) {
+      assertThat(new HashSet<>(expiries.ofMemberAnywhere(spelled(member, random))))
+          .isEqualTo(new HashSet<>(file.ofMemberAnywhere(member)));
+    }
   }
 }

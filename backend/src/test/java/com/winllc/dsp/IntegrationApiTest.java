@@ -320,7 +320,7 @@ class IntegrationApiTest extends ApiTestSupport {
     try (Stream<Path> s = Files.walk(audit.store().dir())) {
       for (Path p : s.filter(Files::isRegularFile).toList()) auditText.append(Files.readString(p));
     }
-    for (String sink : List.of(auditText.toString(), Files.readString(AUDIT_FILE), output.getAll())) {
+    for (String sink : List.of(auditText.toString(), auditOutput(), output.getAll())) {
       assertThat(sink).isNotEmpty().doesNotContain(t.secret()).doesNotContain(t.secret().substring(12));
     }
   }

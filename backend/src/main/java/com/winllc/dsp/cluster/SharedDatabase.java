@@ -10,6 +10,7 @@ import net.javacrumbs.shedlock.provider.jdbctemplate.JdbcTemplateLockProvider;
 import org.flywaydb.core.Flyway;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.web.servlet.FilterRegistrationBean;
 import org.springframework.context.annotation.Bean;
@@ -52,23 +53,39 @@ public class SharedDatabase {
     }
   }
 
-  @Bean(destroyMethod = "close")
-  HikariDataSource dataSource(DatabaseProperties props) {
+  /** The URL, credentials and the timeouts and keepalives every connection gets (DB-01, CLU-03). */
+  @Bean
+  DatabaseConnections databaseConnections(DatabaseProperties props) {
     String url = props.getUrl().trim();
     if (!url.startsWith("jdbc:postgresql:")) {
       throw new IllegalStateException("DSP_DATABASE_URL must be a PostgreSQL JDBC URL (jdbc:postgresql://host:5432/database)");
     }
+    DatabaseConnections connections = DatabaseConnections.of(props);
+    String warning = connections.transportWarning();
+    if (warning != null) log.warn("{}", warning);
+    return connections;
+  }
+
+  @Bean(destroyMethod = "close")
+  HikariDataSource dataSource(DatabaseProperties props, DatabaseConnections connections) {
     HikariConfig config = new HikariConfig();
     config.setPoolName("dsp-shared");
-    config.setJdbcUrl(url);
-    if (!props.getUsername().isBlank()) config.setUsername(props.getUsername());
-    String password = props.resolvedPassword();
+    config.setJdbcUrl(connections.url());
+    if (!connections.username().isBlank()) config.setUsername(connections.username());
+    String password = connections.password();
     if (password != null && !password.isEmpty()) config.setPassword(password);
     config.setMaximumPoolSize(Math.max(4, props.getPoolSize()));
     config.setConnectionTimeout(Duration.ofSeconds(10).toMillis());
+    config.setDataSourceProperties(connections.driverProperties());
+    String settings = connections.sessionSettingsSql();
+    if (settings != null) config.setConnectionInitSql(settings);
+    config.setLeakDetectionThreshold(DatabaseConnections.LEAK_THRESHOLD.toMillis());
     HikariDataSource ds = new HikariDataSource(config);
     try {
-      var result = Flyway.configure().dataSource(ds).locations("classpath:db/migration").load().migrate();
+      // Migrations connect on their own, without the pool's timeouts: a migration may rightly take
+      // longer than a request's statement (an index on a large table).
+      var result = Flyway.configure().dataSource(connections.url(), connections.username().isBlank() ? null : connections.username(),
+          password == null || password.isEmpty() ? null : password).locations("classpath:db/migration").load().migrate();
       log.info("Shared database ready ({} migration(s) applied, schema version {})", result.migrationsExecuted,
           result.targetSchemaVersion == null ? "unchanged" : result.targetSchemaVersion);
     } catch (RuntimeException e) {
@@ -104,8 +121,8 @@ public class SharedDatabase {
   }
 
   @Bean
-  SharedDocuments sharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx) {
-    return new SharedDocuments(jdbc, tx);
+  SharedDocuments sharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx, DatabaseProperties props) {
+    return new SharedDocuments(jdbc, tx, props.getConfigRefresh());
   }
 
   // ---------------------------------------------------------------------------
@@ -126,6 +143,17 @@ public class SharedDatabase {
     // Only the classes sessions hold are read back (an allow-list); anything else reads as absent.
     conversion.addConverter(byte[].class, Object.class, new SessionAttributes(loader));
     repo.setConversionService(conversion);
+    // Spring Session reads a session's attributes only from rows that arrive together, and its
+    // lookup by user has no ORDER BY: PostgreSQL can return the rows of several sessions
+    // interleaved, and each then reads back with part of its attributes (the session limit reads
+    // the sign-in time from them). Ordering by session keeps each one's rows together.
+    repo.setListSessionsByPrincipalNameQuery("""
+        SELECT S.PRIMARY_ID, S.SESSION_ID, S.CREATION_TIME, S.LAST_ACCESS_TIME, S.MAX_INACTIVE_INTERVAL, SA.ATTRIBUTE_NAME, SA.ATTRIBUTE_BYTES
+        FROM %TABLE_NAME% S
+        LEFT JOIN %TABLE_NAME%_ATTRIBUTES SA ON S.PRIMARY_ID = SA.SESSION_PRIMARY_ID
+        WHERE S.PRINCIPAL_NAME = ?
+        ORDER BY S.SESSION_ID
+        """);
     Duration idle = ens.getSession().getIdleTimeout();
     if (idle != null && !idle.isZero()) repo.setDefaultMaxInactiveInterval(idle);
     repo.setFlushMode(FlushMode.ON_SAVE);
@@ -154,6 +182,34 @@ public class SharedDatabase {
     FilterRegistrationBean<SessionRepositoryFilter<?>> registration = new FilterRegistrationBean<>(filter);
     registration.setOrder(SessionRepositoryFilter.DEFAULT_ORDER);
     registration.setName("springSessionRepositoryFilter");
+    return registration;
+  }
+
+  /**
+   * Just outside Spring Session's filter, so it runs once the request's session is saved: the
+   * session limit is checked again then ({@link SessionSaved}), when a sign-in of the same user
+   * at the same moment can see it.
+   */
+  @Bean
+  FilterRegistrationBean<jakarta.servlet.Filter> sessionSavedFilter(ObjectProvider<SessionSaved> listeners) {
+    jakarta.servlet.Filter filter = (request, response, chain) -> {
+      try {
+        chain.doFilter(request, response);
+      } finally {
+        if (request instanceof jakarta.servlet.http.HttpServletRequest http) {
+          for (SessionSaved listener : listeners) {
+            try {
+              listener.sessionSaved(http);
+            } catch (RuntimeException e) {
+              log.warn("Could not check the session limit after a sign-in: {}", e.toString());
+            }
+          }
+        }
+      }
+    };
+    FilterRegistrationBean<jakarta.servlet.Filter> registration = new FilterRegistrationBean<>(filter);
+    registration.setOrder(SessionRepositoryFilter.DEFAULT_ORDER - 1);
+    registration.setName("sessionSavedFilter");
     return registration;
   }
 }

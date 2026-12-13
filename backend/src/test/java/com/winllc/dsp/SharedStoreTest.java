@@ -37,7 +37,6 @@ import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
 import org.springframework.transaction.support.TransactionTemplate;
-import org.testcontainers.junit.jupiter.Testcontainers;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -45,7 +44,7 @@ import tools.jackson.databind.JsonNode;
  * configuration, the audit chain and jobs behave the same whichever replica a request reaches. A
  * second "replica" is simulated with components built on the same database.
  */
-@Testcontainers(disabledWithoutDocker = true)
+@SharedDatabaseTest
 class SharedStoreTest extends ApiTestSupport {
   @DynamicPropertySource
   static void sharedDatabase(DynamicPropertyRegistry registry) {
@@ -151,6 +150,77 @@ class SharedStoreTest extends ApiTestSupport {
     assertThat(auditEvents("auth.session-expired", "\"reason\":\"concurrent\"")).isPositive();
   }
 
+  @Autowired org.springframework.session.jdbc.JdbcIndexedSessionRepository sessionRepository;
+
+  @Test
+  @SuppressWarnings({"unchecked", "rawtypes"})
+  void aUsersSessionsReadBackWithAllTheirAttributes() {
+    // Spring Session's lookup by user has no ORDER BY, and it reads a session's attributes only from
+    // rows that arrive together. PostgreSQL can return them interleaved (in the order they were
+    // written), and a session then came back with part of its attributes: the session limit read
+    // the sign-in time from them, and two sign-ins could each end the other's session.
+    org.springframework.session.SessionRepository<org.springframework.session.Session> repo =
+        (org.springframework.session.SessionRepository) sessionRepository;
+    String owner = "attribute-rows-" + java.util.UUID.randomUUID();
+    List<org.springframework.session.Session> created = new java.util.ArrayList<>();
+    try {
+      for (int i = 0; i < 4; i++) {
+        org.springframework.session.Session s = repo.createSession();
+        s.setAttribute(org.springframework.session.FindByIndexNameSessionRepository.PRINCIPAL_NAME_INDEX_NAME, owner);
+        repo.save(s);
+        created.add(s);
+      }
+      // Written in turns, so the sessions' attribute rows are interleaved in the table.
+      for (int a = 0; a < 5; a++) {
+        for (org.springframework.session.Session s : created) {
+          s.setAttribute("attribute" + a, (long) a);
+          repo.save(s);
+        }
+      }
+      Map<String, ? extends org.springframework.session.Session> found = sessionRepository.findByPrincipalName(owner);
+      assertThat(found).hasSize(4);
+      for (org.springframework.session.Session s : found.values()) {
+        assertThat(s.getAttributeNames()).as(s.getId()).hasSize(6);
+        assertThat((Long) s.getAttribute("attribute4")).isEqualTo(4L);
+      }
+    } finally {
+      for (org.springframework.session.Session s : created) repo.deleteById(s.getId());
+    }
+  }
+
+  @Test
+  void simultaneousSignInsStayWithinTheSessionLimit() throws Exception {
+    // SEC-11: each sign-in counted the others before its own session was saved, so two at the
+    // same moment saw none and both stayed.
+    ens.getSession().setMaxPerUser(1);
+    SessionUser hana = new SessionUser("hana", "uid=hana,ou=partners," + B, null, null, List.of(), false, null, null);
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(4);
+    try {
+      for (int round = 0; round < 10; round++) {
+        java.util.concurrent.CyclicBarrier together = new java.util.concurrent.CyclicBarrier(4);
+        List<java.util.concurrent.Future<Browser>> browsers = new java.util.ArrayList<>();
+        for (int i = 0; i < 4; i++) {
+          browsers.add(pool.submit(() -> {
+            together.await();
+            return signIn("hana");
+          }));
+        }
+        // Every sign-in finishes first: a browser asked while a newer sign-in is still running is
+        // signed in at that moment, and only that sign-in ends its session.
+        List<Browser> done = new java.util.ArrayList<>();
+        for (var b : browsers) done.add(b.get());
+        int signedIn = 0;
+        for (Browser b : done) {
+          if (!b.me().isNull()) signedIn++;
+        }
+        assertThat(sessions.sessionsOf(hana)).as("round %d", round).isEqualTo(1);
+        assertThat(signedIn).as("round %d", round).isEqualTo(1);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
   @Test
   void idleSessionsAreRecordedAndRemovedByTheCleanupJob() throws Exception {
     Browser frank = signIn("frank");
@@ -173,7 +243,9 @@ class SharedStoreTest extends ApiTestSupport {
     assertThat(status(mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "password"))).andReturn())).isEqualTo(429);
     LoginThrottle elsewhere = new LoginThrottle(otherReplica());
     // Counted per client, directory and username (AuthService): grace signed in to the default directory.
-    assertThat(elsewhere.locked("127.0.0.1|default|grace", max, props.getLogin().getLockoutWindow().toMillis())).isTrue();
+    String key = "127.0.0.1|default|grace";
+    assertThat(elsewhere.recordFailure(key, props.getLogin().getLockoutWindow().toMillis())).as("the count another replica sees: past the limit").isGreaterThan(max);
+    elsewhere.undo(key);
     assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_login_failure WHERE throttle_key LIKE '%grace%'", Long.class))
         .as("only hashes are stored").isZero();
     jdbc.update("DELETE FROM dsp_login_failure");
@@ -358,12 +430,72 @@ class SharedStoreTest extends ApiTestSupport {
           JobService.Pool.METRICS, Duration.ZERO), () -> Map.of("total", 8));
       jobs.await(done, Duration.ofSeconds(5));
       invokeSync(jobs);
+      // A status read does not load the (possibly large) result from the database; the result read does.
       Job seen = other.get(alice, done.id());
       assertThat(seen.view().status()).isEqualTo("succeeded");
-      assertThat(((JsonNode) seen.result()).get("total").asInt()).isEqualTo(8);
+      assertThat(seen.result()).isNull();
+      Job withResult = other.getWithResult(alice, done.id());
+      assertThat(((JsonNode) withResult.result()).get("total").asInt()).isEqualTo(8);
       other.dismiss(alice, done.id());
       assertThat(jobs.list(alice)).extracting(Job.View::id).doesNotContain(done.id());
     } finally {
+      other.destroy();
+    }
+  }
+
+  /**
+   * A write of the shared jobs table that waits (a row locked by another replica, a slow database)
+   * holds up no status read and no new job: before, the service's lock was held around it (JOB-01).
+   */
+  @Test
+  void aSlowWriteOfTheSharedJobsTableHoldsUpNoStatusRead() throws Exception {
+    SessionUser erin = new SessionUser("erin", "uid=erin,ou=people," + B, "Erin", null, List.of(), false, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch finish = new CountDownLatch(1);
+    try {
+      Job slow = other.submit(erin, new JobService.Spec("analysis", "Slow", new Job.Target("analysis-draft", null), "/r/{job}", null,
+          JobService.Pool.ANALYSIS, null), () -> {
+            try {
+              finish.await(20, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+              Thread.currentThread().interrupt();
+            }
+            return Map.of("total", 1);
+          });
+      long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      while (jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE id = ?", Long.class, slow.id()) == 0 && System.nanoTime() < deadline) {
+        Thread.sleep(20);
+      }
+      try (java.sql.Connection lock = context.getBean(javax.sql.DataSource.class).getConnection()) {
+        lock.setAutoCommit(false);
+        try (var st = lock.prepareStatement("SELECT 1 FROM dsp_job WHERE id = ? FOR UPDATE")) {
+          st.setString(1, slow.id());
+          st.executeQuery().close();
+        }
+        // The job ends: writing its end waits for the row.
+        finish.countDown();
+        deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+            Long.class) == 0 && System.nanoTime() < deadline) {
+          Thread.sleep(20);
+        }
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+            Long.class)).as("the write is waiting").isEqualTo(1);
+
+        Duration quick = Duration.ofSeconds(1);
+        assertThat(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.list(erin)))
+            .extracting(Job.View::id).contains(slow.id());
+        assertThat(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.get(erin, slow.id())).id()).isEqualTo(slow.id());
+        org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.forTarget(erin, "analysis-draft", null));
+        Job next = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.submit(erin, new JobService.Spec("analysis",
+            "Next", new Job.Target("analysis-draft", null), "/r/{job}", null, JobService.Pool.ANALYSIS, null), () -> Map.of("total", 2)));
+        lock.commit();
+        other.await(next, Duration.ofSeconds(10));
+      }
+      other.await(slow, Duration.ofSeconds(10));
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_job WHERE id = ?", String.class, slow.id())).isEqualTo("SUCCEEDED");
+    } finally {
+      finish.countDown();
       other.destroy();
     }
   }
@@ -397,6 +529,128 @@ class SharedStoreTest extends ApiTestSupport {
     jobs.dismiss(dave, "job-gone-0");
     assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE id = 'job-gone-0'", Long.class)).isZero();
     jdbc.update("DELETE FROM dsp_job WHERE owner = ?", dave.key());
+  }
+
+  @Test
+  void theJobQueriesEveryReplicaRunsEveryTwoSecondsUseAnIndex() {
+    // DB-02: each of these (as JobMirror writes them) read the whole job table, results included,
+    // every 2 s on every replica. Seq scans are switched off so that a missing or unusable index
+    // shows on a table this small.
+    List<String> queries = List.of(
+        "UPDATE dsp_job SET updated_at = now() WHERE replica = 'r' AND status IN ('QUEUED', 'RUNNING')",
+        "SELECT id FROM dsp_job WHERE replica = 'r' AND cancel_requested AND status IN ('QUEUED', 'RUNNING')",
+        "SELECT id, view_json FROM dsp_job WHERE status IN ('QUEUED', 'RUNNING') AND updated_at < now() - 60000 * interval '1 millisecond'",
+        "DELETE FROM dsp_job WHERE finished_at IS NOT NULL AND finished_at < now() - interval '1 day'");
+    context.getBean(TransactionTemplate.class).executeWithoutResult(status -> {
+      jdbc.execute("SET LOCAL enable_seqscan = off");
+      for (String q : queries) {
+        String plan = String.join("\n", jdbc.queryForList("EXPLAIN " + q, String.class));
+        assertThat(plan).as(q).containsPattern("(Index (Only )?Scan using|Bitmap Index Scan on) dsp_job_(unfinished|finished)").doesNotContain("Seq Scan");
+      }
+      status.setRollbackOnly();
+    });
+  }
+
+  /**
+   * A user's job limit (5) holds across replicas (JOB-08). Before, each replica compared the larger
+   * of its own count and the table's with the limit: its own foreground jobs and the other
+   * replica's background jobs were not added up, and replicas starting jobs at the same moment
+   * each counted before any had written its row.
+   */
+  @Test
+  void aUsersJobLimitHoldsAcrossReplicas() throws Exception {
+    SessionUser gina = new SessionUser("gina", "uid=gina,ou=people," + B, "Gina", null, List.of(), false, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch release = new CountDownLatch(1);
+    java.util.function.Supplier<Object> blocked = () -> {
+      try {
+        while (!release.await(20, TimeUnit.MILLISECONDS)) JobContext.current().checkCancelled();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return "done";
+    };
+    java.util.function.Function<String, JobService.Spec> spec = title ->
+        new JobService.Spec("metrics", title, null, "/metrics", null, JobService.Pool.METRICS, Duration.ZERO);
+    CountDownLatch foregroundRunning = new CountDownLatch(2);
+    var pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+    try {
+      // 2 jobs waited on in the foreground here (not in the table: they're written once they
+      // move to the background), 3 in the background there.
+      for (int i = 0; i < 2; i++) {
+        String title = "Foreground " + i;
+        pool.submit(() -> jobs.runOrWait(gina, spec.apply(title), () -> {
+          foregroundRunning.countDown();
+          return blocked.get();
+        }, Duration.ofSeconds(30), false));
+      }
+      Job b1 = other.submit(gina, spec.apply("Background 1"), blocked);
+      Job b2 = other.submit(gina, spec.apply("Background 2"), blocked);
+      Job b3 = other.submit(gina, spec.apply("Background 3"), blocked);
+      assertThat(foregroundRunning.await(5, TimeUnit.SECONDS)).isTrue();
+      // 2 + 3 = 5: the next one here is refused. Before, the larger count (3) was compared with the limit.
+      try {
+        jobs.submit(gina, spec.apply("Sixth"), blocked);
+        org.assertj.core.api.Assertions.fail("A sixth job was started");
+      } catch (com.winllc.dsp.web.ApiException e) {
+        assertThat(e.status()).isEqualTo(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS);
+        assertThat(e.getMessage()).contains("already have 5");
+      }
+      release.countDown();
+      for (Job b : List.of(b1, b2, b3)) other.await(b, Duration.ofSeconds(5));
+    } finally {
+      release.countDown();
+      pool.shutdown();
+      pool.awaitTermination(10, TimeUnit.SECONDS);
+    }
+
+    // 10 background starts at the same moment, 5 on each replica: at most 5 run.
+    CountDownLatch go = new CountDownLatch(1);
+    CountDownLatch hold = new CountDownLatch(1);
+    java.util.function.Supplier<Object> held = () -> {
+      try {
+        while (!hold.await(20, TimeUnit.MILLISECONDS)) JobContext.current().checkCancelled();
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      return "done";
+    };
+    var starts = java.util.concurrent.Executors.newFixedThreadPool(10);
+    try {
+      List<java.util.concurrent.Future<Job>> started = new java.util.ArrayList<>();
+      for (int i = 0; i < 10; i++) {
+        JobService replica = i % 2 == 0 ? jobs : other;
+        String title = "Race " + i;
+        started.add(starts.submit(() -> {
+          go.await();
+          return replica.submit(gina, spec.apply(title), held);
+        }));
+      }
+      go.countDown();
+      List<Job> admitted = new java.util.ArrayList<>();
+      int refused = 0;
+      for (var f : started) {
+        try {
+          admitted.add(f.get(10, TimeUnit.SECONDS));
+        } catch (java.util.concurrent.ExecutionException e) {
+          assertThat(e.getCause()).isInstanceOf(com.winllc.dsp.web.ApiException.class);
+          refused++;
+        }
+      }
+      assertThat(admitted.size() + refused).isEqualTo(10);
+      assertThat(admitted).hasSizeBetween(1, 5);
+      // A refused job leaves no row behind.
+      assertThat(jdbc.queryForList("SELECT id FROM dsp_job WHERE owner = ? AND status IN ('QUEUED', 'RUNNING')", String.class, gina.key()))
+          .containsExactlyInAnyOrderElementsOf(admitted.stream().map(Job::id).toList());
+      hold.countDown();
+      for (Job j : admitted) jobs.await(j, Duration.ofSeconds(5));
+    } finally {
+      hold.countDown();
+      starts.shutdown();
+      starts.awaitTermination(10, TimeUnit.SECONDS);
+      other.destroy();
+      jdbc.update("DELETE FROM dsp_job WHERE owner = ?", gina.key());
+    }
   }
 
   /** A running job of another replica whose last heartbeat was {@code ago} ago. */

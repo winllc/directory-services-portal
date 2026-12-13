@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { memo, useDeferredValue, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Database, Download, FilePlus2, RefreshCw, Search, Upload, Wand2 } from 'lucide-react';
 import type { AttributeTypeDef, ObjectClassDef, ObjectClassKind } from '@dsp/shared';
@@ -254,6 +254,61 @@ function ImportModal({ onClose }: { onClose: () => void }) {
 
 type Tab = 'classes' | 'attributes';
 
+/**
+ * The schema list's rows. A separate, memoized component, so typing in the filter (which re-renders
+ * the page at once) redraws the rows only when the deferred filter's result has changed.
+ */
+const SchemaRows = memo(function SchemaRows({
+  tab,
+  classes,
+  attrs,
+  index,
+  selected,
+  onSelect,
+}: {
+  tab: Tab;
+  classes: ObjectClassDef[];
+  attrs: AttributeTypeDef[];
+  index: SchemaIndex;
+  selected: string | null;
+  onSelect: (name: string) => void;
+}) {
+  return (
+    <tbody>
+      {tab === 'classes'
+        ? classes.map((c) => (
+            <tr key={c.oid + c.names[0]} className={`row-link ${selected === c.names[0] ? 'selected' : ''}`} onClick={() => onSelect(c.names[0])}>
+              <td>
+                <strong>{c.names[0]}</strong>
+                {c.desc && <div className="muted small ellipsis">{c.desc}</div>}
+              </td>
+              <td>
+                <Badge tone={c.kind === 'STRUCTURAL' ? 'info' : c.kind === 'AUXILIARY' ? 'success' : 'neutral'}>{c.kind.toLowerCase()}</Badge>
+              </td>
+              <td className="muted">{c.sup.join(', ') || '—'}</td>
+              <td>
+                <SourceBadge source={c.source} />
+              </td>
+            </tr>
+          ))
+        : attrs.map((a) => (
+            <tr key={a.oid + a.names[0]} className={`row-link ${selected === a.names[0] ? 'selected' : ''}`} onClick={() => onSelect(a.names[0])}>
+              <td>
+                <strong>{a.names[0]}</strong>
+                {a.names.length > 1 && <span className="muted small"> ({a.names.slice(1).join(', ')})</span>}
+                {a.desc && <div className="muted small ellipsis">{a.desc}</div>}
+              </td>
+              <td className="muted small">{syntaxLabel(a.syntax ?? (a.sup ? `inherits ${a.sup}` : undefined))}</td>
+              <td>{index.isSingleValue(a.names[0]) ? <Badge>single</Badge> : <Badge tone="info">multi</Badge>}</td>
+              <td>
+                <SourceBadge source={a.source} />
+              </td>
+            </tr>
+          ))}
+    </tbody>
+  );
+});
+
 export function SchemaPage() {
   const schema = useAdminSchema();
   const { refresh, deleteAttribute, deleteClass } = useSchemaMutations();
@@ -274,17 +329,33 @@ export function SchemaPage() {
   const attributeNames = useMemo(() => schema.data?.merged.attributeTypes.map((a) => a.names[0]).sort((a, b) => a.localeCompare(b)) ?? [], [schema.data]);
   const classNames = useMemo(() => schema.data?.merged.objectClasses.map((a) => a.names[0]).sort((a, b) => a.localeCompare(b)) ?? [], [schema.data]);
 
-  const match = (x: { names: string[]; oid: string; desc?: string; source: string }) => {
-    if (source !== 'all' && x.source !== source) return false;
-    const f = filter.trim().toLowerCase();
-    return !f || x.oid.includes(f) || x.names.some((n) => n.toLowerCase().includes(f)) || (x.desc ?? '').toLowerCase().includes(f);
-  };
+  // Typing in the filter stays responsive with a large schema (an Active Directory has about 1,500
+  // attribute types): the lists are sorted and their search text lowered once per schema, the
+  // filtering follows the typed text a step behind (useDeferredValue, interruptible), and only the
+  // open tab's list is filtered. Before, every keystroke filtered and sorted both lists and redrew
+  // every row before the typed character showed.
+  const deferredFilter = useDeferredValue(filter);
+  const sorted = useMemo(() => {
+    if (!schema.data) return null;
+    const prepare = <T extends { names: string[]; oid: string; desc?: string }>(list: T[]) =>
+      list
+        .slice()
+        .sort((a, b) => a.names[0].localeCompare(b.names[0]))
+        .map((item) => ({ item, text: [item.oid, ...item.names, item.desc ?? ''].join('\u0000').toLowerCase() }));
+    return { classes: prepare(schema.data.merged.objectClasses), attrs: prepare(schema.data.merged.attributeTypes) };
+  }, [schema.data]);
+  const shown = useMemo(() => {
+    if (!sorted) return { classes: [], attrs: [] };
+    const f = deferredFilter.trim().toLowerCase();
+    const keep = <T extends { source: string }>(list: { item: T; text: string }[]) =>
+      list.filter((x) => (source === 'all' || x.item.source === source) && (!f || x.text.includes(f))).map((x) => x.item);
+    return tab === 'classes' ? { classes: keep(sorted.classes), attrs: [] } : { classes: [], attrs: keep(sorted.attrs) };
+  }, [sorted, deferredFilter, source, tab]);
 
   if (schema.isLoading) return <Spinner label="Loading schema…" />;
   if (!schema.data || !index) return <div className="page"><ErrorAlert error={schema.error} /></div>;
 
-  const classes = schema.data.merged.objectClasses.filter(match).sort((a, b) => a.names[0].localeCompare(b.names[0]));
-  const attrs = schema.data.merged.attributeTypes.filter(match).sort((a, b) => a.names[0].localeCompare(b.names[0]));
+  const { classes, attrs } = shown;
   const selClass = tab === 'classes' && selected ? index.objectClass(selected) : undefined;
   const selAttr = tab === 'attributes' && selected ? index.attribute(selected) : undefined;
   const server = schema.data.server;
@@ -366,7 +437,7 @@ export function SchemaPage() {
 
       <div className="split">
         {/* Scrolls on its own: focusable, so keyboard users can scroll it. */}
-        <div className="table-wrap split-list" tabIndex={0} role="region" aria-label={tab === 'classes' ? 'Object classes' : 'Attribute types'}>
+        <div className="table-wrap split-list" tabIndex={0} role="region" aria-label={tab === 'classes' ? 'Object classes' : 'Attribute types'} aria-busy={filter !== deferredFilter}>
           <table className="table table-compact">
             <thead>
               {tab === 'classes' ? (
@@ -385,38 +456,7 @@ export function SchemaPage() {
                 </tr>
               )}
             </thead>
-            <tbody>
-              {tab === 'classes'
-                ? classes.map((c) => (
-                    <tr key={c.oid + c.names[0]} className={`row-link ${selected === c.names[0] ? 'selected' : ''}`} onClick={() => setSelected(c.names[0])}>
-                      <td>
-                        <strong>{c.names[0]}</strong>
-                        {c.desc && <div className="muted small ellipsis">{c.desc}</div>}
-                      </td>
-                      <td>
-                        <Badge tone={c.kind === 'STRUCTURAL' ? 'info' : c.kind === 'AUXILIARY' ? 'success' : 'neutral'}>{c.kind.toLowerCase()}</Badge>
-                      </td>
-                      <td className="muted">{c.sup.join(', ') || '—'}</td>
-                      <td>
-                        <SourceBadge source={c.source} />
-                      </td>
-                    </tr>
-                  ))
-                : attrs.map((a) => (
-                    <tr key={a.oid + a.names[0]} className={`row-link ${selected === a.names[0] ? 'selected' : ''}`} onClick={() => setSelected(a.names[0])}>
-                      <td>
-                        <strong>{a.names[0]}</strong>
-                        {a.names.length > 1 && <span className="muted small"> ({a.names.slice(1).join(', ')})</span>}
-                        {a.desc && <div className="muted small ellipsis">{a.desc}</div>}
-                      </td>
-                      <td className="muted small">{syntaxLabel(a.syntax ?? (a.sup ? `inherits ${a.sup}` : undefined))}</td>
-                      <td>{index.isSingleValue(a.names[0]) ? <Badge>single</Badge> : <Badge tone="info">multi</Badge>}</td>
-                      <td>
-                        <SourceBadge source={a.source} />
-                      </td>
-                    </tr>
-                  ))}
-            </tbody>
+            <SchemaRows tab={tab} classes={classes} attrs={attrs} index={index} selected={selected} onSelect={setSelected} />
           </table>
           {(tab === 'classes' ? classes : attrs).length === 0 && <div className="empty-inline muted">No matches.</div>}
         </div>

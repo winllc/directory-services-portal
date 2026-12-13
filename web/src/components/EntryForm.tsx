@@ -38,6 +38,7 @@ function ConnectedField({
   values,
   onChange,
   disabled,
+  editable,
   error,
 }: {
   definitionId: string;
@@ -45,16 +46,18 @@ function ConnectedField({
   values: string[];
   onChange: (v: string[]) => void;
   disabled: boolean;
+  /** The user can set this field: only then are a directory drop down's options listed (the server refuses others). */
+  editable: boolean;
   error?: string;
 }) {
   const src = field.widget === 'dropdown' && field.dropdown?.type === 'ldap' ? field.dropdown : undefined;
   const isLdap = !!src;
   const searchMode = src?.mode === 'search';
-  const q = useFieldOptions(definitionId, field.id, isLdap && !searchMode && !!definitionId);
+  const q = useFieldOptions(definitionId, field.id, isLdap && !searchMode && !!definitionId && editable);
   // Labels of the current values (they may not be among the options loaded up front).
   const labels = useOptionLabels(definitionId, field.id, values, isLdap && !!definitionId);
   // Long lists (more than their limit) are searched as you type too.
-  const typeAhead = isLdap && (searchMode || !!q.data?.truncated);
+  const typeAhead = isLdap && editable && (searchMode || !!q.data?.truncated);
   const options = useMemo(() => {
     if (field.dropdown?.type === 'static') return field.dropdown.options;
     const listed = q.data?.options ?? [];
@@ -98,7 +101,11 @@ export interface EntryFormProps {
   submitLabel?: string;
   submitting?: boolean;
   error?: unknown;
-  onSubmit: (values: Values) => void;
+  /**
+   * The values to save; on update, also what each of them held when the form opened, so the
+   * server can refuse a save over a field someone else changed meanwhile (ENT-11).
+   */
+  onSubmit: (values: Values, expected?: Values) => void;
   onCancel?: () => void;
   /** Extra controls rendered above the fields (e.g. container picker). */
   header?: ReactNode;
@@ -136,16 +143,20 @@ export function EntryForm({ definitionId, form, mode, entry, submitLabel, submit
     setTouched(true);
     // Only send what changed on update so untouched legacy values are never rewritten.
     const payload: Values = {};
+    const expected: Values = {};
     for (const f of form.fields) {
       if (!isFieldWritable(form, f, mode)) continue;
       const key = f.attribute.toLowerCase();
       const v = normalizeValues(values[key]);
-      if (mode === 'create' || !sameValues(v, initial[key] ?? [])) payload[key] = v;
+      if (mode === 'create' || !sameValues(v, initial[key] ?? [])) {
+        payload[key] = v;
+        expected[key] = initial[key] ?? [];
+      }
     }
     const { errors: errs } = validateFormValues(form, payload, { mode });
     setClientErrors(errs);
     if (Object.keys(errs).length) return;
-    onSubmit(payload);
+    onSubmit(payload, mode === 'create' ? undefined : expected);
   };
 
   const groups = groupBySection(visible);
@@ -188,6 +199,7 @@ export function EntryForm({ definitionId, form, mode, entry, submitLabel, submit
                     field={f}
                     values={values[key] ?? []}
                     disabled={!writable || !!submitting}
+                    editable={writable}
                     error={errors[key]}
                     onChange={(v) => {
                       setValues((s) => ({ ...s, [key]: v }));

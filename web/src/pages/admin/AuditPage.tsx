@@ -1,4 +1,4 @@
-import { Fragment, useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   Check,
@@ -21,6 +21,7 @@ import {
   useAuditActions,
   useAuditStatus,
   useAuditTokens,
+  useAuditTokenSettings,
   useCreateAuditToken,
   useRevokeAuditToken,
   useVerifyAudit,
@@ -99,6 +100,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'license.rejected': 'License refused',
   'license.install': 'Uploaded a license',
   'license.mode-changed': 'License mode changed',
+  'license.clock-reset': 'Reset the license clock time',
   'system.started': 'Portal started',
   'system.stopped': 'Portal stopped',
   'job.completed': 'Job completed',
@@ -108,6 +110,7 @@ export const ACTION_LABELS: Record<string, string> = {
   'audit.token-created': 'Created an audit API token',
   'audit.token-revoked': 'Revoked an audit API token',
   'audit.pruned': 'Pruned old audit events',
+  'audit.retention-blocked': 'Audit retention blocked',
   'audit.delivery-failed': 'Audit delivery failing',
   'audit.delivery-recovered': 'Audit delivery recovered',
 };
@@ -296,12 +299,27 @@ function EventsTab() {
     setParams(p, { replace: true });
   };
 
-  // Text filters follow the URL (links from other pages) and update it once typing pauses.
+  // Text filters update the URL once typing pauses, and follow it when it changes by navigation
+  // (a link, the sidebar, Back). `written` holds each filter's value as last written or followed:
+  // only what was typed since is written. Before, every filter whose box differed from the URL was
+  // written, so a box left behind by a navigation put its old filter back on the next keystroke.
+  const written = useRef(text);
   useEffect(() => {
-    const changed = TEXT_FILTERS.filter((k) => (params.get(k) ?? '') !== debounced[k]);
-    if (changed.length) setParam(Object.fromEntries(changed.map((k) => [k, debounced[k]])));
+    const changed = TEXT_FILTERS.filter((k) => debounced[k] !== written.current[k]);
+    if (!changed.length) return;
+    written.current = { ...written.current, ...Object.fromEntries(changed.map((k) => [k, debounced[k]])) };
+    setParam(Object.fromEntries(changed.map((k) => [k, debounced[k]])));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [debounced]);
+  const urlText = TEXT_FILTERS.map((k) => params.get(k) ?? '').join('\u0000');
+  useEffect(() => {
+    const fromUrl = Object.fromEntries(TEXT_FILTERS.map((k) => [k, params.get(k) ?? ''])) as typeof text;
+    const moved = TEXT_FILTERS.filter((k) => fromUrl[k] !== written.current[k]);
+    if (!moved.length) return;
+    written.current = { ...written.current, ...Object.fromEntries(moved.map((k) => [k, fromUrl[k]])) };
+    setText((t) => ({ ...t, ...Object.fromEntries(moved.map((k) => [k, fromUrl[k]])) }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [urlText]);
 
   const filters: AuditFilters = {
     q: params.get('q') ?? '',
@@ -318,6 +336,8 @@ function EventsTab() {
   const audit = useAudit({ ...filters, page, pageSize: PAGE_SIZE });
   const data = audit.data;
   const pages = data ? Math.max(Math.ceil(data.total / data.pageSize), 1) : 1;
+  // The server stopped counting a few pages ahead: there are at least this many.
+  const more = data?.totalExact === false ? '+' : '';
   const actionChoices = (actions.data?.actions ?? []).filter((a) => !category || a.category === category);
   const filtered = Object.entries(filters).some(([, v]) => v);
 
@@ -474,7 +494,7 @@ function EventsTab() {
             Previous
           </Button>
           <span className="muted">
-            {data.total.toLocaleString()} event{data.total === 1 ? '' : 's'} · page {page} of {pages}
+            {`${data.total.toLocaleString()}${more} event${data.total === 1 && !more ? '' : 's'} · page ${page} of ${pages}${more}`}
           </span>
           <Button size="sm" disabled={page >= pages} onClick={() => setParam({ page: String(page + 1) })}>
             Next <ChevronRight size={14} />
@@ -604,17 +624,20 @@ function DeliveryTab() {
 
 function TokensTab() {
   const tokens = useAuditTokens();
+  const settings = useAuditTokenSettings();
   const create = useCreateAuditToken();
   const revoke = useRevokeAuditToken();
   const toast = useToast();
   const [name, setName] = useState('');
+  const [days, setDays] = useState(90);
+  const maxDays = settings.data?.maxTokenDays ?? 365;
   const [created, setCreated] = useState<{ token: AuditToken; secret: string } | null>(null);
   const [copied, setCopied] = useState(false);
   const [revoking, setRevoking] = useState<AuditToken | null>(null);
 
   const submit = (e: React.FormEvent) => {
     e.preventDefault();
-    create.mutate(name.trim(), {
+    create.mutate({ name: name.trim(), expiresInDays: days }, {
       onSuccess: (r) => {
         setCreated(r);
         setCopied(false);
@@ -629,11 +652,22 @@ function TokensTab() {
       <p className="muted">
         SIEMs such as Splunk can pull the audit trail from <code>GET /api/audit/events?after=&lt;seq&gt;&amp;limit=500</code> with{' '}
         <code>Authorization: Bearer &lt;token&gt;</code>. Tokens can only read the audit log, and keep working while the portal is unlicensed or
-        read-only.
+        read-only. A token expires, and stops working once the administrator who created it no longer is one.
       </p>
       <form className="audit-token-form" onSubmit={submit}>
         <FormRow label="New token" htmlFor="audit-token-name">
           <input id="audit-token-name" className="input" placeholder="e.g. Splunk production" value={name} maxLength={100} onChange={(e) => setName(e.target.value)} />
+        </FormRow>
+        <FormRow label="Expires after (days)" htmlFor="audit-token-days" hint={`At most ${maxDays} days.`}>
+          <input
+            id="audit-token-days"
+            className="input"
+            type="number"
+            min={1}
+            max={maxDays}
+            value={days}
+            onChange={(e) => setDays(Number(e.target.value))}
+          />
         </FormRow>
         <Button type="submit" variant="primary" icon={<Plus size={14} />} disabled={!name.trim()} loading={create.isPending}>
           Create token
@@ -648,6 +682,7 @@ function TokensTab() {
               <th>Name</th>
               <th>Token</th>
               <th>Created</th>
+              <th>Expires</th>
               <th>Last used</th>
               <th>Status</th>
               <th aria-label="Actions" />
@@ -663,16 +698,19 @@ function TokensTab() {
                 <td className="small">
                   <Time iso={t.createdAt} /> <span className="muted">by {t.createdBy}</span>
                 </td>
+                <td className="small">{t.expiresAt ? <Time iso={t.expiresAt} /> : <span className="muted">Never</span>}</td>
                 <td className="small">{t.lastUsedAt ? <Time iso={t.lastUsedAt} /> : <span className="muted">Never</span>}</td>
                 <td>
-                  {t.active ? (
+                  {t.status === 'active' ? (
                     <Badge tone="success">Active</Badge>
+                  ) : t.status === 'expired' ? (
+                    <Badge tone="warning">Expired</Badge>
                   ) : (
                     <Badge title={t.revokedAt ? `Revoked ${t.revokedAt} by ${t.revokedBy}` : undefined}>Revoked</Badge>
                   )}
                 </td>
                 <td className="cell-actions">
-                  {t.active && (
+                  {t.status === 'active' && (
                     <Button size="sm" variant="ghost" icon={<Trash2 size={14} />} onClick={() => setRevoking(t)}>
                       Revoke
                     </Button>

@@ -8,6 +8,7 @@ import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.ldap.Directories;
 import com.winllc.dsp.ldap.DirectoryException;
 import com.winllc.dsp.ldap.Dns;
+import com.winllc.dsp.ldap.LdapDirectory;
 import com.winllc.dsp.model.AccessLevel;
 import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.DirectoryEntry;
@@ -20,6 +21,7 @@ import com.winllc.dsp.service.DirectoryOptions;
 import com.winllc.dsp.service.EntryService;
 import com.winllc.dsp.service.FormValidator;
 import com.winllc.dsp.service.Memberships;
+import com.winllc.dsp.service.EntryChanged;
 import com.winllc.dsp.service.People;
 import com.winllc.dsp.store.ConfigStore;
 import com.winllc.dsp.transfer.Csv;
@@ -38,11 +40,15 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.TreeSet;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
+import org.springframework.context.event.EventListener;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.stereotype.Service;
 
 /**
@@ -81,7 +87,13 @@ public class GroupService {
   private static final Logger log = LoggerFactory.getLogger(GroupService.class);
   /** Most groups a lookup returns. */
   static final int SEARCH_LIMIT = 100;
-  /** Most groups read per definition for one lookup, "my groups" or the groups someone owns. */
+  /**
+   * How long a group list waits for governance to say which groups take requests; groups it hasn't
+   * answered for by then aren't offered (as when it can't be reached), and its later answers are
+   * kept for the next list.
+   */
+  static final java.time.Duration GOVERNANCE_BUDGET = java.time.Duration.ofMillis(1_500);
+  /** Most groups read per definition for the groups someone owns (reviewing requests). */
   static final int SCAN_LIMIT = 1_000;
   static final int MEMBERS_PAGE = 25;
   static final int HISTORY_PAGE = 20;
@@ -122,6 +134,17 @@ public class GroupService {
       "locality", "country", "nsContainer");
   /** The note on a request closed because its group was deleted. */
   static final String GROUP_DELETED = "The group was deleted.";
+  /** Who closed a request the portal closed by itself. */
+  static final String PORTAL = "Directory Services Portal";
+  /** How a request closed because its group went elsewhere in the portal was closed. */
+  static final String VIA_GROUP_CHANGE = "group-change";
+  static final String GROUP_GONE = "The group no longer exists.";
+  static final String GOVERNANCE_GONE = "The governance console no longer has this request.";
+  static final String NOT_SUBMITTED = "It could not be sent to the governance console.";
+  /** A governed request still not in the console this long after it was made never will be. */
+  static final Duration SUBMIT_TIMEOUT = Duration.ofMinutes(10);
+  /** Governed requests whose state is read from the console per refresh, the longest-waiting first. */
+  static final int REFRESH_BATCH = 200;
   private static final String NOT_CONTAINER_OWNER = "Only an owner of an organizational unit can create groups in it";
 
   /** {@code maxMembershipDays}: the longest membership the portal grants here (null: no limit). */
@@ -207,6 +230,10 @@ public class GroupService {
   private final Directories directories;
   private final AccessRequests requests;
   private final MembershipExpiries expiries;
+  /** Groups {@link #deleteGroup} is deleting (definition id | normalized DN): it closes their requests itself. */
+  private final Set<String> deleting = java.util.concurrent.ConcurrentHashMap.newKeySet();
+  /** Where the next {@link #refreshRequests} starts, so every governed request has its turn. */
+  private final java.util.concurrent.atomic.AtomicInteger refreshFrom = new java.util.concurrent.atomic.AtomicInteger();
   private final AuditLog audit;
   private final GovernanceClient governance;
 
@@ -225,6 +252,106 @@ public class GroupService {
   // ---------------------------------------------------------------------------
   // Governed mode
   // ---------------------------------------------------------------------------
+
+  /**
+   * With the shared database: runs work outside the transaction in force, each of its writes in
+   * a transaction of its own (null alone, and in tests that build the service by hand).
+   */
+  private org.springframework.transaction.support.TransactionTemplate outside;
+
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  void setCluster(com.winllc.dsp.cluster.Cluster cluster) {
+    if (cluster == null || !cluster.shared()) return;
+    var t = new org.springframework.transaction.support.TransactionTemplate(Objects.requireNonNull(cluster.tx().getTransactionManager()));
+    t.setPropagationBehavior(org.springframework.transaction.TransactionDefinition.PROPAGATION_NOT_SUPPORTED);
+    this.outside = t;
+  }
+
+  /** Single sign-on settings, for administrators' groups given as DNs; none in some tests. */
+  private com.winllc.dsp.sso.SsoProperties sso;
+
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  void setSso(com.winllc.dsp.sso.SsoProperties sso) {
+    this.sso = sso;
+  }
+
+  /**
+   * Whether membership of {@code groupDn} makes a portal administrator: an administrators' group of
+   * a configured directory ({@code ADMIN_GROUPS}), or a single sign-on administrators' group given
+   * as a DN.
+   */
+  boolean privileged(String groupDn) {
+    for (Directories.Directory d : directories.all()) {
+      if (d.config().adminGroupList().stream().anyMatch(g -> Dns.isValid(g) && Dns.equal(g, groupDn))) return true;
+    }
+    if (sso == null) return false;
+    for (com.winllc.dsp.sso.SsoProperties.Provider p : List.of(sso.getOidc(), sso.getSaml())) {
+      if (p.adminGroupList().stream().anyMatch(g -> Dns.isValid(g) && Dns.equal(g, groupDn))) return true;
+    }
+    return false;
+  }
+
+  /**
+   * Warns, once the portal has started, when one governance system serves several directories:
+   * requests name the user by login only ({@code on_behalf_of}, as the console expects), so two
+   * directories' users with the same login are the same person to the console (GRP-19).
+   */
+  @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+  void warnAboutSharedGovernanceSystems() {
+    try {
+      List<String> ids = directories.all().stream().filter(d -> directories.available(d.id())).map(Directories.Directory::id).toList();
+      governance.properties().sharedSystems(ids).forEach((system, dirs) -> log.warn("Governance system {} serves the directories {}: requests "
+          + "name the user by login alone, so their logins must be unique across them, or be the same people", LogSafe.of(system),
+          LogSafe.of(String.join(", ", dirs))));
+    } catch (RuntimeException e) {
+      log.debug("Could not check the governance systems: {}", e.toString());
+    }
+  }
+
+  /**
+   * Warns, once the portal has started, about open-group filters that match an administrators'
+   * group: joining it is refused ({@link #requireUnprivileged}), but the filter says otherwise.
+   */
+  @org.springframework.context.event.EventListener(org.springframework.boot.context.event.ApplicationReadyEvent.class)
+  void warnAboutOpenAdministratorGroups() {
+    List<String> admin = new ArrayList<>();
+    try {
+      for (Directories.Directory d : directories.all()) d.config().adminGroupList().stream().filter(Dns::isValid).forEach(admin::add);
+      if (sso != null) {
+        for (com.winllc.dsp.sso.SsoProperties.Provider p : List.of(sso.getOidc(), sso.getSaml())) {
+          p.adminGroupList().stream().filter(Dns::isValid).forEach(admin::add);
+        }
+      }
+      for (DirectoryDefinition def : store.snapshot().definitions) {
+        if (!def.groupAccess() || def.groups() == null || def.groups().openFilter() == null || !directories.available(def.directory())) continue;
+        Filter of = openFilter(def);
+        for (String dn : admin) {
+          if (!Dns.isUnder(dn, def.baseDn(), true)) continue;
+          try {
+            if (entries.matchesInNamespace(def, dn, of)) {
+              log.warn("Group access: the open-group filter of \"{}\" matches {}, whose members are portal administrators. Joining it"
+                  + " is refused all the same; narrow the filter so it says so.", LogSafe.of(def.name()), LogSafe.of(dn));
+            }
+          } catch (RuntimeException e) {
+            // Outside the namespace, or the directory can't say: nothing to warn about.
+          }
+        }
+      }
+    } catch (RuntimeException e) {
+      log.debug("Could not check the open-group filters against the administrators' groups: {}", LogSafe.of(e.getMessage()));
+    }
+  }
+
+  /**
+   * Group access (owners, joining, approving requests, end dates) never decides who administers the
+   * portal: on an administrators' group ({@link #privileged}) only an administrator, or someone who
+   * may write the group's directory anyway, makes those changes.
+   */
+  private void requireUnprivileged(SessionUser user, DirectoryDefinition def, String groupDn) {
+    if (!privileged(groupDn) || (user != null && (user.isAdmin() || canEdit(user, def)))) return;
+    throw ApiException.forbidden("This group makes its members portal administrators: only an administrator can add members to it,"
+        + " change its owners or its members' end dates");
+  }
 
   /** The governance system of the definition's directory, or null when it isn't governed. */
   private String governedSystem(DirectoryDefinition def) {
@@ -245,7 +372,7 @@ public class GroupService {
 
   private RequestView view(AccessRequests.Request r, String definitionName, boolean canDecide) {
     return new RequestView(r, definitionName, canDecide && !r.governed(),
-        r.governed() ? governance.properties().requestLink(r.governanceId()) : null);
+        r.governed() && !r.submitting() ? governance.properties().requestLink(r.governanceId()) : null);
   }
 
   /**
@@ -253,13 +380,18 @@ public class GroupService {
    * completed is approved, rejected, failed and cancelled close it; anything else is mirrored.
    */
   private AccessRequests.Request mirror(AccessRequests.Request r) {
-    if (!r.governed() || !r.pending()) return r;
+    if (!r.governed() || !r.pending() || r.submitting()) return r;
     GovernanceClient.Remote remote;
     try {
       remote = governance.state(r.governanceId());
     } catch (ApiException e) {
+      // Not found included: closed for that by the refresh job only, once the console is confirmed (refreshRequests).
       return r;
     }
+    return mirror(r, remote);
+  }
+
+  private AccessRequests.Request mirror(AccessRequests.Request r, GovernanceClient.Remote remote) {
     String note = remote.detail() == null || remote.detail().isBlank() ? null : remote.detail();
     try {
       return switch (remote.state()) {
@@ -323,16 +455,21 @@ public class GroupService {
     return Filter.createEqualityFilter(field.attribute(), memberValue(user, field));
   }
 
-  /** The owner attribute names the user, or one of their groups. */
-  private static Filter ownerFilter(SessionUser user, DirectoryDefinition def) {
-    return namedBy(def.groups().ownerAttributeOrDefault(), user);
-  }
-
-  /** {@code attr} names the user, or one of their groups. */
-  private static Filter namedBy(String attr, SessionUser user) {
-    List<Filter> any = new ArrayList<>(List.of(Filter.createEqualityFilter(attr, user.dn())));
-    user.groups().stream().limit(MAX_OWNER_GROUPS).forEach(g -> any.add(Filter.createEqualityFilter(attr, g)));
-    return any.size() == 1 ? any.get(0) : Filter.createORFilter(any);
+  /**
+   * {@code attr} names the user, or one of their groups: one filter per {@value #MAX_OWNER_GROUPS}
+   * of their groups, so a member of many groups has all of them counted (GRP-09).
+   */
+  private static List<Filter> namedBy(String attr, SessionUser user) {
+    List<String> groups = List.copyOf(user.groups());
+    List<Filter> out = new ArrayList<>();
+    int from = 0;
+    do {
+      List<Filter> any = new ArrayList<>(List.of(Filter.createEqualityFilter(attr, user.dn())));
+      groups.subList(from, Math.min(groups.size(), from + MAX_OWNER_GROUPS)).forEach(g -> any.add(Filter.createEqualityFilter(attr, g)));
+      out.add(any.size() == 1 ? any.get(0) : Filter.createORFilter(any));
+      from += MAX_OWNER_GROUPS;
+    } while (from < groups.size());
+    return out;
   }
 
   private static boolean names(List<String> owners, SessionUser user) {
@@ -403,12 +540,6 @@ public class GroupService {
     }
   }
 
-  private Set<String> dnsMatching(DirectoryDefinition def, String q, Filter extra) {
-    Set<String> out = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-    for (DirectoryEntry e : entries.searchInNamespace(def, q, extra, SCAN_LIMIT, List.of("1.1")).entries()) out.add(normal(e.dn()));
-    return out;
-  }
-
   private static String normal(String dn) {
     try {
       return new com.unboundid.ldap.sdk.DN(dn).toNormalizedString();
@@ -429,7 +560,7 @@ public class GroupService {
 
   private Map<String, String> myPending(SessionUser user) {
     Map<String, String> out = new HashMap<>();
-    for (AccessRequests.Request r : requests.list(r -> r.pending() && r.requester().equals(user.key()))) {
+    for (AccessRequests.Request r : requests.pendingOf(user.key())) {
       out.put(r.definitionId() + "|" + normal(r.groupDn()), r.id());
     }
     return out;
@@ -456,24 +587,35 @@ public class GroupService {
     boolean truncated = false;
     for (DirectoryDefinition def : defs) {
       FormField member = memberField(def);
-      Set<String> mine = dnsMatching(def, q, memberFilter(user, member));
       Map<String, String> until = new HashMap<>();
       for (MembershipExpiries.Expiry x : expiries.ofMember(def.id(), memberValue(user, member))) until.put(normal(x.groupDn()), x.until());
-      Filter rf = requestFilter(def);
-      Set<String> requestable = rf == null ? null : dnsMatching(def, q, rf);
-      Filter of = openFilter(def);
-      Set<String> open = of == null ? Set.of() : dnsMatching(def, q, of);
       boolean editor = canEdit(user, def);
-      boolean governed = governedSystem(def) != null;
+      String system = governedSystem(def);
+      boolean governed = system != null;
       var found = entries.searchInNamespace(def, q, onlyMine ? memberFilter(user, member) : null, SEARCH_LIMIT, displayAttributes(def));
       truncated |= found.truncated();
+      // Membership and the request and open-group filters, for the groups shown only (GRP-14).
+      List<String> shown = found.entries().stream().map(DirectoryEntry::dn).toList();
+      Set<String> mine = onlyMine ? shown.stream().map(GroupService::normal).collect(java.util.stream.Collectors.toSet())
+          : entries.matchingInNamespace(def, shown, memberFilter(user, member));
+      Filter rf = requestFilter(def);
+      Set<String> requestable = rf == null ? null : entries.matchingInNamespace(def, shown, rf);
+      Filter of = governed ? null : openFilter(def);
+      Set<String> open = of == null ? Set.of() : entries.matchingInNamespace(def, shown, of);
+      // Governance, asked once for the groups that need it, within a time budget (GRP-01).
+      Map<String, GovernanceClient.Lookup> governance = governed ? this.governance.lookupAll(system, shown.stream()
+          .filter(dn -> !mine.contains(normal(dn)) && (requestable == null || requestable.contains(normal(dn)))).toList(), GOVERNANCE_BUDGET)
+          : Map.of();
       for (DirectoryEntry e : found.entries()) {
         String key = normal(e.dn());
         boolean isMember = mine.contains(key);
         boolean owner = names(e.values(def.groups().ownerAttributeOrDefault()), user);
-        boolean takesRequests = (requestable == null || requestable.contains(key)) && (isMember || governanceAllows(def, e.dn()));
+        // A group governance didn't answer for in time isn't offered, as when it can't be reached.
+        boolean allowed = isMember || !governed || (governance.containsKey(e.dn()) && governance.get(e.dn()).requestable());
+        boolean takesRequests = (requestable == null || requestable.contains(key)) && allowed;
         out.add(new GroupSummary(def.id(), def.name(), e.dn(), title(def, e), e.first("description"), isMember, owner, owner || editor,
-            takesRequests, takesRequests && !governed && open.contains(key), pending.get(def.id() + "|" + key), isMember ? until.get(key) : null));
+            takesRequests, takesRequests && !governed && open.contains(key) && !privileged(e.dn()), pending.get(def.id() + "|" + key),
+            isMember ? until.get(key) : null));
       }
     }
     out.sort(Comparator.comparing(GroupSummary::name, String.CASE_INSENSITIVE_ORDER).thenComparing(GroupSummary::definitionName));
@@ -504,40 +646,90 @@ public class GroupService {
     Filter rf = requestFilter(def);
     boolean requestable = (rf == null || entries.matchesInNamespace(def, e.dn(), rf)) && (isMember || governanceAllows(def, e.dn()));
     Filter of = openFilter(def);
-    boolean joinable = requestable && governedSystem(def) == null && of != null && entries.matchesInNamespace(def, e.dn(), of);
+    // An administrators' group is never joined at once, whatever the open-group filter says.
+    boolean joinable = requestable && governedSystem(def) == null && of != null && !privileged(e.dn())
+        && entries.matchesInNamespace(def, e.dn(), of);
     String pending = myPending(user).get(def.id() + "|" + normal(e.dn()));
-    int open = canManage ? requests.list(r -> r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn())).size() : 0;
+    int open = canManage ? requests.pendingIn(def.id(), e.dn()).size() : 0;
     MembershipExpiries.Expiry ends = isMember ? expiries.find(def.id(), e.dn(), mine) : null;
     GroupSummary summary = new GroupSummary(def.id(), def.name(), e.dn(), title(def, e), e.first("description"), isMember, owner, canManage,
         requestable, joinable, pending, ends == null ? null : ends.until());
     List<Person> ownerList = people(def, owners.stream().limit(MAX_OWNERS_SHOWN).toList(), true);
+    // What requireUnprivileged refuses isn't offered either.
+    boolean guarded = privileged(e.dn()) && !(user.isAdmin() || canEdit(user, def));
     return new GroupDetail(summary, ownerList, owners.size() > MAX_OWNERS_SHOWN, partial ? null : values.size(), member.attribute(),
-        def.groups().requireReason(), def.groups().allowLeave(), open, canManage && def.groups().ownersManage(), maxDays(def),
-        ownsContainer(user, def, parentOf(e.dn())));
+        def.groups().requireReason(), def.groups().allowLeave(), open, canManage && def.groups().ownersManage() && !guarded, maxDays(def),
+        ownsContainer(user, def, parentOf(e.dn())) && !guarded);
   }
 
   /**
-   * Names for DNs (people or groups) read from the definition's directory; values that aren't
-   * DNs (memberUid) keep their value as the name.
+   * Names for DN values read from the definition's directory, {@value LdapDirectory#DN_BATCH} at
+   * a time; values that aren't DNs (memberUid) keep their value as the name. Only people's names
+   * are read (entries under the user search base that the sign-in filter matches): any other DN
+   * (a nested group, an entry an owner named) is shown by its RDN, so a group's owners can't read
+   * the names of arbitrary entries with the portal's service account (GRP-21).
    */
   private List<Person> people(DirectoryDefinition def, List<String> values, boolean dnValued) {
     Directories.Directory dir = directories.forDefinition(def);
+    Map<String, DirectoryEntry> found = dnValued ? peopleByDn(dir, values, List.of("displayName", "cn")) : Map.of();
     List<Person> out = new ArrayList<>();
     for (String v : values) {
       if (!dnValued || !Dns.isValid(v)) {
         out.add(new Person(v, null, v));
         continue;
       }
-      String name = null;
-      try {
-        DirectoryEntry p = dir.ldap().get(v, List.of("displayName", "cn"));
-        if (p != null) name = p.first("displayName") != null ? p.first("displayName") : p.first("cn");
-      } catch (DirectoryException ignored) {
-        // Not readable or gone: shown by its DN.
-      }
+      DirectoryEntry p = found.get(v);
+      String name = p == null ? null : p.first("displayName") != null ? p.first("displayName") : p.first("cn");
       out.add(new Person(v, v, name != null ? name : Dns.rdnValue(v)));
     }
     return out;
+  }
+
+  /**
+   * The people among DN values: entries under the user search base that the sign-in filter
+   * matches, read {@value LdapDirectory#DN_BATCH} at a time (GRP-21). Values that aren't such a
+   * person, or can't be read, are left out.
+   */
+  static Map<String, DirectoryEntry> peopleByDn(Directories.Directory dir, List<String> values, List<String> attributes) {
+    String base = dir.config().effectiveUserSearchBase();
+    List<String> under = values.stream().filter(v -> v != null && Dns.isValid(v) && Dns.isUnder(v, base, false)).distinct().toList();
+    Map<String, DirectoryEntry> out = new HashMap<>();
+    if (under.isEmpty()) return out;
+    Filter person = People.userFilter(dir.config(), "*");
+    for (int from = 0; from < under.size(); from += LdapDirectory.DN_BATCH) {
+      List<String> chunk = under.subList(from, Math.min(under.size(), from + LdapDirectory.DN_BATCH));
+      Map<String, DirectoryEntry> found;
+      try {
+        found = dir.ldap().findByDn(chunk, person, attributes);
+      } catch (DirectoryException e) {
+        continue;
+      }
+      for (String v : chunk) {
+        DirectoryEntry p = found.get(LdapDirectory.normalDn(v));
+        if (p != null) out.put(v, p);
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Members a group's owner adds must be people of the directory (GRP-21): a person's DN under the
+   * user search base, or (memberUid) a person's login name. Who may edit the directory's entries
+   * adds any valid value, nested groups included.
+   */
+  private void requirePeople(DirectoryDefinition def, FormField member, List<String> adding) {
+    if (adding.isEmpty()) return;
+    // Over the limit: Memberships refuses it, before any directory is read for it.
+    if (adding.size() > memberships.maxPerChange()) return;
+    Directories.Directory dir = directories.forDefinition(def);
+    Set<String> people = Memberships.dnValued(member)
+        ? peopleByDn(dir, adding, List.of("1.1")).keySet()
+        : membersByLogin(dir, adding, List.of(dir.config().getUsernameAttribute())).keySet();
+    List<String> not = adding.stream().filter(v -> !people.contains(v)).limit(5).toList();
+    if (!not.isEmpty()) {
+      throw ApiException.badRequest(not.stream().map(v -> "\"" + (v.length() > 80 ? v.substring(0, 80) + "..." : v) + "\"")
+          .collect(java.util.stream.Collectors.joining(", ")) + (not.size() == 1 ? " is not a person" : " are not people") + " of this directory");
+    }
   }
 
   // ---------------------------------------------------------------------------
@@ -568,7 +760,8 @@ public class GroupService {
     // Filtered by value (a DN's RDN holds the name, e.g. uid=alice); names are read for the page shown.
     List<String> matching = needle.isEmpty() ? values : values.stream().filter(v -> v.toLowerCase(Locale.ROOT).contains(needle)).toList();
     int p = Math.max(1, page);
-    int from = Math.min((p - 1) * MEMBERS_PAGE, matching.size());
+    // In long: a huge page number overflowed int and failed with a 500 (GRP-17); past the end is an empty page.
+    int from = (int) Math.min((long) (p - 1) * MEMBERS_PAGE, matching.size());
     List<String> shown = matching.subList(from, Math.min(from + MEMBERS_PAGE, matching.size()));
     Map<String, String> until = new HashMap<>();
     for (MembershipExpiries.Expiry x : expiries.ofGroup(def.id(), e.dn())) until.put(normal(x.member()), x.until());
@@ -585,9 +778,11 @@ public class GroupService {
   public Memberships.Change changeMembers(SessionUser user, String definitionId, String dn, List<String> add, List<String> remove, String until) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
+    boolean editor = canEdit(user, def);
+    if (!editor) requirePeople(def, memberField(def), distinct(add));
     LocalDate today = today();
     LocalDate ends = distinct(add).isEmpty() ? null : granted(def, endDate(def, until, today), today);
-    return changeWithEndDate(user, def, e.dn(), title(def, e), add, remove, ends, canEdit(user, def) ? null : VIA_OWNER);
+    return changeWithEndDate(user, def, e.dn(), title(def, e), add, remove, ends, editor ? null : VIA_OWNER);
   }
 
   /**
@@ -597,6 +792,7 @@ public class GroupService {
   public Member setMemberUntil(SessionUser user, String definitionId, String dn, String member, String until) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
+    requireUnprivileged(user, def, e.dn());
     FormField field = memberField(def);
     String value = member == null ? "" : member.trim();
     if (value.isEmpty() || !entries.matchesInNamespace(def, e.dn(), Filter.createEqualityFilter(field.attribute(), value))) {
@@ -634,6 +830,8 @@ public class GroupService {
       List<String> remove, LocalDate until, String via) {
     List<String> adding = distinct(add);
     List<String> removing = distinct(remove);
+    // Removing (leaving, expiry) takes rights away; adding through group access must not grant them.
+    if (!adding.isEmpty()) requireUnprivileged(user, def, groupDn);
     String attribute = memberField(def).attribute();
     if (until == null) {
       Memberships.Change change = memberships.change(user, def, groupDn, attribute, add, remove, via);
@@ -649,9 +847,23 @@ public class GroupService {
     try {
       change = memberships.change(user, def, groupDn, attribute, add, remove, via);
     } catch (RuntimeException e) {
-      expiries.clear(def.id(), groupDn, adding.stream().filter(v -> !before.containsKey(normal(v))).toList());
-      expiries.set(adding.stream().map(v -> before.get(normal(v))).filter(x -> x != null).toList());
-      throw e;
+      // The directory may have made the change all the same (its answer lost to a timeout, or a
+      // failure after the write): read the group again (GRP-08). Done: so be it, the end dates stay.
+      // A refusal of the portal's own (ApiException) comes before any write: nothing to check.
+      boolean uncertain = !(e instanceof ApiException) && !(adding.isEmpty() && removing.isEmpty());
+      Set<String> present = uncertain ? presentMembers(def, groupDn, attribute) : null;
+      if (present != null && adding.stream().allMatch(v -> present.contains(normal(v))) && removing.stream().noneMatch(v -> present.contains(normal(v)))) {
+        log.warn("Changing the members of {} reported an error, but the directory has the change: kept ({})", LogSafe.of(groupDn),
+            LogSafe.of(e.getMessage()));
+        change = new Memberships.Change(groupDn, attribute, adding, removing, false);
+      } else {
+        // Not done: end dates are taken back for members the group doesn't have. Those it can't be
+        // told about stay; the daily run drops them if the member never shows up.
+        List<String> absent = !uncertain ? adding : present == null ? List.of() : adding.stream().filter(v -> !present.contains(normal(v))).toList();
+        expiries.clear(def.id(), groupDn, absent.stream().filter(v -> !before.containsKey(normal(v))).toList());
+        expiries.set(adding.stream().map(v -> before.get(normal(v))).filter(x -> x != null).toList());
+        throw e;
+      }
     }
     Set<String> added = new TreeSet<>(adding.stream().map(GroupService::normal).toList());
     expiries.clear(def.id(), groupDn, removing.stream().filter(v -> !added.contains(normal(v))).toList());
@@ -667,6 +879,111 @@ public class GroupService {
   }
 
   /**
+   * Whether the group has {@code member} now; false when that can't be told. A DN is matched by
+   * the directory, which reads no values (GRP-11: the whole member list was read, and each value
+   * parsed, for every approval); a login name (memberUid) is compared as before, ignoring case.
+   */
+  private boolean hasMember(DirectoryDefinition def, String groupDn, FormField field, String member) {
+    if (!Memberships.dnValued(field) || !Dns.isValid(member)) {
+      Set<String> present = presentMembers(def, groupDn, field.attribute());
+      return present != null && present.contains(normal(member));
+    }
+    try {
+      return entries.matchesInNamespace(def, groupDn, Filter.createEqualityFilter(field.attribute(), member));
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /** The group's members (normalized) as the directory has them now; null when that can't be told. */
+  private Set<String> presentMembers(DirectoryDefinition def, String groupDn, String attribute) {
+    try {
+      LdapDirectory ldap = directories.forDefinition(def).ldap();
+      DirectoryEntry g = ldap.get(groupDn, List.of(attribute));
+      if (g == null) return null;
+      g = ldap.withAllValues(g, attribute);
+      String key = attribute.toLowerCase(Locale.ROOT);
+      if (g.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range="))) return null;
+      return new TreeSet<>(g.values(attribute).stream().map(GroupService::normal).toList());
+    } catch (RuntimeException e) {
+      return null;
+    }
+  }
+
+  /**
+   * Members' entries by login value (memberUid), as the sign-in filter finds them: one search for
+   * an OR of {@value LdapDirectory#DN_BATCH} values' filters, the entries matched back to values
+   * by the filter itself (the first one found for each, as a search for that value alone would).
+   */
+  static Map<String, DirectoryEntry> membersByLogin(Directories.Directory dir, List<String> values, List<String> attributes) {
+    Map<String, DirectoryEntry> out = new HashMap<>();
+    // The entries' attributes the sign-in filter tests, so it can be applied to them here.
+    Set<String> read = new java.util.LinkedHashSet<>(attributes);
+    filterAttributes(People.userFilter(dir.config(), "x"), read);
+    List<String> requested = List.copyOf(read);
+    for (int from = 0; from < values.size(); from += LdapDirectory.DN_BATCH) {
+      List<String> chunk = values.subList(from, Math.min(values.size(), from + LdapDirectory.DN_BATCH));
+      Map<String, Filter> filters = new LinkedHashMap<>();
+      for (String v : chunk) filters.putIfAbsent(v, People.userFilter(dir.config(), Filter.encodeValue(v)));
+      LdapDirectory.Result found;
+      try {
+        found = dir.ldap().search(dir.config().effectiveUserSearchBase(), com.unboundid.ldap.sdk.SearchScope.SUB,
+            Filter.createORFilter(List.copyOf(filters.values())), chunk.size() * 2 + 10, requested);
+      } catch (DirectoryException e) {
+        continue;
+      }
+      List<com.unboundid.ldap.sdk.Entry> entries = found.entries().stream().map(GroupService::sdkEntry).toList();
+      // Read alone below: values the search may have cut short, or whose filter can't be applied here.
+      List<String> unsure = new ArrayList<>();
+      for (Map.Entry<String, Filter> f : filters.entrySet()) {
+        DirectoryEntry p = null;
+        boolean known = !found.truncated();
+        for (int i = 0; i < entries.size(); i++) {
+          try {
+            if (f.getValue().matchesEntry(entries.get(i))) {
+              p = found.entries().get(i);
+              break;
+            }
+          } catch (LDAPException e) {
+            known = false;
+            break;
+          }
+        }
+        if (p != null) out.put(f.getKey(), p);
+        else if (!known) unsure.add(f.getKey());
+      }
+      for (String v : unsure) {
+        try {
+          List<DirectoryEntry> one = dir.ldap().search(dir.config().effectiveUserSearchBase(), com.unboundid.ldap.sdk.SearchScope.SUB,
+              filters.get(v), 1, attributes).entries();
+          if (!one.isEmpty()) out.put(v, one.get(0));
+        } catch (DirectoryException e) {
+          // Exported by its value alone.
+        }
+      }
+    }
+    return out;
+  }
+
+  private static void filterAttributes(Filter f, Set<String> out) {
+    switch (f.getFilterType()) {
+      case Filter.FILTER_TYPE_AND, Filter.FILTER_TYPE_OR -> {
+        for (Filter c : f.getComponents()) filterAttributes(c, out);
+      }
+      case Filter.FILTER_TYPE_NOT -> filterAttributes(f.getNOTComponent(), out);
+      default -> {
+        if (f.getAttributeName() != null) out.add(f.getAttributeName());
+      }
+    }
+  }
+
+  private static com.unboundid.ldap.sdk.Entry sdkEntry(DirectoryEntry e) {
+    com.unboundid.ldap.sdk.Entry out = new com.unboundid.ldap.sdk.Entry(e.dn());
+    e.attributes().forEach((name, values) -> out.addAttribute(name, values.toArray(String[]::new)));
+    return out;
+  }
+
+  /**
    * Adds people to and removes values (people or groups) from the group's owners, for those who
    * manage it, when its directory lets owners do so. The group keeps at least one owner.
    */
@@ -674,6 +991,7 @@ public class GroupService {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
     if (!def.groups().ownersManage()) throw ApiException.forbidden("This directory's owners can't change a group's owners");
+    requireUnprivileged(user, def, e.dn());
     String attr = def.groups().ownerAttributeOrDefault();
     FormField field = entries.form(def).fields().stream().filter(f -> f.multiValued() && f.attribute().equalsIgnoreCase(attr)).findFirst()
         .orElseThrow(() -> ApiException.badRequest("This directory's form has no field for the owner attribute (" + attr + ")"));
@@ -687,7 +1005,8 @@ public class GroupService {
       if (People.byDn(dir, v) == null) throw ApiException.badRequest("\"" + (v.length() > 80 ? v.substring(0, 80) + "..." : v) + "\" is not a person of this directory");
     }
     if (present.size() - toRemove.size() + toAdd.size() < 1) throw ApiException.badRequest("A group keeps at least one owner: add another one first");
-    EntryService.ValueChange c = entries.changeValues(user, def, e.dn(), field, toAdd, toRemove, true, canEdit(user, def) ? null : VIA_OWNERS);
+    // keepOne: two owners removing each other at once must not leave the group with none (GRP-15).
+    EntryService.ValueChange c = entries.changeValues(user, def, e.dn(), field, toAdd, toRemove, true, canEdit(user, def) ? null : VIA_OWNERS, true);
     return new Memberships.Change(c.dn(), c.attribute(), c.added(), c.removed(), c.partial());
   }
 
@@ -729,21 +1048,13 @@ public class GroupService {
     for (MembershipExpiries.Expiry x : expiries.ofGroup(def.id(), group.dn())) until.put(normal(x.member()), x.until());
     String login = dir.config().getUsernameAttribute();
     List<String> attributes = List.of("displayName", "cn", login, "mail");
+    // The members' entries, many a search (GRP-12): a member not found, or not readable, is exported by its value alone.
+    // Only people's entries are read (GRP-21): any other DN is exported by its value.
+    Map<String, DirectoryEntry> people = dnValued ? peopleByDn(dir, exported, attributes) : membersByLogin(dir, exported, attributes);
     StringBuilder out = new StringBuilder(Csv.BOM);
     Csv.row(out, List.of("name", "login", "mail", "dn", "until"));
     for (String v : exported) {
-      DirectoryEntry p = null;
-      try {
-        if (dnValued) {
-          if (Dns.isValid(v)) p = dir.ldap().get(v, attributes);
-        } else {
-          List<DirectoryEntry> found = dir.ldap().search(dir.config().effectiveUserSearchBase(), com.unboundid.ldap.sdk.SearchScope.SUB,
-              People.userFilter(dir.config(), Filter.encodeValue(v)), 1, attributes).entries();
-          if (!found.isEmpty()) p = found.get(0);
-        }
-      } catch (DirectoryException ignored) {
-        // Not readable or gone: exported by its value alone.
-      }
+      DirectoryEntry p = people.get(v);
       String name = p == null ? null : p.first("displayName") != null ? p.first("displayName") : p.first("cn");
       String uid = p != null && p.first(login) != null ? p.first(login) : dnValued ? "" : v;
       Csv.row(out, List.of(name != null ? name : dnValued ? Dns.rdnValue(v) : v, uid, p == null || p.first("mail") == null ? "" : p.first("mail"),
@@ -805,11 +1116,11 @@ public class GroupService {
    * The containers of the definition's namespace whose owner attribute names the user, or one of
    * their groups; null where the definition names no such attribute (or can't be written through).
    */
-  private static Filter containerFilter(SessionUser user, DirectoryDefinition def) {
+  private static List<Filter> containerFilters(SessionUser user, DirectoryDefinition def) {
     String attr = def.groups().containerOwner();
     if (attr == null || def.readOnly()) return null;
-    return Filter.createANDFilter(Filter.createORFilter(CONTAINER_CLASSES.stream().map(c -> Filter.createEqualityFilter("objectClass", c)).toList()),
-        namedBy(attr, user));
+    Filter container = Filter.createORFilter(CONTAINER_CLASSES.stream().map(c -> Filter.createEqualityFilter("objectClass", c)).toList());
+    return namedBy(attr, user).stream().map(named -> Filter.createANDFilter(container, named)).toList();
   }
 
   /**
@@ -817,15 +1128,22 @@ public class GroupService {
    * scope sub, the containers below it.
    */
   private List<DirectoryEntry> ownedContainers(SessionUser user, DirectoryDefinition def, int limit) {
-    Filter owned = containerFilter(user, def);
-    if (owned == null) return List.of();
-    try {
-      return directories.forDefinition(def).ldap()
-          .search(def.baseDn(), "one".equals(def.scope()) ? SearchScope.BASE : SearchScope.SUB, owned, limit, List.of("1.1")).entries();
-    } catch (DirectoryException e) {
-      if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) return List.of();
-      throw e;
+    List<Filter> filters = containerFilters(user, def);
+    if (filters == null) return List.of();
+    Map<String, DirectoryEntry> out = new LinkedHashMap<>();
+    for (Filter owned : filters) {
+      if (out.size() >= limit) break;
+      try {
+        for (DirectoryEntry e : directories.forDefinition(def).ldap()
+            .search(def.baseDn(), "one".equals(def.scope()) ? SearchScope.BASE : SearchScope.SUB, owned, limit, List.of("1.1")).entries()) {
+          if (out.size() < limit) out.putIfAbsent(normal(e.dn()), e);
+        }
+      } catch (DirectoryException e) {
+        if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) return List.of();
+        throw e;
+      }
     }
+    return List.copyOf(out.values());
   }
 
   /**
@@ -834,11 +1152,14 @@ public class GroupService {
    * attribute set): the caller answers all of them alike.
    */
   private boolean ownsContainer(SessionUser user, DirectoryDefinition def, String dn) {
-    Filter owned = containerFilter(user, def);
-    if (owned == null || !Dns.isValid(dn) || !Dns.isUnder(dn, def.baseDn(), false)) return false;
+    List<Filter> filters = containerFilters(user, def);
+    if (filters == null || !Dns.isValid(dn) || !Dns.isUnder(dn, def.baseDn(), false)) return false;
     if ("one".equals(def.scope()) && !Dns.equal(dn, def.baseDn())) return false;
     try {
-      return !directories.forDefinition(def).ldap().search(dn, SearchScope.BASE, owned, 1, List.of("1.1")).entries().isEmpty();
+      for (Filter owned : filters) {
+        if (!directories.forDefinition(def).ldap().search(dn, SearchScope.BASE, owned, 1, List.of("1.1")).entries().isEmpty()) return true;
+      }
+      return false;
     } catch (DirectoryException e) {
       if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) return false;
       throw e;
@@ -913,6 +1234,17 @@ public class GroupService {
     FormDefinition form = entries.form(def);
     Map<String, Object> input = new LinkedHashMap<>();
     if (values != null) values.forEach((k, v) -> input.put(k.toLowerCase(Locale.ROOT), v));
+    // The creator becomes a member: never of a group that makes its members administrators.
+    List<String> named = FormValidator.normalize(input.get(form.rdnAttribute().toLowerCase(Locale.ROOT)));
+    if (!named.isEmpty() && Dns.isValid(parent)) {
+      String dn = null;
+      try {
+        dn = Dns.build(form.rdnAttribute(), named.get(0), parent);
+      } catch (RuntimeException notADn) {
+        // Not a valid name: the form's validation says so.
+      }
+      if (dn != null) requireUnprivileged(user, def, dn);
+    }
     Map<String, List<String>> extra = new LinkedHashMap<>();
     creatorValues(user, def, form).forEach((attribute, mine) -> {
       if (!FormValidator.normalize(input.get(attribute)).isEmpty()) return;
@@ -936,25 +1268,47 @@ public class GroupService {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = entries.readInNamespace(def, dn, List.of(def.titleAttribute()));
     if (!ownsContainer(user, def, parentOf(e.dn()))) throw ApiException.forbidden("Only an owner of the group's organizational unit can delete it");
+    // Deleting an administrators' group, then creating it again, would change who administers the portal.
+    requireUnprivileged(user, def, e.dn());
     String name = title(def, e);
-    entries.remove(user, def, e.dn(), VIA_CONTAINER_OWNER);
+    // Its requests are closed here, as this user's decision; not by the change listener as the system's.
+    String key = def.id() + "|" + normal(e.dn());
+    deleting.add(key);
     try {
-      for (AccessRequests.Request r : requests.list(r -> r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn()))) {
-        try {
-          requests.close(r.id(), AccessRequests.REJECTED, user.key(), displayName(user), GROUP_DELETED);
-        } catch (ApiException decided) {
-          // Decided or withdrawn meanwhile: nothing left to close.
-          continue;
-        }
-        audit.event("group.access-rejected").by(user).definition(def.id()).directory(entries.directoryId(def)).target("group", e.dn(), name)
-            .detail("request", r.id()).detail("requester", r.requesterDn() != null ? r.requesterDn() : r.requester()).detail("note", GROUP_DELETED)
-            .detail("via", VIA_CONTAINER_OWNER).success();
+      entries.remove(user, def, e.dn(), VIA_CONTAINER_OWNER);
+      try {
+        closeRequestsOf(def, e.dn(), name, user, GROUP_DELETED, VIA_CONTAINER_OWNER);
+        expiries.clear(def.id(), e.dn(), expiries.ofGroup(def.id(), e.dn()).stream().map(MembershipExpiries.Expiry::member).toList());
+      } catch (RuntimeException failed) {
+        // The group is gone (and that is audited): what is left over must not fail the delete.
+        log.error("Deleted {}, but could not close its open requests or drop its end dates: {}", LogSafe.of(e.dn()), LogSafe.of(failed.getMessage()));
       }
-      expiries.clear(def.id(), e.dn(), expiries.ofGroup(def.id(), e.dn()).stream().map(MembershipExpiries.Expiry::member).toList());
-    } catch (RuntimeException failed) {
-      // The group is gone (and that is audited): what is left over must not fail the delete.
-      log.error("Deleted {}, but could not close its open requests or drop its end dates: {}", LogSafe.of(e.dn()), LogSafe.of(failed.getMessage()));
+    } finally {
+      deleting.remove(key);
     }
+  }
+
+  /**
+   * Closes the open requests for a group that is gone, as rejected with {@code note}: by
+   * {@code user}, or by the portal when null. Each is recorded ({@code group.access-rejected});
+   * one decided or withdrawn meanwhile is left alone. Returns how many were closed.
+   */
+  private int closeRequestsOf(DirectoryDefinition def, String groupDn, String groupName, SessionUser user, String note, String via) {
+    int closed = 0;
+    for (AccessRequests.Request r : requests.pendingIn(def.id(), groupDn)) {
+      try {
+        requests.close(r.id(), AccessRequests.REJECTED, user != null ? user.key() : "system", user != null ? displayName(user) : PORTAL, note);
+      } catch (ApiException decided) {
+        // Decided or withdrawn meanwhile: nothing left to close.
+        continue;
+      }
+      closed++;
+      AuditLog.Draft event = audit.event("group.access-rejected");
+      (user != null ? event.by(user) : event.system()).definition(def.id()).directory(entries.directoryId(def))
+          .target("group", groupDn, groupName != null ? groupName : r.groupName()).detail("request", r.id())
+          .detail("requester", r.requesterDn() != null ? r.requesterDn() : r.requester()).detail("note", note).detail("via", via).success();
+    }
+    return closed;
   }
 
   // ---------------------------------------------------------------------------
@@ -989,13 +1343,22 @@ public class GroupService {
       event.detail("request", r.id()).detail("reason", why).detail("until", asked).detail("governed", false).success();
       return r;
     }
-    // Governed: the console's workflow decides. Asked there first, on the user's behalf.
+    // Governed: the console's workflow decides, asked on the user's behalf. Recorded here first, so
+    // a second click, a retry or one request too many is refused before the console has it (GRP-04).
     GovernanceClient.Lookup found = governance.lookup(system, d.group().dn());
     if (found.id() == null || !found.requestable()) throw ApiException.forbidden("This group doesn't take requests");
-    GovernanceClient.Remote remote = governance.submit(user.username(), found.id(),
-        why != null ? why : "Asked in the Directory Services Portal to join " + d.group().name(), asked);
-    AccessRequests.Request r = requests.add(def.id(), d.group().dn(), d.group().name(), user.key(), user.dn(), displayName(user),
-        memberValue(user, member), why, asked, MAX_PENDING_PER_USER, remote.id(), remote.state());
+    AccessRequests.Request reserved = requests.add(def.id(), d.group().dn(), d.group().name(), user.key(), user.dn(), displayName(user),
+        memberValue(user, member), why, asked, MAX_PENDING_PER_USER, "", AccessRequests.SUBMITTING);
+    GovernanceClient.Remote remote;
+    try {
+      remote = governance.submit(user.username(), found.id(), why != null ? why : "Asked in the Directory Services Portal to join " + d.group().name(),
+          asked, reserved.id());
+    } catch (RuntimeException e) {
+      requests.discard(reserved.id());
+      throw e;
+    }
+    AccessRequests.Request r = requests.attach(reserved.id(), remote.id(), remote.state());
+    if (r == null) r = reserved;
     event.detail("request", r.id()).detail("reason", why).detail("until", asked).detail("governed", true)
         .detail("governanceRequest", remote.id()).success();
     return r;
@@ -1027,6 +1390,7 @@ public class GroupService {
   public AccessRequests.Request cancel(SessionUser user, String id) {
     AccessRequests.Request r = requests.find(id);
     if (r == null || !r.requester().equals(user.key())) throw ApiException.notFound("Request not found");
+    if (r.submitting()) throw new ApiException(HttpStatus.CONFLICT, "This request is still being sent to the governance portal; try again in a minute");
     if (r.governed()) {
       throw new ApiException(HttpStatus.CONFLICT, "This request is handled in the governance portal; cancel it there: "
           + governance.properties().requestLink(r.governanceId()));
@@ -1051,11 +1415,14 @@ public class GroupService {
   // Reviewing requests
   // ---------------------------------------------------------------------------
 
-  /** The groups (normalized DNs) of each definition the user owns, read once per definition. */
+  /**
+   * Whether the user may decide requests: editors of the definition, and the owners of each group
+   * as {@link #managed} tells them (every group of the user counts), each group read once (GRP-09).
+   */
   private final class Reviewer {
     final SessionUser user;
     final Map<String, Boolean> editors = new HashMap<>();
-    final Map<String, Set<String>> owned = new HashMap<>();
+    final Map<String, Boolean> owns = new HashMap<>();
     final Map<String, DirectoryDefinition> defs = new LinkedHashMap<>();
 
     Reviewer(SessionUser user) {
@@ -1068,13 +1435,14 @@ public class GroupService {
       if (def == null || !directories.available(def.directory())) return false;
       if (editors.computeIfAbsent(def.id(), k -> canEdit(user, def))) return true;
       if (!directories.same(def.directory(), user.directory())) return false;
-      return owned.computeIfAbsent(def.id(), k -> {
+      return owns.computeIfAbsent(def.id() + "|" + normal(r.groupDn()), k -> {
+        String attr = def.groups().ownerAttributeOrDefault();
         try {
-          return dnsMatching(def, null, ownerFilter(user, def));
-        } catch (DirectoryException e) {
-          return Set.of();
+          return names(entries.readInNamespace(def, r.groupDn(), List.of(attr)).values(attr), user);
+        } catch (ApiException | DirectoryException e) {
+          return false;
         }
-      }).contains(normal(r.groupDn()));
+      });
     }
 
     String name(String definitionId) {
@@ -1093,17 +1461,19 @@ public class GroupService {
     List<RequestView> out = new ArrayList<>();
     switch (scope == null ? "mine" : scope) {
       case "mine" -> {
-        for (AccessRequests.Request r : requests.list(r -> r.requester().equals(user.key()))) out.add(view(mirror(r), reviewer.name(r.definitionId()), false));
+        for (AccessRequests.Request r : requests.ofRequester(user.key())) out.add(view(mirror(r), reviewer.name(r.definitionId()), false));
       }
       case "review" -> {
         // Governed requests are decided in the governance console, not by owners.
-        for (AccessRequests.Request r : requests.list(r -> r.pending() && !r.governed() && !r.requester().equals(user.key()))) {
+        for (AccessRequests.Request r : requests.pending()) {
+          if (r.governed() || r.requester().equals(user.key())) continue;
           if (reviewer.canDecide(r)) out.add(new RequestView(r, reviewer.name(r.definitionId()), true));
         }
       }
       case "decided" -> {
-        for (AccessRequests.Request r : requests.list(r -> (AccessRequests.APPROVED.equals(r.status()) || AccessRequests.REJECTED.equals(r.status()))
-            && (user.isAdmin() || user.key().equals(r.decidedBy())))) {
+        // A governed request is decided in the console, recorded as decided by "governance": never
+        // by a local user, even one whose login name is "governance" (GRP-18).
+        for (AccessRequests.Request r : requests.decided(user.isAdmin() ? null : user.key())) {
           out.add(view(r, reviewer.name(r.definitionId()), false));
         }
       }
@@ -1116,7 +1486,7 @@ public class GroupService {
   public List<RequestView> groupRequests(SessionUser user, String definitionId, String dn) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
-    return requests.list(r -> r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn())).stream()
+    return requests.pendingIn(def.id(), e.dn()).stream()
         .map(r -> view(r, def.name(), !r.requester().equals(user.key()))).toList();
   }
 
@@ -1128,20 +1498,18 @@ public class GroupService {
   public RequestHistory groupHistory(SessionUser user, String definitionId, String dn, int page) {
     DirectoryDefinition def = definition(user, definitionId);
     DirectoryEntry e = managed(user, def, dn);
-    List<AccessRequests.Request> closed = requests.list(r -> !r.pending() && r.definitionId().equals(def.id()) && Dns.equal(r.groupDn(), e.dn())).stream()
-        .sorted(Comparator.comparing(AccessRequests.Request::closedAt).reversed()).toList();
     int p = Math.max(1, page);
-    int from = (int) Math.min((long) (p - 1) * HISTORY_PAGE, closed.size());
-    List<RequestView> items = closed.subList(from, Math.min(from + HISTORY_PAGE, closed.size())).stream().map(r -> view(r, def.name(), false))
-        .toList();
-    return new RequestHistory(items, closed.size(), p, HISTORY_PAGE);
+    AccessRequests.History closed = requests.history(def.id(), e.dn(), (int) Math.min((long) (p - 1) * HISTORY_PAGE, Integer.MAX_VALUE),
+        HISTORY_PAGE);
+    List<RequestView> items = closed.items().stream().map(r -> view(r, def.name(), false)).toList();
+    return new RequestHistory(items, closed.total(), p, HISTORY_PAGE);
   }
 
   public Summary summary(SessionUser user) {
     Reviewer reviewer = new Reviewer(user);
     int review = 0;
     int mine = 0;
-    for (AccessRequests.Request r : requests.list(AccessRequests.Request::pending)) {
+    for (AccessRequests.Request r : requests.pending()) {
       if (r.requester().equals(user.key())) mine++;
       else if (!r.governed() && reviewer.canDecide(r)) review++;
     }
@@ -1163,8 +1531,12 @@ public class GroupService {
    * longest membership, else never.
    */
   public AccessRequests.Request decide(SessionUser user, String id, boolean approve, String note, String until) {
+    return decide(user, id, approve, note, until, new Reviewer(user));
+  }
+
+  /** As above, with the reviewer's rights worked out once for several decisions ({@link #decideAll}). */
+  private AccessRequests.Request decide(SessionUser user, String id, boolean approve, String note, String until, Reviewer reviewer) {
     AccessRequests.Request r = requests.find(id);
-    Reviewer reviewer = new Reviewer(user);
     if (r == null || (!r.requester().equals(user.key()) && !reviewer.canDecide(r))) throw ApiException.notFound("Request not found");
     if (r.requester().equals(user.key())) throw ApiException.forbidden("You can't decide your own request");
     if (!r.pending()) throw new ApiException(HttpStatus.CONFLICT, "This request was already " + r.status());
@@ -1175,25 +1547,51 @@ public class GroupService {
     String why = note == null || note.isBlank() ? null : note.trim();
     if (why != null && why.length() > MAX_REASON) throw ApiException.badRequest("The note is too long", Map.of("note", "At most " + MAX_REASON + " characters"));
     DirectoryDefinition def = managedDefinition(user, r.definitionId());
+    // Refused before the request is closed: it stays open for an administrator to decide.
+    if (approve) requireUnprivileged(user, def, r.groupDn());
     LocalDate ends = approve ? approvedUntil(def, r, until) : null;
-    String granted = ends == null ? null : ends.toString();
+    // Added to the group since they asked (by an editor or an owner, with or without an end date):
+    // the approval leaves that membership as it is, rather than giving it this request's end date
+    // or taking its end date away (GRP-16). When the group can't be read, as before.
+    boolean alreadyMember = approve && hasMember(def, r.groupDn(), memberField(def), r.member());
+    String granted = ends == null || alreadyMember ? null : ends.toString();
     AuditLog.Draft event = audit.event(approve ? "group.access-approved" : "group.access-rejected").by(user).definition(def.id())
         .directory(entries.directoryId(def)).target("group", r.groupDn(), r.groupName()).detail("request", r.id())
         .detail("requester", r.requesterDn() != null ? r.requesterDn() : r.requester()).detail("note", why).detail("until", granted);
+    if (alreadyMember) event.detail("alreadyMember", true);
     // Closed first (409 when it was cancelled or decided meanwhile), so the group is changed only for
     // a request this decision closed; reopened when the directory refuses the change.
     AccessRequests.Request closed = requests.close(id, approve ? AccessRequests.APPROVED : AccessRequests.REJECTED, user.key(), displayName(user), why,
         granted);
-    if (approve) {
+    if (approve && !alreadyMember) {
       try {
         changeWithEndDate(user, def, r.groupDn(), r.groupName(), List.of(r.member()), List.of(), ends, VIA_REQUEST);
       } catch (RuntimeException e) {
         requests.reopen(closed);
+        if (notFound(e) && groupGone(def, r.groupDn())) {
+          // Reopened, it would wait for a group that no longer exists (GRP-25): closed, and said so.
+          closeRequestsOf(def, r.groupDn(), r.groupName(), user, GROUP_GONE, VIA_REQUEST);
+          throw new ApiException(HttpStatus.CONFLICT, "The group no longer exists, so this request was closed");
+        }
         throw e;
       }
     }
     event.success();
     return closed;
+  }
+
+  private static boolean notFound(RuntimeException e) {
+    return (e instanceof ApiException a && a.status() == HttpStatus.NOT_FOUND)
+        || (e instanceof DirectoryException d && d.code() == DirectoryException.Code.NO_SUCH_OBJECT);
+  }
+
+  /** The directory has no entry {@code dn} (any more); false when that can't be told. */
+  private boolean groupGone(DirectoryDefinition def, String dn) {
+    try {
+      return directories.forDefinition(def).ldap().get(dn, List.of("1.1")) == null;
+    } catch (RuntimeException e) {
+      return false;
+    }
   }
 
   /**
@@ -1203,9 +1601,11 @@ public class GroupService {
    */
   public List<DecisionOutcome> decideAll(SessionUser user, List<String> ids, boolean approve, String note) {
     List<DecisionOutcome> out = new ArrayList<>();
+    // One reviewer for them all: each decision read the group's owners again, for up to 50 requests (GRP-22).
+    Reviewer reviewer = new Reviewer(user);
     for (String id : distinct(ids)) {
       try {
-        out.add(new DecisionOutcome(id, true, decide(user, id, approve, note).status(), null, null));
+        out.add(new DecisionOutcome(id, true, decide(user, id, approve, note, null, reviewer).status(), null, null));
       } catch (ApiException e) {
         out.add(new DecisionOutcome(id, false, null, e.getMessage(), e.status().value()));
       } catch (RuntimeException e) {
@@ -1237,9 +1637,12 @@ public class GroupService {
    * Removes the members whose end date has passed, as of {@code now} (days are UTC): each is the
    * usual {@code entry.update} (by the system, {@code details.via} {@value #VIA_EXPIRED}, with the
    * membership webhook) and a {@code group.membership-expired} event; returns how many were
-   * removed. A record whose member is no longer in the group (removed elsewhere), or whose group
-   * or definition is gone, is dropped. A member that can't be removed (the directory refuses, the
-   * group would be left empty) is recorded as a failure and tried again a day later.
+   * removed. A record whose member is no longer in the group (removed elsewhere) is dropped, and so
+   * are the records of a group the directory no longer has, or of a definition that is gone (each
+   * dropped end date audited). A group the directory still has but the definition no longer shows
+   * (its filter or base changed) keeps its end dates. A member that can't be removed (the directory
+   * refuses, the group would be left empty) is recorded as a failure and tried again a day later;
+   * one group or record that fails doesn't stop the others (GRP-06, GRP-23).
    */
   public int expireMemberships(Instant now) {
     LocalDate today = LocalDate.ofInstant(now, ZoneOffset.UTC);
@@ -1250,41 +1653,187 @@ public class GroupService {
     int removed = 0;
     for (List<MembershipExpiries.Expiry> records : byGroup.values()) {
       MembershipExpiries.Expiry first = records.get(0);
-      DirectoryDefinition def = defs.get(first.definitionId());
-      if (def == null || def.groups() == null) {
-        records.forEach(expiries::remove);
-        continue;
-      }
-      if (!directories.available(def.directory())) continue;
-      FormField field;
-      Set<String> present;
       try {
-        field = memberField(def);
-        DirectoryEntry e = directories.forDefinition(def).ldap().withAllValues(entries.readInNamespace(def, first.groupDn(), List.of(field.attribute())),
-            field.attribute());
-        String key = field.attribute().toLowerCase(Locale.ROOT);
-        // Null: the directory returned the members in part, so who is absent isn't known.
-        present = e.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range=")) ? null
-            : new TreeSet<>(e.values(field.attribute()).stream().map(GroupService::normal).toList());
-      } catch (ApiException e) {
-        if (e.status() == HttpStatus.NOT_FOUND) records.forEach(expiries::remove);
-        continue;
+        removed += expireMemberships(defs.get(first.definitionId()), records, today, now);
       } catch (RuntimeException e) {
-        log.warn("Could not read {} to end its time-limited memberships: {}", LogSafe.of(first.groupDn()), LogSafe.of(e.getMessage()));
-        continue;
+        log.warn("Could not end the time-limited memberships of {}: {}", LogSafe.of(first.groupDn()), LogSafe.of(e.toString()));
       }
-      for (MembershipExpiries.Expiry x : records) {
+    }
+    return removed;
+  }
+
+  /** {@link #expireMemberships(Instant)} for one group's records. */
+  private int expireMemberships(DirectoryDefinition def, List<MembershipExpiries.Expiry> records, LocalDate today, Instant now) {
+    MembershipExpiries.Expiry first = records.get(0);
+    if (def == null || def.groups() == null) {
+      for (MembershipExpiries.Expiry x : records) drop(def, x, def == null ? "directory deleted" : "group access turned off");
+      return 0;
+    }
+    if (!directories.available(def.directory())) return 0;
+    FormField field;
+    try {
+      field = memberField(def);
+    } catch (RuntimeException e) {
+      log.warn("Can't end memberships in {}: its form has no member field ({}); the end dates are kept", def.name(), LogSafe.of(e.getMessage()));
+      return 0;
+    }
+    Set<String> present;
+    try {
+      DirectoryEntry e = directories.forDefinition(def).ldap().withAllValues(entries.readInNamespace(def, first.groupDn(), List.of(field.attribute())),
+          field.attribute());
+      String key = field.attribute().toLowerCase(Locale.ROOT);
+      // Null: the directory returned the members in part, so who is absent isn't known.
+      present = e.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range=")) ? null
+          : new TreeSet<>(e.values(field.attribute()).stream().map(GroupService::normal).toList());
+    } catch (ApiException e) {
+      if (e.status() != HttpStatus.NOT_FOUND) return 0;
+      // Not in the definition: dropped only when the directory has no such entry any more.
+      DirectoryEntry raw = directories.forDefinition(def).ldap().get(first.groupDn(), List.of("1.1"));
+      if (raw == null) {
+        for (MembershipExpiries.Expiry x : records) drop(def, x, "group deleted");
+      } else {
+        log.warn("{} has end dates for {} members but is outside {} (its filter or base may have changed); they are kept until it is back",
+            LogSafe.of(first.groupDn()), records.size(), def.name());
+      }
+      return 0;
+    } catch (RuntimeException e) {
+      log.warn("Could not read {} to end its time-limited memberships: {}", LogSafe.of(first.groupDn()), LogSafe.of(e.getMessage()));
+      return 0;
+    }
+    int removed = 0;
+    for (MembershipExpiries.Expiry x : records) {
+      try {
         boolean due = x.untilDate().isBefore(today);
         if (present != null && !present.contains(normal(x.member()))) {
           // A record just written waits for its membership (it is recorded first).
-          if (due || Instant.parse(x.grantedAt()).isBefore(now.minus(EXPIRY_GRACE))) expiries.remove(x);
+          if (due || x.grantedAt() == null || Instant.parse(x.grantedAt()).isBefore(now.minus(EXPIRY_GRACE))) expiries.remove(x);
           continue;
         }
         if (!due || (x.lastAttempt() != null && Instant.parse(x.lastAttempt()).isAfter(now.minus(EXPIRY_RETRY)))) continue;
         if (expire(def, field, x, now)) removed++;
+      } catch (RuntimeException e) {
+        log.warn("Could not act on the end date of {} in {}: {}", LogSafe.of(x.member()), LogSafe.of(x.groupDn()), LogSafe.of(e.toString()));
       }
     }
     return removed;
+  }
+
+  /**
+   * Keeps end dates (and open requests, see {@link #followRequests}) in step with changes made
+   * elsewhere in the portal: the entry editor, the bulk
+   * tool, the integration API, imports (GRP-07). A member removed loses their end date, so if they
+   * are added again they don't inherit it; a group renamed or deleted takes its members' end dates
+   * along; a member renamed keeps theirs under the new DN too (whether the directory rewrites the
+   * groups' references to them or not, the daily run drops whichever the group doesn't hold).
+   * Done once the change's audit event is stored, and never fails the change.
+   */
+  @EventListener
+  public void onEntryChanged(EntryChanged change) {
+    Runnable follow = () -> {
+      try {
+        followEndDates(change);
+      } catch (RuntimeException e) {
+        log.warn("Could not update the end dates of memberships after the change of {}: {}", LogSafe.of(change.dn()), LogSafe.of(e.toString()));
+      }
+      try {
+        followRequests(change);
+      } catch (RuntimeException e) {
+        log.warn("Could not update the open requests for {} after its change: {}", LogSafe.of(change.dn()), LogSafe.of(e.toString()));
+      }
+    };
+    if (TransactionSynchronizationManager.isSynchronizationActive()) {
+      // With the shared database, inside the audit event's transaction: after it, either way (the
+      // directory has the change whatever becomes of the transaction). Its connection is still
+      // bound then, so what is written must leave it: each write commits on its own, as it would
+      // outside any transaction (Spring's advice for work done after completion).
+      TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+        @Override
+        public void afterCompletion(int status) {
+          try {
+            if (outside != null) outside.executeWithoutResult(s -> follow.run());
+            else follow.run();
+          } catch (RuntimeException e) {
+            log.warn("Could not follow the change of {}: {}", LogSafe.of(change.dn()), LogSafe.of(e.toString()));
+          }
+        }
+      });
+    } else {
+      follow.run();
+    }
+  }
+
+  /**
+   * A group deleted elsewhere in the portal (the entry editor, the bulk tool, the integration API)
+   * has its open requests closed, so they don't wait for good; one renamed keeps them, under its
+   * new DN (GRP-25). Every group definition of the directory counts, not only the changed one's.
+   */
+  void followRequests(EntryChanged c) {
+    boolean deleted = EntryChanged.DELETE.equals(c.operation());
+    boolean renamed = c.previousDn() != null && !c.previousDn().isBlank() && !Dns.equal(c.previousDn(), c.dn());
+    if (!deleted && !renamed) return;
+    String gone = deleted ? c.dn() : c.previousDn();
+    List<AccessRequests.Request> open = requests.pendingInGroup(gone);
+    if (open.isEmpty()) return;
+    Set<String> defIds = new java.util.HashSet<>(open.stream().map(AccessRequests.Request::definitionId).toList());
+    for (DirectoryDefinition def : store.snapshot().definitions) {
+      if (!defIds.contains(def.id()) || def.groups() == null) continue;
+      if (!def.id().equals(c.definitionId()) && !Objects.equals(entries.directoryId(def), c.directory())) continue;
+      if (renamed) {
+        int moved = requests.regroup(def.id(), c.previousDn(), c.dn(), c.name());
+        if (moved > 0) log.info("Moved {} open request(s) for {} to its new name {}", moved, LogSafe.of(c.previousDn()), LogSafe.of(c.dn()));
+      } else if (!deleting.contains(def.id() + "|" + normal(c.dn()))) {
+        closeRequestsOf(def, c.dn(), c.name(), null, GROUP_DELETED, VIA_GROUP_CHANGE);
+      }
+    }
+  }
+
+  void followEndDates(EntryChanged c) {
+    boolean renamed = c.previousDn() != null && !c.previousDn().isBlank() && !Dns.equal(c.previousDn(), c.dn());
+    if (renamed) {
+      List<MembershipExpiries.Expiry> theirs = expiries.ofMemberAnywhere(c.previousDn());
+      expiries.set(theirs.stream().map(x -> new MembershipExpiries.Expiry(x.definitionId(), x.groupDn(), x.groupName(), c.dn(), x.until(),
+          x.grantedBy(), x.grantedAt(), x.lastAttempt())).toList());
+    }
+    DirectoryDefinition def = store.snapshot().definitions.stream().filter(d -> d.id().equals(c.definitionId())).findFirst().orElse(null);
+    if (def == null || def.groups() == null) return;
+    if (EntryChanged.DELETE.equals(c.operation())) {
+      expiries.clear(def.id(), c.dn(), expiries.ofGroup(def.id(), c.dn()).stream().map(MembershipExpiries.Expiry::member).toList());
+      return;
+    }
+    if (renamed) {
+      List<MembershipExpiries.Expiry> moved = expiries.ofGroup(def.id(), c.previousDn());
+      if (!moved.isEmpty()) {
+        expiries.set(moved.stream().map(x -> new MembershipExpiries.Expiry(x.definitionId(), c.dn(), c.name() != null ? c.name() : x.groupName(),
+            x.member(), x.until(), x.grantedBy(), x.grantedAt(), x.lastAttempt())).toList());
+        expiries.clear(def.id(), c.previousDn(), moved.stream().map(MembershipExpiries.Expiry::member).toList());
+      }
+    }
+    String attribute;
+    try {
+      attribute = memberField(def).attribute();
+    } catch (RuntimeException e) {
+      return;
+    }
+    for (AuditEvent.Change ch : c.changes()) {
+      if (!ch.attribute().equalsIgnoreCase(attribute)) continue;
+      // As the editor records it (the lists before and after) or a bulk change (removed, added).
+      Set<String> after = new TreeSet<>(ch.after().stream().map(GroupService::normal).toList());
+      List<String> gone = ch.before().stream().filter(v -> !after.contains(normal(v))).toList();
+      expiries.clear(def.id(), c.dn(), gone);
+    }
+  }
+
+  /** Forgets an end date whose group or directory is gone, recording it ({@code group.membership-end-date}, by the system). */
+  private void drop(DirectoryDefinition def, MembershipExpiries.Expiry x, String why) {
+    if (!expiries.remove(x)) return;
+    try {
+      audit.event("group.membership-end-date").system().definition(x.definitionId()).directory(def == null ? null : entries.directoryId(def))
+          .target("group", x.groupDn(), x.groupName()).detail("member", x.member()).detail("why", why)
+          .changes(List.of(new AuditEvent.Change("until", List.of(x.until()), List.of()))).success();
+    } catch (RuntimeException e) {
+      log.warn("Dropped the end date {} of {} in {} ({}), but could not audit it: {}", x.until(), LogSafe.of(x.member()), LogSafe.of(x.groupDn()),
+          why, LogSafe.of(e.getMessage()));
+    }
   }
 
   /** Removes one member whose end date has passed; false when they were not removed. */
@@ -1310,6 +1859,82 @@ public class GroupService {
   }
 
   /**
+   * Brings open governed requests in step with the governance console without waiting for their
+   * requesters to look (GRP-05); returns how many were closed. A request still not sent to the
+   * console {@link #SUBMIT_TIMEOUT} after it was made (the portal stopped meanwhile) is cancelled,
+   * so the requester can ask again. The others' states are read, at most {@link #REFRESH_BATCH} per
+   * run, taking turns. One the console answers "not found" for is cancelled only once the console
+   * is known to be the right one: it answered another request's state in this run, or knows the
+   * group; so a wrong console address can't close them all. The run stops when the console can't
+   * be reached.
+   */
+  public int refreshRequests(Instant now) {
+    int closed = 0;
+    List<AccessRequests.Request> governed = requests.pendingGoverned();
+    for (AccessRequests.Request r : governed) {
+      if (!r.submitting() || Instant.parse(r.createdAt()).isAfter(now.minus(SUBMIT_TIMEOUT))) continue;
+      try {
+        requests.close(r.id(), AccessRequests.CANCELLED, "system", PORTAL, NOT_SUBMITTED);
+        closed++;
+        log.warn("Cancelled group access request {} by {}: it was never confirmed by the governance console (if the console has it, it is "
+            + "decided there all the same)", r.id(), LogSafe.of(r.requester()));
+      } catch (ApiException decided) {
+        // Sent and recorded meanwhile.
+      }
+    }
+    List<AccessRequests.Request> sent = governed.stream().filter(r -> !r.submitting()).toList();
+    if (sent.isEmpty() || !governance.properties().enabled()) return closed;
+    int from = Math.floorMod(refreshFrom.getAndAdd(REFRESH_BATCH), sent.size());
+    List<AccessRequests.Request> batch = new ArrayList<>();
+    for (int i = 0; i < Math.min(REFRESH_BATCH, sent.size()); i++) batch.add(sent.get((from + i) % sent.size()));
+    List<AccessRequests.Request> missing = new ArrayList<>();
+    boolean answered = false;
+    for (AccessRequests.Request r : batch) {
+      GovernanceClient.Remote remote;
+      try {
+        remote = governance.state(r.governanceId());
+      } catch (ApiException e) {
+        if (e.status() == HttpStatus.NOT_FOUND) {
+          missing.add(r);
+          continue;
+        }
+        if (e.status() == HttpStatus.BAD_GATEWAY) {
+          log.warn("Could not refresh governed group access requests: {}", LogSafe.of(e.getMessage()));
+          break;
+        }
+        continue;
+      }
+      answered = true;
+      if (!mirror(r, remote).pending()) closed++;
+    }
+    for (AccessRequests.Request r : missing) {
+      if (!answered && !consoleKnowsGroup(r)) {
+        log.warn("The governance console answered \"not found\" for request {} ({}); kept open, as the console's address may be wrong",
+            LogSafe.of(r.governanceId()), r.id());
+        continue;
+      }
+      try {
+        requests.close(r.id(), AccessRequests.CANCELLED, "governance", "Governance", GOVERNANCE_GONE);
+        closed++;
+      } catch (ApiException decided) {
+        // Closed meanwhile.
+      }
+    }
+    return closed;
+  }
+
+  /** The governance console knows the request's group: it is the console the request was sent to. */
+  private boolean consoleKnowsGroup(AccessRequests.Request r) {
+    try {
+      DirectoryDefinition def = store.snapshot().definitions.stream().filter(d -> d.id().equals(r.definitionId())).findFirst().orElse(null);
+      String system = def == null ? null : governedSystem(def);
+      return system != null && governance.lookup(system, r.groupDn()).id() != null;
+    } catch (RuntimeException e) {
+      return false;
+    }
+  }
+
+  /**
    * Closes the open requests nobody answered within their definition's {@code requestExpiryDays},
    * as of {@code now}, recording {@code group.access-expired} for each; returns how many. A request
    * decided or withdrawn meanwhile is left alone, so each is expired (and recorded) once.
@@ -1318,7 +1943,7 @@ public class GroupService {
     Map<String, DirectoryDefinition> defs = new HashMap<>();
     store.snapshot().definitions.stream().filter(DirectoryDefinition::groupAccess).forEach(d -> defs.put(d.id(), d));
     int expired = 0;
-    for (AccessRequests.Request r : requests.list(AccessRequests.Request::pending)) {
+    for (AccessRequests.Request r : requests.pending()) {
       // A governed request is decided, and timed out, in the governance console.
       if (r.governed()) continue;
       DirectoryDefinition def = defs.get(r.definitionId());

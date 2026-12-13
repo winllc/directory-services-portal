@@ -109,6 +109,9 @@ public final class Csv {
     int start = 1;
     boolean quoted = false;
     boolean any = false;
+    // Whether the cell has begun: a quote opens a quoted cell only as its first character (RFC 4180;
+    // spaces before it are tolerated); inside an unquoted cell it is part of the value (ENT-21).
+    boolean begun = false;
     for (int i = 0; i < s.length(); i++) {
       char c = s.charAt(i);
       if (quoted) {
@@ -120,22 +123,32 @@ public final class Csv {
             quoted = false;
           }
         } else {
-          if (c == '\n') line++;
+          if (c == '\n' || (c == '\r' && (i + 1 >= s.length() || s.charAt(i + 1) != '\n'))) line++;
           cur.append(c);
         }
         continue;
       }
+      // A carriage return alone ends a line too (older Mac files); before a line feed it is part of CRLF.
+      if (c == '\r') {
+        if (i + 1 < s.length() && s.charAt(i + 1) == '\n') continue;
+        c = '\n';
+      }
       switch (c) {
         case '"' -> {
-          quoted = true;
+          if (begun) {
+            cur.append(c);
+          } else {
+            quoted = true;
+            begun = true;
+          }
           any = true;
         }
         case ',' -> {
           cells.add(cur.toString());
           cur.setLength(0);
           any = true;
+          begun = false;
         }
-        case '\r' -> {}
         case '\n' -> {
           if (any || cur.length() > 0) {
             cells.add(cur.toString());
@@ -148,12 +161,15 @@ public final class Csv {
           cells.clear();
           cur.setLength(0);
           any = false;
+          begun = false;
           line++;
           start = line;
         }
         default -> {
           cur.append(c);
           any = true;
+          // Spaces before the opening quote are tolerated, as before.
+          if (c != ' ' && c != '\t') begun = true;
         }
       }
     }

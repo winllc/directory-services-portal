@@ -163,6 +163,46 @@ class TransferTest extends ApiTestSupport {
   }
 
   @Test
+  void importedEntriesNameTheRequestAndFailedRowsAreAWarning() throws Exception {
+    Client admin = login("admin");
+    // One good row, one the schema refuses (an unknown device type).
+    String file = "cn,acmeDeviceSerial,acmeDeviceType,acmeDeviceStatus\r\nLT-6161,SN-6161,Laptop,In stock\r\nLT-6162,SN-6162,Toaster,In stock\r\n";
+    MvcResult started = admin.send(post(URI.create("/api/directories/devices/import")).header("X-DSP-Request", "1").header("User-Agent", "import-test/1")
+        .contentType("text/csv").content(file.getBytes(StandardCharsets.UTF_8)));
+    JsonNode run = awaitResult(admin, started);
+    assertThat(run.get("created").asInt()).isEqualTo(1);
+    assertThat(run.get("failed").asInt()).isEqualTo(1);
+
+    JsonNode imported = body(admin.get("/api/admin/audit?action=data.imported&pageSize=1")).get("events").get(0);
+    JsonNode created = null;
+    for (JsonNode e : body(admin.get("/api/admin/audit?action=entry.create&pageSize=50")).get("events")) {
+      if (e.get("target").get("id").asString().equals("cn=LT-6161,ou=devices," + B)) created = e;
+    }
+    assertThat(created).as("entry.create for the imported entry").isNotNull();
+    // The entry's event names where the import came from, as the import's own event does (INF-07):
+    // the job ran on another thread, where these were missing.
+    assertThat(created.get("source").isObject()).as("source of %s", created).isTrue();
+    assertThat(created.get("source").get("userAgent").asString()).isEqualTo("import-test/1");
+    assertThat(created.get("source").get("ip").asString()).isNotBlank();
+    assertThat(created.get("requestId").asString()).isNotBlank().isEqualTo(imported.get("requestId").asString());
+    assertThat(created.get("session").asString()).isNotBlank().isEqualTo(imported.get("session").asString());
+    assertThat(created.get("actor").get("id").asString()).isEqualTo(imported.get("actor").get("id").asString());
+    // An import with failed rows is a warning with the count, not a plain success (INF-08). The
+    // outcome stays "success": the other rows were written, and the schema has three outcomes.
+    assertThat(imported.get("outcome").asString()).isEqualTo("success");
+    assertThat(imported.get("severity").asString()).isEqualTo("warning");
+    assertThat(imported.get("reason").asString()).isEqualTo("1 of 2 rows failed");
+    assertThat(imported.get("details").get("failed").asInt()).isEqualTo(1);
+
+    // A clean import is still a plain success.
+    String clean = "cn,acmeDeviceSerial,acmeDeviceType,acmeDeviceStatus\r\nLT-6163,SN-6163,Laptop,In stock\r\n";
+    assertThat(imported(admin, "/api/directories/devices/import", "text/csv", clean).get("failed").asInt()).isZero();
+    JsonNode cleanEvent = body(admin.get("/api/admin/audit?action=data.imported&pageSize=1")).get("events").get(0);
+    assertThat(cleanEvent.get("severity").asString()).isNotEqualTo("warning");
+    assertThat(cleanEvent.get("reason") == null || cleanEvent.get("reason").isNull()).isTrue();
+  }
+
+  @Test
   void refusesUnknownColumnsOversizedFilesAndReaders() throws Exception {
     Client admin = login("admin");
     MvcResult unknown = importFile(admin, "/api/directories/devices/import", "text/csv", "cn,shoeSize\r\nLT-1,44\r\n");
@@ -213,6 +253,23 @@ class TransferTest extends ApiTestSupport {
     assertThat(r.get("rows").get(1).get("error").asString()).contains("changetype: add");
     assertThat(r.get("rows").get(2).get("operation").asString()).isEqualTo("error");
     assertThat(status(admin.get("/api/directories/devices/entry" + q("cn=LT-5555,ou=devices," + B)))).isEqualTo(200);
+  }
+
+  @Test
+  void theNamingValueOfAMultiValuedRdnIsItsOwn() throws Exception {
+    // An entry named by two values; the import has no cn line, so cn comes from the DN, whose first value is the serial's (ENT-21).
+    String dn = "acmeDeviceSerial=SN-7101+cn=LT-7101,ou=devices," + B;
+    directory.add(dn, Map.of("objectClass", List.of("top", "acmeDevice"), "cn", List.of("LT-7101"), "acmeDeviceSerial", List.of("SN-7101"),
+        "acmeDeviceType", List.of("Laptop"), "acmeDeviceStatus", List.of("In stock")));
+    String ldif = "dn: " + dn + "\nacmeDeviceStatus: In use\n";
+    Client admin = login("admin");
+    JsonNode r = imported(admin, "/api/directories/devices/import?format=ldif", "text/plain", ldif);
+    assertThat(r.get("updated").asInt()).as(r.toString()).isEqualTo(1);
+    // Only the status changed: before, the update also set cn to the serial.
+    assertThat(r.get("rows").get(0).get("attributes").toString()).as(r.toString()).isEqualTo("[\"acmeDeviceStatus\"]");
+    JsonNode e = body(admin.get("/api/directories/devices/entry" + q(dn)));
+    assertThat(e.get("attributes").get("cn").toString()).isEqualTo("[\"LT-7101\"]");
+    assertThat(e.get("attributes").get("acmedevicestatus").toString()).isEqualTo("[\"In use\"]");
   }
 
   @Test
@@ -283,7 +340,7 @@ class TransferTest extends ApiTestSupport {
         request.getRequest().getModifications().forEach(m -> seen.add(m.getModificationType() + " " + m.getValues().length));
       }
     });
-    List<String> form = new ArrayList<>(after.stream().map(String::toUpperCase).toList());
+    List<String> form = new ArrayList<>(after.stream().map(v -> v.toUpperCase(java.util.Locale.ROOT)).toList());
     form.add(ALICE);
     start = System.nanoTime();
     MvcResult saved = admin.put("/api/directories/groups/entry" + q(ENGINEERING), Map.of("values", Map.of("member", form)));
@@ -360,45 +417,8 @@ class TransferTest extends ApiTestSupport {
     });
   }
 
-  /**
-   * Answers like Active Directory for engineering's members: {@code size} values per range, and
-   * the rest when asked for {@code member;range=N-*}, the last range ending in "-*".
-   */
   private void rangedEngineering(int size) {
-    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
-      @Override
-      public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request) {
-        List<String> attrs = new ArrayList<>();
-        int start = 0;
-        for (String a : request.getRequest().getAttributeList()) {
-          String l = a.toLowerCase(java.util.Locale.ROOT);
-          if (l.startsWith("member;range=")) {
-            start = Integer.parseInt(l.substring("member;range=".length(), l.indexOf('-')));
-            attrs.add("member");
-          } else {
-            attrs.add(a);
-          }
-        }
-        com.unboundid.ldap.sdk.SearchRequest copy = request.getRequest().duplicate();
-        copy.setAttributes(attrs);
-        request.setRequest(copy);
-        request.setProperty("rangeStart", start);
-      }
-
-      @Override
-      public void processSearchEntry(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry entry) {
-        var e = entry.getSearchEntry();
-        if (!com.winllc.dsp.ldap.Dns.equal(e.getDN(), ENGINEERING) || !e.hasAttribute("member")) return;
-        int start = entry.getProperty("rangeStart") instanceof Integer i ? i : 0;
-        String[] values = e.getAttributeValues("member");
-        int end = Math.min(values.length, start + size);
-        com.unboundid.ldap.sdk.Entry copy = e.duplicate();
-        copy.removeAttribute("member");
-        copy.addAttribute("member;range=" + start + "-" + (end >= values.length ? "*" : String.valueOf(end - 1)),
-            java.util.Arrays.copyOfRange(values, start, end));
-        entry.setSearchEntry(copy);
-      }
-    });
+    answerInRanges(ENGINEERING, "member", size);
   }
 
   @Test

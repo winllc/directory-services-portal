@@ -8,6 +8,7 @@ import com.winllc.dsp.model.FormField;
 import com.winllc.dsp.service.EntryService;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * The out-of-the-box dashboard for a directory, derived from its definition and form: entry
@@ -32,7 +33,7 @@ public final class OverviewGenerator {
       if (EntryService.isHidden(f.attribute()) || LdapDirectory.isBinary(f.attribute())) continue;
       if (f.dropdownWidget()) {
         boolean few = f.dropdown() instanceof DropdownSource.Static s && s.options().size() <= 6 && !f.multiValued();
-        out.add(widget("ovw-dist-" + f.id(), f.label(), "Entries per " + f.label().toLowerCase(), d, "distribution", f.attribute(),
+        out.add(widget("ovw-dist-" + f.id(), f.label(), "Entries per " + f.label().toLowerCase(Locale.ROOT), d, "distribution", f.attribute(),
             null, 10, null, null, few ? "donut" : "bar", "third"));
         breakdowns++;
       } else if ("email".equals(f.format())) {
@@ -48,7 +49,7 @@ public final class OverviewGenerator {
     for (FormField f : form.fields()) {
       boolean link = "dn".equals(f.format()) || f.dropdown() instanceof DropdownSource.Ldap;
       if (f.multiValued() && link) {
-        out.add(widget("ovw-count-" + f.id(), f.label() + " per entry", "How many " + f.label().toLowerCase() + " each entry has", d,
+        out.add(widget("ovw-count-" + f.id(), f.label() + " per entry", "How many " + f.label().toLowerCase(Locale.ROOT) + " each entry has", d,
             "numeric", f.attribute(), null, null, null, "valueCount", "column", "half"));
         break;
       }

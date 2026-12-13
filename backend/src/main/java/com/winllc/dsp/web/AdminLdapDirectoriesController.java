@@ -4,6 +4,7 @@ import com.winllc.dsp.ldap.Directories;
 import com.winllc.dsp.license.LicensedFeature;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -55,7 +56,7 @@ public class AdminLdapDirectoriesController {
     }
     boolean licensed = directories.multipleAllowed();
     String notice = !licensed && directories.all().size() > 1
-        ? "Only the first directory is in use: the license doesn't include " + LicensedFeature.MULTI_DIRECTORY.label().toLowerCase()
+        ? "Only the first directory is in use: the license doesn't include " + LicensedFeature.MULTI_DIRECTORY.label().toLowerCase(Locale.ROOT)
           + " (" + LicensedFeature.MULTI_DIRECTORY.id() + "). The others are disabled: nobody can sign in to them, and their definitions"
           + " are not available."
         : null;
