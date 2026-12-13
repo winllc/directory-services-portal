@@ -2,7 +2,7 @@
 
 Audit date: 2026-12-12, revision `5792c26`.
 
-**Status:** Batches A to S were approved and implemented on 2026-12-12 and 2026-12-13; see [Suggested first implementation batches](#suggested-first-implementation-batches-after-approval) for what each covered and the [Implementation log](#implementation-log) at the end. All five phases are complete: of Phase 5, items 5.1 (Batch Q), 5.2 (Batch P), 5.3 (Batch R) and 5.4 (Batch S) are done. What remains unverified is listed in each batch's log and in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No source code was changed during the audit itself.
+**Status:** Batches A to S were approved and implemented on 2026-12-12 and 2026-12-13; see [Suggested first implementation batches](#suggested-first-implementation-batches-after-approval) for what each covered and the [Implementation log](#implementation-log) at the end. All five phases are complete: of Phase 5, items 5.1 (Batch Q), 5.2 (Batch P), 5.3 (Batch R) and 5.4 (Batch S) are done. What remains unverified is listed in each batch's log and in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No source code was changed during the audit itself. One finding made after the audit, SEC-19 (slow e-mail and phone checks), was fixed afterwards; see [its log entry](#follow-up-sec-19-2026-12-13).
 
 **Batching:** Each item below is meant as a small, independently testable batch that adds regression tests, and is benchmarked where relevant (benchmark IDs B-n are in [TESTING_AND_BENCHMARK_PLAN.md](TESTING_AND_BENCHMARK_PLAN.md)).
 
@@ -837,3 +837,17 @@ Approved as item 5.4 (documentation and process: INF-06, INF-07, INF-08, MET-17,
   - **The image scan** with the krb5 exceptions removed (no Docker): CI's scan of the next build decides.
   - **A real SIEM** reading the new import warning and the `X-Audit-Pruned-Through` header.
   - **Several replicas:** a configuration change on one reaches another's chart cache within `DSP_CONFIG_REFRESH` (by design; not tested across processes).
+
+### Follow-up: SEC-19 (2026-12-13)
+
+Found while fixing a CodeQL alert on pull request #82 (a slow trimming pattern in `shared/src/validation.ts`) and approved as a separate change after #82 was merged; the phone check, found then, was approved with it.
+
+| Item | What changed | Deviations |
+|---|---|---|
+| SEC-19 | **The `email` and `phone` formats are checked by a scan** on the server (`FormValidator.isEmail`, `isPhone`) and in the browser (`shared/src/validation.ts`), not by their regular expressions, which took time quadratic in a long value's length. The scans accept exactly what the expressions accepted: whitespace is Java's ASCII `\s`, "x" and "ext" are ASCII in either case, and a value is judged whole | None: no value is judged differently |
+
+**Verification.**
+- **Regression tests:** new `service/FormatChecksTest` (server) and an "e-mail and phone checks" group in `web/src/__tests__/validation-parity.test.ts` (browser). Each compares the scans with the old expressions on seeded random values shaped like addresses and phone numbers (300,000 on the server, 100,000 in the browser; both answers come up over 500 times) and times 50,000-character values. Fourteen new cases in `shared/fixtures/validation-parity.json` are checked on both sides.
+- **On the code before the change:** the timing tests failed (server 45 s against a 1 s limit; browser 4.4 s against 250 ms). With a deliberate mistake in each scan (a "." allowed as the domain's first character; "ext." not taking its "."), the comparison tests failed with examples.
+- **After:** the server's 50,000-character cases take 22 ms. `ValidationParityTest`, the web parity tests and the typecheck pass.
+
