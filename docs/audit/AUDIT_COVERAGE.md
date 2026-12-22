@@ -290,9 +290,9 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 4 Runtime analysis | Done within the limits of §10.5 |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
-| 7 Remediation approval | **Pending.** The second-pass plan is in REMEDIATION_PLAN.md; no fix has been started |
-| 8 Implementation | Not started |
-| 9 Final verification | Not started |
+| 7 Remediation approval | Batch P2-A approved 2026-12-22. Batches P2-B to P2-F each need their own approval |
+| 8 Implementation | Batch P2-A done (§10.9; REMEDIATION_PLAN "Batch P2-A"). The other batches not started |
+| 9 Final verification | Done for Batch P2-A (§10.9); not started for the rest |
 
 ### 10.3 Slices, files and findings
 
@@ -380,3 +380,26 @@ Critical execution paths traced end to end in this pass: chart request → job �
 - **External systems:** npm's advisory service through `npm audit`, and read-only GitHub REST calls on this repository (tags and workflow runs). No application data, credential or personal detail was sent anywhere.
 - **Not kept:** the probe programs, their outputs and the reviewers' working notes stayed in the session's scratch directory and are not in the repository. Each finding states its inputs; TESTING_AND_BENCHMARK_PLAN §7.4 and §7.5 hold the harness and the reproductions for the Critical and High findings.
 - **Repository and secrets:** no secret was read, printed or included in these reports; demo credentials are referenced by file location only.
+
+### 10.9 Batch P2-A (2026-12-22)
+
+**Files changed** (code commit `fe8d667`): `metrics/Aggregator`, `MetricEngine`, `MetricWidget` and the new `MemoryBudget`; `util/RegexCheck`, `SafeRegex`, `AddressBlocks`; `service/FormValidator`; the new `config/ApiPaths` and `config/StoredPatternNotices`; `config/SessionControlFilter`, `RequestHeaderCsrfFilter`, `PortalProperties`; `audit/AccessDenials`; `sso/SsoSecurity`, `SsoSignIn`, `SsoProperties`; `groups/AccessRequests`, `GroupService`; `integration/ApiRateLimiter` (a comment); `application.yml`; the web tier's entrypoint and both nginx templates; `scripts/package.sh`; the Docker package's compose file and env template; the Helm chart (values, schema, web deployment, README); the README and `.env.example`; and the tests named in REMEDIATION_PLAN "Batch P2-A".
+
+**Tests and tools executed.**
+
+| What | Result |
+|---|---|
+| Backend suite, `./mvnw -B -o test`, PostgreSQL tests against a throwaway local PostgreSQL 16 | 919 tests, 0 failures, 0 errors, 1 skipped by design; run twice (after the last change too) |
+| The new tests on revision `4119553` (git worktree) | Fail as expected, except one sharing test that passes on both by design (REMEDIATION_PLAN "Batch P2-A") |
+| Old-against-new comparison of 18,900 chart results | Byte-identical |
+| Reproductions B-13, B-14, B-15, the P2-SEC-02 requests and the P2-JOB-02 run, demo servers with the packaged heap, old and new revision | TESTING_AND_BENCHMARK_PLAN §7.8 |
+| Both nginx templates and the native package's site rendered; `nginx -t`; a local nginx 1.24.0 in front of a stand-in API | Pass; limit, redirect, off switch and validation behave as documented |
+| `helm lint` (default values and the ten CI value files), `helm template` with the new value | Pass |
+| Web typecheck, 219 web tests, production build | Pass (no web source changed) |
+
+**Not run:** the accessibility suite (no page changed), the web image build and CI's checks inside it (no Docker), the dependency scans (no dependency changed).
+
+**Limits of what this batch verified** are listed in REMEDIATION_PLAN "Batch P2-A" under "Not verified here": the web image, a real identity provider, a SIEM's rules on the changed events, an upgrade of a real older database, several replicas, and charts on a production-size directory.
+
+**Side effects.** Three demo servers on loopback ports (two of the new revision's build, one of `4119553` from a temporary worktree, which the B-13 reproduction ended once as intended), one local nginx with a stand-in upstream, and one throwaway PostgreSQL cluster were started; all were stopped and the cluster and worktree deleted. Synthetic data only (25,008 seeded people, one 5,000-member group). No external system was contacted.
+

@@ -500,6 +500,8 @@ TESTING_AND_BENCHMARK_PLAN §2 lists a reproducing test for every Confirmed find
 
 The sections above describe revision `5792c26` and the fixes made since. This section is the second audit pass over the merged code: functional correctness findings from all ten slices. Security findings are in SECURITY_REPORT.md, performance and resource findings in PERFORMANCE_REPORT.md, test-suite findings in TESTING_AND_BENCHMARK_PLAN.md, and frontend library and lifecycle findings in FRONTEND_PLUGIN_AUDIT.md. Finding identifiers start with `P2-`.
 
+**Remediation status (2026-12-22, Batch P2-A, code commit `fe8d667`):** P2-GRP-03 is fixed. The findings below describe the code as audited. Details, deviations and what was not verified are in REMEDIATION_PLAN.md, "Batch P2-A"; each fixed finding carries a "Remediation" line.
+
 No functional finding of this pass is rated Critical or High. Fifteen are Medium. The ones with the widest effect:
 
 - **P2-GRP-03:** one stored access request with a NUL character in its reason stops `v0.0.14` and later from starting on the shared database, and any user of an older release can plant it.
@@ -1020,6 +1022,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. New (Batch O).
 - **Status:** new (Batch O, the request table).
+- **Remediation:** **Fixed in Batch P2-A** (`fe8d667`): U+0000 is dropped from text written to the request table; a failed batch is imported one request at a time and what the table refuses is kept in the shared document `group-access-requests-not-imported`; a failed import no longer stops the start and is retried about once a minute; control characters in a reason or note answer 400, and the console's detail loses them.
 - **Category / Severity / Confidence:** Reliability, upgrade safety (denial of service by a signed-in user) / **Medium** / Confirmed by probe 3 (`nul`, `nul-new`).
 - **Location:** `groups/AccessRequests.java:543-553` (the `TableStore` constructor), `:588-610` (`importDocument`), `:652-664` (`insertAll`), `:613-633` (`importFile`), `:667-676` (`adopt`); input at `groups/GroupService.java:1327` and `:1547`.
 - **What happens:**

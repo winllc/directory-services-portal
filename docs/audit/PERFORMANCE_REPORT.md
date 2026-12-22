@@ -548,6 +548,8 @@ These need the environment described in TESTING_AND_BENCHMARK_PLAN.
 
 Sections 1 to 8 above describe revision `5792c26` and the fixes made since. This section is the second audit pass over the merged code. Conventions are as above; finding identifiers start with `P2-`.
 
+**Remediation status (2026-12-22, Batch P2-A, code commit `fe8d667`):** P2-JOB-02 is fixed (with P2-JOB-01, in SECURITY_REPORT). The findings below describe the code as audited. Details, deviations and what was not verified are in REMEDIATION_PLAN.md, "Batch P2-A"; each fixed finding carries a "Remediation" line.
+
 ### P2.1 Measurement environment and its limits
 
 - One cloud VM: 4 vCPUs, 15 GB RAM, Linux 6.18, JDK 21.0.13, no Docker. Load generator, servers and the embedded directory share the machine, so absolute numbers are low and noisy; ratios between two revisions run side by side are the result.
@@ -825,6 +827,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **High**, confidence **Confirmed (reviewer's run; not re-run by the lead)**, effort M. Fix incomplete (MET-04).
 - **Status:** fix incomplete for MET-04. The implementation log records that "memory with 48 widgets over 100k distinct values (MET-04)" was not measured.
+- **Remediation:** **Fixed in Batch P2-A** (`fe8d667`): the charts of one scan are paid for from one memory budget, and charts that differ only in how the result is cut share one aggregator. On this machine the four-request run took 9.4–9.8 s with no growth in resident memory, against 20.8–21.7 s and a peak of 1,565–1,654 MB before; the reviewer's process exit was not reproduced on the old code with this variant of the run (TESTING_AND_BENCHMARK_PLAN §7.8).
 - **Category / Severity / Confidence:** resource exhaustion (memory) / **High** / **Confirmed**, by a JVM probe and an end-to-end run. It needs two users (or two accounts) and a readable directory with 20,000 or more entries; it needs no special data.
 - **Location:** `metrics/Aggregator.java:94-168` (one `Distribution` per widget, each with its own `counts`, `labels`, `cells`, `seriesTotals`, `seriesLabels`); `metrics/MetricEngine.java:166-185` (widgets share an aggregator only when their whole `computeKey()` is equal); `metrics/MetricWidget.java:71-75` (`limit`, `sort` and `includeMissing` are part of that key); `web/MetricsController.java:53` (`MAX_WIDGETS = 48`); `jobs/JobService.java:124` (`maxMetricsPerUser = max(1, threads / 2)`).
 - **What happens:**

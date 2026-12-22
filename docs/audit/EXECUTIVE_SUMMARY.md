@@ -23,6 +23,8 @@ The audit was run a second time on the code as it now stands: every batch of the
 
 **Totals (second pass):** 140 findings: 2 Critical, 6 High, 39 Medium, 76 Low, 17 Informational. 139 came from the reviewers and 1 from the lead's dependency scan. Against the first audit: 36 are first-pass fixes left incomplete, 4 are regressions, 4 are side effects of a fix, and 1 was a first-pass finding no batch took up; 31 are defects in code the fix batches added; 58 are in older code the first pass did not find, much of it in areas it covered thinly (release pipeline, test suite, chart defaults, the browser's copy of the validation); the rest are notes.
 
+**Remediation status (2026-12-22, Batch P2-A, code commit `fe8d667`):** both Critical findings (P2-JOB-01, P2-SEC-01), four of the six High findings (P2-SEC-02, P2-AUD-01, P2-SEC-03, P2-JOB-02) and the Medium startup blocker (P2-GRP-03) are fixed, each with regression tests that fail on the code before. The table and the next steps below describe the code as audited. Still open: the High findings P2-GRP-01 and P2-AUD-02 (batch P2-B) and the other 131 findings. The portal withstands the two attacks a signed-in user could end or stall it with; the remaining Medium security findings (among them the forwarded-address trust of P2-INF-01) are not yet fixed. Details, deviations and what was not verified are in REMEDIATION_PLAN.md, "Batch P2-A"; each fixed finding carries a "Remediation" line.
+
 ### Critical and High findings
 
 | ID | What happens | Severity | Lead verification | Report |

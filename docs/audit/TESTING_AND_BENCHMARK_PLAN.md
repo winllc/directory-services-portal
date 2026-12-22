@@ -427,7 +427,7 @@ Every finding in the reports ends with its own regression test or measurement. T
 | P2-GRP-01 | With 60 open requests on 60 groups, one call of the summary by an ordinary user performs at most 2 directory searches (counted on the test directory), and returns the same numbers as today | `GroupsTest` or a new `RequestSummaryTest` |
 | P2-AUD-02 | The new reader returns the same lines in the same order as `Files.readAllLines` reversed, for: no final newline, CRLF, empty lines, a line longer than a block, multi-byte characters across a block edge | `audit/ReverseLinesTest` (new) |
 
-Benchmarks to repeat after the fixes, with targets:
+Benchmarks to repeat after the fixes, with targets (B-13, B-14 and B-15 were repeated after Batch P2-A: §7.8):
 
 | ID | Scenario | Measured on `2d1cf59` | Target |
 |---|---|---|---|
@@ -871,3 +871,36 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 - Recommended fix: `junit.jupiter.execution.timeout.default = 2 m` in `backend/src/test/resources/junit-platform.properties`; give `AuditEmitter` a `close()` called from a `@PreDestroy`.
 - Effort: S.
 - **Lead verification:** Code analysis by the reviewer.
+
+### 7.8 Results after Batch P2-A (2026-12-22)
+
+**Regression tests added** (all fail on revision `4119553`, the code before the batch, unless noted).
+
+| Finding | Test | What it checks |
+|---|---|---|
+| P2-JOB-01 | `metrics/AggregatorBudgetTest`, `MetricsMemoryTest` | One entry with 5,000 × 5,000 combinations is counted under "Other" with a warning, in time linear in its values and without a cell per combination; a breakdown stops keeping cells apart at 200,000; a chart past the scan's budget fails with the message and gives its memory back, and the request's other charts answer |
+| P2-JOB-02 | `MetricsMemoryTest`, `MetricsTest` | Charts that differ only in how the result is cut are read once and answer what separate aggregators answered (this case passes on the old code too: it guards the sharing, not the bug); the budget covers all charts of a scan together |
+| P2-SEC-01 | `util/SafeRegexTest`, `HelpersTest`, `config/StoredPatternNoticesTest` | The reproduction's pattern and its variants are refused at compile time; a short fixed-width lookbehind is still accepted and matches as before; a stored pattern of a refused shape is not run, the form validator skips it, and the startup notice names it |
+| P2-SEC-02 | `EncodedPathTest`, `SsoOidcTest.theBannerComesFirst` | Encoded variants of state-changing routes answer 403 without the request header; a session past its absolute lifetime ends on an encoded path; a demoted administrator loses encoded admin paths; an encoded sign-on start meets the consent gate |
+| P2-AUD-01 | `audit/AccessDenialsTest`, `util/AddressBlocksTest` | 12,000 paths by one user open 9 windows; 12,000 /64 blocks of one /48 open 17; the sites of one /32 share a window after 64; with the map full the shared window names a sample of networks; the bounds hold under concurrent denials |
+| P2-SEC-03 | `SsoOidcTest`, `SsoSamlTest` | Made-up callbacks and SAML responses, and starts before the banner, are recorded once per network block with a count; the limiter answers before the banner check and limits returns from the provider |
+| P2-GRP-03 | `SharedAccessRequestsTest` (PostgreSQL), `GroupsTest`, `GovernedRequestsTest` | A stored request with U+0000 is imported without it; a request the table refuses is left out and kept while the others are imported; an import that fails as a whole does not stop the start and is tried again; control characters in a reason or note answer 400 (a vertical tab or form feed becomes a line break); the console's detail loses them |
+
+**Reproductions** (§7.5), on local demo servers started as the image starts the API (`-Xmx1152m -XX:+ExitOnOutOfMemoryError`), the revision before the batch (`4119553`, from a git worktree) and the batch's code, on one machine (4 vCPUs).
+
+| ID | Scenario | Before (`4119553`) | After (`fe8d667`) | Target met |
+|---|---|---|---|---|
+| B-13 | P2-JOB-01: 5,008 people, one group of 5,000 members, `member` split by `member`, as a non-administrator | The process ends with `OutOfMemoryError: Java heap space` (repeated here; the audit measured about 8 s) | HTTP 200 in 92 ms; the group's split is under "Other (5000)" with the warning; resident memory 630 MB before and 632 MB at the peak; the process stays up | Yes |
+| B-14 | P2-SEC-01: four requests with the nested-lookbehind pattern from two non-administrators | Four chart threads busy for as long as the server runs (the audit's measurement; not repeated here) | Each request answered in 4–9 ms with the chart's error "A lookbehind inside another lookaround is not accepted"; no chart thread inside a regex 5 s later; another user's chart on 5,008 people done 221 ms after it was asked | Yes |
+| B-15 | P2-AUD-01: 1,000 distinct `/api/admin/…` paths by one non-administrator | +1,000 audit events in 1.9 s (the audit's measurement); a probe on the old class opened 10,001 windows for 12,000 paths | 1,000 answers of 403 in 1.4 s; +9 audit events (8 path windows and the shared one); 200 more requests to one path add none until the window closes | Yes (target: at most 25) |
+| | P2-SEC-02: `POST` without the request header to `/api/auth/logout`, `/%61pi/auth/logout`, `/a%70i/auth/logout`, `/api/%61uth/logout`; as an administrator to `/%61pi/admin/license` | 403 for the plain path, 200 and the session ended for the encoded ones (the audit's measurement) | 403 for each; the session is still signed in afterwards | |
+| | P2-JOB-02: 25,008 people; two non-administrators each send two requests of 48 breakdowns of `uid` split by `mail` that differ in `limit` and `sort`; two rounds | 21.7 s and 20.8 s for the four requests; resident memory 946 MB at the start, peaks of 1,565 MB and 1,654 MB; the process stayed up. **The reviewer's process exit (after 44 s) was not reproduced here** with this variant of the run | 9.4 s and 9.8 s; resident memory 925–930 MB with no growth; all 192 charts answer, with the warning that values past 20,000 distinct ones are under "Other" | |
+
+Notes on these runs:
+- **Resident memory** was read from `/proc/<pid>/status` every 0.2–0.5 s; it includes the embedded demo directory, which holds the synthetic people in the same process.
+- **B-16 and B-17** belong to batch P2-B and were not repeated.
+- **P2-SEC-03** needs single sign-on configured; it was checked by the tests above with a stand-in provider, not on a demo server.
+- **Web tier limit** (new with R2-1.4): a local nginx 1.24.0 with the rendered site and `WEB_SSO_LIMIT_PER_MINUTE=5`, a stand-in API behind it: 8 single-sign-on starts gave 6 passed on and 2 answers of 302 to `/login?sso_error=busy`; an encoded return and a SAML post right after were limited by the same zone; `/api/info`, `/api/auth/me`, `/api/auth/login` and the page were not.
+
+To repeat: start the two servers as in §7.4 with the heap options above, run `populate.py PORT 5000`, import the group as §7.5 describes, wait for the import job, send the P2-JOB-01 request and read the process's state; for the two-user run load 25,008 people and send the four requests at once from two sessions each.
+

@@ -349,6 +349,8 @@ The security reviewer read these paths fully, and the lead auditor spot-checked 
 
 The sections above describe revision `5792c26` and the fixes made since. This section is the second audit pass over the merged code. It was again a defensive review: runtime checks ran only against local demo servers with synthetic data, no external system was contacted, and no credential, token or production data appears here. Finding identifiers start with `P2-`.
 
+**Remediation status (2026-12-22, Batch P2-A, code commit `fe8d667`):** P2-JOB-01, P2-SEC-01, P2-SEC-02, P2-AUD-01 and P2-SEC-03 are fixed. The summary table and the findings below describe the code as audited. Details, deviations and what was not verified are in REMEDIATION_PLAN.md, "Batch P2-A"; each fixed finding carries a "Remediation" line.
+
 ### P2.1 Summary
 
 | ID | Finding | Severity | Confidence | Against the first audit | Effort |
@@ -446,6 +448,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Critical**, confidence **Confirmed**, effort S. Fix incomplete (MET-04).
 - **Status:** fix incomplete for MET-04. The code is older than `5792c26`. The cap added in Batch D limits how many distinct values a breakdown tracks, not how many cells it keeps.
+- **Remediation:** **Fixed in Batch P2-A** (`fe8d667`): one entry's combinations past 10,000 are counted under "Other", a breakdown keeps at most 200,000 cells, and a scan's charts share one memory budget. The reproduction answers in 92 ms and the process stays up (TESTING_AND_BENCHMARK_PLAN §7.8). Not refused: `splitBy` equal to `attribute`.
 - **Category / Severity / Confidence:** resource exhaustion (memory, then CPU) / **Critical** / **Confirmed**, by a JVM probe and by an end-to-end run against the demo portal.
 - **Location:** `backend/src/main/java/com/winllc/dsp/metrics/Aggregator.java:149-168` (`Aggregator.Distribution.add`) and `:130-146` (`buckets`). Reached through `web/MetricsController.java:194-202` (`evaluate`), and equally through a saved dashboard that has such a chart (the generated overview has no split charts).
 - **What happens:**
@@ -497,6 +500,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Critical**, confidence **Confirmed**, effort S–M. Fix incomplete (MET-01, ENT-07).
 - **Status:** fix incomplete for MET-01 (the same guard also carries ENT-07's form patterns and the analysis rules). `util/RegexCheck.java` is new since `5792c26`.
+- **Remediation:** **Fixed in Batch P2-A** (`fe8d667`): a lookbehind inside a lookaround, one without a bounded length, and lookbehinds that look back more than 32 characters (64 together) are refused; stored patterns of those shapes are not run and are reported. Each reproduction request is refused in 4–9 ms and no chart thread stays busy. A stored form pattern of a refused shape stops validating until it is replaced.
 - **Category / Severity / Confidence:** Security, availability (algorithmic denial of service) / **High** / **Confirmed by probe** against the compiled HEAD classes, through `ValueTransform.of("regex", …).apply(value)` and `SafeRegex.compile(…).matches / extract`. The first pass rated the same outcome Critical; the only difference today is the per-user cap of half the metrics pool. Not run end to end over HTTP: the probe instance had no license.
 - **Location:** `backend/src/main/java/com/winllc/dsp/util/RegexCheck.java` (`nullable`, `checkRepeats`, `emptyChoices`: a lookbehind is treated like any other group) and `util/SafeRegex.java` (`Deadline.charAt`, the only place the deadline is looked at). Reached from `metrics/ValueTransform.of` and `extract` (`POST /api/metrics/evaluate`, dashboards), `schema/FormLinter` and `service/FormValidator.fieldPattern` (form field patterns), `analysis/AnalysisService` (analysis rules).
 - **What happens:**
@@ -555,6 +559,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **High**, confidence **Confirmed**, effort S–M. Fix incomplete (AUD-04).
 - **Status:** fix incomplete for AUD-04 (High, "Unauthenticated audit-log flooding").
+- **Remediation:** **Fixed in Batch P2-A** (`fe8d667`): a signed-in user gets a window per path for the first 8 paths of a reason and one shared window after that; IPv6 blocks fold into their /48 (16 windows) and /32 (64 windows); shared windows carry a count and a sample of networks. 1,000 distinct paths by one user now write 9 events (1,000 before).
 - **Category / Severity / Confidence:** Security, denial of service / **High** where the site is reachable over IPv6 (no sign-in
   needed), Medium on IPv4-only sites (needs any signed-in account) / **Confirmed** by probe (`ProbeDenials`) for the event counts;
   the time to fill a disk is arithmetic from those counts, not run.
@@ -618,6 +623,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **High**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap (code older than `5792c26`: the raw-URI tests in `SessionControlFilter` and `RequestHeaderCsrfFilter` are unchanged since then; `ConsentGate` has the same test).
+- **Remediation:** **Fixed in Batch P2-A** (`fe8d667`): the three filters match on the decoded path, as the authorization rules do. The encoded variants answer 403 without the request header and the session is kept. No second layer was added in the web tier.
 - **Category / Severity / Confidence:** Security, authentication and session management, CSRF / **High** / **Confirmed at runtime** on a local instance, directly and through nginx rendered from the repository's `default.conf.template`. Confirmed: absolute session timeout skipped; `X-DSP-Request` not required on four state-changing endpoints; SSO consent gate and start limiter skipped. By code analysis only (same method, `SessionService.onRequest`): group refresh, administrator demotion, removed or disabled accounts, the IdP-administrator lifetime. Not tried: a browser proof of concept from a same-site origin, and the X.509 case below.
 - **Location:** `backend/src/main/java/com/winllc/dsp/config/SessionControlFilter.java` (`shouldNotFilter`, and the `/api/auth/` test in `doFilterInternal`), `config/RequestHeaderCsrfFilter.java` (`shouldNotFilter`), `sso/SsoSecurity.java` (`ConsentGate.shouldNotFilter`). `web/nginx/templates/default.conf.template` forwards the path as received (`proxy_pass $api_upstream` with no URI part).
 - **What happens:** the three filters decide whether they apply by testing the raw request line, `request.getRequestURI().startsWith("/api/")`. Spring Security's authorization rules and Spring MVC's handler mapping work on the decoded path, and `StrictHttpFirewall` rejects an encoded `/`, `.`, `;` or `%` but not an encoded letter. So `/%61pi/auth/me` is routed, authenticated and authorized exactly like `/api/auth/me`, while the three filters stand aside.
@@ -676,6 +682,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **High**, confidence **Confirmed (reviewer's run; code confirmed by the lead)**, effort S–M. Fix incomplete (AUD-04, SEC-01).
 - **Status:** fix incomplete for AUD-04 and SEC-01. `sso/SsoSignIn.java` has not changed since `5792c26`; the per-address limiter and the collapsing added for the other sign-in paths were not applied to it.
+- **Remediation:** **Fixed in Batch P2-A** (`fe8d667`): single-sign-on refusals that name no identity are collapsed per network block, method and reason code, with one WARN line per window; the limiter runs before the banner check and covers returns from the provider; the web tier limits `/api/auth/sso/` per address. Verified by tests with a stand-in provider, not against a real one.
 - **Category / Severity / Confidence:** Security, availability and audit integrity / **High when OIDC or SAML is configured** (the first pass rated this outcome, AUD-04, High); not applicable without SSO, where the SSO filters are not installed / **Confirmed at runtime** for the OIDC callback and for SSO starts refused for consent. The SAML assertion consumer path uses the same failure handler and is exempt from the request header by design; that path is code analysis only.
 - **Location:** `backend/src/main/java/com/winllc/dsp/sso/SsoSignIn.java` (`failed`, `deny`), `sso/SsoSecurity.java` (`ConsentGate.doFilterInternal`: the consent refusal is audited before the limiter is consulted), `web/nginx/templates/default.conf.template` (the sign-in `limit_req` covers `login|x509|consent` only).
 - **What happens** (instance 2: OIDC configured, consent banner on, no session, no cookie):
