@@ -38,10 +38,13 @@ import java.util.function.UnaryOperator;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.dao.DataAccessException;
+import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.http.HttpStatus;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.support.TransactionTemplate;
 import tools.jackson.core.type.TypeReference;
 import tools.jackson.databind.json.JsonMapper;
@@ -66,6 +69,8 @@ public class AccessRequests {
   static final String FILE = "group-access-requests.json";
   /** The shared document saying that the data directory's file was imported into the table. */
   static final String IMPORTED = "group-access-requests-imported";
+  /** The shared document that keeps the requests an import could not put in the table, as they were stored. */
+  static final String NOT_IMPORTED = "group-access-requests-not-imported";
   static final Duration KEEP_FOR = Duration.ofDays(365);
   static final int KEEP_CLOSED = 5_000;
 
@@ -320,6 +325,14 @@ public class AccessRequests {
     return store.close(id, r -> r.expired(at.truncatedTo(ChronoUnit.MILLIS).toString(), afterDays));
   }
 
+  /**
+   * With the shared database: the older releases' document is looked for at the next read, not a
+   * minute after an import that failed (for tests; a running portal tries again by itself).
+   */
+  public void importAtNextRead() {
+    if (store instanceof TableStore table) table.documentCheckedAt.set(0);
+  }
+
   /** Records the state a governed request has in the console, while it is still pending here. */
   public Request mirror(String id, String state) {
     return store.update(id, r -> r.mirrored(state), "governance_state = ?", state);
@@ -539,6 +552,12 @@ public class AccessRequests {
     private final Path file;
     private final long refreshMillis;
     private final AtomicLong documentCheckedAt = new AtomicLong();
+    /** A savepoint inside the transaction that is open: what fails in it leaves that one usable. */
+    private final TransactionTemplate nested;
+    /** The data directory's file is still to be imported: the document's import failed at the start. */
+    private volatile boolean filePending;
+    /** How long after a failed import of the document the next one is tried. */
+    private static final long RETRY_MILLIS = 60_000;
 
     TableStore(Path file, JsonMapper mapper, Cluster cluster) {
       this.jdbc = cluster.jdbc();
@@ -548,12 +567,29 @@ public class AccessRequests {
       this.mapper = mapper;
       this.file = file;
       this.refreshMillis = documents.refresh().toMillis();
-      importDocument();
+      this.nested = new TransactionTemplate(tx.getTransactionManager());
+      this.nested.setPropagationBehavior(TransactionDefinition.PROPAGATION_NESTED);
+      try {
+        importDocument();
+      } catch (RuntimeException e) {
+        // The portal starts without them (P2-GRP-03: it did not start at all); reads try again.
+        // The file waits too: it may be an older copy of what the document holds.
+        log.error("Could not import the group access requests of the shared document {} into dsp_access_request: {}. The portal starts"
+            + " without them; the import is tried again every minute.", DOCUMENT, LogSafe.of(e.getMessage()));
+        filePending = true;
+        retryLater();
+        return;
+      }
       importFile();
     }
 
     private static Timestamp ts(String instant) {
       return instant == null ? null : Timestamp.from(Instant.parse(instant));
+    }
+
+    /** Text as PostgreSQL can hold it: without U+0000, which no text column takes. */
+    private static String text(String value) {
+      return value == null || value.indexOf('\u0000') < 0 ? value : value.replace("\u0000", "");
     }
 
     private static String instant(ResultSet rs, String column) throws SQLException {
@@ -570,9 +606,10 @@ public class AccessRequests {
     }
 
     private static Object[] values(Request r) {
-      return new Object[] {r.id(), r.definitionId(), groupKey(r.groupDn()), r.groupDn(), r.groupName(), r.requester(), r.requesterDn(),
-          r.requesterName(), r.member(), r.reason(), r.status(), ts(r.createdAt()), ts(r.decidedAt()), r.decidedBy(), r.decidedByName(), r.note(),
-          r.expiredAfterDays(), r.until(), r.grantedUntil(), r.governanceId(), r.governanceState()};
+      return new Object[] {text(r.id()), text(r.definitionId()), groupKey(r.groupDn()), text(r.groupDn()), text(r.groupName()),
+          text(r.requester()), text(r.requesterDn()), text(r.requesterName()), text(r.member()), text(r.reason()), text(r.status()),
+          ts(r.createdAt()), ts(r.decidedAt()), text(r.decidedBy()), text(r.decidedByName()), text(r.note()), r.expiredAfterDays(),
+          text(r.until()), text(r.grantedUntil()), text(r.governanceId()), text(r.governanceState())};
     }
 
     private static final String INSERT = "INSERT INTO dsp_access_request (id, definition_id, group_key, group_dn, group_name, requester, "
@@ -647,20 +684,76 @@ public class AccessRequests {
 
     /**
      * Inserts requests in their order, in one batch, leaving out those the table already has (and
-     * any without the fields every request has); returns how many were added.
+     * any without the fields every request has); returns how many were added. One request the
+     * table can't take (a date that can't be read, a value too long for its column) doesn't stop
+     * the others: the batch is then done one by one, and what is refused is logged and kept, as it
+     * was stored, in the shared document {@link #NOT_IMPORTED}.
      */
     private int insertAll(List<Request> stored) {
+      List<Request> wanted = new ArrayList<>();
       List<Object[]> rows = new ArrayList<>();
+      List<Request> refused = new ArrayList<>();
       for (Request r : stored) {
         if (r.id() == null || r.definitionId() == null || r.groupDn() == null || r.requester() == null || r.status() == null
             || r.createdAt() == null) {
           continue;
         }
-        rows.add(values(r));
+        try {
+          rows.add(values(r));
+          wanted.add(r);
+        } catch (RuntimeException e) {
+          refuse(r, e, refused);
+        }
       }
       int added = 0;
-      for (int n : jdbc.batchUpdate(INSERT + " ON CONFLICT DO NOTHING", rows)) added += Math.max(n, 0);
+      try {
+        Integer batch = nested.execute(status -> {
+          int n = 0;
+          for (int one : jdbc.batchUpdate(INSERT + " ON CONFLICT DO NOTHING", rows)) n += Math.max(one, 0);
+          return n;
+        });
+        added = batch == null ? 0 : batch;
+      } catch (DataAccessException e) {
+        log.warn("Group access requests could not be imported in one batch ({}): importing them one by one", LogSafe.of(e.getMessage()));
+        for (int i = 0; i < rows.size(); i++) {
+          Object[] row = rows.get(i);
+          try {
+            Integer one = nested.execute(status -> jdbc.update(INSERT + " ON CONFLICT DO NOTHING", row));
+            added += one == null ? 0 : Math.max(one, 0);
+          } catch (DataIntegrityViolationException refusal) {
+            // The row itself: anything else (the database, the table) fails the import as a whole.
+            refuse(wanted.get(i), refusal, refused);
+          }
+        }
+      }
+      keep(refused);
       return added;
+    }
+
+    private void refuse(Request r, Exception why, List<Request> refused) {
+      refused.add(r);
+      log.error("Group access request {} (of {} for {}) could not be put into dsp_access_request and is left out: {}. It is kept in the"
+          + " shared document {}", LogSafe.of(r.id()), LogSafe.of(r.requester()), LogSafe.of(r.groupDn()), LogSafe.of(why.getMessage()),
+          NOT_IMPORTED);
+    }
+
+    /** Adds what an import refused to {@link #NOT_IMPORTED}, in the transaction of the import. */
+    private void keep(List<Request> refused) {
+      if (refused.isEmpty()) return;
+      documents.update(NOT_IMPORTED, current -> {
+        List<Request> kept = new ArrayList<>();
+        if (current != null) {
+          try {
+            kept.addAll(mapper.readValue(current, new TypeReference<List<Request>>() {}));
+          } catch (RuntimeException unreadable) {
+            log.warn("The shared document {} could not be read and is replaced: {}", NOT_IMPORTED, LogSafe.of(unreadable.getMessage()));
+          }
+        }
+        Set<String> ids = new HashSet<>();
+        for (Request r : kept) ids.add(r.id());
+        for (Request r : refused) if (ids.add(r.id())) kept.add(r);
+        return mapper.writeValueAsString(kept);
+      });
     }
 
     /** At most every {@code DSP_CONFIG_REFRESH}: imports what a replica on the older release wrote. */
@@ -670,9 +763,21 @@ public class AccessRequests {
       if (now - checked < refreshMillis || !documentCheckedAt.compareAndSet(checked, now)) return;
       try {
         importDocument();
+        if (filePending) {
+          filePending = false;
+          importFile();
+        }
       } catch (RuntimeException e) {
-        log.warn("Could not check for group access requests written by an older release: {}", LogSafe.of(e.getMessage()));
+        // Not at every read: a document that can't be imported would be tried, and logged, every 2 seconds.
+        retryLater();
+        log.warn("Could not check for group access requests written by an older release (tried again in a minute): {}",
+            LogSafe.of(e.getMessage()));
       }
+    }
+
+    /** Puts the next check of the document {@link #RETRY_MILLIS} from now. */
+    private void retryLater() {
+      documentCheckedAt.set(System.currentTimeMillis() + Math.max(0, RETRY_MILLIS - refreshMillis));
     }
 
     private List<Request> query(String where, Object... args) {
@@ -693,6 +798,8 @@ public class AccessRequests {
     @Override
     public Request find(String id) {
       adopt();
+      // No request has such an id, and the database refuses the character in a parameter.
+      if (id == null || id.indexOf('\u0000') >= 0) return null;
       List<Request> rows = jdbc.query(SELECT + " WHERE id = ?", TableStore::row, id);
       return rows.isEmpty() ? null : rows.get(0);
     }
@@ -723,7 +830,7 @@ public class AccessRequests {
       Request closed = closing.apply(current);
       int n = jdbc.update("UPDATE dsp_access_request SET status = ?, decided_at = ?, decided_by = ?, decided_by_name = ?, note = ?, "
           + "expired_after_days = ?, granted_until = ? WHERE id = ? AND status = 'pending'", closed.status(), ts(closed.decidedAt()),
-          closed.decidedBy(), closed.decidedByName(), closed.note(), closed.expiredAfterDays(), closed.grantedUntil(), id);
+          text(closed.decidedBy()), text(closed.decidedByName()), text(closed.note()), closed.expiredAfterDays(), closed.grantedUntil(), id);
       if (n == 0) {
         Request now = find(id);
         if (now == null) throw ApiException.notFound("Request not found");
@@ -736,7 +843,7 @@ public class AccessRequests {
     @Override
     public Request update(String id, UnaryOperator<Request> change, String sqlSet, Object... args) {
       Object[] all = new Object[args.length + 1];
-      System.arraycopy(args, 0, all, 0, args.length);
+      for (int i = 0; i < args.length; i++) all[i] = args[i] instanceof String value ? text(value) : args[i];
       all[args.length] = id;
       List<Request> rows = jdbc.query("UPDATE dsp_access_request SET " + sqlSet + " WHERE id = ? AND status = 'pending' RETURNING " + COLUMNS,
           TableStore::row, all);
@@ -759,8 +866,8 @@ public class AccessRequests {
       String newKey = groupKey(newDn);
       return jdbc.update("UPDATE dsp_access_request r SET group_dn = ?, group_name = COALESCE(?, group_name), group_key = ? "
           + "WHERE status = 'pending' AND definition_id = ? AND group_key = ? AND NOT EXISTS (SELECT 1 FROM dsp_access_request o "
-          + "WHERE o.status = 'pending' AND o.requester = r.requester AND o.definition_id = r.definition_id AND o.group_key = ?)", newDn, newName,
-          newKey, definitionId, groupKey(groupDn), newKey);
+          + "WHERE o.status = 'pending' AND o.requester = r.requester AND o.definition_id = r.definition_id AND o.group_key = ?)", text(newDn),
+          text(newName), newKey, definitionId, groupKey(groupDn), newKey);
     }
 
     @Override

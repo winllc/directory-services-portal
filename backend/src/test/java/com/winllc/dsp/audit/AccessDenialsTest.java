@@ -201,4 +201,203 @@ class AccessDenialsTest {
     assertThat(events(log)).hasSize(3);
     assertThat(events(log).getLast().get("details").get("anyAddress").asBoolean()).isTrue();
   }
+
+  /** P2-AUD-01: a signed-in user walking distinct paths wrote one audit event per path. */
+  @Test
+  void aUserWalkingPathsGetsAFewWindowsThenOneForTheRest() {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    signedIn("alice");
+    for (int i = 0; i < 12_000; i++) denials.denied(request("/api/admin/x" + i), "role_required", "Administrator access required");
+
+    assertThat(denials.openWindows()).isEqualTo(AccessDenials.USER_PATHS + 1);
+    List<JsonNode> recorded = events(log);
+    assertThat(recorded).hasSize(AccessDenials.USER_PATHS + 1);
+    assertThat(recorded.subList(0, AccessDenials.USER_PATHS)).allSatisfy(e -> assertThat(e.get("details").has("anyPath")).isFalse());
+    JsonNode rest = recorded.getLast();
+    assertThat(detail(rest, "path")).isEqualTo("/api/admin/x" + AccessDenials.USER_PATHS);
+    assertThat(rest.get("details").get("anyPath").asBoolean()).isTrue();
+    assertThat(rest.get("actor").get("id").asString()).contains("alice");
+
+    // A path that has its own window is still counted there, and another user is not affected.
+    denials.denied(request("/api/admin/x0"), "role_required", "Administrator access required");
+    signedIn("bob");
+    denials.denied(request("/api/admin/x0"), "role_required", "Administrator access required");
+    assertThat(events(log)).hasSize(AccessDenials.USER_PATHS + 2);
+    assertThat(events(log).getLast().get("details").has("anyPath")).isFalse();
+
+    denials.closeWindows();
+    recorded = events(log);
+    // Two closing events: the repeat of x0, and everything past the first paths.
+    assertThat(recorded).hasSize(AccessDenials.USER_PATHS + 4);
+    JsonNode closing = recorded.stream().filter(e -> e.get("details").has("anyPath") && e.get("details").has("collapsed")).findFirst().orElseThrow();
+    assertThat(closing.get("details").get("count").asInt()).isEqualTo(12_000 - AccessDenials.USER_PATHS - 1);
+    assertThat(closing.get("details").get("distinctPathsCapped").asBoolean()).isTrue();
+    assertThat(AuditChainTest.MAPPER.readTree(detail(closing, "paths"))).extracting(JsonNode::asString)
+        .containsExactly("/api/admin/x8", "/api/admin/x9", "/api/admin/x10", "/api/admin/x11", "/api/admin/x12");
+    assertThat(denials.heldWindows()).isZero();
+
+    // The next minute starts over: a path of its own again.
+    signedIn("alice");
+    denials.denied(request("/api/admin/y"), "role_required", "Administrator access required");
+    assertThat(events(log).getLast().get("details").has("anyPath")).isFalse();
+  }
+
+  @Test
+  void aUsersReasonsAreCountedApart() {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    signedIn("alice");
+    for (int i = 0; i < 100; i++) denials.denied(request("/api/admin/x" + i), "role_required", "Administrator access required");
+    for (int i = 0; i < 3; i++) denials.denied(request("/api/entries/e" + i), "forbidden", "Access denied");
+
+    List<JsonNode> recorded = events(log);
+    assertThat(recorded).hasSize(AccessDenials.USER_PATHS + 1 + 3);
+    assertThat(recorded.subList(AccessDenials.USER_PATHS + 1, recorded.size())).allSatisfy(e -> {
+      assertThat(detail(e, "reasonCode")).isEqualTo("forbidden");
+      assertThat(e.get("details").has("anyPath")).isFalse();
+    });
+  }
+
+  /** P2-AUD-01: every /64 of a routed IPv6 prefix had its own window, so a /48 could write 65,536 events a minute. */
+  @Test
+  void theBlocksOfOneIpv6SiteShareAWindowAfterTheFirstFew() {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    for (int i = 0; i < 12_000; i++) {
+      denials.denied(request("/api/a", "2001:db8:7:" + Integer.toHexString(i) + "::1"), "csrf", "Missing request verification header");
+    }
+
+    assertThat(denials.openWindows()).isEqualTo(AccessDenials.BLOCKS_PER_48 + 1);
+    List<JsonNode> recorded = events(log);
+    assertThat(recorded).hasSize(AccessDenials.BLOCKS_PER_48 + 1);
+    assertThat(detail(recorded.get(0), "network")).isEqualTo("2001:db8:7:0:0:0:0:0/64");
+    assertThat(detail(recorded.getLast(), "network")).isEqualTo("2001:db8:7:0:0:0:0:0/48");
+    assertThat(recorded.getLast().get("details").has("anyAddress")).isFalse();
+
+    // Another site is not affected, and a block that has its own window is still counted there.
+    denials.denied(request("/api/a", "2001:db8:8:1::1"), "csrf", "Missing request verification header");
+    denials.denied(request("/api/a", "2001:db8:7:0::99"), "csrf", "Missing request verification header");
+    assertThat(events(log)).hasSize(AccessDenials.BLOCKS_PER_48 + 2);
+    assertThat(detail(events(log).getLast(), "network")).isEqualTo("2001:db8:8:1:0:0:0:0/64");
+
+    denials.closeWindows();
+    JsonNode site = events(log).stream().filter(e -> "2001:db8:7:0:0:0:0:0/48".equals(detail(e, "network")) && e.get("details").has("collapsed"))
+        .findFirst().orElseThrow();
+    assertThat(site.get("details").get("count").asInt()).isEqualTo(12_000 - AccessDenials.BLOCKS_PER_48 - 1);
+    assertThat(site.get("details").get("distinctNetworksCapped").asBoolean()).isTrue();
+    assertThat(AuditChainTest.MAPPER.readTree(detail(site, "networks"))).hasSize(AccessDenials.NETWORK_SAMPLES)
+        .first().extracting(JsonNode::asString).isEqualTo("2001:db8:7:10:0:0:0:0/64");
+    assertThat(denials.heldWindows()).isZero();
+  }
+
+  @Test
+  void theSitesOfOneIpv6ProviderShareAWindowToo() {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    for (int i = 0; i < 12_000; i++) {
+      denials.tokenRefused(request("/api/audit/events", "2001:db8:" + Integer.toHexString(i) + ":1::1"));
+    }
+    assertThat(denials.openWindows()).isEqualTo(AccessDenials.WINDOWS_PER_32 + 1);
+    List<JsonNode> recorded = events(log);
+    assertThat(recorded).hasSize(AccessDenials.WINDOWS_PER_32 + 1);
+    assertThat(detail(recorded.getLast(), "network")).isEqualTo("2001:db8:0:0:0:0:0:0/32");
+
+    // One site sending from many blocks is collapsed into the site first, inside the same bounds.
+    AccessDenials other = new AccessDenials(log);
+    for (int site = 0; site < 3; site++) {
+      for (int block = 0; block < 40; block++) {
+        other.tokenRefused(request("/api/audit/events", "2001:db9:" + site + ":" + Integer.toHexString(block) + "::1"));
+      }
+    }
+    // 16 blocks and the site's window, three times; all inside the provider's 64.
+    assertThat(other.openWindows()).isEqualTo(3 * (AccessDenials.BLOCKS_PER_48 + 1));
+  }
+
+  /** P2-AUD-01: with the map full, every other network vanished into a window that named only the first. */
+  @Test
+  void withTheMapFullTheSharedWindowStillNamesTheNetworks() {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    denials.maxWindows = 2;
+    denials.denied(request("/api/a", "10.0.1.1"), "csrf", "Access denied");
+    denials.denied(request("/api/a", "10.0.2.1"), "csrf", "Access denied");
+    denials.denied(request("/api/a", "10.0.3.1"), "csrf", "Access denied");
+    denials.denied(request("/api/probe", "203.0.113.9"), "csrf", "Access denied");
+    denials.denied(request("/api/probe", "2001:db8:5:6::1"), "csrf", "Access denied");
+    denials.closeWindows();
+
+    JsonNode shared = events(log).getLast();
+    assertThat(shared.get("details").get("anyAddress").asBoolean()).isTrue();
+    assertThat(shared.get("details").get("count").asInt()).isEqualTo(2);
+    assertThat(shared.get("details").get("distinctNetworks").asInt()).isEqualTo(3);
+    assertThat(AuditChainTest.MAPPER.readTree(detail(shared, "networks"))).extracting(JsonNode::asString)
+        .containsExactly("10.0.3.0/24", "203.0.113.0/24", "2001:db8:5:6:0:0:0:0/64");
+    assertThat(AuditChainTest.MAPPER.readTree(detail(shared, "paths"))).extracting(JsonNode::asString).containsExactly("/api/a", "/api/probe");
+  }
+
+  /** P2-SEC-03: a single sign-on refused before any identity was asserted wrote one event per request. */
+  @Test
+  void singleSignOnRefusalsWithoutAnIdentityAreCollapsed() {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    boolean first = denials.ssoRefused(request("/api/auth/sso/callback/oidc"), "oidc", "failed", "authorization_request_not_found", false);
+    boolean second = false;
+    for (int i = 0; i < 299; i++) {
+      second |= denials.ssoRefused(request("/api/auth/sso/callback/oidc"), "oidc", "failed", "made up " + i, false);
+    }
+    assertThat(first).isTrue();
+    assertThat(second).isFalse();
+    // Another reason code, method or network has its own window.
+    assertThat(denials.ssoRefused(request("/api/auth/sso/authorize/oidc"), "oidc", "consent_required", "The banner", true)).isTrue();
+    assertThat(denials.ssoRefused(request("/api/auth/sso/saml/acs/saml"), "saml", "failed", "invalid_response", false)).isTrue();
+    assertThat(denials.ssoRefused(request("/api/auth/sso/callback/oidc", "10.9.9.9"), "oidc", "failed", "x", false)).isTrue();
+
+    List<JsonNode> recorded = events(log);
+    assertThat(recorded).hasSize(4);
+    JsonNode failed = recorded.get(0);
+    assertThat(failed.get("action").asString()).isEqualTo("auth.login");
+    assertThat(failed.get("outcome").asString()).isEqualTo("failure");
+    assertThat(failed.get("reason").asString()).isEqualTo("authorization_request_not_found");
+    assertThat(detail(failed, "method")).isEqualTo("oidc");
+    assertThat(detail(failed, "reasonCode")).isEqualTo("failed");
+    assertThat(detail(failed, "network")).isEqualTo("10.1.2.0/24");
+    assertThat(recorded.get(1).get("outcome").asString()).isEqualTo("denied");
+    assertThat(detail(recorded.get(1), "reasonCode")).isEqualTo("consent_required");
+
+    denials.closeWindows();
+    JsonNode repeats = events(log).getLast();
+    assertThat(events(log)).hasSize(5);
+    assertThat(repeats.get("details").get("count").asInt()).isEqualTo(299);
+    assertThat(detail(repeats, "reasonCode")).isEqualTo("failed");
+    assertThat(repeats.get("outcome").asString()).isEqualTo("failure");
+  }
+
+  /** Requests on every side at once: the bounds hold, and every window leaves its groups when it closes. */
+  @Test
+  void theBoundsHoldUnderConcurrentDenials() throws Exception {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(8);
+    try {
+      List<java.util.concurrent.Future<?>> running = new ArrayList<>();
+      for (int t = 0; t < 8; t++) {
+        int thread = t;
+        running.add(pool.submit(() -> {
+          for (int i = 0; i < 2_000; i++) {
+            denials.denied(request("/api/a", "2001:db8:7:" + Integer.toHexString(thread * 2_000 + i) + "::1"), "csrf", "Access denied");
+            if (i % 250 == 0) denials.flush();
+          }
+        }));
+      }
+      for (java.util.concurrent.Future<?> f : running) f.get();
+    } finally {
+      pool.shutdownNow();
+    }
+    assertThat(denials.openWindows()).isEqualTo(AccessDenials.BLOCKS_PER_48 + 1);
+    assertThat(events(log)).hasSize(AccessDenials.BLOCKS_PER_48 + 1);
+    denials.closeWindows();
+    assertThat(denials.heldWindows()).isZero();
+    assertThat(denials.openWindows()).isZero();
+  }
 }

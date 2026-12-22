@@ -484,6 +484,7 @@ Existing claims (`existingClaim`) are never touched.
 | `web.livenessProbe`, `web.readinessProbe` | `GET /` on 8080 (HTTPS 8443 with `tls.enabled`) | |
 | `web.trustedProxies` | `[]` | addresses or CIDRs of the proxies in front of the web pods (the ingress controller's pod CIDR, a load balancer) whose `X-Forwarded-For` names the client (`WEB_TRUSTED_PROXIES`, for the web tier and the API); see [Notes](#notes) |
 | `web.signInLimitPerMinute` | `60` | sign-in requests (login, certificate, consent) per client address a minute that the web tier passes on (`WEB_SIGN_IN_LIMIT_PER_MINUTE`); `0` = no limit there. Keep it at least twice `server.login.rateLimitPerMinute` |
+| `web.ssoLimitPerMinute` | `1200` | single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute that the web tier passes on (`WEB_SSO_LIMIT_PER_MINUTE`); over it the browser is sent to the login page; `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` |
 | `api.*` / `web.*`: `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | empty | scheduling and metadata |
 | `api.*` / `web.*`: `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | anything else |
 

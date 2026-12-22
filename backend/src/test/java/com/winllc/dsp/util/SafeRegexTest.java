@@ -145,6 +145,123 @@ class SafeRegexTest {
     assertThatThrownBy(() -> legacy.matches("a".repeat(SafeRegex.MAX_INPUT_LENGTH + 1))).isInstanceOf(SafeRegex.InputTooLongException.class);
   }
 
+  /** P2-SEC-01, as reproduced: thirty negative lookbehinds nested in one another, 421 characters. */
+  static String nestedLookbehinds(int depth, int width) {
+    String p = "(?<!\\zb{0," + width + "})";
+    for (int k = 1; k < depth; k++) p = "(?<!" + p + "\\zb{0," + width + "})";
+    return p;
+  }
+
+  /**
+   * P2-SEC-01: a lookbehind tries every place it could start at, and reads nothing at any of them when
+   * its body fails on an assertion; one inside another multiplies the two loops. Neither the match
+   * budget nor a chart's budget stopped it: ten characters took 10.6 s, twelve more than a minute.
+   */
+  @Test
+  void lookbehindsThatLoopWithoutReadingAreRefused() {
+    String reproduced = nestedLookbehinds(30, 30) + "b";
+    assertThat(reproduced).hasSize(421);
+    refused(reproduced, "inside another lookaround");
+    refused(".*(?<!(?<!(?<!\\zb{0,1000})\\zb{0,1000})\\zb{0,1000})", "may differ by at most 31 characters");
+    refused(".*(?<!(?<!(?<!\\zb{0,3})\\zb{0,3})\\zb{0,3})", "inside another lookaround");
+    refused("(?<=(?<=a)b)c", "inside another lookaround");
+    refused("(?<!(?<!a))", "inside another lookaround");
+    // Through a lookahead, a group or a repeat too.
+    refused("(?=(?<=a)b)b", "inside another lookaround");
+    refused("(?<=a(?=b(?<!c)))", "inside another lookaround");
+    refused("(?!(?:x|(?:(?<=a)b){2}))", "inside another lookaround");
+    // Not nested: one loop of 1,001 places a position; 29 of them took 393 ms on 4,096 characters.
+    refused("(?<!\\zb{0,1000})b", "may differ by at most 31 characters");
+    refused("(?<=a{1,33})b", "matches 1 to 33");
+    refused("(?<=(?:ab|c{40})?)d", "matches 0 to 40");
+    // Java 21 accepts a lookbehind without a longest length, and then tries every earlier position.
+    refused("(?<=a+)b", "needs a longest length");
+    refused("(?<=a*)b", "needs a longest length");
+    refused("(?<!\\w{2,})b", "needs a longest length");
+    refused("(?<=\\X)b", "needs a longest length");
+    // Each within the limit, too many places together (3 x 32).
+    refused("(?<!\\zb{0,31})(?<!\\zc{0,31})(?<!\\zd{0,31})b", "too many lengths to try between them");
+    refused("(?<=a{0,20})".repeat(4) + "b", "too many lengths to try between them");
+  }
+
+  /** P2-SEC-01: lookbehinds of a fixed or nearly fixed length are what validation patterns use, and stay accepted. */
+  @Test
+  void ordinaryLookbehindsAreAccepted() {
+    for (String p : List.of("(?<!\\.)[a-z]+", "(?<=\\d{3})-", "(?<=^|,)\\w+", "(?<!https?://)www", "(?<=\\R)x", "(?<![A-Za-z0-9])\\d{4}(?![A-Za-z0-9])",
+        "(?<=a(?=b))b", "(?<=\\$)\\d+(?<!00)", "(?<=[A-Z]{2,5}-)\\d+", "(?:(?<=a)b)+", "(?<!\\zb{0,31})(?<!\\zc{0,31})b", "(?<=😀)x",
+        "(?<=a{1,3})b", "(?<!x)y", "(?<=(?:ab){0,10})d", "(?<=(?:ab|c)?)d")) {
+      SafeRegex re = SafeRegex.compile(p, false, false);
+      assertThat(re.pattern()).as(p).isNotEmpty();
+    }
+    assertThat(SafeRegex.compile("(?<=\\d{3})-(\\d+)", false, false).extract("555-1234")).isEqualTo("1234");
+    assertThat(SafeRegex.compile("(?<!\\.)[a-z]+", true, false).matches("abc")).isTrue();
+    assertThat(RegexCheck.width(RegexCheckAccess.parse("(?:ab|c{2,5})?\\R\\d"))).containsExactly(2, 8);
+  }
+
+  /**
+   * P2-SEC-01: what the accepted lookbehinds can still cost. The most places the rules allow (64),
+   * behind the most ways of matching nothing (16), on the longest value (4,096 characters), where
+   * nothing is read at all: bounded by the value's length, a few times the match budget at most.
+   */
+  @Test
+  void theMostLookbehindWorkAcceptedStaysBounded() {
+    String worst = "(?:|)(?:|)(?:|)(?:|)(?<!\\zb{0,31})(?<!\\zc{0,31})(?!)";
+    List<String> patterns = List.of(worst, "(?<!\\zb{0,31})(?<!\\zc{0,31})b", "(?:(?<!\\zb{0,31})a|(?<!\\zc{0,31})a)*b",
+        "(?:(?<=a{0,31})a){1000}(?<!\\zc{0,31})z");
+    String value = "a".repeat(SafeRegex.MAX_INPUT_LENGTH);
+    for (String p : patterns) {
+      SafeRegex found = SafeRegex.compile(p, false, false);
+      SafeRegex whole = SafeRegex.compile(p, true, false);
+      long[] nanos = new long[1];
+      assertTimeoutPreemptively(Duration.ofSeconds(2), () -> {
+        long start = System.nanoTime();
+        try {
+          found.extract(value);
+          whole.matches(value);
+        } catch (SafeRegex.LimitException expected) {
+          // Stopped by the budget: it ended.
+        }
+        nanos[0] = System.nanoTime() - start;
+      }, p);
+      System.out.printf("SafeRegexTest: %s on %d characters: %d ms%n", p, value.length(), nanos[0] / 1_000_000);
+    }
+  }
+
+  /**
+   * P2-SEC-01: a stored pattern the checks refuse was run as written. One whose lookbehind no budget
+   * stops is not run at all, and neither is one the checks can't read that has a lookbehind.
+   */
+  @Test
+  void storedPatternsNoBudgetStopsAreNotRun() {
+    String reproduced = nestedLookbehinds(30, 30) + "b";
+    assertTimeoutPreemptively(Duration.ofSeconds(1), () -> {
+      assertThatThrownBy(() -> SafeRegex.compileStored(reproduced, true, false)).isInstanceOf(SafeRegex.NotRunException.class)
+          .hasMessageContaining("inside another lookaround");
+    });
+    assertThat(SafeRegex.storedProblem(reproduced)).contains("inside another lookaround");
+    assertThat(SafeRegex.storedProblem("(?<=a+)b")).contains("needs a longest length");
+    // The checks don't read back-references or the comments flag: with a lookbehind, such a pattern can't be told from a hostile one.
+    for (String p : List.of("(a)\\1" + nestedLookbehinds(30, 30), "(?x) (?< ! (?< ! \\z b{0,30} ) \\z b{0,30} ) b", "(?x)(?<#c\n!(?<=a+)b)c", "(a)\\1(?<!x)")) {
+      assertThatThrownBy(() -> SafeRegex.compileStored(p, false, false)).as(p).isInstanceOf(SafeRegex.NotRunException.class)
+          .hasMessageContaining("has a lookbehind and can't be checked");
+      assertThat(SafeRegex.storedProblem(p)).as(p).contains("can't be checked");
+    }
+    // Without a lookbehind, as before: used as written, with the budget.
+    for (String p : List.of("(\\w*)+", "(a)\\1", "(?x) a b", "(?<n>a)\\k<n>", "[a-z&&[^b]]+")) {
+      assertThat(SafeRegex.storedProblem(p)).as(p).isNull();
+      assertThat(SafeRegex.compileStored(p, false, false).pattern()).as(p).isEqualTo(p);
+    }
+    // One Java can't compile is an invalid pattern, as before, with or without a lookbehind.
+    for (String p : List.of("(", "(?<=a(", "(?<!a)[")) {
+      assertThatThrownBy(() -> SafeRegex.compileStored(p, false, false)).as(p).isNotInstanceOf(SafeRegex.NotRunException.class)
+          .hasMessageContaining("Invalid pattern");
+      assertThat(SafeRegex.storedProblem(p)).as(p).isNull();
+    }
+    assertThat(SafeRegex.storedProblem("[A-Z]{2}\\d{4}")).isNull();
+    assertThat(SafeRegex.storedProblem("(?<!\\.)[a-z]+")).isNull();
+    assertThat(SafeRegex.storedProblem(null)).isNull();
+  }
+
   private static void refused(String pattern, String message) {
     assertTimeoutPreemptively(Duration.ofSeconds(1), () -> {
       assertThatThrownBy(() -> SafeRegex.compile(pattern, false, false)).as(pattern)

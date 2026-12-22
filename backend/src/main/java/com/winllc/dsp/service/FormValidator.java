@@ -97,7 +97,7 @@ public final class FormValidator {
 
   private static final Pattern NUMBER = Pattern.compile("^-?\\d+(\\.\\d+)?$");
   /** Compiled field patterns by pattern text (a field's pattern is checked against every value written). */
-  private static final Map<String, SafeRegex> PATTERNS = new ConcurrentHashMap<>();
+  private static final Map<String, java.util.Optional<SafeRegex>> PATTERNS = new ConcurrentHashMap<>();
   private static final int MAX_PATTERNS = 512;
 
   /** Trim, drop blanks and duplicates. Accepts a string, a list or null. */
@@ -174,12 +174,13 @@ public final class FormValidator {
       if (field.pattern() != null && !field.pattern().isEmpty()) {
         SafeRegex p;
         try {
-          p = fieldPattern(field.pattern());
+          p = fieldPattern(field.pattern()).orElse(null);
         } catch (IllegalArgumentException e) {
           return label + " has an invalid validation pattern";
         }
         try {
-          if (!p.matches(v)) return "\"" + v + "\" does not match the required format for " + label;
+          // No pattern: one that is not run (SafeRegex.NotRunException); the field is then not checked against it.
+          if (p != null && !p.matches(v)) return "\"" + v + "\" does not match the required format for " + label;
         } catch (SafeRegex.InputTooLongException e) {
           return label + " is too long to check against its required format";
         } catch (SafeRegex.LimitException e) {
@@ -192,12 +193,18 @@ public final class FormValidator {
 
   /**
    * A field's pattern, anchored and compiled once. Patterns saved before the checks of
-   * {@link SafeRegex#compile} existed still work ({@link SafeRegex#compileStored}).
+   * {@link SafeRegex#compile} existed still work ({@link SafeRegex#compileStored}), except those
+   * no time limit could stop: such a pattern is not run (empty), and the form editor, the log and
+   * the startup notices ({@code StoredPatternNotices}) say so.
    */
-  private static SafeRegex fieldPattern(String pattern) {
-    SafeRegex r = PATTERNS.get(pattern);
+  private static java.util.Optional<SafeRegex> fieldPattern(String pattern) {
+    java.util.Optional<SafeRegex> r = PATTERNS.get(pattern);
     if (r != null) return r;
-    r = SafeRegex.compileStored(pattern, true, false);
+    try {
+      r = java.util.Optional.of(SafeRegex.compileStored(pattern, true, false));
+    } catch (SafeRegex.NotRunException e) {
+      r = java.util.Optional.empty();
+    }
     if (PATTERNS.size() >= MAX_PATTERNS) PATTERNS.clear();
     PATTERNS.put(pattern, r);
     return r;

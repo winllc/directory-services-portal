@@ -21,6 +21,10 @@ map $http_x_forwarded_proto $dsp_forwarded_proto {
 # is refused here, before the API's own per-address limit (LOGIN_RATE_LIMIT_PER_MINUTE).
 ${DSP_SIGN_IN_ZONE}
 
+# Single sign-on requests per client address (WEB_SSO_LIMIT_PER_MINUTE, see entrypoint.sh), the
+# same way: before the API's own limit on starts and returns (SSO_START_LIMIT_PER_MINUTE).
+${DSP_SSO_ZONE}
+
 # Hashed build files (/assets/*) never change, whatever the version: cached for a year and not
 # revalidated (immutable). Sent with successful answers only, so a missing file (a 404 during an
 # update) is not cached. Empty, as for every other path: no header from here.
@@ -105,6 +109,14 @@ server {
             set $api_upstream ${API_URL};
             proxy_pass $api_upstream;
         }
+        # Single sign-on (starts, returns from the provider, the SAML endpoints): anyone can
+        # send these without signing in, so they have a per-address limit of their own.
+        location ~ ^/api/auth/sso/ {
+            ${DSP_SSO_LIMIT}
+            error_page 429 = @dsp_sso_limited;
+            set $api_upstream ${API_URL};
+            proxy_pass $api_upstream;
+        }
     }
 
     # What a browser gets when the limit refuses a sign-in: the API's error format, so the login
@@ -112,6 +124,14 @@ server {
     location @dsp_sign_in_limited {
         default_type application/json;
         return 429 '{"error":"Too many sign-in attempts from this address. Wait a minute, then try again.","code":"rate_limited"}';
+    }
+
+    # The browser is on its way to or from the identity provider: back to the login page, which
+    # says to wait, as the API answers its own limit. Relative, so the address the browser used
+    # stays whatever proxy is in front.
+    location @dsp_sso_limited {
+        absolute_redirect off;
+        return 302 /login?sso_error=busy;
     }
 
     # Hashed build assets: cached for a year by the Cache-Control header above.

@@ -145,6 +145,30 @@ class SsoSamlTest extends ApiTestSupport {
     assertThat(status(mvc.perform(get("/api/auth/sso/saml/logout")).andReturn())).isEqualTo(404);
   }
 
+  /** P2-SEC-03: the assertion consumer takes a cross-site post from anyone; each made-up one wrote an audit event. */
+  @Test
+  void madeUpResponsesAreRecordedOncePerNetworkAndCounted() throws Exception {
+    for (int i = 0; i < 120; i++) {
+      var req = post("/api/auth/sso/saml/acs/saml").param("SAMLResponse", Base64.getEncoder().encodeToString(("<nothing n='" + i + "'/>").getBytes(StandardCharsets.UTF_8)))
+          .with(r -> {
+            r.setRemoteAddr("198.51.101.9");
+            return r;
+          });
+      assertThat(mvc.perform(req).andReturn().getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=failed");
+    }
+    Client admin = login("admin");
+    long recorded = 0;
+    for (var e : body(admin.get("/api/admin/audit?pageSize=100&action=auth.login")).get("events")) {
+      var d = e.get("details");
+      if (d != null && d.has("network") && "198.51.101.0/24".equals(d.get("network").asString())) {
+        recorded++;
+        assertThat(d.get("method").asString()).isEqualTo("saml");
+        assertThat(d.get("reasonCode").asString()).isEqualTo("failed");
+      }
+    }
+    assertThat(recorded).isEqualTo(1);
+  }
+
   @Test
   void refusesResponsesThatDoNotCheckOut() throws Exception {
     Started unsigned = start();

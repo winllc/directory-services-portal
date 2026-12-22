@@ -22,7 +22,8 @@ import org.springframework.stereotype.Component;
  *   <li>{@link #acquire}: per API token, in each API replica's memory: with several replicas behind
  *       a load balancer, a token can make up to its limit on each of them.
  *   <li>{@link #acquireShared}: per client address, for failed token attempts ({@code bad-token:}
- *       keys) and single sign-on starts ({@code sso-start:} keys). With the shared database the
+ *       keys), single sign-on starts ({@code sso-start:} keys) and returns from the provider
+ *       ({@code sso-return:} keys). With the shared database the
  *       buckets are in {@code dsp_rate_limit}, so the limit holds across replicas; alone (or while
  *       the database can't be reached) in memory. A key the database refuses is then refused in
  *       this replica's memory until its bucket has a token again, without asking the database:

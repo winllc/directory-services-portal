@@ -87,6 +87,9 @@ spec:
             # Sign-in requests per client address a minute (web.signInLimitPerMinute; 0 = no limit).
             - name: WEB_SIGN_IN_LIMIT_PER_MINUTE
               value: {{ include "dsp.str" $v.web.signInLimitPerMinute | quote }}
+            # Single sign-on requests per client address a minute (web.ssoLimitPerMinute; 0 = no limit).
+            - name: WEB_SSO_LIMIT_PER_MINUTE
+              value: {{ include "dsp.str" $v.web.ssoLimitPerMinute | quote }}
             {{- if $v.tls.enabled }}
             # HTTPS on 8443 with optional client certificates; 8080 redirects to HTTPS.
             - name: NGINX_ENVSUBST_TEMPLATE_DIR

@@ -82,6 +82,8 @@ services:
       WEB_TRUSTED_PROXIES: ${WEB_TRUSTED_PROXIES:-}
       # Sign-in requests per client address a minute passed to the API (0 = no limit here).
       WEB_SIGN_IN_LIMIT_PER_MINUTE: ${WEB_SIGN_IN_LIMIT_PER_MINUTE:-60}
+      # Single sign-on requests (/api/auth/sso/) per client address a minute passed to the API (0 = no limit here).
+      WEB_SSO_LIMIT_PER_MINUTE: ${WEB_SSO_LIMIT_PER_MINUTE:-1200}
     expose:
       - "8080"
     # >>> published port: plain HTTP on the host, on WEB_BIND from .env (every interface for an .env

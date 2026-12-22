@@ -162,6 +162,10 @@ portal:
     max-issues: ${ANALYSIS_MAX_ISSUES:50000}
     # Metrics that take longer than this continue in the background and notify when ready.
     wait-millis: ${METRICS_WAIT_MILLIS:2000}
+    # What one request's charts may keep in memory together while a directory is read (an
+    # estimate, in MB). 0: a quarter of the heap, shared by the chart jobs that can run at once
+    # (72 MB with the packaged 1,152 MB heap and 4 threads). A chart past it fails with a message.
+    job-memory-mb: ${METRICS_JOB_MEMORY_MB:0}
   # Background computations: analyses always, metrics when they outlast wait-millis.
   jobs:
     metrics-threads: ${JOBS_METRICS_THREADS:4}

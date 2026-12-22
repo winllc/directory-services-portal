@@ -392,7 +392,7 @@ public class GroupService {
   }
 
   private AccessRequests.Request mirror(AccessRequests.Request r, GovernanceClient.Remote remote) {
-    String note = remote.detail() == null || remote.detail().isBlank() ? null : remote.detail();
+    String note = remote.detail() == null || remote.detail().isBlank() ? null : withoutControls(remote.detail());
     try {
       return switch (remote.state()) {
         case "completed" -> requests.close(r.id(), AccessRequests.APPROVED, "governance", "Governance", note);
@@ -1315,6 +1315,41 @@ public class GroupService {
   // Joining and leaving
   // ---------------------------------------------------------------------------
 
+  /** A control character other than a tab or a line break: nothing a person types, and not every store holds them (U+0000). */
+  private static boolean control(char c) {
+    return Character.isISOControl(c) && c != '\t' && c != '\n' && c != '\r';
+  }
+
+  /**
+   * A reason or a note as text. A vertical tab or a form feed becomes a line break (office
+   * applications paste one for a line break within a paragraph); other control characters are
+   * refused.
+   */
+  private static String plainText(String field, String value) {
+    if (value == null) return null;
+    String text = value.indexOf('\u000B') < 0 && value.indexOf('\f') < 0 ? value : value.replace('\u000B', '\n').replace('\f', '\n');
+    for (int i = 0; i < text.length(); i++) {
+      if (control(text.charAt(i))) {
+        throw ApiException.badRequest("The " + field + " contains a character that is not accepted", Map.of(field, "Control characters are not accepted"));
+      }
+    }
+    return text;
+  }
+
+  /** Text from another system (the governance console's detail), without its control characters. */
+  static String withoutControls(String value) {
+    StringBuilder out = null;
+    for (int i = 0; i < value.length(); i++) {
+      char c = value.charAt(i);
+      if (control(c)) {
+        if (out == null) out = new StringBuilder(value.length()).append(value, 0, i);
+      } else if (out != null) {
+        out.append(c);
+      }
+    }
+    return out == null ? value : out.toString();
+  }
+
   /** Asks to join a group (it must take requests, and the user mustn't be a member already). */
   public AccessRequests.Request request(SessionUser user, String definitionId, String dn, String reason) {
     return request(user, definitionId, dn, reason, null);
@@ -1324,7 +1359,9 @@ public class GroupService {
   public AccessRequests.Request request(SessionUser user, String definitionId, String dn, String reason, String until) {
     DirectoryDefinition def = definition(user, definitionId);
     GroupAccess settings = def.groups();
-    String why = reason == null || reason.isBlank() ? null : reason.trim();
+    // Before trim(), which would take such characters off the ends and leave "" for a reason.
+    String given = plainText("reason", reason);
+    String why = given == null || given.isBlank() ? null : given.trim();
     if (why != null && why.length() > MAX_REASON) throw ApiException.badRequest("The reason is too long", Map.of("reason", "At most " + MAX_REASON + " characters"));
     if (why == null && settings.requireReason()) throw ApiException.badRequest("Say why you need access", Map.of("reason", "Required"));
     LocalDate ends = endDate(def, until, today());
@@ -1544,7 +1581,8 @@ public class GroupService {
       String link = r.governed() ? governance.properties().requestLink(r.governanceId()) : governance.properties().requestLink("");
       throw new ApiException(HttpStatus.CONFLICT, "Requests for this group are decided in the governance portal: " + link);
     }
-    String why = note == null || note.isBlank() ? null : note.trim();
+    String given = plainText("note", note);
+    String why = given == null || given.isBlank() ? null : given.trim();
     if (why != null && why.length() > MAX_REASON) throw ApiException.badRequest("The note is too long", Map.of("note", "At most " + MAX_REASON + " characters"));
     DirectoryDefinition def = managedDefinition(user, r.definitionId());
     // Refused before the request is closed: it stays open for an administrator to decide.

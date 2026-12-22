@@ -47,6 +47,7 @@ import tools.jackson.core.type.TypeReference;
 class SharedAccessRequestsTest extends ApiTestSupport {
   static final String DOCUMENT = "group-access-requests";
   static final String IMPORTED = "group-access-requests-imported";
+  static final String NOT_IMPORTED = "group-access-requests-not-imported";
   static final String ENGINEERING = "cn=engineering,ou=groups," + B;
   static final String SALES = "cn=sales,ou=groups," + B;
   static final String SALES_EMEA = "cn=sales-emea,ou=groups," + B;
@@ -65,7 +66,8 @@ class SharedAccessRequestsTest extends ApiTestSupport {
   @BeforeEach
   void noRequests() {
     requests.clear();
-    jdbc.update("DELETE FROM dsp_document WHERE name IN (?, ?)", DOCUMENT, IMPORTED);
+    jdbc.update("DELETE FROM dsp_document WHERE name IN (?, ?, ?)", DOCUMENT, IMPORTED, NOT_IMPORTED);
+    requests.importAtNextRead();
   }
 
   /** Another replica: the same database, its own id. */
@@ -193,6 +195,92 @@ class SharedAccessRequestsTest extends ApiTestSupport {
         null, null, null, null);
     documents.put(DOCUMENT, mapper.writeValueAsString(List.of(itsCopy)));
     assertThat(requests.find(mine.id())).isEqualTo(mine);
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+  }
+
+  /**
+   * P2-GRP-03: an older release took a reason with U+0000 in it (legal in the JSON document);
+   * PostgreSQL takes it in no text column. Before: the import failed and the portal did not start.
+   */
+  @Test
+  void aStoredRequestWithACharacterTheDatabaseRefusesIsImportedWithoutIt() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Request good = stored("req-good", "dave", ENGINEERING, AccessRequests.PENDING, now.minusSeconds(60), null);
+    Request poisoned = new Request("req-nul", "def-groups", SALES, "sales", "default:erin", person("erin"), "Erin\u0000 Evans", person("erin"),
+        "please\u0000 now", AccessRequests.REJECTED, now.minusSeconds(30).toString(), now.toString(), "default:carol", "Carol Chen",
+        "no\u0000 budget", null, null, null, null, null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(good, poisoned)));
+    assertThat(documents.get(DOCUMENT).content()).contains("\\u0000");
+
+    AccessRequests started = onOtherReplica();
+    assertThat(started.list()).extracting(Request::id).containsExactly("req-nul", "req-good");
+    Request imported = started.find("req-nul");
+    assertThat(imported.reason()).isEqualTo("please now");
+    assertThat(imported.note()).isEqualTo("no budget");
+    assertThat(imported.requesterName()).isEqualTo("Erin Evans");
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+    assertThat(documents.get(NOT_IMPORTED).exists()).isFalse();
+
+    // The same in what this release writes: a console's id or state, a directory's name.
+    Request mine = ask(requests, "frank", SALES, 10);
+    assertThat(requests.mirror(mine.id(), "in\u0000review").governanceState()).isEqualTo("inreview");
+    assertThat(requests.close(mine.id(), AccessRequests.REJECTED, "default:carol", "Carol\u0000 Chen", "not\u0000 now").note())
+        .isEqualTo("not\u0000 now");
+    assertThat(requests.find(mine.id()).note()).isEqualTo("not now");
+    assertThat(requests.find(mine.id()).decidedByName()).isEqualTo("Carol Chen");
+    // No request has such an id: not found, where the database refused the question.
+    assertThat(requests.find("req\u0000-good")).isNull();
+  }
+
+  /** One request the table cannot take (too long an id, a date nobody can read) is left out and kept; the others are imported. */
+  @Test
+  void aRequestTheTableCannotTakeIsLeftOutAndKeptAndTheOthersAreImported() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Request first = stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now.minusSeconds(120), null);
+    Request tooLong = stored("x".repeat(150), "erin", SALES, AccessRequests.PENDING, now.minusSeconds(90), null);
+    Request noDate = new Request("req-3", "def-groups", SALES, "sales", "default:frank", person("frank"), "frank", person("frank"), null,
+        AccessRequests.PENDING, "yesterday", null, null, null, null, null, null, null, null, null);
+    Request last = stored("req-4", "george", SALES, AccessRequests.PENDING, now, null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(first, tooLong, noDate, last)));
+
+    AccessRequests started = onOtherReplica();
+    assertThat(started.list()).containsExactly(last, first);
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+    assertThat(mapper.readValue(documents.get(NOT_IMPORTED).content(), new TypeReference<List<Request>>() {}))
+        .containsExactlyInAnyOrder(tooLong, noDate);
+
+    // Written again by a replica on the older release: still one copy of each is kept, and the rest is imported.
+    Request later = stored("req-5", "dave", SALES, AccessRequests.PENDING, now.plusSeconds(1), null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(tooLong, later)));
+    assertThat(requests.pending()).containsExactly(later, last, first);
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+    assertThat(mapper.readValue(documents.get(NOT_IMPORTED).content(), new TypeReference<List<Request>>() {}))
+        .containsExactlyInAnyOrder(tooLong, noDate);
+  }
+
+  /** An import that fails as a whole (the database, not a row) leaves the document, and the portal starts; it is tried again later. */
+  @Test
+  void anImportThatFailsDoesNotStopTheStartAndIsTriedAgain() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Request waiting = stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now, null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(waiting)));
+    jdbc.execute("CREATE FUNCTION dsp_test_refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'not now'; END $$ LANGUAGE plpgsql");
+    jdbc.execute("CREATE TRIGGER dsp_test_refuse BEFORE INSERT ON dsp_access_request FOR EACH ROW EXECUTE FUNCTION dsp_test_refuse()");
+    AccessRequests started;
+    try {
+      started = onOtherReplica();
+      assertThat(started.list()).isEmpty();
+      assertThat(documents.get(DOCUMENT).exists()).isTrue();
+      assertThat(documents.get(NOT_IMPORTED).exists()).isFalse();
+    } finally {
+      jdbc.execute("DROP TRIGGER dsp_test_refuse ON dsp_access_request");
+      jdbc.execute("DROP FUNCTION dsp_test_refuse()");
+    }
+    // Not at every read: a document that can't be imported is tried again a minute later.
+    assertThat(started.list()).isEmpty();
+    assertThat(documents.get(DOCUMENT).exists()).isTrue();
+    started.importAtNextRead();
+    assertThat(started.list()).containsExactly(waiting);
     assertThat(documents.get(DOCUMENT).exists()).isFalse();
   }
 

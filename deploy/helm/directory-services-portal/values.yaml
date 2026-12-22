@@ -222,6 +222,11 @@ web:
   # a minute that the web tier passes to the API; 0 = no limit here. Keep it at least twice
   # server.login.rateLimitPerMinute, so the API (which audits refusals) normally answers first.
   signInLimitPerMinute: 60
+  # WEB_SSO_LIMIT_PER_MINUTE: single sign-on requests (/api/auth/sso/: starts, returns from the
+  # provider, the SAML endpoints) per client address a minute that the web tier passes to the API;
+  # 0 = no limit here. Keep it at least twice SSO_START_LIMIT_PER_MINUTE (600 unless set through
+  # server.env), so the API (which audits refusals) normally answers first.
+  ssoLimitPerMinute: 1200
 
   extraEnv: []
   extraEnvFrom: []

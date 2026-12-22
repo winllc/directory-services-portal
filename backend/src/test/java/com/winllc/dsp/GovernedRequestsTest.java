@@ -59,6 +59,8 @@ class GovernedRequestsTest extends ApiTestSupport {
   final List<String> keys = new CopyOnWriteArrayList<>();
   final AtomicReference<String> remoteState = new AtomicReference<>("pending_approval");
   final AtomicInteger submitStatus = new AtomicInteger(200);
+  /** The detail the console gives with a request's state, as JSON text (escapes and all). */
+  final AtomicReference<String> remoteDetail = new AtomicReference<>("");
   /** The console forgot g-1 (it answers "not found" for it). */
   final AtomicBoolean forgot = new AtomicBoolean();
   /** Not the console at all: every path is "not found" (a wrong address). */
@@ -103,7 +105,7 @@ class GovernedRequestsTest extends ApiTestSupport {
         status = submitStatus.get();
         answer = status == 200 ? "{\"id\":\"g-1\",\"state\":\"pending_approval\"}" : "{\"error\":\"invalid\",\"message\":\"Not now\"}";
       } else if (path.equals("/api/v1/governance/requests/g-1/state") && !forgot.get()) {
-        answer = "{\"id\":\"g-1\",\"state\":\"" + remoteState.get() + "\",\"detail\":\"\"}";
+        answer = "{\"id\":\"g-1\",\"state\":\"" + remoteState.get() + "\",\"detail\":\"" + remoteDetail.get() + "\"}";
       } else {
         status = 404;
         answer = "{\"error\":\"not_found\",\"message\":\"no such request\"}";
@@ -169,6 +171,18 @@ class GovernedRequestsTest extends ApiTestSupport {
     submitStatus.set(200);
     asked(dave, SALES);
     assertThat(requests.list()).hasSize(1);
+  }
+
+  /** P2-GRP-03: the console's detail becomes the note; control characters in it are dropped (U+0000 stopped the refresh with the shared database). */
+  @Test
+  void theConsolesDetailLosesItsControlCharacters() throws Exception {
+    startConsole();
+    String id = asked(login("dave"), SALES);
+    remoteState.set("rejected");
+    remoteDetail.set("No budget\\u0000\\u0007 this quarter.\\nAsk again\\tin May\\u009b");
+    assertThat(jobs.refreshRequests(Instant.now())).isEqualTo(1);
+    assertThat(requests.find(id).status()).isEqualTo(AccessRequests.REJECTED);
+    assertThat(requests.find(id).note()).isEqualTo("No budget this quarter.\nAsk again\tin May");
   }
 
   @Test

@@ -740,7 +740,10 @@ seconds after its check ends, so a hung directory never holds the probe past its
   shows whether the user is a member, owns it or has asked to join. Looking groups up needs no
   grant on the definition: users see names, descriptions and owners, but only owners see members.
 - **Request access** with a reason (optional, or required per directory). **My requests** lists
-  the user's requests with their answers. An open request can be withdrawn.
+  the user's requests with their answers. An open request can be withdrawn. A reason, and an
+  owner's note with a decision, is text of at most 1,000 characters: tabs and line breaks are
+  kept (a vertical tab or form feed, which office applications paste for a line break, becomes
+  one), other control characters are refused (`400`).
 - **Requests expire**, when the directory sets a number of days (off by default): an open request
   nobody answered in that time is closed as *expired*. The requester sees that it expired, and
   after how many days, and can ask again. A job checks every 15 minutes; with several API
@@ -1011,13 +1014,23 @@ error on its own; the dashboard's other charts are unaffected.
 - User-supplied regular expressions run with a time budget (50 ms per value, 2 s per chart), so
   a pathological pattern fails that chart instead of tying up the server. Patterns the budget
   can't stop are refused when they are entered: counts above 1000, a repeated part that can match
-  nothing (such as `(a*)+`), and back-references. Values longer than 4096 characters are not
-  matched.
+  nothing (such as `(a*)+`), back-references, a lookbehind inside another lookaround, and a
+  lookbehind whose longest and shortest match differ by more than 31 characters or that has no
+  longest match (`(?<=a+)`; write `(?<=a{1,8})`). A lookbehind of a fixed length, such as
+  `(?<!\.)` or `(?<=\d{3})`, is accepted. Values longer than 4096 characters are not matched.
 - At most `METRICS_MAX_ENTRIES` entries are read per directory; larger results are marked as
   partial.
 - A breakdown tells apart at most 20,000 distinct values; values first seen after that are
   counted under "Other" (shown as, say, "Other (19995+)") and the chart says so. An "over time"
   chart shows at most its last 1000 periods; a running total still includes earlier entries.
+- A split breakdown keeps at most 200,000 combinations of value and split value apart, and
+  10,000 of one entry (a group with thousands of members, split by its members); the rest are
+  counted under "Other" and the chart says so. What the charts of one request keep in memory
+  while a directory is read is limited too: a quarter of the heap shared by the chart threads
+  (72 MB with the packaged heap), or `METRICS_JOB_MEMORY_MB`. A chart that would pass it fails
+  with "This chart has more distinct values than one request may keep in memory" and the
+  others finish. Charts that differ only in how many values they show, their order, or whether
+  entries without a value are shown are counted once.
 
 ### Data analysis
 *Admin → Data analysis*
@@ -1329,8 +1342,8 @@ Splunk or any SIEM.
 
 | Category | Actions |
 |---|---|
-| authentication | `auth.login` (success or failure; `details.method` `password` or `x509`, the attempted user name or certificate subject, serial and issuer, and the reason on failure; attempts `LOGIN_RATE_LIMIT_PER_MINUTE` refused are one failure per network block and minute, with `details.count`), `auth.logout`, `auth.lockout` (`LOGIN_MAX_FAILURES` failures within `LOGIN_LOCKOUT_WINDOW`, by default 8 in 15 minutes; severity alert), `auth.session-expired` (reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`, see [Sessions](#sessions)), `auth.consent-acknowledged` (see [Notice and consent banner](#notice-and-consent-banner)), `auth.password-changed` / `auth.password-reset` (a password attribute changed through *My profile* / by an administrator) |
-| authorization | `access.denied` for every 403: role refused, `license_required`, `license_read_only`, `feature_not_licensed`, CSRF header missing, the portal's own permission checks (method, path, reason code). Identical denials within 60 s are folded into one more event with `details.count`: for a signed-in user, the same path and reason; for anonymous requests, the same reason from the same network block (`details.network`, the /24 or /64) whatever the path, with a sample in `details.paths` and `details.distinctPaths` |
+| authentication | `auth.login` (success or failure; `details.method` `password` or `x509`, the attempted user name or certificate subject, serial and issuer, and the reason on failure; attempts `LOGIN_RATE_LIMIT_PER_MINUTE` refused are one failure per network block and minute, with `details.count`; for single sign-on `details.method` is `oidc` or `saml` with `details.reasonCode`, and a refusal before any identity was asserted (a return that matches no sign-on of that browser, a response that can't be read, the banner not acknowledged, the per-address limit `busy`) is likewise one event per network block, method and reason code a minute, then a count), `auth.logout`, `auth.lockout` (`LOGIN_MAX_FAILURES` failures within `LOGIN_LOCKOUT_WINDOW`, by default 8 in 15 minutes; severity alert), `auth.session-expired` (reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`, see [Sessions](#sessions)), `auth.consent-acknowledged` (see [Notice and consent banner](#notice-and-consent-banner)), `auth.password-changed` / `auth.password-reset` (a password attribute changed through *My profile* / by an administrator) |
+| authorization | `access.denied` for every 403: role refused, `license_required`, `license_read_only`, `feature_not_licensed`, CSRF header missing, the portal's own permission checks (method, path, reason code). Identical denials within 60 s are folded into one more event with `details.count`: for a signed-in user, the same path and reason, for the user's first 8 paths of a reason in the minute; the paths after those share one event (`details.anyPath`); for anonymous requests, the same reason from the same network block (`details.network`, the /24 or /64) whatever the path. An event that stands for several paths has a sample in `details.paths` and `details.distinctPaths`. One IPv6 site (/48) has at most 16 of its /64 blocks recorded apart in a minute and one provider allocation (/32) at most 64; the blocks after those are folded into the /48, then the /32, which `details.network` then names, with a sample of the blocks in `details.networks` and `details.distinctNetworks`. The refused sign-ins below are folded the same way |
 | account | `grant.save`, `grant.revoke`: permissions on directories for users and groups |
 | data | `entry.create`, `entry.update`, `entry.self_update`, `entry.delete` (each changed attribute as `<attribute>.old` / `.new`; a delete keeps every attribute the entry held, on its form or not, with secrets as `[redacted]` and binary values such as `jpegPhoto` in base64; a rename records `previousDn`; an update whose rename the directory refused after its other changes were made is recorded as what was done, with `partial`; like every detail, each attribute's values are cut at 1,000 characters), `form.*`, `definition.*`, `schema.import`, `schema.attribute_type.*`, `schema.object_class.*`, `analysis.export` and `data.exported` (findings CSV, schema export) |
 | configuration | `dashboard.*`, `analysis.create` / `update` / `delete` |
@@ -1594,7 +1607,7 @@ make a user an administrator **only** when one of them is listed in `SSO_*_ADMIN
 |---|---|---|
 | `PORTAL_PUBLIC_URL` | | the address users open, e.g. `https://portal.example.com`: redirect URI, SAML entity id and ACS are built from it, never from the request's `Host`. **Required for SAML** (unless `SSO_SAML_ENTITY_ID` is set), recommended for OIDC. Give the web tier `PUBLIC_HOST` (its host[:port]) too |
 | `SSO_IDP_ADMIN_SESSION_LIFETIME` | `1h` | a session whose administrator rights come only from the provider's groups ends this long after sign-in (the provider is asked again then) |
-| `SSO_START_LIMIT_PER_MINUTE` | `600` | sign-ons one client address may start per minute (across replicas with the shared database, else per API replica; the address as resolved with `SERVER_FORWARD_HEADERS_STRATEGY`). Each start keeps a sign-in request for 5 minutes; more are sent back to `/login?sso_error=busy` with `Retry-After`. IPv6 clients are counted by their /64. Behind a proxy in front of the web tier that is not in `WEB_TRUSTED_PROXIES`, every user has the proxy's address and all share this limit (a startup WARN while single sign-on is on and `WEB_TRUSTED_PROXIES` is unset) |
+| `SSO_START_LIMIT_PER_MINUTE` | `600` | sign-ons one client address may start per minute (across replicas with the shared database, else per API replica; the address as resolved with `SERVER_FORWARD_HEADERS_STRATEGY`). Each start keeps a sign-in request for 5 minutes; more are sent back to `/login?sso_error=busy` with `Retry-After`. The same number limits how often an address may return from the provider (the OIDC callback and the SAML assertion consumer, which anyone can send made-up answers to), counted apart from its starts; the limit is checked before the consent banner and before anything is looked up, and its refusals are audited, collapsed like the other refusals anyone can cause (see [Audit logging](#audit-logging)). IPv6 clients are counted by their /64. Behind a proxy in front of the web tier that is not in `WEB_TRUSTED_PROXIES`, every user has the proxy's address and all share this limit (a startup WARN while single sign-on is on and `WEB_TRUSTED_PROXIES` is unset) |
 | `SSO_MAX_PENDING_REQUESTS` | `10000` | sign-in requests in flight kept at most, in memory or in the shared database (expired ones are deleted every minute). When full, the oldest request of the client address (IPv6: /64) holding the most is dropped to make room, so one client starting sign-ons in bulk displaces its own requests, not other users'. No start is refused for room |
 | `SSO_OIDC_ISSUER_URI` | | the issuer; `https://` (http only for localhost). Its discovery document must name the same issuer |
 | `SSO_OIDC_CLIENT_ID` | | with the issuer, turns OpenID Connect on |
@@ -1804,6 +1817,15 @@ upgrades its tables itself (Flyway, `backend/src/main/resources/db/migration`; t
   After a rollback to an older release the requests stay in
   the table, unseen, until the newer release starts again; requests made meanwhile are imported then.
 
+  The import never stops the portal from starting. A request the table cannot hold as it was
+  stored (an id over 100 characters, a date that cannot be read) is left out, logged at `ERROR`
+  with its id, and kept as it was in the shared document `group-access-requests-not-imported`
+  (in `dsp_document`), for an administrator to look at; the others are imported. A U+0000
+  character in a stored text, which PostgreSQL takes in no text column, is dropped and the request
+  imported. If the import fails as a whole (the database, not a request), the document stays,
+  the error is logged, the portal starts without those requests, and the import is tried again
+  about once a minute.
+
 - **The license state** (installation id, license, revisions seen) moves into the database
   (`ens_license_*`, ENS license library 1.2.0's database store): every instance has the same
   installation id and license, and an upload on the license screen reaches all of them. The first
@@ -1968,6 +1990,7 @@ responses for anyone who reaches it directly:
 | `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works |
 | `WEB_TRUSTED_PROXIES` | | web tier (and the API, which only warns without it): addresses or CIDRs, comma-separated, of proxies in front of the web tier (an ingress controller's pod CIDR, a load balancer, a TLS proxy on the Docker host as the web container sees it) whose `X-Forwarded-For` names the client. nginx then takes the client's address from it (`set_real_ip_from`, `real_ip_recursive`) and forwards that to the API. Unset, everyone behind such a proxy has its address, for the per-address limits and the audit trail alike. List only proxies; `0.0.0.0/0` is refused. Helm: `web.trustedProxies`; native package: in `portal.env`, then run `install.sh` again |
 | `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |
+| `WEB_SSO_LIMIT_PER_MINUTE` | `1200` | web tier: single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it the browser is sent back to the login page (`sso_error=busy`) without reaching the API. `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` (a sign-on is a start and a return, which the API counts apart), so the API, which audits refusals, normally answers first. Helm: `web.ssoLimitPerMinute`; the native package's nginx site has 1200 written in |
 
 The session cookie is `HttpOnly` and `SameSite=Strict` (stricter than the baseline's `Lax`; the
 browser only ever reaches the API through the same origin).

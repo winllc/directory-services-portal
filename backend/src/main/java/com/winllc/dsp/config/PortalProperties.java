@@ -159,6 +159,12 @@ public class PortalProperties {
     private int maxIssues = 50_000;
     /** How long a request waits for metrics before they carry on in the background. */
     private int waitMillis = 2_000;
+    /**
+     * What the charts of one request may keep in memory together while a directory is read, in
+     * megabytes (an estimate, counted per distinct value and combination kept). 0 derives it from
+     * the heap: a quarter of it, shared by the chart jobs that can run at once.
+     */
+    private int jobMemoryMb = 0;
 
     public int getMaxEntries() { return maxEntries; }
     public void setMaxEntries(int maxEntries) { this.maxEntries = maxEntries; }
@@ -168,6 +174,8 @@ public class PortalProperties {
     public void setMaxIssues(int maxIssues) { this.maxIssues = maxIssues; }
     public int getWaitMillis() { return waitMillis; }
     public void setWaitMillis(int waitMillis) { this.waitMillis = waitMillis; }
+    public int getJobMemoryMb() { return jobMemoryMb; }
+    public void setJobMemoryMb(int jobMemoryMb) { this.jobMemoryMb = jobMemoryMb; }
   }
 
   /** Background computations (analyses, expensive metrics). */

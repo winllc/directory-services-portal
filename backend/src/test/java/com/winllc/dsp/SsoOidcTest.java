@@ -105,11 +105,15 @@ class SsoOidcTest extends ApiTestSupport {
     return body(mvc.perform(get("/api/auth/me").session(session)).andReturn()).get("user");
   }
 
-  long auditCount(String text) throws Exception {
+  /** The recent auth.login events that contain every one of {@code texts}. */
+  long auditCount(String... texts) throws Exception {
     Client admin = login("admin");
     JsonNode events = body(admin.get("/api/admin/audit?pageSize=100&action=auth.login")).get("events");
     long n = 0;
-    for (JsonNode e : events) if (e.toString().contains(text)) n++;
+    for (JsonNode e : events) {
+      String line = e.toString();
+      if (java.util.Arrays.stream(texts).allMatch(line::contains)) n++;
+    }
     return n;
   }
 
@@ -304,11 +308,97 @@ class SsoOidcTest extends ApiTestSupport {
     }
   }
 
+  /** The auth.login events of single sign-on from {@code network} with {@code reasonCode}, oldest first. */
+  List<JsonNode> refusals(String network, String reasonCode) throws Exception {
+    Client admin = login("admin");
+    List<JsonNode> out = new java.util.ArrayList<>();
+    for (JsonNode e : body(admin.get("/api/admin/audit?pageSize=100&action=auth.login")).get("events")) {
+      JsonNode d = e.get("details");
+      if (d != null && d.has("network") && network.equals(d.get("network").asString()) && d.has("reasonCode")
+          && reasonCode.equals(d.get("reasonCode").asString())) {
+        out.add(0, e);
+      }
+    }
+    return out;
+  }
+
+  MvcResult returnFrom(String address, String state) throws Exception {
+    return mvc.perform(get("/api/auth/sso/callback/oidc").param("code", "x").param("state", state).with(r -> {
+      r.setRemoteAddr(address);
+      return r;
+    })).andReturn();
+  }
+
+  /** P2-SEC-03: each made-up return from the provider, and each start without the banner, wrote an audit event. */
+  @Test
+  void refusalsAnyoneCanCauseAreRecordedOncePerNetworkAndCounted() throws Exception {
+    for (int i = 0; i < 300; i++) {
+      assertThat(returnFrom("198.51.100." + (i % 200), "made-up-" + i).getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=failed");
+    }
+    List<JsonNode> failed = refusals("198.51.100.0/24", "failed");
+    assertThat(failed).hasSize(1);
+    assertThat(failed.get(0).get("outcome").asString()).isEqualTo("failure");
+    assertThat(failed.get(0).get("details").get("method").asString()).isEqualTo("oidc");
+    assertThat(failed.get(0).get("details").get("count").asInt()).isEqualTo(1);
+
+    // A sign-in from another address in the middle of it works, and is recorded on its own.
+    String[] signedOn = {"\"outcome\":\"success\"", "\"method\":\"oidc\""};
+    long before = auditCount(signedOn);
+    MvcResult ok = callback(start(null), "code-flood", Map.of("preferred_username", "alice"));
+    assertThat(ok.getResponse().getRedirectedUrl()).isEqualTo("/");
+    assertThat(auditCount(signedOn)).isEqualTo(before + 1);
+    // So is a failure that names an identity: the provider answered a sign-on this browser started.
+    long noAccount = auditCount("\"reasonCode\":\"no_account\"");
+    callback(start(null), "code-flood-2", Map.of("preferred_username", "nobody"));
+    callback(start(null), "code-flood-3", Map.of("preferred_username", "nobody"));
+    assertThat(auditCount("\"reasonCode\":\"no_account\"")).isEqualTo(noAccount + 2);
+
+    ens.getConsentBanner().setEnabled(true);
+    for (int i = 0; i < 300; i++) {
+      assertThat(startFrom("198.51.100.7").getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=consent");
+    }
+    ens.getConsentBanner().setEnabled(false);
+    List<JsonNode> consent = refusals("198.51.100.0/24", "consent_required");
+    assertThat(consent).hasSize(1);
+    assertThat(consent.get(0).get("outcome").asString()).isEqualTo("denied");
+  }
+
+  /** P2-SEC-03: nothing limited what one address could send to the return path, or to a start without the banner. */
+  @Test
+  void theLimitComesBeforeTheBannerAndCoversTheReturnFromTheProvider() throws Exception {
+    int limit = ssoProps.getStartLimitPerMinute();
+    ssoProps.setStartLimitPerMinute(3);
+    try {
+      for (int i = 0; i < 3; i++) assertThat(returnFrom("203.0.113.20", "s" + i).getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=failed");
+      MvcResult refused = returnFrom("203.0.113.20", "s3");
+      assertThat(refused.getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=busy");
+      assertThat(refused.getResponse().getHeader("Retry-After")).isNotBlank();
+      for (int i = 0; i < 20; i++) returnFrom("203.0.113.20", "t" + i);
+      List<JsonNode> busy = refusals("203.0.113.0/24", "busy");
+      assertThat(busy).hasSize(1);
+      assertThat(busy.get(0).get("outcome").asString()).isEqualTo("failure");
+      // Returns have their own allowance: this address can still start a sign-on, and others return.
+      assertThat(startFrom("203.0.113.20").getResponse().getRedirectedUrl()).startsWith(IDP.issuer + "/authorize");
+      assertThat(returnFrom("203.0.114.20", "u").getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=failed");
+
+      ens.getConsentBanner().setEnabled(true);
+      for (int i = 0; i < 3; i++) assertThat(startFrom("203.0.113.40").getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=consent");
+      assertThat(startFrom("203.0.113.40").getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=busy");
+    } finally {
+      ssoProps.setStartLimitPerMinute(limit);
+    }
+  }
+
   @Test
   void theBannerComesFirst() throws Exception {
     ens.getConsentBanner().setEnabled(true);
     MvcResult refused = mvc.perform(get("/api/auth/sso/authorize/oidc")).andReturn();
     assertThat(refused.getResponse().getRedirectedUrl()).isEqualTo("/login?sso_error=consent");
+    // P2-SEC-02: on an encoded path too; it went straight to the sign-on redirect, past the gate and its limiter.
+    for (String path : List.of("/%61pi/auth/sso/authorize/oidc", "/api/auth/sso/%61uthorize/oidc", "/a%70i/%61uth/sso/authorize/oidc")) {
+      MvcResult encoded = mvc.perform(get(java.net.URI.create(path))).andReturn();
+      assertThat(encoded.getResponse().getRedirectedUrl()).as(path).isEqualTo("/login?sso_error=consent");
+    }
 
     MvcResult ack = mvc.perform(post("/api/auth/consent").header("X-DSP-Request", "1")).andReturn();
     MockHttpSession session = (MockHttpSession) ack.getRequest().getSession(false);

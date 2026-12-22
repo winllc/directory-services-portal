@@ -25,9 +25,10 @@ public class SessionControlFilter extends OncePerRequestFilter {
     this.sessions = sessions;
   }
 
+  /** By the path as the authorization rules read it ({@link ApiPaths}), so an encoded {@code /%61pi/...} is covered too. */
   @Override
   protected boolean shouldNotFilter(HttpServletRequest request) {
-    return !request.getRequestURI().startsWith("/api/");
+    return !ApiPaths.api(request);
   }
 
   @Override
@@ -39,7 +40,7 @@ public class SessionControlFilter extends OncePerRequestFilter {
       SessionService.Expired expired = sessions.onRequest(request, response, session, user);
       if (expired != null) {
         SecurityContextHolder.clearContext();
-        if (!request.getRequestURI().startsWith("/api/auth/")) {
+        if (!ApiPaths.auth(request)) {
           JsonErrors.write(response, HttpServletResponse.SC_UNAUTHORIZED, expired.message(), "session_expired");
           return;
         }

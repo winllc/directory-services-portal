@@ -13,11 +13,18 @@ import java.util.Locale;
  * engine can also loop or backtrack without reading anything, and then no time budget applies:
  * a repeated part that matches nothing ({@code (?:\z){2147483647}}), or a run of choices
  * between parts that match nothing ({@code (?:$|$)(?:$|$)...}), runs until the server restarts.
- * So, besides counts above {@value #MAX_REPEAT}, a pattern is refused when:
+ * A lookbehind is a loop of its own: the engine tries every place it could start, from its
+ * shortest match to its longest, and a body that fails on an assertion reads nothing at any of them;
+ * one lookbehind inside another multiplies the two loops ({@code (?<!(?<!\zb{0,30})\zb{0,30})}, thirty
+ * deep, ran for minutes on a ten-character value). So, besides counts above {@value #MAX_REPEAT}, a
+ * pattern is refused when:
  *
  * <ul>
  *   <li>a part repeated more than once can match without reading a character;
- *   <li>it has more than {@value #MAX_EMPTY_CHOICES} ways in all of matching nothing.
+ *   <li>it has more than {@value #MAX_EMPTY_CHOICES} ways in all of matching nothing;
+ *   <li>a lookbehind is inside another lookaround, has more than {@value #MAX_LOOKBEHIND_WINDOW}
+ *       places to start ({@link Unstoppable}), or the lookbehinds have more than
+ *       {@value #MAX_LOOKBEHIND_TOTAL} between them.
  * </ul>
  *
  * <p>Between two characters read, the work is then bounded by the pattern's size. Back-references,
@@ -29,6 +36,22 @@ final class RegexCheck {
   static final int MAX_REPEAT = 1000;
   /** Most ways of matching nothing, over the whole pattern. */
   static final int MAX_EMPTY_CHOICES = 16;
+  /** Most places one lookbehind may start at: its longest match less its shortest, plus one. */
+  static final int MAX_LOOKBEHIND_WINDOW = 32;
+  /** Most places the lookbehinds of one pattern may start at, together. */
+  static final int MAX_LOOKBEHIND_TOTAL = 64;
+  /** A length without an upper bound. */
+  private static final long UNBOUNDED = Long.MAX_VALUE / 4;
+
+  /**
+   * A pattern the engine could run on for a time no budget stops, however it is used: also refused
+   * when it is one stored earlier ({@link SafeRegex#compileStored}).
+   */
+  static final class Unstoppable extends IllegalArgumentException {
+    Unstoppable(String message) {
+      super(message);
+    }
+  }
 
   sealed interface Node permits Lit, Raw, Flags, Seq, Alt, Group, Repeat {}
 
@@ -48,7 +71,11 @@ final class RegexCheck {
   /** A group; {@code open} is its opening, e.g. {@code (}, {@code (?:}, {@code (?<name>}, {@code (?=}. */
   record Group(String open, Node body) implements Node {
     boolean lookaround() {
-      return open.startsWith("(?=") || open.startsWith("(?!") || open.startsWith("(?<=") || open.startsWith("(?<!");
+      return open.startsWith("(?=") || open.startsWith("(?!") || lookbehind();
+    }
+
+    boolean lookbehind() {
+      return open.startsWith("(?<=") || open.startsWith("(?<!");
     }
   }
 
@@ -68,6 +95,8 @@ final class RegexCheck {
     Node root = p.alternation();
     if (p.i < regex.length()) throw new IllegalArgumentException("Unmatched closing parenthesis");
     checkRepeats(root);
+    int[] starts = {0};
+    checkLookbehinds(root, false, starts);
     if (emptyChoices(root) > MAX_EMPTY_CHOICES) {
       throw new IllegalArgumentException("The pattern has too many ways of matching nothing (parts such as ^, $, \\b, "
           + "lookarounds or optional parts that can match nothing, chained or as alternatives)");
@@ -108,6 +137,81 @@ final class RegexCheck {
       }
       default -> {}
     }
+  }
+
+  /**
+   * Lookbehinds: none inside another lookaround, and a bounded number of places to start at, each
+   * and together ({@code starts} adds them up).
+   */
+  private static void checkLookbehinds(Node n, boolean insideLookaround, int[] starts) {
+    switch (n) {
+      case Seq q -> q.items().forEach(x -> checkLookbehinds(x, insideLookaround, starts));
+      case Alt a -> a.branches().forEach(x -> checkLookbehinds(x, insideLookaround, starts));
+      case Repeat r -> checkLookbehinds(r.atom(), insideLookaround, starts);
+      case Group g -> {
+        if (g.lookbehind()) {
+          if (insideLookaround) {
+            throw new Unstoppable("A lookbehind inside another lookaround is not accepted: \"" + text(g) + "\"");
+          }
+          long[] w = width(g.body());
+          if (w[1] >= UNBOUNDED) {
+            throw new Unstoppable("A lookbehind needs a longest length; \"" + text(g) + "\" has none (use a count such as {1,8} in place of * or +)");
+          }
+          long window = w[1] - w[0] + 1;
+          if (window > MAX_LOOKBEHIND_WINDOW) {
+            throw new Unstoppable("A lookbehind's longest and shortest match may differ by at most " + (MAX_LOOKBEHIND_WINDOW - 1)
+                + " characters; \"" + text(g) + "\" matches " + w[0] + " to " + w[1]);
+          }
+          starts[0] += (int) window;
+          if (starts[0] > MAX_LOOKBEHIND_TOTAL) {
+            throw new Unstoppable("The pattern's lookbehinds have too many lengths to try between them (more than " + MAX_LOOKBEHIND_TOTAL
+                + "); give them fixed lengths, or use fewer");
+          }
+        }
+        checkLookbehinds(g.body(), insideLookaround || g.lookaround(), starts);
+      }
+      default -> {}
+    }
+  }
+
+  /**
+   * The shortest and the longest match of a node, in characters as the engine counts them for a
+   * lookbehind (code points; {@code \R} is one or two, {@code \X} has no longest).
+   */
+  static long[] width(Node n) {
+    return switch (n) {
+      case Lit l -> new long[] {1, 1};
+      case Raw r -> !r.consumes() ? new long[] {0, 0}
+          : r.text().equals("\\R") ? new long[] {1, 2}
+          : r.text().equals("\\X") ? new long[] {1, UNBOUNDED} : new long[] {1, 1};
+      case Flags f -> new long[] {0, 0};
+      case Seq q -> {
+        long min = 0;
+        long max = 0;
+        for (Node x : q.items()) {
+          long[] w = width(x);
+          min = Math.min(UNBOUNDED, min + w[0]);
+          max = Math.min(UNBOUNDED, max + w[1]);
+        }
+        yield new long[] {min, max};
+      }
+      case Alt a -> {
+        long min = UNBOUNDED;
+        long max = 0;
+        for (Node x : a.branches()) {
+          long[] w = width(x);
+          min = Math.min(min, w[0]);
+          max = Math.max(max, w[1]);
+        }
+        yield new long[] {min, max};
+      }
+      case Group g -> g.lookaround() ? new long[] {0, 0} : width(g.body());
+      case Repeat r -> {
+        long[] w = width(r.atom());
+        long max = w[1] == 0 ? 0 : r.max() < 0 || w[1] >= UNBOUNDED ? UNBOUNDED : Math.min(UNBOUNDED, w[1] * r.max());
+        yield new long[] {Math.min(UNBOUNDED, w[0] * r.min()), max};
+      }
+    };
   }
 
   /**

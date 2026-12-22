@@ -229,6 +229,9 @@ package_native() {
       -e 's|(WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh)|(60 a minute, as the container default)|' \
       -e 's|^\${DSP_SIGN_IN_ZONE}$|limit_req_zone $binary_remote_addr zone=dsp_sign_in:10m rate=60r/m;|' \
       -e 's|\${DSP_SIGN_IN_LIMIT}|limit_req zone=dsp_sign_in burst=60 nodelay; limit_req_status 429;|' \
+      -e 's|(WEB_SSO_LIMIT_PER_MINUTE, see entrypoint.sh)|(1200 a minute, as the container default)|' \
+      -e 's|^\${DSP_SSO_ZONE}$|limit_req_zone $binary_remote_addr zone=dsp_sso:10m rate=1200r/m;|' \
+      -e 's|\${DSP_SSO_LIMIT}|limit_req zone=dsp_sso burst=1200 nodelay; limit_req_status 429;|' \
       -e 's|CSP is only reported with ENS_CSP_REPORT_ONLY=true (see entrypoint.sh)|CSP is only reported with the header name Content-Security-Policy-Report-Only|' \
       -e '/X509_EDGE_TERMINATION, see entrypoint.sh/d' \
       "$ROOT/web/nginx/templates/default.conf.template" | cat -s > "$dir/nginx/directory-services-portal.conf"

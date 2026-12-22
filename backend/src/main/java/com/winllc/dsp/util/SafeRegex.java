@@ -16,7 +16,9 @@ import org.slf4j.LoggerFactory;
  * <p>The budget is enforced as the engine reads characters, so {@link #compile} first refuses the
  * patterns the engine can run on without reading any ({@link RegexCheck}), and compiles the checked,
  * canonical form. Inputs longer than {@value #MAX_INPUT_LENGTH} characters are not matched
- * ({@link InputTooLongException}).
+ * ({@link InputTooLongException}). A stored pattern is run as written when it only fails those
+ * checks for a form they don't read, but never when a lookbehind makes it one no budget stops
+ * ({@link NotRunException}).
  */
 public final class SafeRegex {
   private static final Logger log = LoggerFactory.getLogger(SafeRegex.class);
@@ -64,6 +66,22 @@ public final class SafeRegex {
     }
   }
 
+  /**
+   * A stored pattern that is not run at all: a lookbehind in it loops without reading, so neither
+   * the time budget nor the input limit bounds a match.
+   */
+  public static final class NotRunException extends IllegalArgumentException {
+    NotRunException(String message) {
+      super(message);
+    }
+  }
+
+  /**
+   * A lookbehind as Java reads one, also with the comments flag, where white space and comments may
+   * stand before the {@code ?} and after the {@code <}.
+   */
+  private static final Pattern LOOKBEHIND = Pattern.compile("\\?<(?:\\s|#[^\\n\\r\\u0085\\u2028\\u2029]*)*[=!]");
+
   private final Pattern pattern;
 
   private SafeRegex(Pattern pattern) {
@@ -96,19 +114,56 @@ public final class SafeRegex {
    * A pattern stored before {@link #compile}'s checks existed (an administrator's form field
    * pattern): checked like {@link #compile} when it passes; otherwise compiled as written, still
    * with the time budget and the input limit, and logged once. Throws IllegalArgumentException
-   * only when Java can't compile it.
+   * when Java can't compile it, and {@link NotRunException} when it must not be run
+   * ({@link #storedProblem}).
    */
   public static SafeRegex compileStored(String regex, boolean anchored, boolean ignoreCase) {
     try {
       return compile(regex, anchored, ignoreCase);
     } catch (IllegalArgumentException refused) {
-      SafeRegex r = build(regex, anchored, ignoreCase);
-      if (UNCHECKED.size() < 1_000 && UNCHECKED.putIfAbsent(regex, Boolean.TRUE) == null) {
+      // Throws when Java can't compile it either: an invalid pattern, as before.
+      SafeRegex r = refused instanceof RegexCheck.Unstoppable ? null : build(regex, anchored, ignoreCase);
+      String problem = notRun(regex, refused);
+      boolean first = UNCHECKED.size() < 1_000 && UNCHECKED.putIfAbsent(regex, Boolean.TRUE) == null;
+      if (problem != null) {
+        if (first) log.warn("A stored pattern is NOT USED, no time limit could stop it ({}): {}", LogSafe.of(problem), LogSafe.of(regex));
+        throw new NotRunException(problem);
+      }
+      if (first) {
         log.warn("A stored pattern can't be checked for unbounded matching ({}); it is used as written: {}",
             LogSafe.of(refused.getMessage()), LogSafe.of(regex));
       }
       return r;
     }
+  }
+
+  /**
+   * Why a stored pattern is not run ({@link #compileStored} throws {@link NotRunException}), or
+   * null when it is run, or is one Java can't compile: one of its lookbehinds is of a form the
+   * checks refuse, or the checks can't read the pattern and it has a lookbehind, which then can't
+   * be told from such a one.
+   */
+  public static String storedProblem(String regex) {
+    if (regex == null || regex.isEmpty()) return null;
+    try {
+      compile(regex, false, false);
+      return null;
+    } catch (IllegalArgumentException refused) {
+      if (!(refused instanceof RegexCheck.Unstoppable)) {
+        try {
+          Pattern.compile(regex);
+        } catch (PatternSyntaxException invalid) {
+          return null;
+        }
+      }
+      return notRun(regex, refused);
+    }
+  }
+
+  private static String notRun(String regex, IllegalArgumentException refused) {
+    if (refused instanceof RegexCheck.Unstoppable) return refused.getMessage();
+    if (LOOKBEHIND.matcher(regex).find()) return "it has a lookbehind and can't be checked (" + refused.getMessage() + ")";
+    return null;
   }
 
   private static SafeRegex build(String source, boolean anchored, boolean ignoreCase) {

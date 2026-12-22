@@ -47,10 +47,14 @@ class GroupsTest extends ApiTestSupport {
   @Autowired com.winllc.dsp.integration.IntegrationProperties integration;
   @Autowired LoginThrottle throttle;
   @Autowired com.winllc.dsp.groups.GovernanceClient governance;
+  @Autowired com.winllc.dsp.audit.AccessDenials denials;
 
   @BeforeEach
   void noRequests() {
     requests.clear();
+    // A user refused on more than a few paths within a minute is recorded once for the rest
+    // (P2-AUD-01): each test starts with no such window open, as if a minute had passed.
+    denials.closeWindows();
     expiries.clearAll();
     // Other tests lock users out on purpose (AuditLogTest: carol); a negative window drops every count.
     throttle.sweep(-1);
@@ -146,6 +150,36 @@ class GroupsTest extends ApiTestSupport {
     embedded.intercept(null);
     assertThat(status(carol.post("/api/groups/requests/" + id + "/approve", Map.of()))).isEqualTo(200);
     assertThat(member(dave, ENGINEERING)).isTrue();
+  }
+
+  /** P2-GRP-03: control characters (U+0000 first: the shared database takes it in no text) are refused in a reason and a note. */
+  @Test
+  void aReasonOrANoteWithControlCharactersIsRefused() throws Exception {
+    Client dave = login("dave");
+    for (String reason : List.of("please\u0000 now", "\u0000", "ring\u0007", "esc\u001b[2J", "next\u0085line", "del\u007f")) {
+      MvcResult r = dave.post("/api/groups/def-groups/requests" + q(ENGINEERING), Map.of("reason", reason));
+      assertThat(status(r)).as(mapper.writeValueAsString(reason)).isEqualTo(400);
+      assertThat(body(r).get("details").get("reason").asString()).isEqualTo("Control characters are not accepted");
+    }
+    assertThat(requests.list()).isEmpty();
+    // Tabs and line breaks are text.
+    String id = ask(dave, ENGINEERING, "On call:\n\t- weekdays\r\n\t- some weekends");
+    assertThat(requests.find(id).reason()).isEqualTo("On call:\n\t- weekdays\r\n\t- some weekends");
+
+    Client carol = login("carol");
+    MvcResult refused = carol.post("/api/groups/requests/" + id + "/reject", Map.of("note", "no\u0000 budget"));
+    assertThat(status(refused)).as(refused.getResponse().getContentAsString()).isEqualTo(400);
+    assertThat(body(refused).get("details").get("note").asString()).isEqualTo("Control characters are not accepted");
+    assertThat(requests.find(id).pending()).isTrue();
+    // Together: each is answered on its own, the note refused for the one that is hers to decide, the made-up id not found.
+    MvcResult bulk = carol.post("/api/groups/requests/decide", Map.of("ids", List.of(id, "req\u0000-x"), "approve", false, "note", "no\u0000"));
+    assertThat(status(bulk)).isEqualTo(200);
+    assertThat(body(bulk).get("results").get(0).get("code").asInt()).isEqualTo(400);
+    assertThat(body(bulk).get("results").get(1).get("code").asInt()).isEqualTo(404);
+    assertThat(requests.find(id).pending()).isTrue();
+    // A line break as an office application pastes it (a vertical tab, a form feed) is a line break.
+    assertThat(status(carol.post("/api/groups/requests/" + id + "/reject", Map.of("note", "Not this quarter.\u000BAsk again\fin May.")))).isEqualTo(200);
+    assertThat(requests.find(id).note()).isEqualTo("Not this quarter.\nAsk again\nin May.");
   }
 
   @Test

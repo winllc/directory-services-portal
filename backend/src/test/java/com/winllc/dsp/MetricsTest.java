@@ -297,6 +297,38 @@ class MetricsTest extends ApiTestSupport {
     assertThat(r.get("warnings").get(0).asString()).isEqualTo("Only the first 4 entries were analysed");
   }
 
+  /**
+   * P2-SEC-01, as reproduced: thirty nested lookbehinds (421 characters) as a chart's pattern were
+   * accepted, and each such chart held a metrics thread at 100% until the server was restarted.
+   */
+  @Test
+  void aNestedLookbehindPatternIsRefusedAndChartsCarryOn() throws Exception {
+    Client alice = login("alice");
+    String nested = "(?<!\\zb{0,30})";
+    for (int k = 1; k < 30; k++) nested = "(?<!" + nested + "\\zb{0,30})";
+    String pinning = nested + "b";
+    assertThat(pinning).hasSize(421);
+    for (int i = 0; i < 4; i++) {
+      long start = System.nanoTime();
+      JsonNode r = evaluate(alice, widget("pin" + i, "def-staff", "distribution", "attribute", "cn", "transform", "regex", "transformArg", pinning),
+          widget("n", "def-staff", "count"));
+      assertThat(r.get("pin" + i).get("details").get("transformArg").asString()).contains("inside another lookaround");
+      assertThat(r.get("n").get("result").get("total").asLong()).isEqualTo(8);
+      assertThat((System.nanoTime() - start) / 1_000_000).isLessThan(5_000);
+    }
+    JsonNode r = evaluate(alice,
+        widget("wide", "def-staff", "distribution", "attribute", "cn", "transform", "regex", "transformArg", "(?<!\\zb{0,1000})(\\w+)"),
+        widget("unbounded", "def-staff", "distribution", "attribute", "cn", "transform", "regex", "transformArg", "(?<=\\w+) (\\w+)"),
+        widget("surnames", "def-staff", "distribution", "attribute", "cn", "transform", "regex", "transformArg", "(?<= )(\\w+)$"));
+    assertThat(r.get("wide").get("details").get("transformArg").asString()).contains("may differ by at most 31 characters");
+    assertThat(r.get("unbounded").get("details").get("transformArg").asString()).contains("needs a longest length");
+    assertThat(r.get("surnames").get("result").get("total").asLong()).isEqualTo(8);
+    // No metrics thread is left busy: a chart is still computed at once.
+    long start = System.nanoTime();
+    assertThat(evaluate(alice, widget("after", "def-staff", "count")).get("after").get("result").get("total").asLong()).isEqualTo(8);
+    assertThat((System.nanoTime() - start) / 1_000_000).isLessThan(5_000);
+  }
+
   /** MET-01, as reproduced: a reader's pattern that loops without reading input pinned a metrics thread until restart. */
   @Test
   void aPatternThatWouldPinAMetricsThreadIsRefusedAndChartsCarryOn() throws Exception {

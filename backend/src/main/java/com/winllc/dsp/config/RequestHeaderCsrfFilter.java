@@ -17,6 +17,9 @@ import org.springframework.web.filter.OncePerRequestFilter;
 public class RequestHeaderCsrfFilter extends OncePerRequestFilter {
   public static final String HEADER = "X-DSP-Request";
   private static final Set<String> SAFE = Set.of("GET", "HEAD", "OPTIONS", "TRACE");
+  /** The SAML assertion consumer service of a registration, {@code .../acs/{registrationId}}. */
+  private static final org.springframework.security.web.util.matcher.RequestMatcher SAML_ACS =
+      ApiPaths.matcher(com.winllc.dsp.sso.SsoSecurity.SAML_ACS + "*");
 
   private final AccessDenials denials;
 
@@ -27,11 +30,12 @@ public class RequestHeaderCsrfFilter extends OncePerRequestFilter {
   /**
    * The SAML IdP's response is a cross-site form post (it can't carry the header); it is bound to
    * this browser's sign-in request instead (its InResponseTo, RelayState and the DSP_SSO cookie).
+   * Paths are read as the authorization rules read them ({@link ApiPaths}): the header is required
+   * on {@code /%61pi/...} as on {@code /api/...}.
    */
   @Override
   protected boolean shouldNotFilter(HttpServletRequest request) {
-    String uri = request.getRequestURI();
-    return !uri.startsWith("/api/") || SAFE.contains(request.getMethod()) || uri.startsWith(com.winllc.dsp.sso.SsoSecurity.SAML_ACS);
+    return !ApiPaths.api(request) || SAFE.contains(request.getMethod()) || SAML_ACS.matches(request);
   }
 
   @Override
