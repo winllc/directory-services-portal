@@ -13,6 +13,61 @@ Audit date: 2026-12-12. Repository `winllc/directory-services-portal`, revision 
 
 Coverage and limitations are in [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md). No application source was modified during the audit. Batches A to S of the remediation plan were then approved and implemented: items 1.1–1.10 (all of Phase 1, including the fix for the Critical MET-01), all of Phase 2, all of Phase 3 (3.1–3.11, including all fifteen security-hardening findings and, in Batch K, rolling-upgrade safety), items 4.5–4.7 of Phase 4 in Batch L (a scan of the API's Java libraries on every pull request and weekly, a restart on out-of-memory, and the license clock guard for LIC-01), items 4.2 and 4.4 in Batch M (audit writes that share their syncs to disk and write stdout on a thread of their own, and the browser and the server judging form values alike), item 4.3 in Batch N (administration and metrics pages fetched on demand, and nginx compression and caching checked and set), and item 4.1 in Batch O (access requests as rows of a table with the shared database, and membership end dates found through an index in a file and written in one transaction in the database). Phase 4 is complete. Of Phase 5, item 5.2 was done in Batch P: fifteen correctness edge cases, among them a server language (Turkish) that broke grants and binary attributes, permissions saved under a form's short name that never applied, the per-user session limit exceeded by racing sign-ins, and sign-in timing that told which user names exist. Item 5.1 was done in Batch Q: twelve small efficiency fixes, among them indexes for the job queries every replica runs every 2 s, access checks that parse each group name once (62 ms to 0.75 ms for a user in 300 groups), a per-user job limit that holds across replicas, and failed schema reads no longer repeated by every request; one proposed change was measured slower and not made. Item 5.3 was done in Batch R: six interface fixes, among them search boxes that follow Back and links, errors no longer shown as "Group not found", a schema filter that answers faster with an Active Directory-sized schema (a keystroke's median 80–104 ms before, 32–72 ms after, with the CPU slowed 4×; the slowest keystroke varied too much to compare), and charts in the dashboard editor no longer all computed again when one is moved; the duplicate first-load requests reported by the audit were not found in the production build. Item 5.4 was done in Batch S: an imported entry's audit event names the request that imported it, an import with failed rows is a warning, a configuration change is no longer answered from the metrics cache, the analysis keeps the worst findings rather than the first ones scanned, webhook retries are spread out, an audit pull client is told when events it hadn't read were pruned, and the security limits the audit listed (among them that every configured directory's administrators administer the portal, and what owning an organizational unit allows) are documented in the README. The plan is complete. See the Implementation log in [REMEDIATION_PLAN.md](REMEDIATION_PLAN.md). The findings below describe the audited revision.
 
+## Second pass (2026-12-22, revision `2d1cf59`, release `v0.0.15`)
+
+The audit was run a second time on the code as it now stands: every batch of the first plan merged (pull requests #82 and #83) and released as `v0.0.15`. This section is the current assessment. Sections 1 to 8 below describe the first pass (revision `5792c26`) and are kept as history.
+
+**Why a second pass.** The first plan's fixes came to about 40 commits that only their author had reviewed. The second pass put ten independent reviewers on the code as merged, each reading one slice in full, and had the lead reproduce or re-measure the most severe claims. No application source was changed in this pass.
+
+**Result in one paragraph.** Most first-pass fixes hold: of 205 fix verdicts the reviewers recorded, 154 were "holds", 28 "incomplete", 1 a regression, 4 "never fixed", and the rest could not be checked. But the portal is **still not robust against a hostile signed-in user**. Two Critical findings remain, both reachable by any signed-in user who can read one directory, and both are first-pass fixes that turned out to be incomplete. Six High findings follow: four are incomplete first-pass fixes, one is a regression a fix introduced, and one is in older code the first pass missed. The first pass's statement that Phase 1 closed the Critical finding (MET-01) was therefore incomplete, and REMEDIATION_PLAN.md now lists it among the re-opened items.
+
+**Totals (second pass):** 140 findings: 2 Critical, 6 High, 39 Medium, 76 Low, 17 Informational. 139 came from the reviewers and 1 from the lead's dependency scan. Against the first audit: 36 are first-pass fixes left incomplete, 4 are regressions, 4 are side effects of a fix, and 1 was a first-pass finding no batch took up; 31 are defects in code the fix batches added; 58 are in older code the first pass did not find, much of it in areas it covered thinly (release pipeline, test suite, chart defaults, the browser's copy of the validation); the rest are notes.
+
+### Critical and High findings
+
+| ID | What happens | Severity | Lead verification | Report |
+|---|---|---|---|---|
+| P2-JOB-01 | One chart request (a breakdown of a many-valued attribute split by a many-valued attribute) allocates values × values cells for a single entry. With a group of 5,000 members, one request from a non-administrator ends the server process. | **Critical** | Reproduced end to end: process gone 7.6 s after the request, at the packaged heap size | SECURITY_REPORT |
+| P2-SEC-01 | A pattern of nested lookbehinds runs for minutes without reading a character, so the time limit added for MET-01 never fires. One account holds half the chart threads, two hold all of them, until a restart. | **Critical** | Reproduced over HTTP: four threads at full CPU 98 s after four requests, a third user's chart still queued after 48 s | SECURITY_REPORT |
+| P2-SEC-02 | A percent-encoded path (`/%61pi/…`) reaches the API but skips the request-header CSRF check, the session time limits and the SSO consent gate. | High | Reproduced: a cross-site style sign-out, a license upload and an import all passed without the header | SECURITY_REPORT |
+| P2-AUD-01 | The fix for audit flooding (AUD-04) still lets one signed-in user, or one anonymous IPv6 client, write 10,000 synced audit events a minute per server. | High | Reproduced for the signed-in route: 1,000 requests, 1,000 events in 1.9 s | SECURITY_REPORT |
+| P2-SEC-03 | With single sign-on configured, anonymous callbacks and consent-refused starts each write one synced audit event, with no limit. | High | Code confirmed by the lead; counts are the reviewer's | SECURITY_REPORT |
+| P2-GRP-01 | The navigation's request counter reads one group from the directory per open request, for every signed-in user, every minute. | High | Measured: 60.0 directory searches per call with 60 open requests; an administrator's call makes none | PERFORMANCE_REPORT |
+| P2-AUD-02 | The file audit store reads backwards one synchronized byte at a time. Deep searches, entry History and exports run out of their 20 s at roughly half a million events. | High | Measured: 24 µs a line backwards against about 1 µs forwards | PERFORMANCE_REPORT |
+| P2-JOB-02 | One request of 48 split breakdowns holds about 390 MB; four chart threads exceed the default heap, so two users can end the process. | High | Not re-run; accepted on the reviewer's end-to-end run | PERFORMANCE_REPORT |
+
+### What the second pass confirmed as sound
+
+- **First-pass fixes re-measured by the lead:** the original MET-01 patterns are refused in 6–17 ms; 500 anonymous rejected requests from one address add 1 audit event (AUD-04); the unfiltered audit page takes 26.5 ms against 895 ms on the first-audit code with about 20,200 events (AUD-02).
+- **Baseline:** the backend suite (879 tests, including the PostgreSQL tests against a local server), the web typecheck, 219 web tests and the production build all pass on `2d1cf59`.
+- **Looked for and not found:** SQL or LDAP injection, authorization by path that an encoded path defeats (the role rules use the decoded path; only the three filters of P2-SEC-02 do not), session fixation, open redirects, secrets in logs (one exception, P2-AUD-08), and runtime dependencies with known High advisories.
+
+### Measured performance against the first-audit code
+
+Both revisions ran side by side on one machine against the embedded demo directory with 20,008 people (details in PERFORMANCE_REPORT, second pass).
+
+- **Entry list:** the current code is 2.1 to 3.4 times slower per page (for example 8 users on page 1: 16–20 requests/s against 46–51). This is the trade-off Batch G recorded: every page is now sorted across all matches and shows the true total (20,008), where the first-audit code showed the first 1,000. The cost on a real directory server was not measured.
+- **Audit page without a filter:** about 34 times faster. **With a filter that matches rarely:** unchanged, about 1 s per 20,000 events on both revisions (P2-AUD-02 is the cause).
+
+### Highest-value next steps
+
+The new plan is in REMEDIATION_PLAN.md, "Second-pass plan". Its first batch (P2-A) holds the two Critical findings, four of the High findings and one Medium finding that can stop an upgraded release from starting. All are small to medium changes in code that already has tests to extend:
+
+1. P2-JOB-01 and P2-JOB-02: a cell budget per breakdown and per job, checked inside an entry.
+2. P2-SEC-01: refuse a lookbehind inside a lookaround and lookbehinds without a fixed width.
+3. P2-SEC-02: decide "is this an API request" with the same matcher the authorization rules use.
+4. P2-AUD-01 and P2-SEC-03: collapse denials per user and per wider IPv6 block, and put the SSO refusals behind the limiter.
+5. P2-GRP-03: a stored access request that holds a NUL character must not stop the application from starting on the shared database.
+
+The second batch (P2-B) takes the two High performance findings (P2-GRP-01, P2-AUD-02).
+
+### Needs further investigation
+
+- Everything that needs a real environment, as in the first pass: Active Directory and OpenLDAP, a Kubernetes rolling upgrade, several servers behind a load balancer, a real identity provider, a real SIEM collector.
+- P2-INF-05 (release pipeline): who or what pushes the version tags could not be read from the repository; the approval rules of the `release` environment could not be read through the API available to the audit.
+- P2-INF-04: the pause lengths of the serial collector under the default memory limit were not measured.
+- Findings marked Potential or "reviewer's run" in the reports were not re-run by the lead; each says so.
+
 ## 1. Overall health
 
 The portal is a carefully engineered application with a strong defensive baseline:

@@ -4,6 +4,8 @@ Audit date: 2026-12-12, revision `5792c26`.
 
 All load and fault tests must run in an isolated environment on synthetic data: the embedded demo directory, a disposable OpenLDAP or AD lab, and a throwaway PostgreSQL. **Never run them against production.**
 
+**Second pass (2026-12-22):** the audit was run again on revision `2d1cf59` (release `v0.0.15`), after all the batches below were merged. Its results are in the "Second pass" section of this document; several first-pass fixes were found incomplete (see REMEDIATION_PLAN.md, "First-pass items re-opened by the second pass").
+
 ## 1. Baseline test results (this audit)
 
 | Suite | Command | Result |
@@ -368,3 +370,504 @@ function inflate(body) { // copies of the demo schema's entries under new names,
 5. Apply one remediation batch, rebuild, and repeat steps 2–4 on identical data. Treat changes within the observed run-to-run spread as "no change".
 6. Record results in a table next to the baseline in PERFORMANCE_REPORT, with the commit hashes.
 7. Functional gate: the full test suite (backend with Docker, frontend unit, a11y e2e) must be green before a benchmark result is accepted.
+
+## 7. Second pass (2026-12-22, revision `2d1cf59`, release `v0.0.15`)
+
+Sections 1 to 6 describe the first pass and the tests its batches added. This section covers the second audit pass: the baseline on the merged code, what a dedicated reviewer found in the test suite itself, the regression tests the new findings need, the harness, and runnable reproductions for the Critical and High findings.
+
+### 7.1 Baseline on `2d1cf59`
+
+| Check | Command | Result |
+|---|---|---|
+| Backend tests, including the PostgreSQL tests | `DSP_TEST_DATABASE_URL=jdbc:postgresql://127.0.0.1:55432/postgres DSP_TEST_DATABASE_USERNAME=… DSP_TEST_DATABASE_PASSWORD=… ./mvnw -B -o test` (local PostgreSQL 16, no Docker) | 879 run, 0 failures, 0 errors, 1 skipped by design |
+| Web typecheck | `npm run typecheck -w web` | pass |
+| Web unit tests | `npm test -w web` | 219 pass |
+| Production build | `npm run build -w web` | pass; entry 141.71 kB (39.37 kB gzip), vendor 297.70 kB (92.98 kB gzip), hooks 49.35 kB (15.88 kB gzip), CSS 48.99 kB (10.41 kB gzip) |
+| Runtime dependency advisories | `npm audit --omit=dev --audit-level=high` | 0 |
+| All npm advisories | `npm audit` | 3, development-only (P2-BUILD-01) |
+| Accessibility suite, Helm lint | not repeated by the lead; the deployment reviewer ran `helm lint` and `helm template` with the default values and all 11 CI value files (exit 0) | |
+
+No test failed before this pass and none was changed by it. The reviewer's finding P2-TEST-06 predicts an intermittent failure (an exact count that depends on a thread race, about 1 run in 5 on a memory-backed file system); it did not occur in the lead's run.
+
+### 7.2 Findings about the test suite
+
+A reviewer read the test infrastructure in full, about half of the tests added since the first audit, and searched all 158 backend test files and the web tests by pattern. The older large test classes were not read (listed in AUDIT_COVERAGE, second pass).
+
+| ID | Finding | Severity | Confidence | Against the first audit | Effort |
+|---|---|---|---|---|---|
+| P2-TEST-01 | The PostgreSQL and multi-replica tests skip silently when Docker cannot be used, and CI does not notice | Medium | Confirmed | First-pass gap | S |
+| P2-TEST-02 | `theTokenIsNotSentOverHttpToAnotherHost` passes whether or not the guard exists | Medium | Confirmed | Fix incomplete (GRP-20) | S |
+| P2-TEST-03 | Audit-output checks share one JVM-wide logger and one file across every test context; the CI patch works around it, and positive checks can be satisfied by an earlier test | Medium | High confidence | New (commit `a7fd2e9`) | S |
+| P2-TEST-13 | Coverage gaps that matter (searched for, not found) | Medium | High confidence | First-pass gap | M |
+| P2-TEST-04 | The AUD-01 regression test can pass with the old blocking code, and its two guards do not measure what they say | Low | High confidence | Fix incomplete (AUD-01, test adequacy) | S |
+| P2-TEST-05 | Shared-database test contexts are never closed: about 88 server connections held to the end of the run, against a limit of 100 in CI; the two PostgreSQL paths differ; databases and temp files are never removed | Low | Confirmed | New | S |
+| P2-TEST-06 | `aBlockedOutputHoldsNothingUp` asserts an exact count that depends on a thread race (fails about one run in five where the temp directory is tmpfs) | Low | Confirmed | New (test for AUD-09) | S |
+| P2-TEST-07 | `aPatternTooDeepForTheValueFailsAsALimit` depends on the thread stack size and on JIT state | Low | Confirmed | New (test for MET-01) | S |
+| P2-TEST-08 | Assertions that sit inside a loop or an `if` and are skipped when the collection is empty or the condition is false | Low | High confidence | First-pass gap | S |
+| P2-TEST-09 | Wall-clock bounds with little margin, and waits used as synchronization | Low | High confidence | New and first-pass gap | S |
+| P2-TEST-10 | Singletons of the shared Spring context are left modified after a test | Low | High confidence | New | S |
+| P2-TEST-11 | The hand-written stand-ins have no recorded contract to be checked against | Low | High confidence | First-pass gap | S–M |
+| P2-TEST-12 | The accessibility run can scan a page whose data failed to load, and leaves 8 routes unscanned | Low | High confidence | First-pass gap | M |
+| P2-TEST-14 | No test timeout, one JVM, never-stopped helper threads | Informational | High confidence | First-pass gap | S |
+
+The two that matter most: with Docker unusable in CI, the PostgreSQL and multi-replica tests skip and the build stays green (P2-TEST-01), and one security regression test cannot fail (P2-TEST-02). Both mean a fix can be recorded as verified when it was not.
+
+### 7.3 Regression tests for the second-pass findings
+
+Every finding in the reports ends with its own regression test or measurement. The Critical and High ones, in the order the plan fixes them:
+
+| Finding | Regression test (fails on `2d1cf59`) | Where |
+|---|---|---|
+| P2-JOB-01 | An entry with 3,000 values of an attribute, charted as a breakdown of that attribute split by itself with the heap capped at 256 MB: the chart finishes with a warning or is refused with 400, the aggregator holds at most its cell budget, and the test JVM does not run out of memory | `metrics/AggregatorBudgetTest` (new) |
+| P2-JOB-02 | 48 widgets that differ only in `limit`, `sort` or `includeMissing` share one aggregator; a job that exceeds its cell budget fails those charts with a message and the others finish | `MetricsEngineTest` |
+| P2-SEC-01 | The corpus of `SafeRegexTest` gains: a lookbehind inside a lookbehind, inside a lookahead, and a lookbehind without a fixed width, each refused at compile time; 29 un-nested bounded lookbehinds in a row stay within the 50 ms budget on 4,096 characters or are refused; a fixed-width lookbehind such as `(?<=\d{3})-` is still accepted | `util/SafeRegexTest`, `metrics/ValueTransformBudgetTest` |
+| P2-SEC-02 | For each of `/%61pi/auth/logout`, `/a%70i/admin/license`, `/%61pi/auth/x509`: a POST without `X-DSP-Request` answers 403; a session past its absolute limit is refused on an encoded path; the SSO consent gate applies to an encoded start path | `config/EncodedPathTest` (new) |
+| P2-AUD-01 | One signed-in user, 12,000 distinct paths under `/api/admin/`: at most a small fixed number of events per reason; 12,000 /64 blocks of one /48: likewise; with the window map full, a denial from a new network appears in the overflow event's sample | `audit/AccessDenialsTest` |
+| P2-SEC-03 | 300 anonymous callbacks with an unknown `state`: at most 2 `auth.login` events at once and one collapsed event when the window closes; the same for 300 starts without consent; a valid sign-in from another address during the flood succeeds and is audited on its own | `SsoOidcTest`, `SsoSamlTest` |
+| P2-GRP-01 | With 60 open requests on 60 groups, one call of the summary by an ordinary user performs at most 2 directory searches (counted on the test directory), and returns the same numbers as today | `GroupsTest` or a new `RequestSummaryTest` |
+| P2-AUD-02 | The new reader returns the same lines in the same order as `Files.readAllLines` reversed, for: no final newline, CRLF, empty lines, a line longer than a block, multi-byte characters across a block edge | `audit/ReverseLinesTest` (new) |
+
+Benchmarks to repeat after the fixes, with targets:
+
+| ID | Scenario | Measured on `2d1cf59` | Target |
+|---|---|---|---|
+| B-13 | P2-JOB-01 reproduction (§7.5) at the packaged heap | process exits in about 8 s | chart answers; process stays up; heap growth for the request under the cell budget × 64 bytes |
+| B-14 | P2-SEC-01 reproduction (§7.5) | 4 chart threads busy for as long as the server runs | every request refused at validation in under 50 ms; no thread busy 5 s later |
+| B-15 | 1,000 distinct `/api/admin/…` paths by one non-administrator | +1,000 audit events in 1.9 s | at most 25 events |
+| B-16 | Request summary with 60 open requests on 60 groups, ordinary user | 60.0 directory searches per call | at most 2 |
+| B-17 | `ReverseLines` over 100,000 lines of 885 bytes | 2,375–2,487 ms | under 300 ms; then B-5's rare-match rows re-measured |
+| B-1 | Entry list, both revisions side by side (PERFORMANCE_REPORT, second pass, M-1) | current code 2.1–3.4× slower | no target set: a recorded trade-off; re-measure on a real directory before changing defaults |
+
+
+### 7.4 Harness for the back-to-back runs (Python 3, standard library only)
+
+The first audit's absolute numbers came from another machine, so the second pass compares two revisions side by side on one machine instead: the first-audit revision `5792c26` from a git worktree, and the revision under review.
+
+```bash
+# Two demo servers, one per revision. Ports 3101 (current) and 3102 (first audit).
+cd backend && ./mvnw -B -q -o test-compile dependency:build-classpath -Dmdep.outputFile=/tmp/dsp-cp.txt
+java -Xmx1g -Dserver.port=3101 -cp target/test-classes:target/classes:$(cat /tmp/dsp-cp.txt) com.winllc.dsp.A11yDemoServer &
+git worktree add /tmp/dsp-first 5792c26 && (cd /tmp/dsp-first/backend && ./mvnw -B -q -o test-compile \
+  && java -Xmx1g -Dserver.port=3102 -cp target/test-classes:target/classes:$(cat /tmp/dsp-cp.txt) com.winllc.dsp.A11yDemoServer &)
+# A third server with the metrics port, to count directory operations per request:
+java -Xmx768m -Dserver.port=3103 -Dmanagement.server.port=3193 -cp ... com.winllc.dsp.A11yDemoServer &
+export DEMO_PASSWORD=...   # the demo users' password, see ldap/EmbeddedDirectory.java
+# The first-audit revision writes to backend/data in its worktree (INF-06, fixed since): delete the worktree afterwards.
+```
+
+`client.py`: signs in through consent and sign-in and keeps the session cookie.
+
+```python
+import http.client, json, os, time
+H='127.0.0.1'
+class S:
+    def __init__(s, port, user='admin', pw=None):
+        s.port=port; s.cookie=None; s.req('POST','/api/auth/consent',{})
+        st,b,_=s.req('POST','/api/auth/login',{'username':user,'password':pw or os.environ['DEMO_PASSWORD']}); assert st==200,(st,b)
+    def req(s, method, path, body=None, ctype='application/json', raw=False, headers=None):
+        c=http.client.HTTPConnection(H,s.port,timeout=300); h={'X-DSP-Request':'1'}
+        if headers: h.update(headers)
+        if s.cookie: h['Cookie']=s.cookie
+        if body is not None:
+            if ctype=='application/json' and not isinstance(body,(bytes,str)): body=json.dumps(body)
+            if isinstance(body,str): body=body.encode()
+            h['Content-Type']=ctype
+        t=time.perf_counter(); c.request(method,path,body=body,headers=h); r=c.getresponse(); data=r.read(); dt=time.perf_counter()-t
+        sc=r.getheader('Set-Cookie')
+        if sc and 'DSP_SESSION=' in sc: s.cookie=sc.split(';')[0]
+        c.close()
+        if raw: return r.status, data, dt, r
+        try: return r.status, (json.loads(data) if data else None), dt
+        except Exception: return r.status, data[:300], dt
+```
+
+`populate.py PORT N`: imports N synthetic people into the demo staff directory in batches of 5,000 (fixed random seed, so both servers hold the same data).
+
+```python
+import sys, time, random, json
+from client import S
+port=int(sys.argv[1]); n=int(sys.argv[2]); s=S(port); rnd=random.Random(20261222)
+sn=['Smith','Jones','Garcia','Nguyen','Okafor','Ivanov','Tanaka','Muller','Rossi','Silva','Khan','Larsen','Novak','Dubois','Kim','Haddad','Brown','Wilson','Taylor','Clark']
+gn=['Ana','Ben','Cy','Dee','Eli','Fay','Gus','Hal','Ida','Jon','Kay','Lou','Mia','Ned','Ola','Pia','Quin','Rae','Sol','Tia']
+dep=['Engineering','Sales','IT']
+for start in range(0,n,5000):
+    rows=['uid,cn,sn,givenName,mail,title,departmentNumber,telephoneNumber']
+    for i in range(start,min(n,start+5000)):
+        g=rnd.choice(gn); l=rnd.choice(sn)+str(rnd.randrange(1000)); u='p%06d'%i
+        rows.append(f'{u},{g} {l},{l},{g},{u}@example.com,Analyst {i%97},{dep[i%3]},+1 555 {i%10000:04d}')
+    st,b,_=s.req('POST','/api/directories/def-staff/import?format=csv&mode=create','\n'.join(rows)+'\n',ctype='text/csv')
+    assert st in (200,202),(st,b); print(port,'batch',start,st,flush=True)
+# A large import runs as a background job: wait until GET /api/directories/def-staff/entries reports the full total before measuring.
+```
+
+`load.py PORT PATH USERS SECONDS [USER]`: closed-loop load from USERS sessions; prints throughput and percentiles.
+
+```python
+import sys, time, threading; from client import S
+port=int(sys.argv[1]); path=sys.argv[2]; users=int(sys.argv[3]); dur=float(sys.argv[4]); who=sys.argv[5] if len(sys.argv)>5 else 'admin'
+sessions=[S(port,who) for _ in range(users)]; lat=[]; errs=[0]; lock=threading.Lock(); stop=time.time()+dur
+def worker(s):
+    while time.time()<stop:
+        st,_,dt,_r=s.req('GET',path,raw=True)
+        with lock:
+            lat.append(dt*1000); errs[0]+= st!=200
+t0=time.time(); th=[threading.Thread(target=worker,args=(s,)) for s in sessions]; [t.start() for t in th]; [t.join() for t in th]
+lat.sort(); el=time.time()-t0; p=lambda q: lat[min(len(lat)-1,int(q*len(lat)))]
+print(f'port={port} {path} users={users} reqs={len(lat)} rps={len(lat)/el:.1f} p50={p(.5):.0f}ms p95={p(.95):.0f}ms p99={p(.99):.0f}ms errors={errs[0]}',flush=True)
+```
+
+Directory operations per request (used for P2-GRP-01): read `ens_dsp_ldap_operation_seconds_count` from `http://127.0.0.1:3193/actuator/prometheus` before and after N calls and divide the difference by N.
+
+```python
+import re, urllib.request
+def ldap_ops(mport=3193):
+    t=urllib.request.urlopen(f'http://127.0.0.1:{mport}/actuator/prometheus').read().decode()
+    return sum(float(l.rsplit(' ',1)[1]) for l in t.splitlines() if l.startswith('ens_dsp_ldap_operation_seconds_count'))
+```
+
+Collector selection under a container's memory limit (used for P2-INF-04), without Docker, as root on a cgroup v1 host:
+
+```bash
+d=/sys/fs/cgroup/memory/$(grep memory /proc/self/cgroup | cut -d: -f3)/gc-probe; mkdir "$d"
+echo $((1536*1024*1024)) > "$d/memory.limit_in_bytes"
+sh -c "echo \$\$ > $d/cgroup.procs; exec java -XX:MaxRAMPercentage=75.0 -Xlog:gc -version" | grep Using   # "Using Serial"
+rmdir "$d"
+# With Docker: docker run --rm -m 1536m --entrypoint java <api image> -XX:MaxRAMPercentage=75.0 -Xlog:gc -version
+```
+
+### 7.5 Reproductions for the Critical and High findings
+
+All of these run against a local demo server with synthetic data (`A11yDemoServer`; see §7.4). `client.py` is the helper from §7.4; `ADMIN` is a demo administrator and `NONADMIN`, `OTHER_NONADMIN` are demo users without administrator rights who can read the directory used. Do not run them against a deployed portal: three of them stop or degrade the server they are sent to.
+
+**P2-JOB-01 (process exit).** Start the server as the image does (`-Xmx1152m -XX:+ExitOnOutOfMemoryError`). Import 5,000 people (`populate.py`), wait until the list shows them, then import one group with those 5,000 members through `POST /api/directories/def-groups/import?format=ldif&mode=create` and wait for that job. Then:
+
+```python
+from client import S
+s=S(3104, NONADMIN)
+print(s.req('POST','/api/metrics/evaluate',{'widgets':[{'id':'w','title':'t','definitionId':'def-groups',
+  'kind':'distribution','attribute':'member','splitBy':'member','chart':'bar','limit':10}]})[0])   # 202
+# Observed: resident memory 1.55 GB after 6.6 s, process gone after 7.6 s,
+# log: "Terminating due to java.lang.OutOfMemoryError: Java heap space".
+```
+
+**P2-SEC-01 (threads pinned).** The pattern is 30 nested negative lookbehinds whose innermost and final literal is a character that does not occur in the attribute's values (if it occurs early, the match ends at the 2 s budget):
+
+```python
+from client import S
+def pat(ch):
+    p='(?<!\\z%s{0,30})'%ch
+    for _ in range(29): p='(?<!'+p+'\\z%s{0,30})'%ch
+    return p+ch                      # 421 characters
+def chart(ch): return {'widgets':[{'id':'w','title':'t','definitionId':'def-staff','kind':'distribution',
+  'attribute':'mail','transform':'regex','transformArg':pat(ch),'chart':'bar','limit':10}]}
+a=S(3104, NONADMIN); b=S(3104, OTHER_NONADMIN)
+for s,chars in ((a,'~#'),(b,'!%')):
+    for ch in chars: print(s.req('POST','/api/metrics/evaluate',chart(ch))[0])   # 202 four times
+# Observed 98 s later: 3.95 of 4 cores busy; jstack shows jobs-metrics-1..4 inside Pattern$NotBehind.match;
+# another user's ordinary chart answers 202 "queued" and stays queued. Stop the server to end it.
+```
+
+**P2-SEC-02 (encoded path).** With `C` holding a signed-in session cookie and no `X-DSP-Request` header:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' -b "$C" -X POST -H 'Origin: https://other.example' -H 'Content-Type: text/plain' -d x http://127.0.0.1:3103/api/auth/logout     # 403
+curl -s -o /dev/null -w '%{http_code}\n' -b "$C" -X POST -H 'Origin: https://other.example' -H 'Content-Type: text/plain' -d x http://127.0.0.1:3103/%61pi/auth/logout   # 200, session ended
+# As an administrator: POST /%61pi/admin/license reaches the controller (400 from the license check; 403 on /api/...),
+# and POST '/a%70i/directories/def-staff/import?format=csv&mode=create&dryRun=true' with text/plain answers 200 with the import result.
+```
+
+**P2-AUD-01 (audit flood, signed-in route).**
+
+```python
+from client import S
+adm=S(3103, ADMIN); u=S(3103, NONADMIN)
+total=lambda: adm.req('GET','/api/admin/audit?page=1&pageSize=1')[1]['total']
+t=total()
+for i in range(1000): u.req('GET',f'/api/admin/x{i}')      # 403 each
+print(total()-t)                                            # observed: 1000 (in 1.9 s); one repeated path: 1
+```
+
+**P2-SEC-03 (SSO audit flood).** Needs OIDC or SAML configured and the consent banner on. Send 300 `GET /api/auth/sso/callback/oidc?code=x&state=y<i>` without a session, then 300 `GET /api/auth/sso/authorize/oidc` without the consent acknowledgement, and count `auth.login` events: the reviewer observed 301 and 301, against 32 for 300 anonymous posts to `/api/auth/login`.
+
+**P2-GRP-01 (directory reads per call).** Create 60 groups and one open access request on each (as an administrator and a second user), start the server with a management port, then call `GET /api/groups/requests/summary` 20 times as an ordinary user and divide the change of `ens_dsp_ldap_operation_seconds_count` by 20 (helper in §7.4). Observed: 60.0 per call; 0 for an administrator.
+
+**P2-AUD-02 (backward reader).** A class in package `com.winllc.dsp.audit` compiled against `backend/target/classes`: write 100,000 JSON lines of about 885 bytes, time `new FileAuditStore.ReverseLines(file)` read to the start with `previous()`, and time a forward `BufferedReader` over the same file. Observed: 2,375–2,487 ms against 98–159 ms.
+
+**P2-JOB-02 (heap by sum).** On a server with the packaged heap and 25,000 people, two non-administrators each send two requests of 48 `distribution` widgets of `uid` split by `mail`, the 48 differing only in `limit` and `sort`. The reviewer observed the process exit after 44 s; the lead did not repeat it.
+
+### 7.6 Before-and-after method for the second-pass plan
+
+As in §6, with one change: absolute numbers are not compared across machines. Build the revision before a fix in a git worktree, run both servers side by side with the same seeded data (§7.4), alternate between them, take at least two rounds, and report both rounds. For the resource-exhaustion findings the measurement is binary (the process survives, the thread is free) plus the bound the fix introduces.
+
+### 7.7 Test-suite findings (full format)
+
+The line "Classification (lead)" is the audit's rating. Probe names in evidence lines refer to throwaway programs that were not committed.
+
+#### P2-TEST-01: The PostgreSQL and multi-replica tests skip silently when Docker cannot be used, and CI does not notice
+
+- **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. First-pass gap.
+- Status: first-pass gap (the first audit itself ran with these skipped: "476 tests / 40 skipped" in `docs/audit/TESTING_AND_BENCHMARK_PLAN.md`)
+- Category: CI / tests silently not run. Severity: **Medium**. Confidence: **Confirmed** by code analysis (the condition and the workflow); the Docker-unavailable run was not repeated here.
+- Location: `backend/src/test/java/com/winllc/dsp/SharedDatabaseTest.java:21-28` (`Condition.evaluateExecutionCondition`); `.github/workflows/ci.yml`, job `api-test`, step "Test the API" (`run: ./mvnw -B test`).
+- What happens: 17 classes carry `@SharedDatabaseTest`. In the lead's run they hold 128 of the 879 tests. When no `DSP_TEST_DATABASE_URL` is set and `DockerClientFactory.instance().isDockerAvailable()` is false, the condition returns *disabled*: JUnit reports the classes as skipped and Maven exits 0. `isDockerAvailable()` is false not only without Docker but whenever the Testcontainers client cannot talk to the daemon, for example after a runner-image update whose Docker Engine no longer accepts the client's API version, or on a self-hosted runner. `api-test` runs on the unpinned `ubuntu-latest`, has no check on the number of skipped tests, and the `image` job only needs `api-test` to succeed.
+- Root cause: "skip when the dependency is missing" is right for a laptop and wrong for the release gate; there is no switch that turns the skip into a failure.
+- Impact: everything that exists only in shared mode loses its tests without a red build: the session limit and lockout across replicas, single decision of an access request, the webhook outbox transaction, the job queue across replicas, database timeouts, rate limits across replicas, the imports, session serialization. A regression there would ship.
+- Code excerpt:
+  ```java
+  if (SharedDatabaseSupport.externalUrl() != null) return ConditionEvaluationResult.enabled("PostgreSQL from DSP_TEST_DATABASE_URL");
+  return DockerClientFactory.instance().isDockerAvailable()
+      ? ConditionEvaluationResult.enabled("PostgreSQL in Docker")
+      : ConditionEvaluationResult.disabled("Needs Docker or DSP_TEST_DATABASE_URL");
+  ```
+- Recommended fix: add a required mode. In the condition: `if (Boolean.parseBoolean(System.getenv("DSP_TEST_DATABASE_REQUIRED")) && !available) throw new IllegalStateException("PostgreSQL tests are required here, and Docker is not available")` (an exception from an `ExecutionCondition` fails the class). Set `DSP_TEST_DATABASE_REQUIRED: "true"` on the `api-test` job. As a second guard, a workflow step that reads `backend/target/surefire-reports/*.xml` and fails when `skipped` is more than 1.
+- Effort: S. Regression risk: none for the product.
+- Regression test or measurement: run `DOCKER_HOST=tcp://127.0.0.1:1 DSP_TEST_DATABASE_REQUIRED=true ./mvnw -B test -Dtest='SharedStoreTest'` and see it fail; without the variable, see it skip.
+- Evidence: the condition class; `ci.yml`; `grep -rl "@SharedDatabaseTest"` (17 classes); test counts from the surefire XML of the latest run.
+- **Lead verification:** Read by the lead: the condition in `SharedDatabaseTest` and the `api-test` step (`./mvnw -B test`, no check on skipped tests).
+
+#### P2-TEST-02: `theTokenIsNotSentOverHttpToAnotherHost` passes whether or not the guard exists
+
+- **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. Fix incomplete (GRP-20).
+- Status: fix incomplete for GRP-20 (the product guard is in place; its regression test proves nothing)
+- Category: test that cannot fail (security). Severity: **Medium**. Confidence: **Confirmed** by probe (`probe4`).
+- Location: `backend/src/test/java/com/winllc/dsp/groups/GovernanceClientTest.java:335-341`; the guard under test is in `GovernanceClient.request()` (`if (!props.secureTransport()) throw new ApiException(BAD_GATEWAY, UNREACHABLE)`).
+- What happens: the test points the client at `http://governance.invalid:<port>`. `.invalid` never resolves, so with the guard removed the HTTP client fails with an `IOException`, which `GovernanceClient` turns into the same `ApiException` with the same message `UNREACHABLE`; the stub at 127.0.0.1 is never reached either way, so `calls` is 0 either way. The probe ran both variants and got identical results for all three assertions.
+- Root cause: the test host cannot be reached, so "refused before sending" and "tried to send and failed" look the same.
+- Impact: a change that drops or weakens the client-side check (for example while reworking `request()`) would send the bearer token of the governance console in clear text to a non-loopback host, and this test would stay green. The property is still tested one level up (`GovernancePropertiesTest` for `secureTransport()`, and the startup check through `StartupChecksAccess`), so only the client's own use of it is unverified.
+- Code excerpt:
+  ```java
+  props.setUrl("http://governance.invalid:" + console.getAddress().getPort());
+  assertThat(failure(dn(1)).getMessage()).isEqualTo(GovernanceClient.UNREACHABLE);
+  assertThatThrownBy(() -> client.submit("alice", "e-1", "why")).isInstanceOf(ApiException.class);
+  assertThat(calls.get()).isZero();
+  ```
+- Recommended fix: use an address that is not loopback by the product's rule but does reach the stub, so that a missing guard shows as `calls == 1`. Bind the stub to the wildcard address and use the machine's own non-loopback address (`InetAddress.getLocalHost()` when it is not loopback, else skip with a message), or give `GovernanceClient` a package-private constructor taking the `HttpClient` and pass one that records the request instead of sending it.
+- Effort: S. Regression risk: none.
+- Regression test or measurement: comment out the guard line in `GovernanceClient.request()`; the corrected test must fail, the current one does not.
+- Evidence: `probe4/…/TokenGuardProbe.java` output (guard on and guard bypassed: 502 / `UNREACHABLE` / `ApiException` / 0 calls in both).
+- **Lead verification:** Read by the lead: the test's host is `governance.invalid`, which never resolves; the guard is at `GovernanceClient.java:168`. The identical result with the guard bypassed is the reviewer's probe.
+
+#### P2-TEST-03: Audit-output checks share one JVM-wide logger and one file across every test context; the CI patch works around it, and positive checks can be satisfied by an earlier test
+
+- **Classification (lead):** severity **Medium**, confidence **High confidence**, effort S. New (commit `a7fd2e9`).
+- Status: new (the patch is commit `a7fd2e9`)
+- Category: order dependence, shared global state. Severity: **Medium**. Confidence: **High confidence** (code reading of `AuditOutputs`, `AuditEmitter`, `ApiTestSupport` and the patch; the Logback reset on a later application start was not probed).
+- Location: `backend/src/test/java/com/winllc/dsp/ApiTestSupport.java:48` (`AUDIT_FILE`), `:56-59` (`auditOutput()`), `:69-76` (`auditOutputsOfThisContext()`), `:93` (`ens.audit.file`); product side `backend/src/main/java/com/winllc/dsp/audit/AuditOutputs.java` (constructor).
+- Is the patch hiding a product defect? **No product defect was found.** `AuditOutputs` detaches every `ENS_AUDIT_*` appender from the JVM-wide `ens.audit` logger and attaches its own, so the last application context started in a JVM owns the outputs. A deployed portal has one application context per JVM (the management-port child context does not create `AuditOutputs`), so nothing is stolen there. In the test JVM about 25 contexts live side by side until the JVM ends, and `A11yDemoServerTest` starts and closes one more full application in the same JVM, so the logger's appenders change under the cached contexts (each new context replaces them; a closed application leaves Spring Boot's logging marked for a fresh set-up at the next start). That is what failed in CI.
+- What is still wrong with the tests:
+  1. *One file for all contexts, read whole.* Every context derived from `ApiTestSupport` writes to the same `AUDIT_FILE`, and `auditOutput()` returns everything written since the JVM started. A positive check can therefore be satisfied by an earlier test or another context: `EntryExpiryTest` (`assertThat(auditOutput()).contains("\"action\":\"entry.expiring\"")` and `.contains("\"via\":\"sponsor-renewal\"")`) and `LicenseClockApiTest` (`contains("\"action\":\"license.clock-reset\"")`). The first of these is written by other tests of the same class too. If the file output stopped receiving that event, these tests would still pass after any earlier test that produced one.
+  2. *The patch only helps subclasses of `ApiTestSupport`,* and only checks that a file appender with the right path is attached. A context with different audit settings that started later keeps its own stdout and file settings in force for the tests of earlier contexts.
+  3. *Order decides.* There is no surefire configuration in `backend/pom.xml`: one forked JVM for all classes, `runOrder` left at the default (file-system order, which differs between machines), no per-test timeout. A failure of this kind shows on one machine and not on another, which is how it reached CI.
+- Root cause: process-wide state (a logger's appenders, one audit file, `TestLicensing`'s one license file, system properties) with many application contexts in one JVM, and no fixed order.
+- Impact: (a) a regression in what reaches the audit file or stdout output for these events can go unnoticed; (b) intermittent, order-dependent failures; (c) each new test class with its own properties adds another context that changes the logger. The negative checks (`doesNotContain(<secret>)` in `WebhooksTest`, `IntegrationApiTest`, `AuditLogTest`, `EntryChangesTest`) are not weakened by the sharing: more content can only make them stricter.
+- Code excerpt:
+  ```java
+  static final java.nio.file.Path AUDIT_FILE = java.nio.file.Path.of(tempDir(), "ens", "audit.jsonl");
+  ...
+  String auditOutput() throws java.io.IOException {
+    org.assertj.core.api.Assertions.assertThat(auditForOutput.flushOutputs(java.time.Duration.ofSeconds(10))).as("audit outputs written").isTrue();
+    return java.nio.file.Files.readString(AUDIT_FILE);
+  }
+  ```
+- Recommended fix: (1) make positive checks look only at what the test wrote: record `Files.size(AUDIT_FILE)` in `@BeforeEach` (after the outputs are in place) and have `auditOutput()` return the text after that offset. (2) Fix the order so failures reproduce: in `backend/pom.xml`, `<plugin><artifactId>maven-surefire-plugin</artifactId><configuration><runOrder>alphabetical</runOrder></configuration></plugin>`, and add a CI job (weekly is enough) with `-Dsurefire.runOrder=random` that prints the seed. (3) Keep the patch, and say in its comment that it is needed after any application start or stop in the JVM, not only `ManagementPortTest`.
+- Effort: S. Regression risk: low (tests only).
+- Regression test or measurement: after (1), delete the `ENS_AUDIT_FILE` appender inside `EntryExpiryTest.sponsorsAreToldAndExtendTheirEntriesWithinTheLimit` before `expiry.run()`: the test must fail; today it passes when any earlier test logged `entry.expiring`. For (2), three runs with different random seeds must be green.
+- Evidence: `git show a7fd2e9`; `AuditOutputs` constructor; context survey (`grep` for `@DynamicPropertySource`, `@TestPropertySource`, `SpringApplication`); `backend/pom.xml` has no `maven-surefire-plugin` entry and there is no `junit-platform.properties`.
+- **Lead verification:** Consistent with the CI failure the lead fixed in `a7fd2e9`; the Logback reset was not probed.
+
+#### P2-TEST-13: Coverage gaps that matter (searched for, not found)
+
+- **Classification (lead):** severity **Medium**, confidence **High confidence**, effort M. First-pass gap.
+- Status: first-pass gap
+- Category: coverage. Severity: **Low** each, except the first, which is **Medium** because it concerns stored data. Confidence: **High confidence** that the tests do not exist (searched by keyword and by reading the method lists); none of the uncovered behaviours was shown to be broken.
+- Gaps:
+  1. **Upgrading a database that holds data (Medium).** With one exception, every PostgreSQL test starts from an empty database and applies V1 to V16 in one go. The exception is `license/LicenseDatabaseTest.anUpgradedDatabaseWithNothingToImportRefusesANewId`, which migrates to V1, then to the head, for the license tables. No test does the same for the tables the later migrations touch with data in them (V14 adds a `NOT NULL` column to `dsp_sso_request`, V13 and V15 add tables that take over from files and documents, V16 adds indexes to `dsp_job`): migrate to the previous release's version, insert rows as that release wrote them, migrate, read them through the stores. A migration that fails or loses data on a populated table would pass every test. The document-level upgrades are covered (`SharedStoreTest.theSharedConfigurationOfAnEarlierVersionIsUpgradedOnce`, `store/ConfigMigrationTest`, the file imports).
+  2. **Two real concurrent saves of one entry.** `ConcurrentEditsTest` interleaves two saves deterministically through an LDAP interceptor, which tests the conflict rule well; no test sends two HTTP saves from two threads, so locking inside the request path is not exercised.
+  3. **Concurrent end of a membership on two replicas.** `SharedGroupAccessTest.aMembershipEndsOnceWhicheverReplicaRunsTheJob` (line 179) runs the two replicas one after the other: `assertThat(other.expireMemberships(due) + groups.expireMemberships(due)).isEqualTo(1);`. Its twin for requests uses two threads. A double removal or double audit event when both run at once would not be seen.
+  4. **Database failover or restart in mid-request.** `DatabaseTimeoutsTest` covers a server that stops answering (through `BlackHoleProxy`) and `SharedRateLimitTest.anUnreachableDatabaseCountsInMemoryMeanwhile` one fallback; no test restarts PostgreSQL or kills the sessions under a running Spring context and checks that requests recover.
+  5. **An endpoint inventory for authorization.** Authentication and the administrator rule are central (`/api/admin/**` needs the role, `/api/**` needs a session), and are tested by example. No test lists all handler methods (141 mapping annotations in `src/main/java`) and checks an anonymous and an unprivileged caller against each, so a new administrator-only endpoint placed outside `/api/admin` (`JobsController`, `LicenseController`, `MetricsController` and `InfoController` already decide by `isAdmin()` inside a method) depends on its author writing the check and the test.
+  6. **The plans the job queries get.** `SharedStoreTest.theJobQueriesEveryReplicaRunsEveryTwoSecondsUseAnIndex` (line 547) runs `EXPLAIN` on SQL strings copied into the test, with `enable_seqscan = off`, and accepts any index scan on two named indexes. If `JobMirror`'s SQL changes, the test still explains the old text; and a full scan of the index with a filter satisfies the pattern.
+- Recommended fix: (1) a test that migrates to the previous release's last version with Flyway's `target`, loads a small fixture of rows, migrates to the head and reads them through the stores; (2) and (3) two threads released by a `CyclicBarrier`, as `SharedStoreTest` does for sign-ins; (4) with Testcontainers, `pg_terminate_backend` on the pool's sessions between two requests; (5) a test that walks `RequestMappingHandlerMapping.getHandlerMethods()` and asserts 401 without a session for all, and 403 for a plain user on a maintained list of administrator endpoints; (6) expose the statements as constants of `JobMirror` and assert `Index Cond` in the plan.
+- Effort: M in total. Regression risk: none.
+- Evidence: the coverage table below.
+- **Lead verification:** That the tests do not exist was searched for; none of the uncovered behaviours was shown to be broken. Item 1 (no upgrade of a database that holds data) is the Medium part.
+
+#### P2-TEST-04: The AUD-01 regression test can pass with the old blocking code, and its two guards do not measure what they say
+
+- **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. Fix incomplete (AUD-01, test adequacy).
+- Status: fix incomplete for AUD-01 (test adequacy; the product change was not re-examined in this slice)
+- Category: timing-dependent test. Severity: **Low**. Confidence: **High confidence** (code reading; the lead's run printed "AUD-01 prune 1354 ms; 183 appends, slowest 57 ms").
+- Location: `backend/src/test/java/com/winllc/dsp/audit/AuditPruneConcurrencyTest.java:65` (`Thread.sleep(100)`), `:82` (`isGreaterThan(5)`), `:83` (`isLessThan(500)`), method `appendsAndSearchesGoOnWhileOldEventsArePruned`.
+- What happens: the appender thread starts 100 ms before the prune and sleeps 5 ms between appends, so it can reach more than 5 appends before the prune begins: `appended > 5` does not show that anything was written *during* the prune. The only real check is "slowest append under 500 ms". With the old code an append waited for the whole prune, so the check catches a regression only where the prune of 200,000 events takes longer than 500 ms. The first audit measured 908 ms and 1,249 ms, this machine 1,354 ms; a runner twice as fast leaves almost no margin, and a faster one lets the old behaviour pass. In the other direction, an append that waits more than 500 ms for the disk while the prune rewrites its files on the same disk fails the test with correct code.
+- Root cause: a fixed wall-clock bound stands in for "did not wait for the prune".
+- Impact: AUD-01 (sign-ins and changes stall during the nightly retention run) can come back unnoticed on fast hardware; occasional false failures on slow disks.
+- Code excerpt:
+  ```java
+  assertThat(appended.get()).as("events were written while pruning").isGreaterThan(5);
+  assertThat(slowestMillis).as("no append waited for the prune (it took " + pruneMillis + " ms)").isLessThan(500);
+  ```
+- Recommended fix: make it independent of speed. Count appends that both started and finished between the prune's start and end, and assert that count is positive; compare the slowest append with the prune itself (`slowestMillis < pruneMillis / 2`) and skip that comparison when `pruneMillis < 200`. Better still, a test seam that parks the prune in its rewrite phase on a latch while one append must complete.
+- Effort: S. Regression risk: none.
+- Regression test or measurement: run the test against a build where `prune` holds the store's write lock throughout (the code before the fix): it must fail on any machine, including with 20,000 events instead of 200,000.
+- Evidence: the test source; surefire output of the latest run; timings recorded in `docs/audit/TESTING_AND_BENCHMARK_PLAN.md`.
+- **Lead verification:** Code analysis by the reviewer.
+
+#### P2-TEST-05: Shared-database test contexts are never closed: about 88 server connections held to the end of the run, against a limit of 100 in CI; the two PostgreSQL paths differ; databases and temp files are never removed
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New.
+- Status: new
+- Category: test infrastructure, resource leaks, CI versus local differences. Severity: **Low**. Confidence: pool size **Confirmed** by probe (`probe3`); the total against the CI container is **Potential** (not measured end to end; needs `SELECT count(*) FROM pg_stat_activity` at the end of a CI run).
+- Location: `backend/src/test/java/com/winllc/dsp/SharedDatabaseSupport.java:37-40` (`new PostgreSQLContainer("postgres:16-alpine")`), `:67` (`CREATE DATABASE`), class comment ("The test databases are left there"); `backend/src/main/java/com/winllc/dsp/cluster/SharedDatabase.java` (`setMaximumPoolSize(Math.max(4, props.getPoolSize()))`, no `minimumIdle`); `ApiTestSupport.java:89` (`registry.add("portal.data-dir", () -> tempDir())`).
+- What happens:
+  1. Eight test classes start their own Spring context on PostgreSQL (`SharedStoreTest`, `SharedAccessRequestsTest`, `SharedGroupAccessTest`, `SharedGroupsTest`, `SharedGovernedRequestsTest`, `SharedMembershipEndDatesTest`, `SharedSessionSerializationTest`, `SharedWebhookOutboxTest`). Spring's context cache keeps all of them open until the JVM ends. Each pool holds 10 connections even when idle (HikariCP's `minimumIdle` defaults to the maximum; measured), and each context's leader election holds one more: about 88. The Testcontainers image runs with PostgreSQL's default `max_connections=100`; the classes that open pools of their own (`DatabaseTimeoutsTest` and seven others) come on top while they run. One more `Shared…Test` class with its own `@DynamicPropertySource` would exceed the limit in CI ("too many clients already") while passing on a developer's server (the one here allows 300).
+  2. The two paths are not the same server: CI is `postgres:16-alpine` (musl, tag not pinned to a digest or minor version, superuser role `test`, fresh every run, a JDBC URL with `?loggerLevel=OFF`); the external path here is PostgreSQL 16.15 on glibc with a non-superuser role and 45 leftover databases. Differences that matter to a test: what `pg_stat_activity` shows of other sessions, collation order of text, `max_connections`, URL parsing (`DatabaseTimeoutsTest.withParameters` exists because "CI's Testcontainers URL already has a query string").
+  3. `SharedStoreTest.aSlowWriteOfTheSharedJobsTableHoldsUpNoStatusRead` (lines 478-483) counts lock waits over the whole server and expects exactly 1: `SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'`. On a test server shared by two runs (two developers, or two CI jobs pointed at one `DSP_TEST_DATABASE_URL`) another run's waiting insert makes it 2. `DatabaseTimeoutsTest` was already narrowed to `current_database()` for the same reason; this one was not.
+  4. Nothing is removed: every run leaves its `dsp_<hex>` databases on an external server, and in `java.io.tmpdir` a new directory for every evaluation of the `portal.data-dir` supplier (it creates a directory each time it is read, so the data directory and `management.health.diskspace.path: ${portal.data-dir}` are two different directories), plus license, replica and migration directories.
+- Root cause: contexts are cached and never closed; the suite was sized against a roomy local server; cleanup was left to the operator.
+- Impact: a CI-only failure that will appear when the next shared-mode test class is added; slow growth of a kept test server and of `/tmp` on build agents (737 MB here); cross-run interference on a shared server.
+- Recommended fix: in `SharedDatabaseSupport.register` add `registry.add("portal.database.pool-size", () -> "4")` (the product's minimum) so a context holds 5 connections; start the container with `.withCommand("postgres", "-c", "max_connections=300")`; pin the image (`postgres:16.6-alpine` or a digest); add `AND datname = current_database()` to the two queries in `SharedStoreTest`; register a JVM shutdown hook in `SharedDatabaseSupport` that drops the databases it created when the server is external (`DROP DATABASE … WITH (FORCE)`), and create one base temp directory per JVM in `ApiTestSupport` that a shutdown hook deletes (`registry.add("portal.data-dir", dir::toString)` with a value computed once per context).
+- Effort: S. Regression risk: low; the pool-size change means tests no longer run with the production default of 10, which no test depends on (searched for `poolSize`, `pool-size` in the tests: none).
+- Regression test or measurement: at the end of a run, `SELECT count(*) FROM pg_stat_activity WHERE usename = current_user` before and after (expected: about 88, then about 40); `SELECT count(*) FROM pg_database WHERE datname LIKE 'dsp\_%'` must not grow between runs.
+- Evidence: `probe3` (`minimumIdle=10 maximumPoolSize=10`, 10 idle sessions); `psql` on the local server (45 databases, 385 MB, `max_connections=300`, role not superuser); `ls /tmp | grep -c dsp-test` (1,690).
+- **Lead verification:** Pool size by the reviewer's probe; the total in CI was not measured.
+
+#### P2-TEST-06: `aBlockedOutputHoldsNothingUp` asserts an exact count that depends on a thread race (fails about one run in five where the temp directory is tmpfs)
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New (test for AUD-09).
+- Status: new (test added for AUD-09)
+- Category: timing-dependent test. Severity: **Low**. Confidence: **Confirmed** by probe (`probe2`), for tmpfs; on ext4 the probe saw no failure in 300 runs.
+- Location: `backend/src/test/java/com/winllc/dsp/audit/AuditGroupCommitTest.java:174-199` (`aBlockedOutputHoldsNothingUp`), assertions at `:194`, `:195`, `:199`.
+- What happens: the test queues 60 lines to an `AuditEmitter` whose output is blocked and whose queue holds 50, and expects exactly 9 dropped and 51 written ("one line is with the blocked output, 50 are queued"). That holds only if the emitter's thread (started in the constructor) has taken line 1 off the queue before line 51 arrives. Each append includes a forced write to disk, which on ext4 gives the thread time. On tmpfs a forced write costs nothing, the 60 appends finish in well under a millisecond each, and in 64 of 300 runs (79 of 300 under CPU load) the thread had not started yet: 10 dropped, 50 written.
+- Root cause: an assumption about scheduling order.
+- Impact: none on the product (dropping 9 or 10 is equally correct). False failures on build agents or developer machines whose `java.io.tmpdir` is tmpfs (common for containers started with `--tmpfs /tmp` and for several Linux distributions' defaults). GitHub-hosted runners use a disk for `/tmp`, so the release gate is not affected today.
+- Code excerpt:
+  ```java
+  // One line is with the blocked output, 50 are queued: the rest are counted, not waited for.
+  assertThat(dropped.get()).isEqualTo(9);
+  assertThat(outputs.dropped()).isEqualTo(9);
+  ...
+  assertThat(written).hasSize(51);
+  ```
+- Recommended fix: wait until the output has the first line before sending the rest (a second latch counted down at the top of the blocked writer, awaited after the first `append`), then the count is exact by construction. Or assert `dropped` is 9 or 10 and `written.size() + dropped == 60`.
+- Effort: S. Regression risk: none.
+- Regression test or measurement: `probe2` adapted to the corrected body: 0 of 300 on `/dev/shm`.
+- Evidence: `probe2/com/winllc/dsp/audit/EmitterRaceProbe.java`, run with `-Djava.io.tmpdir` on ext4 and on `/dev/shm`.
+- **Lead verification:** Reviewer's probe: fails 64 of 300 runs on tmpfs, 0 of 300 on ext4.
+
+#### P2-TEST-07: `aPatternTooDeepForTheValueFailsAsALimit` depends on the thread stack size and on JIT state
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New (test for MET-01).
+- Status: new (test added for MET-01)
+- Category: environment-dependent test. Severity: **Low**. Confidence: **Confirmed** by probe (`probe1`) for the stack sizes tried; the default stack size on aarch64 was not checked on such a machine.
+- Location: `backend/src/test/java/com/winllc/dsp/util/SafeRegexTest.java:120-127`.
+- What happens: the test expects `(a|a)*b` on 4,096 characters to overflow the stack inside `java.util.regex` so that `SafeRegex` reports `TooComplexException`. With a 1 MB stack (x86_64 Linux default) it does. With `-Xss4m`, or on an 8 MB thread, the match finishes without overflow and returns `null`: the test fails with "expecting code to raise a throwable". With a 2 MB stack the result depends on whether the regex code has been compiled yet (exception when cold, `null` after warm-up), so on a platform with 2 MB default stacks the outcome depends on which tests ran before.
+- Root cause: the test asserts the JVM's stack depth, not the product's behaviour ("a stack overflow in the regex engine becomes a limit error").
+- Impact: none on the product: when the stack is deep enough the match simply succeeds within the 50 ms budget. False failures for anyone running the suite with a larger `-Xss` (for example through `MAVEN_OPTS`/`JAVA_TOOL_OPTIONS`) or on another architecture.
+- Code excerpt:
+  ```java
+  SafeRegex re = SafeRegex.compile("(a|a)*b", false, false);
+  assertThatThrownBy(() -> re.extract("a".repeat(SafeRegex.MAX_INPUT_LENGTH))).isInstanceOf(SafeRegex.TooComplexException.class)
+  ```
+- Recommended fix: run the extraction on a thread created with a small, explicit stack (`new Thread(null, body, "small-stack", 256 * 1024)`) and assert there; additionally assert, on the test's own thread, only "returns null or throws `LimitException`, within a second".
+- Effort: S. Regression risk: none.
+- Regression test or measurement: `java -Xss4m` and `-Xss512k` runs of the corrected test both pass.
+- Evidence: `probe1/StackProbe.java` output.
+- **Lead verification:** Reviewer's probe.
+
+#### P2-TEST-08: Assertions that sit inside a loop or an `if` and are skipped when the collection is empty or the condition is false
+
+- **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. First-pass gap.
+- Status: first-pass gap (older tests) and new (`A11yDemoServerTest`)
+- Category: tests that assert less than their name says. Severity: **Low**. Confidence: **High confidence** (code reading; found by pattern search over all backend tests, so the list is complete only for these two patterns).
+- Location and what could slip through:
+  - `IntegrationApiTest.revokedTokensStopWorking` (the `listed.forEach(v -> { if (v.get("id").asString().equals(t.id())) assertThat(v.get("status").asString()).isEqualTo("revoked"); })` block): passes when the revoked token is missing from the list altogether. A regression that drops revoked tokens from the administrator's list would not be seen.
+  - `MetricsTest`, `bobs.forEach(o -> assertThat(o.get("forbidden").asBoolean()).isTrue());` at line 215: passes when the result list for the user without access is empty; the number of results is checked for Alice (line 211) but not for Bob.
+  - `GroupsTest`, line 929: `body(none).get("results").forEach(x -> assertThat(x.get("code").asInt()).isEqualTo(404));` passes on an empty `results` (the `decided == 0` check before it holds the main point).
+  - `LicenseModesTest`, line 58: `status.get("features").forEach(f -> assertThat(f.get("enabled").asBoolean()).isFalse());` passes when an unlicensed status lists no features at all.
+  - `EntryListPortalSortTest`, line 108: the "Changed" title is checked only if the changed entry is on the page; here the following `assertThat(dns).isEqualTo(expected)` does prove it is, so this one is sound.
+  - `A11yDemoServerTest`, line 30: `if (!existedBefore) assertThat(workingCopyData).doesNotExist();` is skipped whenever `backend/data` already exists, which is the case on any machine where the API was once started from the working copy. The property "the demo server writes nothing into the working copy" is then not checked; in CI (fresh checkout) it is.
+- Root cause: iteration used as the assertion.
+- Recommended fix: assert the size or use AssertJ's collection forms, for example `assertThat(bobs).isNotEmpty().allSatisfy(o -> assertThat(o.get("forbidden").asBoolean()).isTrue())`; for the token, `assertThat(listed).anySatisfy(v -> { id equals; status "revoked" })`; for `A11yDemoServerTest`, compare the directory listing of `backend/data` before and after instead of its existence.
+- Effort: S. Regression risk: none.
+- Evidence: `grep -rnE "\.forEach\(\w+ -> (assertThat|assertEquals)"` and `grep -rnE "^\s*if \(.*\) (assertThat|…)\("` over `backend/src/test/java`, then the surrounding lines.
+- **Lead verification:** Pattern search by the reviewer.
+
+#### P2-TEST-09: Wall-clock bounds with little margin, and waits used as synchronization
+
+- **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. New and first-pass gap.
+- Status: new for the tests added since the first audit; first-pass gap for the older ones
+- Category: timing-dependent tests. Severity: **Low**. Confidence: **High confidence** (code reading; none of these failed in the lead's run; no failure rate was measured).
+- The appendix lists every wall-clock bound found. Most are wide (a 50 ms budget checked against 1 s, a 1 s statement timeout against 5 s) and separate "bounded" from "unbounded" reliably. These are the ones worth changing:
+
+  | Test (file:line) | Bound | Why it is fragile | Passes when broken? |
+  |---|---|---|---|
+  | `ldap/DirectoryReachabilityTest.java:102` (`aDirectoryThatNeverAnswersIsReportedWithinTheWaitAndAskedOnlyOnce`) | each of 20 calls under 150 ms | One GC pause or a descheduled runner thread over 150 ms fails it; the same loop already proves the point with `gate.pings == 1` (line 104) | No: with the old code each call waits 300 ms |
+  | `WebhookThroughputTest.java:159` (`differentWebhooksAreSentToAtOnceButEachOneRequestAtATime`) | one run under 2,200 ms | Ideal 900 ms plus 9 TLS handshakes on a cold JVM; sequential sending is 2,700 ms, so the margin on the slow side is 1.3 s and on the broken side 0.5 s. `mostAtOnceAll > 1` (line 157) already proves the parallelism | Unlikely |
+  | `metrics/AggregatorTest.java:167` (`aTimelineFromYear1601ByDayListsOnlyWhatItShows`) | `finish` under 500 ms | A first-call JIT or GC pause; the row count assertion (`MAX_TIMELINE_BUCKETS`) is the real check | No: 3 million buckets take seconds |
+  | `audit/AuditPruneConcurrencyTest.java:83` | slowest append under 500 ms | See P2-TEST-04 | Yes, on fast hardware |
+  | `audit/SharedAuditAppendTest.java:94-97` (`writersWaitingForTheLockHoldOneConnectionBetweenThem`) | `Thread.sleep(1500)` then `getActiveConnections() == 1` | A fixed sleep stands in for "ten writers have reached the lock"; on a stalled runner fewer have arrived (still 1, so no false failure), but a writer that borrows a second connection late is missed | Possible |
+  | `jobs/JobQueueTest.java:82-88` (`released`) | 50 × `System.gc()` + 20 ms | Depends on the collector honouring `System.gc()`; fails under `-XX:+DisableExplicitGC` | No |
+  | `GroupSearchTest.java:94` | `Thread.sleep(4_500)` for a 4 s timeout, then a call under 1 s | 0.5 s margin for the timed-out lookups to be recorded as failed | No |
+  | `web/src/__tests__/validation-parity.test.ts:81` and `:153` | under 250 ms | Linear work is a few ms, quadratic is seconds, so the bound separates them well; 250 ms is short for a vitest worker sharing 2 cores with other workers | No |
+- Impact: occasional red builds that are not product defects, which trains people to re-run.
+- Recommended fix: drop the time assertion where a count already proves the behaviour (first three rows); replace sleeps by a condition (`awaitStalled`-style latches as `GatedDocuments` already does, or polling `pg_stat_activity` for the waiting writer as `SharedStoreTest` does); raise the two vitest bounds to 1,000 ms (still far below the quadratic cost).
+- Effort: S. Regression risk: none.
+- Evidence: the source lines quoted; `grep -rn "Thread.sleep("` (47 hits) and the bound search listed in Coverage.
+- **Lead verification:** Code analysis by the reviewer; no failure rate measured.
+
+#### P2-TEST-10: Singletons of the shared Spring context are left modified after a test
+
+- **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. New.
+- Status: new
+- Category: order dependence. Severity: **Low**. Confidence: **High confidence** (code reading; no failing order was produced).
+- Location: `WebhooksTest.java:69-94` (`startReceiver`, `service.use(guard, new WebhookSender(clientTls, …))`) and `:96-104` (`stopReceiver`, which removes the webhooks and resets two properties but does not put the production guard and sender back); `WebhookRuns.java:163-167` (`sendLocally`, used by `WebhookThroughputTest` and the four `WebhooksTest` run-limit tests); `SharedStoreTest.java:251` (`jdbc.update("DELETE FROM dsp_login_failure")` as the last statement of `theLockoutHoldsOnEveryReplica`, after its assertions, not in `finally`).
+- What happens: `WebhookService` is one bean in the default test context, which the 36 classes that extend `ApiTestSupport` without property sources of their own share. After the first webhook test, every later class in that JVM runs with a guard that allows `localhost` and a sender that trusts the test CA and uses test timeouts. `SharedStoreTest` restores them (`restoreWebhookSending()`); the others do not. In `SharedStoreTest`, a failed assertion in the lockout test leaves lockout rows behind, and the following sign-in tests in the class then fail too, hiding which test broke.
+- Impact: today no test outside the webhook classes sends a webhook, so nothing fails. A future test that relies on the production guard through the bean (for example an end-to-end "a webhook to 127.0.0.1 is refused") would pass or fail depending on class order. The production wiring of guard and sender from properties is never exercised end to end by a test, because every test replaces it first.
+- Recommended fix: have `service.use(...)` return the previous pair and restore it in `@AfterEach` (as `service.use(Deliveries)` already returns the previous store); move table cleanups to `@AfterEach` or `finally`.
+- Effort: S. Regression risk: none.
+- Evidence: `grep -rn "service.use("` over the tests; `WebhookService.use(UrlGuard, WebhookSender)`.
+- **Lead verification:** Code analysis by the reviewer.
+
+#### P2-TEST-11: The hand-written stand-ins have no recorded contract to be checked against
+
+- **Classification (lead):** severity **Low**, confidence **High confidence**, effort S–M. First-pass gap.
+- Status: first-pass gap
+- Category: mocks that can drift. Severity: **Low**. Confidence: **High confidence** that no contract exists in the repository (searched); whether the stubs differ from the real systems is **not verified** (no access to them).
+- Location: the governance console stub in `groups/GovernanceClientTest`, `GovernedRequestsTest`, `GroupSearchTest` (paths `/api/v1/governance/entitlements/lookup`, `/requests`, `/requests/{id}/state`, and the fields `known`, `requestable`, `managed_by`, `state`, `detail`); `EntryExpiryTest.aNoticeThatFailsDoesNotStopTheOthers` (lines 193-212); `ldap/LdapPoolTest` (the interceptor that counts the size limit over the whole search).
+- What was found:
+  - Governance console: client and stub were written together. The only description of the console's API in the repository is the client itself and one README paragraph; there is no captured response, schema or version. If the console's field names or status codes differ, every test still passes. What the lead can check: compare the stub's answers with one real exchange per call.
+  - Mail: the mock `Mailer` throws `IllegalStateException("Connection reset")` from `send`. The real `Mailer.send` never does that for a mail-server failure: it catches `MailException` and returns `false`. The test therefore covers "an unexpected exception from the mailer", not "the mail server drops the connection" as its comment says. No test runs `Mailer.send` with mail switched on (sender present, `SimpleMailMessage` built, `MailException` caught): all tests run with mail off, where `send` only records the message.
+  - LDAP: the interceptors are close to real behaviour and say where they depart from it (`LdapPoolTest` documents the OpenLDAP size-limit rule it imitates and the measurement against OpenLDAP 2.6). No drift found in the ones read.
+- Impact: integration defects with the console or the mail server are found only in deployment.
+- Recommended fix: keep two or three recorded console exchanges under `backend/src/test/resources/governance/` and have the stub serve those files; add one `Mailer` test with a `JavaMailSender` that records and one that throws `MailSendException`.
+- Effort: S to M. Regression risk: none.
+- Evidence: `git grep -n "api/v1/governance"` outside the tests (client and README only); `service/Mailer.java`.
+- **Lead verification:** Whether the stand-ins differ from the real systems is not verified.
+
+#### P2-TEST-12: The accessibility run can scan a page whose data failed to load, and leaves 8 routes unscanned
+
+- **Classification (lead):** severity **Low**, confidence **High confidence**, effort M. First-pass gap.
+- Status: first-pass gap
+- Category: accessibility suite. Severity: **Low**. Confidence: **High confidence** (code reading of the spec and of the pages' error states; the suite was not run).
+- Location: `web/e2e/a11y.spec.ts:16-42` (`check`), `:93-100` (the page loop), `:64-91` (the list).
+- What it does well: 26 pages, 9 dialogs and both colour schemes, as an administrator, an owner and a plain user; a page that fails as a whole does fail the test, because the missing directory, missing entry, "not licensed", "administrators only" and "page not found" states render no `main h1` and the test waits for one; a failed sign-in fails `signIn`. Playwright (1.56.1) and axe (4.13.0) are pinned exactly, the job is pinned to `ubuntu-24.04` with the reason stated, and CI never reuses a running server.
+- What it misses:
+  1. Pages that draw their heading before their data (`DirectoryPage`, `AuditPage`, `MetricsHomePage` and others built on `PageHeader`) pass `check` when the list request fails: the spinner goes away, an error alert is scanned instead of the table, and the test is green. Only the keyboard test and the group-access tests assert specific content of the page they scan.
+  2. Not scanned: `/sponsored`, `/metrics/explore`, `/metrics/directories/:slug`, `/metrics/dashboards/:id` and its editor, `/admin/analysis/:id`, `/admin/analysis/results/:jobId`, `/unlicensed`, the consent notice, the session-expired state, confirmation dialogs for deleting an entry, toasts.
+  3. Only violations rated serious or critical fail (stated in the file); one browser, one desktop viewport: no check at 320 px width or 200 % zoom (WCAG 1.4.10).
+  4. Locally (`reuseExistingServer: !ci`) a developer's own server on port 3001 or 8080 is used, with whatever data it has.
+- Impact: an accessibility regression in a table, chart or one of the unscanned pages ships with a green job.
+- Recommended fix: give each entry of `pages` one locator that proves the content is there (a row, a chart, a field) and wait for it before `check`; in `check`, fail when `main [role="alert"]` is visible unless the test expects it; add the missing routes (the demo data has what they need); add a third project with a 320 px viewport.
+- Effort: M. Regression risk: none.
+- Evidence: the spec; `web/src/App.tsx` routes; `EmptyState` renders `h3`, `RequireAdmin` renders `h2`, `EntryPage` and `DirectoryNotFound` error branches render no header.
+- **Lead verification:** The suite was not run by the reviewer; the lead's earlier runs passed 66 of 66.
+
+#### P2-TEST-14: No test timeout, one JVM, never-stopped helper threads
+
+- **Classification (lead):** severity **Informational**, confidence **High confidence**, effort S. First-pass gap.
+- Status: first-pass gap
+- Category: test infrastructure. Severity: **Informational**. Confidence: **High confidence** (code reading).
+- `backend/pom.xml` configures nothing for surefire and there is no `junit-platform.properties`: no default per-test timeout, so a hung test holds the job until the workflow's 30 minutes pass and reports nothing about which test hung. `AuditEmitter` starts a daemon thread (`ens-audit-output`) per instance that nothing stops, so the test JVM ends with one per context and per directly constructed emitter. `WebhooksTest.savingAWebhookDoesNotWaitForeverOnANameServer` leaves a resolver thread sleeping up to 60 s.
+- Recommended fix: `junit.jupiter.execution.timeout.default = 2 m` in `backend/src/test/resources/junit-platform.properties`; give `AuditEmitter` a `close()` called from a `@PreDestroy`.
+- Effort: S.
+- **Lead verification:** Code analysis by the reviewer.

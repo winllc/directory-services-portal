@@ -13,6 +13,8 @@ This was a defensive review.
 - *High confidence* findings rest on strong code evidence without runtime validation.
 - *Potential* findings depend on deployment or configuration and need validation.
 
+**Second pass (2026-12-22):** the audit was run again on revision `2d1cf59` (release `v0.0.15`), after all the batches below were merged. Its results are in the "Second pass" section of this document; several first-pass fixes were found incomplete (see REMEDIATION_PLAN.md, "First-pass items re-opened by the second pass").
+
 ## Summary
 
 | ID | Title | Severity | Confidence |
@@ -342,3 +344,1097 @@ The security reviewer read these paths fully, and the lead auditor spot-checked 
 | react-router / react-router-dom | 7.18.4 | GHSA-2rq8-3rm6-2w8f, GHSA-qhgm-jj2j-75wj (high) | No (client-only BrowserRouter, no SSR or turbo-stream) | Patch bump to 7.18.5 (BUILD-01) |
 | ws (dev, via jsdom) | 8.22.0 | GHSA-37g9-w4hg-h9qr | No (tests only) | Bump to 8.23.0 |
 | Java dependencies | see ARCHITECTURE_REVIEW §2 | Not scanned during the audit (no vulnerability database offline). *Correction (Batch L):* CI's Trivy image scan already covered them, since it reads the libraries in the API image's jar; the audit described it as an image-only control. Batch L ran the pinned Trivy here on the jar: 145 Java packages, no known vulnerability of any severity | — | **Done (Batch L, item 4.5):** `.github/workflows/dependencies.yml` scans the jar's libraries on every pull request and push to `main`, without waiting for the image build, and every Monday, so an advisory against an unchanged library is caught without a push |
+
+## Second pass (2026-12-22, revision `2d1cf59`, release `v0.0.15`)
+
+The sections above describe revision `5792c26` and the fixes made since. This section is the second audit pass over the merged code. It was again a defensive review: runtime checks ran only against local demo servers with synthetic data, no external system was contacted, and no credential, token or production data appears here. Finding identifiers start with `P2-`.
+
+### P2.1 Summary
+
+| ID | Finding | Severity | Confidence | Against the first audit | Effort |
+|---|---|---|---|---|---|
+| P2-JOB-01 | A breakdown split by a many-valued attribute allocates values × values cells for one entry; one request from a non-admin ends the server process | Critical | Confirmed | Fix incomplete (MET-04) | S |
+| P2-SEC-01 | A lookbehind inside a lookbehind makes a match run for minutes to forever without reading a character, so the `SafeRegex` time limit never fires (MET-01 is still reachable) | Critical | Confirmed | Fix incomplete (MET-01, ENT-07) | S–M |
+| P2-AUD-01 | Access-denial collapsing still lets one signed-in user, or one IPv6 client, write 10,000 audit events a minute per replica | High | Confirmed | Fix incomplete (AUD-04) | S–M |
+| P2-SEC-02 | A percent-encoded path (`/%61pi/…`) skips the session controls, the request-header CSRF check and the SSO consent gate | High | Confirmed | First-pass gap | S |
+| P2-SEC-03 | Anonymous SSO requests still write one fsync'd audit event each (and a WARN line for each failed callback), with no limit and no collapsing: the AUD-04 / SEC-01 flood through the SSO endpoints | High | Confirmed (reviewer's run; code confirmed by the lead) | Fix incomplete (AUD-04, SEC-01) | S–M |
+| P2-CLU-03 | A replica that cannot check the database goes on honouring revoked API tokens (and a superseded configuration) for as long as that lasts | Medium | Confirmed | Consequence of the CLU-01 fix | S |
+| P2-ENT-02 | Self-service matching by attribute still trusts values that other writers can set (ENT-02 closed one of three routes) | Medium | High confidence | Fix incomplete (ENT-02) | M |
+| P2-FEC-06 | A sign-out that fails on the server is shown as a successful sign-out | Medium | Confirmed | New | S |
+| P2-GRP-05 | A time-limited membership becomes permanent, with no audit event, when the member's DN changes outside the portal, or when an OU above the group or the member is renamed (also through the portal) | Medium | High confidence | Fix incomplete (GRP-07) | S–M |
+| P2-GRP-06 | The administrators' group guard does not cover groups nested in an administrators' group, or single sign-on administrator groups named by claim value | Medium | Potential | Fix incomplete (GRP-02) | M |
+| P2-INF-01 | The API believes `X-Forwarded-For` from any peer, and the chart's default leaves the API reachable by every pod | Medium | Confirmed | First-pass gap | M (filter), S (chart default) |
+| P2-INF-05 | Release pipeline: version tags are published before the approval gate, signing follows a mutable tag, a re-run replaces a released version, and the tagger is outside the repository | Medium | Confirmed | New | M |
+| P2-AUD-08 | A HEC token with a line break in it is written to the log, the admin status and an audit event | Low | Confirmed (reviewer's probe, dummy value) | First-pass gap | S |
+| P2-ENT-06 | The CSV formula guard looks only at the start of a cell: in a spreadsheet whose list separator is ";" a value such as `x;=1+1;` puts a formula at the start of a cell | Low | Confirmed (reviewer's probe) for the bytes written | First-pass gap | S |
+| P2-ENT-09 | Password attributes are still accepted in the filter of a definition and of a drop-down; only the preview tool refuses them | Low | High confidence (gap); Potential (use) | Fix incomplete (ENT-14) | S |
+| P2-GRP-11 | Any signed-in user can push other people's decided requests out of the kept history | Low | Confirmed | First-pass gap | S |
+| P2-GRP-12 | A user whose login is `system` sees the requests the portal rejected for deleted groups | Low | Confirmed | Fix incomplete (GRP-18) | S |
+| P2-INF-11 | Misspelt chart values are accepted and ignored, including the security switches | Low | Confirmed | New | S–M |
+| P2-INF-16 | `env.template` tells operators to put the trust store password in `JAVA_TOOL_OPTIONS`, which the JVM prints at every start | Low | Confirmed | First-pass gap | S |
+| P2-INF-18 | Build inputs that are not pinned: the Maven wrapper's download and the extra Maven repository | Low | Confirmed | New | S |
+| P2-INF-19 | The demo OpenLDAP image is built on an Ubuntu interim release that is past its support, and CI never builds it | Low | Potential | First-pass gap | S |
+| P2-JOB-05 | The read-access re-check of a job result (MET-15) is skipped when the chart names its directory by slug | Low | Confirmed (reviewer's run) | Fix incomplete (MET-15) | S |
+| P2-SEC-04 | The sign-in endpoint returns the directory's own error text to anonymous callers, and a bind refused with any code other than "invalid credentials" is neither counted nor audited | Low | Confirmed (reviewer's run) | First-pass gap (ENT-24 was never scheduled) | S |
+| P2-SEC-05 | A revocation fetch is not held to its deadline during the TLS handshake or name resolution, and a fetch that fails for lack of time marks a healthy responder as down for everyone | Low | Confirmed (reviewer's probe) for the handshake | Fix incomplete (SEC-07) | S |
+| P2-SEC-06 | The failed-token limiter of the integration API counts per full address, so one IPv6 /64 is never limited, and each new address adds a bucket (and a database row with the shared database) | Low | Confirmed (reviewer's probe) for the key | Fix incomplete (SEC-03) | S |
+| P2-SEC-07 | The "this looks like a proxy" warning never fires for an IPv6 proxy, and the web tier's sign-in limit counts per full IPv6 address | Informational | Confirmed (reviewer's probe) | New (Batch B) | S |
+
+Also in this report: P2-BUILD-01 (Low), development-only npm advisories, under "Dependency review" below.
+
+**Confirmed vs potential.** "Confirmed" means the lead reproduced it or re-ran the reviewer's probe, or the reviewer demonstrated it at runtime and the lead read the code; the "Lead verification" line of each finding says which. "High confidence" is code analysis without a run. "Potential" depends on a directory or deployment that was not available.
+
+### P2.2 First-pass security fixes, re-checked
+
+| First-pass finding | Verdict | Where |
+|---|---|---|
+| MET-01 (Critical), ENT-07 | **Incomplete.** The original patterns are refused and about 65,000 accepted fuzz patterns stayed within budget, but nested lookbehinds run without reading a character | P2-SEC-01 |
+| MET-04 (High) | **Incomplete.** The cap limits distinct values, not cells, and is not checked inside one entry | P2-JOB-01, P2-JOB-02 |
+| AUD-04 (High) | **Incomplete.** Holds for one anonymous address (500 requests, 1 event). Open for a signed-in user's distinct paths, for rotating IPv6 /64 blocks, and for the SSO endpoints | P2-AUD-01, P2-SEC-03 |
+| SEC-01 (High) | **Incomplete.** Holds for password, X.509 and consent sign-in (300 anonymous posts, 32 events). Not applied to the SSO endpoints | P2-SEC-03 |
+| ENT-02 (High) | **Incomplete.** One of three routes was closed | P2-ENT-02 |
+| GRP-02 | **Incomplete.** Nested administrator groups and SSO administrator groups by claim value are not covered | P2-GRP-06 |
+| SEC-03 | Holds, with two gaps | P2-SEC-06, P2-SEC-07 |
+| SEC-07 | **Incomplete.** The budget does not bound the TLS handshake or name resolution | P2-SEC-05 |
+| SEC-10 | Holds for the GET; reopened for the POST by the encoded path | P2-SEC-02 |
+| ENT-14 | **Incomplete.** Password attributes are still accepted in definition and drop-down filters | P2-ENT-09 |
+| MET-15 | **Incomplete.** The re-check is skipped when a chart names its directory by slug | P2-JOB-05 |
+| ENT-24 | **Never fixed.** Listed in this report in the first pass; no batch took it | P2-SEC-04 |
+| SEC-02, SEC-04, SEC-05, SEC-06, SEC-08, SEC-09, SEC-11 (in-memory sessions), SEC-12, SEC-13, SEC-14, SEC-15, SEC-16, SEC-17, SEC-19 | Hold (code analysis, some with probes; SEC-11 with shared sessions and SEC-13's SAML round trip were not run) | reviewers' notes |
+| SEC-18 | Not checked (documentation notes) | |
+
+### P2.3 Looked for and not found
+
+- **Authorization by path.** `/api/admin/**` requires the administrator role and `/api/**` a session; both held for encoded paths at runtime (401 without a session, 403 for a non-administrator). Spring's firewall refuses `;`, `//` and `/../` with 400. Only the three filters of P2-SEC-02 decide on the raw path.
+- **Management endpoints on the main port:** only health, `/livez` and `/readyz`; `prometheus`, `env` and `metrics` answered 404.
+- **Session fixation and carry-over:** every sign-in path goes through `SessionService.establish`.
+- **Open redirects:** every redirect uses a fixed path or the provider's registered endpoint; no request parameter reaches `sendRedirect`.
+- **OIDC and SAML state:** pending requests are single use, tied to the browser, short lived; SAML assertion ids are remembered against replay (code analysis).
+- **Tokens:** only SHA-256 digests are stored, comparison is constant time, expiry and revocation are checked on every request (but see P2-CLU-03 for a replica that cannot reach the database).
+- **Secrets in logs and responses:** none found, except P2-AUD-08 (a malformed HEC token file) and P2-SEC-04 (directory error text to anonymous callers).
+- **SQL and LDAP injection, path traversal, unsafe deserialization, SSRF in webhooks and revocation fetches:** nothing new; the first pass's "Controls verified as sound" still apply to the code read.
+- **Text that PostgreSQL refuses:** only the access-request table takes raw user text into `TEXT` columns (P2-GRP-03, in BUG_REPORT); audit lines, documents and webhook payloads are stored as JSON text.
+
+### P2.4 Dependency review (second pass)
+
+- `npm audit --omit=dev --audit-level=high` (what CI gates on): 0 vulnerabilities. CI's image scan and the Maven dependency scan passed on `v0.0.15`.
+- Full `npm audit`: 3 advisories, all in development-only packages. See P2-BUILD-01.
+- The krb5 exceptions in `.trivyignore` are unchanged; removing them is still open from the first pass and needs a CI image scan to confirm.
+
+#### P2-BUILD-01: Development-only npm packages have known advisories (Vite dev server, parse5 through jsdom)
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed** (tool output), effort S. New since the first audit (advisories published after it).
+- **Category:** Dependencies, development tooling.
+- **Location:** `web/package.json:32-33` (`jsdom ^25.0.1`, `vite ^8.3.4`); `package-lock.json` (`vite` 8.3.4, `jsdom` 25.0.1, `parse5` 7.3.0); `web/vite.config.ts:12` (the dev server).
+- **What happens:** `npm audit` reports GHSA-p4f5-76q4-ffq7 against `vite` 8.3.4 (rated critical by the advisory; it concerns a development server that is reachable over the network; fixed in 8.3.7) and GHSA-wp8c-jm64-5g84 against `parse5` 7.3.0 (high), which `jsdom` 25.0.1 brings in for the unit tests.
+- **Root cause:** versions pinned by the lock file before the advisories were published.
+- **Conditions:** the Vite advisory needs a developer to run `npm run dev` with the server bound to a network address. The repository's configuration sets no `host`, so the server listens on localhost only. `parse5` and `jsdom` run only inside `vitest`, on the repository's own test markup.
+- **Affected path:** developer machines and CI. Nothing that ships: the production bundle is built by Vite but does not contain it, and `npm audit --omit=dev` is clean.
+- **Impact, and under load:** none for a deployed portal. A developer who starts the dev server with `--host` on an untrusted network is exposed until the patch is taken.
+- **Existing code:** `server: { port: 5173, proxy: apiProxy },` (no `host`).
+- **Recommended remediation:** take the Vite patch release within the 8.3 line (`npm update vite`, lock file only). For `parse5`, the fix arrives with a newer `jsdom` major; evaluate that upgrade separately (run the 219 web tests on it) instead of forcing an override. Do not widen the CI gate to development packages; add a weekly non-blocking report instead, so such advisories are seen.
+- **Proposed change:** lock-file update for `vite`; a separate, tested pull request for `jsdom`.
+- **Regression risk:** low for the Vite patch (build output should be compared: chunk names and sizes); medium for a `jsdom` major (test environment behaviour).
+- **Validation:** `npm audit` shows no Vite advisory; typecheck, 219 web tests and the build pass; bundle sizes within a few bytes of the baseline in the testing plan.
+- **Evidence:** `npm audit` output of 2026-12-22; `web/vite.config.ts`.
+
+### P2.5 Findings (full format)
+
+Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "session 2"). Those were written against the compiled classes or the demo server and were not committed; each finding's "What happens" gives the inputs needed to repeat it, and the testing plan's second-pass section has runnable reproductions for the Critical and High findings. The line "Classification (lead)" is the audit's rating; where a reviewer's own line differs, the lead's line applies (P2-SEC-01 was raised from High to Critical after the lead's run).
+
+#### P2-JOB-01: A breakdown split by a many-valued attribute allocates values × values cells for one entry; one request from a non-admin ends the server process
+
+- **Classification (lead):** severity **Critical**, confidence **Confirmed**, effort S. Fix incomplete (MET-04).
+- **Status:** fix incomplete for MET-04. The code is older than `5792c26`. The cap added in Batch D limits how many distinct values a breakdown tracks, not how many cells it keeps.
+- **Category / Severity / Confidence:** resource exhaustion (memory, then CPU) / **Critical** / **Confirmed**, by a JVM probe and by an end-to-end run against the demo portal.
+- **Location:** `backend/src/main/java/com/winllc/dsp/metrics/Aggregator.java:149-168` (`Aggregator.Distribution.add`) and `:130-146` (`buckets`). Reached through `web/MetricsController.java:194-202` (`evaluate`), and equally through a saved dashboard that has such a chart (the generated overview has no split charts).
+- **What happens:**
+  1. A signed-in user who can read a directory definition whose form shows a multi-valued attribute sends one chart: `{"kind":"distribution","attribute":"member","splitBy":"member"}` on a groups definition. The demo configuration has exactly this: `def-groups`, readable by everyone, with `member` on its form. The chart editor has a "Split by (stacked)" field, so a user can also do this by accident.
+  2. For each entry the aggregator records every pair (value, split value). An entry with k values of both attributes adds k² cells in one call.
+  3. Each cell costs 62–64 bytes (measured). 3,000 members → 529 MB; 5,000 → 1.5 GB.
+  4. Nothing checks the time budget or cancellation inside one entry, and the 20,000-value cap is compared with what earlier entries left behind, so neither applies.
+  5. With the Helm chart's default sizing (1,536 Mi limit, 75 % heap = 1,152 MB) the JVM runs out of heap. The image sets `-XX:+ExitOnOutOfMemoryError`, so the process exits with code 3 and every signed-in user's request fails until it restarts. The request can be repeated as soon as it is back.
+- **Root cause:** the memory of a split breakdown is bounded only by 20,002 × 20,002 cells (about 400 million), and one entry may add up to (its values)² of them in a single uninterruptible step. The cap in `buckets()` also lets one entry add all its values as new keys: it compares `tracked.size()`, which is updated only after the entry's loop.
+- **Impact, and how it grows:** quadratic in the largest number of values one entry has. Several large entries add up when their members differ: ten groups of 1,300 distinct members need as much as one of 4,100. A user may run two metrics jobs at once, which halves the size needed. Active Directory makes it worse: groups past 1,500 members are now read in full (MET-12), so a 50,000-member group is 2.5 × 10⁹ cells. Below the size that exhausts the heap the cost is still real: a 3,000-member group pins a metrics thread for 1.7 s and half a gigabyte per request.
+- **Code excerpt** (`Aggregator.java:156-167`):
+  ```java
+      for (String k : keys) counts.computeIfAbsent(k, x -> new long[1])[0]++;
+      if (splitTransform == null) return;
+      Set<String> split = buckets(entry, widget.splitBy(), splitTransform, splitOptionLabels, seriesLabels, seriesTotals);
+      if (split.isEmpty()) {
+        splitMissing++;
+        split = Set.of(MISSING_KEY);
+      }
+      for (String s : split) seriesTotals.computeIfAbsent(s, x -> new long[1])[0]++;
+      for (String k : keys) {
+        Map<String, long[]> row = cells.computeIfAbsent(k, x -> new HashMap<>());
+        for (String s : split) row.computeIfAbsent(s, x -> new long[1])[0]++;
+      }
+  ```
+  and the cap (`:137-141`):
+  ```java
+        if (!tracked.containsKey(key) && tracked.size() - (tracked.containsKey(OVERFLOW_KEY) ? 1 : 0) - (tracked.containsKey(MISSING_KEY) ? 1 : 0)
+            >= MAX_DISTINCT) {
+          keys.add(OVERFLOW_KEY);
+          continue;
+        }
+  ```
+- **Recommended fix:**
+  1. Give each split breakdown a cell budget (for example 200,000 cells). Past it, count new pairs in the overflow row and column and add a warning, as distinct values past the cap are counted today.
+  2. Limit what one entry may add: when `keys.size() * split.size()` is over a small bound (for example 10,000), fold that entry's pairs into the overflow cells.
+  3. In `buckets()`, count the keys the current entry has already added, so one entry cannot pass `MAX_DISTINCT`.
+  4. Refuse `splitBy` equal to `attribute` (400): it has no meaning.
+  5. Consider a rough memory budget per job in `JobContext` that every aggregator reserves from, so the next unbounded structure fails its own chart instead of the process.
+- **Effort / regression risk:** S / Low. Results change only for charts that exceed the budget, and those get a warning.
+- **Regression test or measurement:** an `AggregatorTest` case: one entry with 5,000 values of `a`, breakdown of `a` split by `a`; assert that `accept()` returns within 200 ms, that the cells kept stay under the budget, that the result carries the overflow warning, and that row and column sums still equal a brute-force count below the budget. Re-run `ProbeCells 5000`: the heap growth should be a few megabytes.
+- **Evidence:**
+  - `ProbeCells`: `members=5000  one accept(): 3881 ms, heap +1498 MB (25000000 cells, 63 B/cell)`.
+  - End to end (`ProbeE2E`, session 1): the demo portal with its unchanged demo configuration, heap 1,152 MB, 5,000 members added to the demo group `engineering` directly in the embedded directory. Signed in as a non-administrator demo user, a count of the groups answered in 0.18 s. Then one `POST /api/metrics/evaluate` with the chart above answered `202 {"pending":true,"job":{... "phase":"Reading Groups" ...}}` after 2.03 s. Within 27 s the server log ended with `Terminating due to java.lang.OutOfMemoryError: Java heap space`, the process exited with code 3 and `/api/health` no longer answered.
+  - Session 2: with 3,600 members and a 2 GB heap the same chart completed, so the result is a matter of size, not of a malformed request.
+- **Lead verification:** Reproduced end to end by the lead on a throwaway server with the packaged heap (1,152 MB) and `-XX:+ExitOnOutOfMemoryError`: 5,000 people, one group with 5,000 members created through the portal's import, then one chart request by a non-administrator (`distribution` of `member` split by `member`). The request was accepted in 2.6 s, the process reached 1.55 GB resident 6.6 s later and had exited by 7.6 s; the log ends with "Terminating due to java.lang.OutOfMemoryError: Java heap space". Code read at `metrics/Aggregator.java:130-168`.
+
+#### P2-SEC-01: A lookbehind inside a lookbehind makes a match run for minutes to forever without reading a character, so the `SafeRegex` time limit never fires (MET-01 is still reachable)
+
+- **Classification (lead):** severity **Critical**, confidence **Confirmed**, effort S–M. Fix incomplete (MET-01, ENT-07).
+- **Status:** fix incomplete for MET-01 (the same guard also carries ENT-07's form patterns and the analysis rules). `util/RegexCheck.java` is new since `5792c26`.
+- **Category / Severity / Confidence:** Security, availability (algorithmic denial of service) / **High** / **Confirmed by probe** against the compiled HEAD classes, through `ValueTransform.of("regex", …).apply(value)` and `SafeRegex.compile(…).matches / extract`. The first pass rated the same outcome Critical; the only difference today is the per-user cap of half the metrics pool. Not run end to end over HTTP: the probe instance had no license.
+- **Location:** `backend/src/main/java/com/winllc/dsp/util/RegexCheck.java` (`nullable`, `checkRepeats`, `emptyChoices`: a lookbehind is treated like any other group) and `util/SafeRegex.java` (`Deadline.charAt`, the only place the deadline is looked at). Reached from `metrics/ValueTransform.of` and `extract` (`POST /api/metrics/evaluate`, dashboards), `schema/FormLinter` and `service/FormValidator.fieldPattern` (form field patterns), `analysis/AnalysisService` (analysis rules).
+- **What happens:**
+  1. Any signed-in user of a deployment with the metrics feature posts a widget to `POST /api/metrics/evaluate` with `transform` `regex` and, as `transformArg` (limit 500 characters), a 421-character pattern: 30 negative lookbehinds nested in one another, built as `L1 = (?<!\zb{0,30})`, `Lk = (?<!` + `L(k-1)` + `\zb{0,30})`, pattern = `L30` + `b`.
+  2. `RegexCheck` accepts it: no repeated part can match nothing (the atom of `b{0,30}` is `b`), there is no alternation (one "way of matching nothing"), counts are at most 1000, and Java accepts a bounded lookbehind.
+  3. For every position of a value, the engine's lookbehind node tries each start offset of its window (JDK `Pattern$NotBehind.match`: `for (int j = i - rmin; !conditionMatched && j >= from; j--)`), and for each offset the inner lookbehind does the same, 30 levels deep. `\z` fails at each offset without reading a character, so `charAt` is never called and the deadline is never examined. The work grows like C(length + depth, depth).
+  4. Measured on ordinary short values (`regex-transform.txt`): 7 characters 163 ms, 8 characters 626 ms, `John Smith` (10) 10.6 s, `Sales (EMEA)` (12) still `RUNNABLE` after 60 s when the probe stopped watching. Neither the 50 ms match budget nor the 2 s widget budget stops it.
+  5. The match runs on a metrics pool thread. The job's timeout is cooperative, so the thread never comes back. One user can hold `maxMetricsPerUser` threads, half the pool (2 of 4 by default): two cores at 100 % until the replica restarts, and half the metrics capacity gone. A second account takes the other half.
+  - Variants (`regex-lookbehind.txt`, input 4,096 × `a`): anchored `matches`, as form field patterns use it, with `.*(?<!(?<!(?<!\zb{0,1000})\zb{0,1000})\zb{0,1000})` (50 characters) was still running after 30 s; un-anchored `extract` at depth 3 threw `TimeoutException` only after 824 ms and at depth 4 was still running after 30 s. A form pattern is written by an administrator, but it then runs on a request thread for every user who saves that field.
+- **Root cause:** the deadline is sampled only when the engine reads a character. `RegexCheck` exists to bound the work done between two reads, and its class comment says so, but it only counts empty alternatives and nullable repeats. A lookbehind is itself a loop over start offsets whose iterations read nothing when its body begins with an assertion that fails, and nesting multiplies those loops.
+- **Impact and growth:** permanent loss of CPU and of metrics threads per replica that runs the job, by any signed-in user; with a form pattern, loss of request threads (Tomcat's pool) one save at a time. Grows binomially with value length and nesting depth, so every directory with values of 12 characters or more is exposed. Each replica is affected separately; nothing clears it but a restart.
+- **Code excerpt:**
+
+  ```java
+  // SafeRegex.Deadline
+  public char charAt(int index) {
+    // Backtracking re-reads the same few characters, so count reads rather than positions.
+    if ((++reads & 0xff) == 0 && System.nanoTime() > deadline) throw new TimeoutException();
+    return inner.charAt(index);
+  }
+  ```
+
+  ```java
+  // RegexCheck
+   * <p>Between two characters read, the work is then bounded by the pattern's size. Back-references,
+  ...
+      case Group g -> g.lookaround() || nullable(g.body());      // nullable
+  ...
+      case Group g -> checkRepeats(g.body());                    // checkRepeats
+  ...
+      case Group g -> emptyChoices(g.body());                    // emptyChoices
+  ```
+- **Recommended fix:** in `RegexCheck`, charge a lookbehind for its window of start offsets.
+  1. Refuse a lookbehind inside any lookaround (no nesting).
+  2. Accept only lookbehinds whose body has a fixed width (minimum width equals maximum width), or at least a small window (`max − min` of, say, 32), and count the windows of all lookbehinds against one small total. Twenty-nine un-nested `(?<!\zb{0,1000})` in a row already cost 393 ms on 4,096 characters against the 50 ms budget (`regex-flat-lookbehind.txt`); that case is bounded because input length is capped, but it shows the window must be counted.
+  3. Fix the class comment, and add the lookbehind cases to the test corpus.
+
+  Sketch (the width helpers do not exist yet and must be written next to `nullable`):
+
+  ```java
+  case Group g -> {
+    boolean behind = g.open().startsWith("(?<=") || g.open().startsWith("(?<!");
+    if (behind && insideLookaround) throw new IllegalArgumentException("A lookbehind inside another lookaround is not accepted");
+    if (behind && minWidth(g.body()) != maxWidth(g.body())) throw new IllegalArgumentException("A lookbehind must have a fixed width");
+    check(g.body(), insideLookaround || g.lookaround());
+  }
+  ```
+
+  A root-cause alternative is a linear-time engine (RE2/J) for user-supplied patterns, which has no lookaround at all; that is a larger change.
+- **Effort / regression risk:** S to M / low. Lookbehinds are rare in validation patterns and the one lookbehind among the 72 everyday patterns I tried, `(?<!\.)`, has a fixed width and stays accepted. A stored pattern that becomes refused goes through `SafeRegex.compileStored`; check what a form shows for it before release.
+- **Regression test:** unit tests in the `SafeRegex` test class: each pattern above is refused at compile time, or the match ends in `TimeoutException` within, say, 500 ms; `ValueTransform.of("regex", p).apply("Sales (EMEA)")` ends within the 2 s widget budget. End to end, for the lead to run on a licensed instance: sign in as a non-administrator, post the widget to `/api/metrics/evaluate`, and check that the job ends within seconds and that a thread dump shows no `Pattern$NotBehind.match` frame afterwards.
+- **Evidence:** read `RegexCheck` and `SafeRegex` in full, `ValueTransform`, `JobService` (pool and cap), `MetricsController.evaluate`, `FormLinter`, `FormValidator.fieldPattern`; ran `RegexLookbehindProbe`, `TransformProbe`, `RegexFlatLookbehindProbe`.
+- **Lead verification:** Reproduced over HTTP by the lead, and the severity raised from the reviewer's High. On a fresh demo server two non-administrators each sent two chart requests whose `transformArg` was a 421-character pattern of 30 nested negative lookbehinds. All four were accepted (202). 98 s later, past the 2 s per-chart budget and the one-minute job deadline, the process was using 3.95 of 4 cores, a thread dump showed all four metrics threads with about 140 s of CPU each, and a third user's ordinary chart was still queued after 48 s. In an earlier run one request held one thread for 350 s until the server was stopped. Other pages kept answering (entry list median 13 ms on a machine with four cores and no CPU limit). Data dependence seen: a pattern whose last literal occurs early in the values ends at the 2 s budget, so the attacker picks a literal the attribute does not contain. One account can hold half the pool, two the whole pool; only a restart frees it. This is the outcome the first audit rated Critical as MET-01.
+
+#### P2-AUD-01: Access-denial collapsing still lets one signed-in user, or one IPv6 client, write 10,000 audit events a minute per replica
+
+- **Classification (lead):** severity **High**, confidence **Confirmed**, effort S–M. Fix incomplete (AUD-04).
+- **Status:** fix incomplete for AUD-04 (High, "Unauthenticated audit-log flooding").
+- **Category / Severity / Confidence:** Security, denial of service / **High** where the site is reachable over IPv6 (no sign-in
+  needed), Medium on IPv4-only sites (needs any signed-in account) / **Confirmed** by probe (`ProbeDenials`) for the event counts;
+  the time to fill a disk is arithmetic from those counts, not run.
+- **Location:** `audit/AccessDenials.java:137-146` (`denied`), `:179` (`collapse`), `:45` (`MAX_WINDOWS`);
+  `config/SecurityConfig.java:146,151-152` (every `/api/admin/**` path gives a signed-in non-administrator a recorded 403).
+- **What happens:**
+  1. *Signed-in user.* Any signed-in, non-administrator user sends `GET /api/admin/x1`, `/api/admin/x2`, … Each distinct path
+     is its own window key (`user:<key>|<path>|<reason>`), so each request writes one synced audit event until 10,000 windows are
+     open. Windows close after 60 s, so this repeats every minute. A second request per path adds a "collapsed" closing event each.
+  2. *Anonymous over IPv6.* A client with a routed `/48` (65,536 `/64` blocks; a normal ISP or cloud allocation) sends one
+     rejected request (for example a POST without the CSRF header) from a different `/64` each time. Each `/64` is its own window
+     key, with the same result. The packaged deployments pass the real client address to the API
+     (`SERVER_FORWARD_HEADERS_STRATEGY: framework` in `deploy/package/docker/docker-compose.yml`).
+  3. *Hiding others.* While either flood keeps the map at 10,000 windows, every other anonymous source falls into the shared key
+     `anon:*|<reason>`: one event per reason per minute that carries only the first source's network, a count, and `anyAddress`.
+     Refused sign-ins and refused pull tokens of other networks fall into `sign-in|<method>|*` and `token|*` the same way. An
+     attacker can therefore probe from a second address while the flood runs and, unless that address happens to open the
+     minute's overflow window, leave no record of it.
+- **Root cause:** the fix keyed anonymous actors by `/64` (the first pass's own recommendation) and left signed-in users at one
+  window per path. The code comment's reason, "Signed-in users are a bounded population", is true of users but not of paths; and
+  `/64` blocks are not a bounded population for one IPv6 customer. The only global bound is `MAX_WINDOWS` = 10,000 per replica per
+  minute, which is the flood rate.
+- **Impact:** 10,000 to 20,000 events a minute per replica. At the 769 bytes per event measured (short path and User-Agent) that
+  is 11 to 22 GB a day per replica; path and User-Agent are kept up to 512 characters each, so more than double with long ones.
+  When the audit volume passes its free-space floor the store reports not writable and every must-audit action (sign-in, changes)
+  gets 503: the same end state as AUD-04. With the shared database all replicas' floods go into one table through the cluster-wide
+  append lock (measured locally at about 1 ms per append with no network; not measured over a network), so they also compete with
+  real sign-ins for the append queue. Grows linearly with replicas.
+- **Code excerpt** (`AccessDenials.java`):
+  ```java
+    if (user != null) {
+      // Signed-in users are a bounded population: keep one window per path.
+      String actorKey = "user:" + user.key();
+      collapse(actorKey + "|" + fresh.path + "|" + reason, actorKey + "|*|" + reason, fresh, false);
+      return;
+    }
+    // Anonymous: one window per network block and reason, whatever the path.
+    fresh.network = AddressBlocks.of(request.getRemoteAddr());
+    fresh.trackPaths();
+    collapse("anon:" + fresh.network + "|" + reason, "anon:*|" + reason, fresh, true);
+  ```
+  ```java
+    String k = windows.size() >= maxWindows && !windows.containsKey(key) ? whenFull : key;
+  ```
+- **Recommended fix:**
+  - Signed-in users: one window per user and reason, with the path sample and `distinctPaths` the anonymous windows already have
+    (`fresh.trackPaths()`; key `actorKey + "|" + reason`). If per-path first events are wanted, allow a small number per user per
+    window (say 20) before falling back to `user|*|reason`.
+  - IPv6: count open windows per wider prefix (`/48`) and, past a small number (say 16), use the `/48` as the key. Add
+    `AddressBlocks.wider(...)` next to `of(...)`.
+  - Keep `MAX_WINDOWS` as the last resort, but make the overflow window keep a sample of networks (as it keeps a sample of paths)
+    so a full map does not erase who else was refused.
+- **Effort / Regression risk:** S–M / Low (event shape for signed-in denials changes: one event with `paths` instead of one per path).
+- **Regression test:** in `AccessDenialsTest`: 12,000 distinct paths as one signed-in user store at most 2 events per reason (or
+  the chosen per-user number + 1); 12,000 `/64` blocks of one `/48` store at most the per-`/48` number + 1; with the map full, a
+  denial from a new network is recorded with that network in the overflow event's sample.
+- **Evidence:** `ProbeDenials` output above; code read; `SecurityConfig` matchers; first-pass AUD-04 and Implementation log row 1.2.
+- **Lead verification:** Reproduced over HTTP by the lead for the signed-in route: one non-administrator sent 1,000 GETs of distinct `/api/admin/…` paths in 1.9 s; all answered 403 and the audit store grew by exactly 1,000 events. The control, 300 GETs of one path, added 1. The anonymous IPv6 route (one event per /64) is the reviewer's class-level probe and was not re-run. Code read at `AccessDenials.java:137-146`.
+
+#### P2-SEC-02: A percent-encoded path (`/%61pi/…`) skips the session controls, the request-header CSRF check and the SSO consent gate
+
+- **Classification (lead):** severity **High**, confidence **Confirmed**, effort S. First-pass gap.
+- **Status:** first-pass gap (code older than `5792c26`: the raw-URI tests in `SessionControlFilter` and `RequestHeaderCsrfFilter` are unchanged since then; `ConsentGate` has the same test).
+- **Category / Severity / Confidence:** Security, authentication and session management, CSRF / **High** / **Confirmed at runtime** on a local instance, directly and through nginx rendered from the repository's `default.conf.template`. Confirmed: absolute session timeout skipped; `X-DSP-Request` not required on four state-changing endpoints; SSO consent gate and start limiter skipped. By code analysis only (same method, `SessionService.onRequest`): group refresh, administrator demotion, removed or disabled accounts, the IdP-administrator lifetime. Not tried: a browser proof of concept from a same-site origin, and the X.509 case below.
+- **Location:** `backend/src/main/java/com/winllc/dsp/config/SessionControlFilter.java` (`shouldNotFilter`, and the `/api/auth/` test in `doFilterInternal`), `config/RequestHeaderCsrfFilter.java` (`shouldNotFilter`), `sso/SsoSecurity.java` (`ConsentGate.shouldNotFilter`). `web/nginx/templates/default.conf.template` forwards the path as received (`proxy_pass $api_upstream` with no URI part).
+- **What happens:** the three filters decide whether they apply by testing the raw request line, `request.getRequestURI().startsWith("/api/")`. Spring Security's authorization rules and Spring MVC's handler mapping work on the decoded path, and `StrictHttpFirewall` rejects an encoded `/`, `.`, `;` or `%` but not an encoded letter. So `/%61pi/auth/me` is routed, authenticated and authorized exactly like `/api/auth/me`, while the three filters stand aside.
+  1. **Session controls** (instance 1, `ENS_SESSION_ABSOLUTE_TIMEOUT=25s`, signed in as a demo user). 35 s after sign-in: `GET /%61pi/auth/me` still returned the user and `GET /%61pi/directories` passed authentication (403 `license_required`). Then `GET /api/directories` answered 401 `session_expired` ("Your session has reached its maximum length"), and only after that did the encoded path answer 401. Everything `SessionService.onRequest` does is skipped the same way: the absolute lifetime, `SSO_IDP_ADMIN_SESSION_LIFETIME`, the application's idle check, and the periodic re-read of the account that demotes an administrator or ends the session of a removed, disabled or locked account. Only the container's idle timeout remains, and any request renews it.
+  2. **CSRF header.** `POST /api/auth/logout` without `X-DSP-Request` answered 403 "Missing request verification header"; `POST /%61pi/auth/logout` without it, with a foreign `Origin` and `Content-Type: text/plain`, answered 200 and signed the session out. As a demo administrator (instance 4), without the header: `POST /%61pi/admin/license` with `text/plain` reached the controller (400 `license_refused`, against 403 on `/api/admin/license`); `POST /%61pi/admin/license/clock-reset` with no body reached the controller (409); `POST /%61pi/directories/default/import` with `text/plain` reached the license check (403 `license_required`, against 403 "Missing request verification header" on `/api/…`).
+  3. **SSO consent gate** (instance 2, consent banner on). `GET /api/auth/sso/authorize/oidc` without consent was redirected to `/login?sso_error=consent`; `GET /%61pi/auth/sso/authorize/oidc` went straight to Spring's authorization redirect filter. The gate's limiter (`sso-start:`, the SEC-05 control) is skipped with it. Consent itself is checked again when the sign-in completes (`SsoSignIn.succeeded`), so no session starts without it.
+  4. **Through the web tier.** With nginx rendered from the real template in front, the same requests gave the same answers; its access log shows `GET /%61pi/auth/me` 200 and `POST /%61pi/auth/logout` 200 passed through unchanged.
+- **Who can use it:**
+  - The holder of a session, or of a stolen session cookie: the session never reaches its absolute lifetime, and an administrator whose rights were withdrawn in the directory or at the IdP, or whose account was disabled, keeps a working administrator session for as long as one request arrives within each idle timeout. With the shared database, sessions also survive restarts.
+  - Another origin of the same site. The session cookie is `SameSite=Strict` (`application.yml`), so a different site cannot send it, but a sibling host under the same registrable domain, or another port of the same host, can. Such a page can send CORS-simple requests with the cookie and no preflight: a `text/plain` import of entries (`/directories/{id}/import` consumes `text/csv`, `text/plain`, `application/ldif`, `application/octet-stream`), a license upload (`text/plain` or multipart), and body-less POSTs (sign-out, a job's cancel, the license clock reset). JSON endpoints still need a preflight the portal never grants.
+  - With certificate sign-in, any site: `POST /%61pi/auth/x509` needs no header, and a client certificate is not a cookie, so a cross-site form post starts a session, which under the per-user session limit ends the user's real one. That is the scenario SEC-10 closed for `GET /api/auth/me`. Code analysis only.
+- **Root cause:** security filters select requests with a different notion of the path than the framework that routes and authorizes them.
+- **Impact and growth:** session lifetime and de-provisioning controls can be switched off by the party they are meant to constrain; the CSRF defence falls back to `SameSite` alone. Independent of load and replica count.
+- **Code excerpt:**
+
+  ```java
+  // SessionControlFilter
+  protected boolean shouldNotFilter(HttpServletRequest request) {
+    return !request.getRequestURI().startsWith("/api/");
+  }
+  ```
+
+  ```java
+  // RequestHeaderCsrfFilter
+  protected boolean shouldNotFilter(HttpServletRequest request) {
+    String uri = request.getRequestURI();
+    return !uri.startsWith("/api/") || SAFE.contains(request.getMethod()) || uri.startsWith(com.winllc.dsp.sso.SsoSecurity.SAML_ACS);
+  }
+  ```
+
+  ```java
+  // SsoSecurity.ConsentGate
+  protected boolean shouldNotFilter(HttpServletRequest request) {
+    String uri = request.getRequestURI();
+    return !uri.startsWith(OIDC_START) && !uri.startsWith(SAML_START);
+  }
+  ```
+- **Recommended fix:** decide with the same matcher the authorization rules use, in all three filters (and for the `/api/auth/` test and the `SAML_ACS` exemption):
+
+  ```java
+  private static final RequestMatcher API = PathPatternRequestMatcher.withDefaults().matcher("/api/**");
+
+  @Override
+  protected boolean shouldNotFilter(HttpServletRequest request) {
+    return !API.matches(request);
+  }
+  ```
+
+  The factory exists in the Spring Security 7.1.1 on the class path, and a probe (`misc-matcher-probe.txt`) shows it matching `/%61pi/auth/me` and `/a%70i/admin/license` where the raw test does not. Better still, make the session and CSRF filters apply to every request of the main chain and exempt only what is known to be static, so that a mismatch fails closed. As a second layer, refuse request lines that percent-encode unreserved characters, in a small filter ahead of the chain or in nginx; the portal's own client never sends them. The other raw-URI uses are harmless: `ApiTokenFilter.shouldNotFilter` (an encoded OpenAPI path only makes the token filter run, 401), `ApiErrorHandler` and `SsoSignIn.failed` (message and label only), `AccessDenials` (the recorded path).
+- **Effort / regression risk:** S / low. The web client only uses `/api/…`.
+- **Regression test:** with the real filter chain (`@SpringBootTest` and MockMvc, or the existing HTTP-level tests): (1) `POST /%61pi/auth/logout` without `X-DSP-Request` answers 403; (2) with a short `ENS_SESSION_ABSOLUTE_TIMEOUT`, `GET /%61pi/auth/me` after the timeout returns no user and `GET /%61pi/directories` answers 401 `session_expired`; (3) with the consent banner on, `GET /%61pi/auth/sso/authorize/oidc` redirects to `/login?sso_error=consent`; (4) an administrator removed from the administrator group loses `/%61pi/admin/**` after the group refresh interval.
+- **Evidence:** read the three filters, `SecurityConfig`, `SessionService.onRequest`, the nginx template and entrypoint; `git show 5792c26:` for both `config` filters; runtime probes on instances 1, 2 and 4 and through nginx (cookie jars, `app.log`, nginx access log in the scratch folder).
+- **Lead verification:** Reproduced by the lead on a demo server. With a valid session and no `X-DSP-Request` header: `POST /api/auth/logout` answered 403, the same request to `/%61pi/auth/logout` with a foreign `Origin` and `text/plain` answered 200 and ended the session; an administrator's `POST /%61pi/admin/license` reached the controller (400 from the license check, against 403 on `/api/…`); a `text/plain` dry-run import to `/a%70i/directories/…/import` answered 200 with the import result (403 on `/api/…`). Code read at `SessionControlFilter.java:30,42`, `RequestHeaderCsrfFilter.java:33` and `SsoSecurity.java:452`. The skipped absolute session timeout was shown by the reviewer and not re-run.
+
+#### P2-SEC-03: Anonymous SSO requests still write one fsync'd audit event each (and a WARN line for each failed callback), with no limit and no collapsing: the AUD-04 / SEC-01 flood through the SSO endpoints
+
+- **Classification (lead):** severity **High**, confidence **Confirmed (reviewer's run; code confirmed by the lead)**, effort S–M. Fix incomplete (AUD-04, SEC-01).
+- **Status:** fix incomplete for AUD-04 and SEC-01. `sso/SsoSignIn.java` has not changed since `5792c26`; the per-address limiter and the collapsing added for the other sign-in paths were not applied to it.
+- **Category / Severity / Confidence:** Security, availability and audit integrity / **High when OIDC or SAML is configured** (the first pass rated this outcome, AUD-04, High); not applicable without SSO, where the SSO filters are not installed / **Confirmed at runtime** for the OIDC callback and for SSO starts refused for consent. The SAML assertion consumer path uses the same failure handler and is exempt from the request header by design; that path is code analysis only.
+- **Location:** `backend/src/main/java/com/winllc/dsp/sso/SsoSignIn.java` (`failed`, `deny`), `sso/SsoSecurity.java` (`ConsentGate.doFilterInternal`: the consent refusal is audited before the limiter is consulted), `web/nginx/templates/default.conf.template` (the sign-in `limit_req` covers `login|x509|consent` only).
+- **What happens** (instance 2: OIDC configured, consent banner on, no session, no cookie):
+  1. 300 × `GET /api/auth/sso/callback/oidc?code=x&state=y<i>` in 3.0 s: **301 `auth.login` failure events** (reason `authorization_request_not_found`) and as many WARN lines; the audit file grew from 1,379 to 232,443 bytes, about 770 bytes an event.
+  2. 300 × `GET /api/auth/sso/authorize/oidc` without the consent acknowledgement: each redirected to `/login?sso_error=consent`, and **301 more `auth.login` denied events** (file at 473,544 bytes).
+  3. Control: 300 anonymous `POST /api/auth/login` added only 32 events (limiter and collapsing at work).
+- **Root cause:** `SsoSignIn.failed` and `deny` record every refusal individually; no `SignInLimiter` or `AccessDenials` call sits in front of them, and `ConsentGate` refuses for consent before it takes from the `sso-start` bucket.
+- **Impact and growth:** as AUD-04: an anonymous client fills the audit disk, and the fail-closed audit then refuses all sign-ins and changes. Each request also costs a disk sync that every legitimate audited action waits behind, and floods the application log. At 100 requests a second this is about 6.7 GB a day, at 1,000 about 67 GB a day, per replica. No limit applies at either tier.
+- **Code excerpt:**
+
+  ```java
+  // SsoSignIn.failed
+  log.warn("Single sign-on ({}) refused: {}", method, LogSafe.of(reason));
+  try {
+    audit.event("auth.login").anonymous(asserted).target("user", asserted, null).detail("method", method).detail("reasonCode", code)
+        .failed(reason);
+  ```
+
+  ```java
+  // SsoSecurity.ConsentGate
+  if (consent.required(request)) {
+    signIn.deny(request.getRequestURI().startsWith(SAML_START) ? "saml" : "oidc", null,
+        "The notice and consent banner has not been acknowledged", ConsentService.CONSENT_REQUIRED);
+    SsoSignIn.redirect(request, response, "/login?sso_error=consent");
+    return;
+  }
+  long wait = limiter.acquireShared("sso-start:" + SignInLimiter.clientKey(request.getRemoteAddr()), props.getStartLimitPerMinute());
+  ```
+- **Recommended fix:**
+  1. Record refusals that carry no asserted identity (unknown or missing state, malformed response, consent not acknowledged) through the collapsing `AccessDenials` already does for refused sign-ins (one event per network block, method and reason, then a count), and log them at most once per window. Keep individual events for failures that name an identity: those need a pending request and a provider's answer, so the start limiter bounds them.
+  2. Take from a per-block bucket before any SSO work: move the limiter ahead of the consent refusal in `ConsentGate`, and extend the gate (or a sibling filter) to the callback and assertion consumer paths, answering 429 or the `busy` redirect past the limit.
+  3. Add `/api/auth/sso/` to the nginx limit, with its own zone and a rate that allows the two requests of a normal sign-in.
+- **Effort / regression risk:** S to M / low to medium: legitimate bursts behind one address (a whole office returning from the IdP at 09:00) must stay under the new callback limit, so size it like `SSO_START_LIMIT_PER_MINUTE`.
+- **Regression test:** 300 anonymous callbacks with unknown `state` leave at most 2 `auth.login` lines at once and one collapsed line when the window closes; the same for 300 starts without consent; a valid sign-in in the middle of the flood from another address still succeeds and is audited individually.
+- **Evidence:** read `SsoSignIn`, `SsoSecurity`, `AccessDenials`, the nginx template; runtime counts from `app2/data/audit/*.jsonl` and `app2/app.log`.
+- **Lead verification:** Applies only where OIDC or SAML is configured. The lead read `SsoSignIn.failed` and `deny` (no limiter, no collapsing) and `ConsentGate`, which audits the consent refusal before it consults the limiter (`SsoSecurity.java:459-463`). The counts (300 callbacks, 301 events; control on the password path, 32) are the reviewer's. Fix together with P2-AUD-01: both are the same first-pass fix left incomplete.
+
+#### P2-CLU-03: A replica that cannot check the database goes on honouring revoked API tokens (and a superseded configuration) for as long as that lasts
+
+- **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. Consequence of the CLU-01 fix.
+- **Status:** new consequence of the CLU-01 fix (Batch J). The record says a revocation on another replica "takes effect
+  there within `DSP_CONFIG_REFRESH`"; the README says tokens "can be revoked at once". Neither holds when the check fails.
+- **Category / Severity / Confidence:** Security (revocation fails open), reliability / **Medium** / **Confirmed** by probe 4
+- **Location:** `cluster/SharedJsonList.java:108-130` (`sync`, the `catch` on lines 124-128) and `:138-148` (`list`);
+  the same pattern in `audit/AuditTokens.java:195-220` and `store/ConfigStore.java:266-291`; used for the decision in
+  `integration/ApiTokens.java:140-160` (`check`) and `integration/ApiTokenFilter.java:62`
+- **What happens:**
+  1. Two replicas, shared database. An administrator revokes an API token on replica A (or changes a webhook, a grant or
+     any other configuration).
+  2. Replica B cannot reach the database, or cannot get a pooled connection (pool exhausted by slow statements, a
+     partition, a failover in progress, a credential rotated on one pod). Its 2-second check throws.
+  3. `sync()` catches the exception, **stamps the old copy as just checked** and returns it. This repeats every 2 s for
+     as long as the condition lasts. A check that hangs rather than fails holds `checking` for up to 10 s (pool) or
+     45 s (socket) and every other reader takes the old copy meanwhile.
+  4. Requests to `/api/v1/**` on B with the revoked token are still authenticated: the token check uses the copy, the
+     per-token limiter is in memory, the owner is read from LDAP, and directory reads need no database. Writes fail
+     later only because the audit event cannot be stored.
+  Probe 4: after the revocation on A, B answered `VALID` at 5, 10, 15 and 20 seconds (and would for as long as its pool
+  stayed exhausted); `revoked` as soon as it had a connection again.
+  Related, on the same path: once a token's recorded last use is a minute old, `ApiTokens.check` writes it with
+  `tokens.change(…)`, which is `synchronized` and needs the database. During the same outage every such request waits
+  for the pool's 10 s (longer on a hung statement) one after another under that monitor before it is let through.
+- **Root cause:** the copy has no notion of "too old to trust"; a failed check and a successful one leave the same state.
+  The readiness group (`readinessState,ldap,auditLog,diskSpace`) does take a replica without database out of a
+  Kubernetes Service after some probes, which bounds this there; it does not on other load balancers, and not when the
+  pool is merely starved.
+- **Impact and growth:** the exposure equals the length of the replica's database trouble, not 2 s; more replicas mean
+  more chances that one of them is in that state when a credential is revoked.
+- **Code excerpt** (`SharedJsonList.sync`):
+  ```java
+  } catch (RuntimeException e) {
+    // The copy in hand is used; checked again after the refresh interval, not on every read.
+    snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
+    log.warn("Could not check the shared {} for changes: {}", document, LogSafe.of(e.getMessage()));
+  }
+  ```
+- **Recommended fix:** record the time of the last *successful* check separately from `checkedAt` and expose it
+  (`boolean staleFor(Duration max)`). In `ApiTokens.check` and `AuditTokens` refuse with 503 (code `store_unavailable`)
+  once the copy is older than a bound (a new setting, default 30 s; the README then states "revoked within
+  `DSP_CONFIG_REFRESH`, or refused after 30 s without the database"). Keep the configuration and the webhook list
+  fail-open if that is the intent, but say so. Make the last-use write best-effort: `tryLock`, skip when the last
+  database check failed, or hand it to a background thread.
+- **Effort / regression risk:** S / Low (a new 503 on a path that today answers with stale data)
+- **Regression test:** with `GatedDocuments` (the test helper that blocks or fails document reads): create a token on
+  one `ApiTokens`, revoke it on a second, make the first one's reads fail, advance its clock past the bound, assert
+  `check` no longer returns ok; and that it recovers when reads work again.
+- **Evidence:** probe 4 output (`5 s after the revocation, B (no database connection to be had) says: VALID` … `20 s …
+  VALID`, `once B has a connection again: revoked`); `REMEDIATION_PLAN.md` row CLU-01; README line "Tokens can be revoked at once".
+- **Lead verification:** Code read by the lead (`SharedJsonList.sync` stamps the old copy as checked when the check fails); the 20 s observation is the reviewer's probe.
+
+#### P2-ENT-02: Self-service matching by attribute still trusts values that other writers can set (ENT-02 closed one of three routes)
+
+- **Classification (lead):** severity **Medium**, confidence **High confidence**, effort M. Fix incomplete (ENT-02).
+- **Status:** fix incomplete for ENT-02.
+- **Category / Severity / Confidence:** Security (privilege escalation, configuration-dependent) / Medium / High confidence (code analysis; not run, it needs the Spring context).
+- **Location:** `backend/src/main/java/com/winllc/dsp/service/EntryService.java:1490` (`findSelf`; the guard starts at 1516, the "more than one entry" rule at 1534), `1547` (`ownAttributeWritableVia`); `schema/SelfMatchCheck.java:48` (`problem`).
+- **What happens:** A definition D1 finds "the user's own entry" by `entry.entryAttribute = user.userAttribute`. The match is trusted unless (a) either attribute is self-editable in a self-service form (`SelfMatchCheck`), or (b) the signed-in user can change the user-side attribute on their own entry through a WRITE grant elsewhere (the ENT-02 fix). Two routes remain, both with ordinary WRITE grants:
+  1. **Entry side.** A user with WRITE on another definition D2 that covers the matched entries, and whose form holds `entryAttribute`, sets a chosen entry's value to their own `userAttribute` value. If their own entry is not itself matched in D1 (it lies outside D1's base or filter, as in the first pass's own "HR records over the partners" scenario), exactly one entry matches and they become its "self": they see it through D1's form and can change D1's self-editable fields on it, neither of which D2's form need offer.
+  2. **User side, through a second account.** A user with WRITE on a definition that covers some sign-in account C (a contractor they manage, an account they may create) sets C's `userAttribute` to the victim's value. Signing in as C, `ownAttributeWritableVia` finds nothing (C has no grant), so C is matched to the victim's entry in D1, where neither has any right.
+
+  The existing test `SelfMatchTakeoverTest.aUserWhoCannotChangeItStillHasSelfService` shows the accepted end state of route 1: Hana's `mail` is set to Carol's (by a direct LDAP modify in the test) and Carol, who has WRITE on the partners definition, then edits Hana's record in "HR records" as her own. Through her WRITE grant Carol could have set that `mail` herself.
+- **Root cause:** The guard asks "can this user change this attribute on their own entry"; the trust question is "can anyone but an administrator change either attribute through the portal".
+- **Impact and growth:** The gain is D1's view and D1's self-editable fields on an entry of the attacker's choosing (nothing when D1 and D2 share one form, as in the existing test); with route 2 on entries they have no access to at all. It depends on configuration: a definition matched by an attribute, plus a writable definition whose form exposes that attribute. The more definitions and forms an installation has, the likelier the combination.
+- **Code excerpt:**
+  ```java
+    if (!byDn && !access(user, def).atLeast(AccessLevel.WRITE)) {
+      DirectoryDefinition via = ownAttributeWritableVia(user, am.userAttribute(), def, config);
+  ```
+  ```java
+      int depth = Dns.depthBelow(user.dn(), d.baseDn());
+      if (depth < 1 || ("one".equals(d.scope()) && depth != 1)) continue;
+  ```
+- **Recommended fix:** Decide at the configuration level, in `SelfMatchCheck.problem` (so the form linter warns too): attribute matching is refused while any writable definition of the same directory has a form in which either attribute is writable on update or create, other than for administrators. Keep the per-user check as a second line. Recommend matching by DN or `entryUUID` in the documentation and in the definition editor.
+- **Effort / Regression risk:** M / Medium (installations that match by `mail` or `uid` and also let a help desk edit that attribute lose self-service there until they change the matching; say so in the release notes and in the error message).
+- **Regression test or measurement:** In `SelfMatchTakeoverTest`: (1) give `def-hr` a form of its own with one self-editable field that `form-partner` lacks; Carol sets Hana's `mail` to her own through her write grant on the partners definition (`PUT /api/directories/<its slug>/entry?dn=<HANA>`); assert `GET /api/me/entries` lists no entry for `def-hr` and `PUT /api/me/def-hr/entry?dn=<HANA>` answers 403. (2) Erin sets the `mail` of another account under `ou=people` that has no grant of its own to Frank's, through the staff definition; signed in as that member, assert `def-hr` lists no entry and the save answers 403.
+- **Evidence:** Code reading of `findSelf`, `ownAttributeWritableVia` and `SelfMatchCheck.problem`; the existing test named above. Not executed.
+- **Lead verification:** Code analysis only, by the reviewer and read by the lead; not run. It depends on configuration (a definition matched by attribute plus a writable definition whose form exposes that attribute).
+
+#### P2-FEC-06: A sign-out that fails on the server is shown as a successful sign-out
+
+- **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. New.
+- **Status:** new (not in the first-pass documents)
+- **Category / Severity / Confidence:** Security, session handling / Medium / Confirmed by code analysis (client and `AuthController.logout`). Not executed.
+- **Location:** `web/src/lib/auth.tsx:114-126` (`logout`); call sites `web/src/components/Layout.tsx:254` and `:306` (`onClick={() => logout()}`, no `catch`).
+- **What happens:** The user presses Sign out while the request cannot complete: the network dropped, or the API answers 502/503 during a restart or rolling update. `api.post('/api/auth/logout')` rejects. The `finally` block still clears the cache and sets the user to null, so the login page appears. The rejection is unhandled and nothing is shown. The server session and its cookie are still valid. Anyone who reloads the page on that machine before the idle timeout is signed in as the previous user (`/api/auth/me` returns them). After a single sign-on, the provider sign-out redirect is skipped too.
+- **Root cause:** Local state is cleared unconditionally, and the failure is neither reported nor retried.
+- **Impact:** A false "you are signed out" on shared or kiosk machines, for administrators as well. Needs a failed request, so it is occasional, but it coincides with deployments.
+- **Code excerpt:**
+  ```ts
+  try {
+    // redirect: after a single sign-on, the provider's sign-out (the portal's session is over already).
+    const r = await api.post<{ consentRequired?: boolean; redirect?: string }>('/api/auth/logout');
+    setConsentRequired(!!r.consentRequired);
+    next = r.redirect;
+  } finally {
+    qc.clear();
+    setUser(null);
+  }
+  ```
+- **Recommended fix:** Treat only success and 401 as signed out. On any other failure keep the user signed in in the UI and show an error ("Could not sign out: … Try again, or close the browser"), or retry once and then show a blocking notice that the session may still be open. Catch the rejection at the call sites.
+- **Effort / Regression risk:** S / Low.
+- **Regression test:** vitest (alongside `sso.test.tsx`): mock `/api/auth/logout` to reject, click Sign out, expect an error message and no login page; with a 401 expect the login page.
+- **Evidence:** code above; `AuthController.logout` invalidates the session only when the request arrives; `sso.test.tsx` and `signin.test.tsx` cover successful sign-out only.
+- **Lead verification:** Code read by the lead (`web/src/lib/auth.tsx:114-126`: the `finally` clears the user also when the request failed). Not executed.
+
+#### P2-GRP-05: A time-limited membership becomes permanent, with no audit event, when the member's DN changes outside the portal, or when an OU above the group or the member is renamed (also through the portal)
+
+- **Classification (lead):** severity **Medium**, confidence **High confidence**, effort S–M. Fix incomplete (GRP-07).
+- **Status:** fix incomplete for GRP-07. Batch E records that renames outside the portal are not followed and that "the next run drops whichever DN the group no longer holds"; it does not say that the drop is silent, that the membership then never ends, or that a rename of a parent entry made in the portal is not followed either.
+- **Category / Severity / Confidence:** Security (an access limit fails open), auditability / **Medium** / High confidence (code analysis; not run against a directory).
+- **Location:** `groups/GroupService.java:1709` (the hourly run), `:1790-1823` (`followEndDates`), `:1770-1788` (`followRequests`).
+- **What happens:**
+  - *Member moved or renamed outside the portal.* Active Directory, and other servers with referential integrity, rewrite the group's member value to the new DN. The record still names the old DN. At the next run the old DN is not among the members, so the record is removed. Nothing is logged or audited (unlike `drop()`, used for a deleted group). The person stays in the group for good. A move between OUs after a change of department is routine.
+  - *An OU renamed or moved through the portal's entry editor.* `EntryChanged` names only the OU. `followEndDates` and `followRequests` compare with the exact DN, so records and open requests of groups below it, and records of members below it, are not moved. The run then finds no entry at the old group DN and drops the records as "group deleted" (audited, but the memberships no longer end). Open requests for those groups stay open under the old DN. Owners no longer see them, because the group can't be read there. They close only when an editor tries to approve one (409, "The group no longer exists, so this request was closed"), when they expire, or when the requester withdraws them.
+- **Root cause:** records are keyed by DN only, and the rename listener handles the changed entry, not its descendants.
+- **Impact:** grows with the number of time-limited memberships and with how often people or OUs move. The missing audit event means nobody learns that a limit was lost.
+- **Code excerpt:**
+  ```java
+  if (present != null && !present.contains(normal(x.member()))) {
+    // A record just written waits for its membership (it is recorded first).
+    if (due || x.grantedAt() == null || Instant.parse(x.grantedAt()).isBefore(now.minus(EXPIRY_GRACE))) expiries.remove(x);
+    continue;
+  }
+  ```
+- **Recommended fix:**
+  1. At once: remove such a record through `drop(def, x, "member no longer in the group")`, so it is audited.
+  2. In `followEndDates` and `followRequests`, on a rename also re-base records and requests whose group DN or member DN lies below `previousDn`.
+  3. To follow outside renames: store the member's stable id (`entryUUID`, `objectGUID`, `nsUniqueId`) with the record when it is written. Before dropping a record, look the entry up by that id; if it is in the group under a new DN, move the record.
+- **Effort / Regression risk:** S for 1, M for 2 and 3 / Low.
+- **Regression test:** in `MembershipEndDatesTest`: give a member an end date, rename the member's entry directly in the directory and replace the group's member value, run `expireMemberships`: expect either the record under the new DN or an audit event for the drop. Rename an OU that holds a group with end dates through `EntryService`: the records must follow.
+- **Evidence:** code read; `EntryService` has no check against renaming an entry that has children.
+- **Lead verification:** Not run by the lead; the code path was read by the reviewer only.
+
+#### P2-GRP-06: The administrators' group guard does not cover groups nested in an administrators' group, or single sign-on administrator groups named by claim value
+
+- **Classification (lead):** severity **Medium**, confidence **Potential**, effort M. Fix incomplete (GRP-02).
+- **Status:** fix incomplete for GRP-02.
+- **Category / Severity / Confidence:** Security, privilege escalation / **Medium** / Potential: it needs a directory that reports nested membership (389 Directory Server and FreeIPA `memberOf`, or an `LDAP_GROUP_FILTER` with a chain rule on Active Directory), or an identity provider whose group claim follows nesting. Not tried against such a directory.
+- **Location:** `groups/GroupService.java:283-292` (`privileged`), `:350` (`requireUnprivileged`); `service/AuthService.java:246-261` (how a user becomes an administrator).
+- **What happens:** a user is an administrator when any of their groups equals an administrators' group. Their groups are the `memberOf` values plus the result of the group filter. Where those include indirect groups, members of a group N nested in the administrators' group are administrators. `privileged(N)` is false, so an owner of N can add people, approve requests for N, or N can match the open-group filter, and group access then "decides who administers the portal". The same holds when `SSO_*_ADMIN_GROUPS` names a group by claim value rather than DN, and that group is an LDAP group the portal manages.
+- **Root cause:** the guard compares DNs with the configured list only.
+- **Code excerpt:**
+  ```java
+  if (d.config().adminGroupList().stream().anyMatch(g -> Dns.isValid(g) && Dns.equal(g, groupDn))) return true;
+  ```
+- **Recommended fix:** decide "privileged" the way sign-in decides "administrator", applied to the group: read the group's `memberOf` and run the configured group filter with the group's DN; if any result equals an administrators' group, the group is privileged (cache per group for about a minute). Document that single sign-on administrator groups given by name are outside the guard, or let the operator list the matching DNs.
+- **Effort / Regression risk:** M / Low.
+- **Regression test:** with a directory that reports nested `memberOf` (or the in-memory one with `memberOf` set by hand on the nested group): an owner of the nested group adding a member gets 403; an administrator can.
+- **Evidence:** code read. The guard itself holds for the configured groups on every add path I traced (join, owner add, approval, owners, end date, create at an administrators' DN, delete).
+- **Lead verification:** Not verified: needs a directory that reports nested membership.
+
+#### P2-INF-01: The API believes `X-Forwarded-For` from any peer, and the chart's default leaves the API reachable by every pod
+
+- **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort M (filter), S (chart default). First-pass gap.
+- **Status:** first-pass gap (code older than `5792c26`).
+- **Category / Severity / Confidence:** Security (deployment) / Medium / Confirmed for the mechanism
+  (probe 9, render), High confidence for the exposure (needs a cluster to demonstrate end to end).
+- **Location:** `deploy/helm/directory-services-portal/templates/configmap.yaml`
+  (`SERVER_FORWARD_HEADERS_STRATEGY: framework`), `values.yaml` (`networkPolicy.enabled: false`),
+  `templates/services.yaml` (API `ClusterIP` Service, ports 3001 and 9090);
+  `backend/src/main/resources/application.yml` (`forward-headers-strategy`);
+  consumers: `SignInLimiter`, `AuthController`, `ApiTokenFilter`, `SsoSecurity`, `AuditLog`.
+- **What happens:** Every package sets `SERVER_FORWARD_HEADERS_STRATEGY=framework`, so Spring's
+  `ForwardedHeaderFilter` replaces `request.getRemoteAddr()` with the first `X-Forwarded-For` element,
+  whoever the TCP peer is. The web tier overwrites that header (probe 10: client-sent
+  `X-Forwarded-For`, `Forwarded`, `X-Forwarded-Host`, `X-DSP-Proxy-Secret` and the certificate header
+  are replaced or dropped), so the design is sound as long as only the web tier can reach the API. In
+  Kubernetes nothing enforces that by default: `networkPolicy.enabled` is `false` and the API is a
+  `ClusterIP` Service, so any pod in any namespace can `POST http://<release>-api.<ns>:3001/api/auth/login`
+  with an `X-Forwarded-For` of its choice.
+- **Root cause:** The trust decision ("only the web tier reaches the API") is a network property the
+  chart does not provide unless the operator turns on `networkPolicy.enabled` (and the cluster's CNI
+  enforces NetworkPolicy). `ForwardedHeaderFilter` has no notion of trusted peers. Only the X.509
+  certificate header has its own guard (real peer address plus the proxy secret).
+- **Impact:** From inside the cluster, with no credentials:
+  - the per-address sign-in limit (`LOGIN_RATE_LIMIT_PER_MINUTE`, 30 a minute) and the lockout keyed by
+    user name and address (`LOGIN_MAX_FAILURES`, 8 in 15 minutes) are bypassed by rotating the forged
+    address, as are nginx's `limit_req` (not on the path), the failed-token limit and the SSO start limit.
+    Password guessing is then bounded only by the directory's own lockout policy;
+  - rotating addresses also fills the in-memory lockout table (the README states a 50,000-pair cap
+    after which counts "are forgotten early"), which evicts real lockouts;
+  - every audit event written for those requests records the forged source address;
+  - port 9090 (health and Prometheus, which the README says are "open without sign-in" on that port)
+    is on the same Service.
+  Docker and Podman: not affected (the API publishes no port; only the compose network reaches it).
+  Native: the API listens on `127.0.0.1:3001`, so any local user or process on the host can do the same.
+- **Code excerpt:**
+  ```yaml
+  # templates/configmap.yaml
+  # Only the web tier reaches the API, and it overwrites X-Forwarded-*.
+  SERVER_FORWARD_HEADERS_STRATEGY: framework
+  ```
+  ```yaml
+  # values.yaml
+  networkPolicy:
+    enabled: false
+  ```
+  ```java
+  // AuthController
+  SessionUser user = auth.login(body.directory(), attempted, body.password(), SignInLimiter.clientKey(request.getRemoteAddr()));
+  // ApiTokenFilter
+  String client = "bad-token:" + request.getRemoteAddr();
+  ```
+- **Recommended fix:** Make the claim in the ConfigMap comment true by default, in this order of preference:
+  1. Enforce it in the application, independent of the network: honour `X-Forwarded-*` only when the
+     real peer is a trusted proxy. The X.509 path already has the pieces (`ClientCertificateExtractor.peerAddress`,
+     `X509_TRUSTED_PROXIES`, the proxy secret that nginx sends on every `/api` request). A small filter
+     ordered before `ForwardedHeaderFilter` that strips `Forwarded` and `X-Forwarded-*` unless the request
+     carries the proxy secret (or the peer is in a `TRUSTED_PROXIES` list) closes Kubernetes and the native
+     package at once. Send the proxy secret from the web tier always, not only with X.509.
+  2. Chart: default `networkPolicy.enabled: true` for new installs (the API ingress rule already admits
+     only the web pods), or at least print a NOTES warning while it is `false`, and say in the README that
+     the per-address limits and the audit source address depend on it.
+  3. Take the metrics port off the API Service that the web tier uses (a separate headless Service for
+     the ServiceMonitor), so the unauthenticated management port is not one hop from every pod.
+- **Effort / regression risk:** M (filter and tests), S for the chart default. Risk: enabling
+  NetworkPolicy by default can cut egress an installation relied on (LDAP, SSO, webhooks are covered by
+  `networkPolicy.egress.*`; `extra` exists); gate it on `.Release.IsInstall` as the chart does elsewhere.
+- **Regression test:** MockMvc with `forward-headers-strategy=framework`: a request without the proxy
+  secret and with `X-Forwarded-For: 203.0.113.9` must be limited and audited under the peer address;
+  31 sign-in attempts with 31 different forged addresses from one peer must hit `429`. Helm: `helm template`
+  with default values renders the API NetworkPolicy.
+- **Evidence:** Probe 9 output: `X-Forwarded-For: 203.0.113.9  -> getRemoteAddr()=203.0.113.9` (peer was
+  `10.42.7.19`, spring-web 7.0.9). Default render: 0 `NetworkPolicy` objects; API Service lists ports
+  `http` 3001 and `metrics` 9090. `git grep ForwardedHeader backend/src/main` finds no peer restriction;
+  `StartupChecks` only warns when the strategy is `none`. Not verified: an end-to-end request in a cluster.
+
+---
+- **Lead verification:** Read by the lead: `SERVER_FORWARD_HEADERS_STRATEGY: framework` in the chart's ConfigMap and in every compose file, `networkPolicy.enabled: false` in `values.yaml`, and no restriction of forwarded headers to trusted peers in the API. Not shown end to end in a cluster. The first audit recorded only that nginx overwrites the header.
+
+#### P2-INF-05: Release pipeline: version tags are published before the approval gate, signing follows a mutable tag, a re-run replaces a released version, and the tagger is outside the repository
+
+- **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort M. New.
+- **Status:** new (the release job arrived with RR-22; the first pass did not review it or the tagging).
+- **Category / Severity / Confidence:** Supply chain / Medium / Confirmed for the workflow mechanics
+  (reading `ci.yml`); the repository's settings (environment reviewers, tag rules, who creates tags) are
+  not verifiable offline.
+- **Location:** `.github/workflows/ci.yml` (`image` job step "Publish"; `release` job steps "Sign the
+  images...", "Sign the checksums", "Use the release access keys (fallback)", "Upload the bundle...");
+  `README.md` "Releases".
+- **What happens:**
+  1. **The gate is after the publication.** The `release` environment (required reviewers) guards the
+     chart push, cosign and the S3 upload. The version-tagged images are pushed earlier, by the `image`
+     job, which is not in the environment: on a `v*` tag `docker/metadata-action` yields `<version>` and
+     `<major>.<minor>` and the step runs for every push. A release that a reviewer rejects, or that waits
+     days for approval, already has its images public under the release tag, unsigned.
+  2. **The signature follows the tag, not the build.** The `release` job asks the registry what
+     `<image>:<version>` points to at approval time and signs that digest, and attaches the SBOM built
+     from the bundle's images to it. Nothing carries the digest from the job that built, tested and
+     scanned the image. Whatever holds the tag at that moment is what gets the signature.
+  3. **A released version is not immutable.** Nothing checks that the version already exists. Re-running
+     all jobs of a tag's run (or pushing the tag again) rebuilds both images (the build runs `yum`/`microdnf update`, and
+     `PACKAGES_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}` defeats the cache on purpose), then
+     overwrites the registry tags, every S3 object of that version and `latest.txt`. Two customers who
+     downloaded "0.0.15" a week apart can hold different bytes and checksums.
+  4. **The documented verification accepts any workflow on any ref.** The README's and the workflow's
+     `cosign verify` example uses `--certificate-identity-regexp '.../.github/workflows/.*'`. A workflow
+     file on any branch of the repository can request `id-token: write` and sign an image with an identity
+     that matches.
+  5. **The GPG signature is optional.** Without `RELEASE_GPG_PRIVATE_KEY` the signing step is skipped and
+     the upload proceeds (`if: steps.sign.outcome != 'failure'`), while the README tells customers to run
+     `gpg --verify SHA256SUMS.asc SHA256SUMS`.
+  6. **The access-key fallback** uses repository-level `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`
+     (documented as temporary, with a warning) and writes them to `$GITHUB_ENV` for the remaining steps.
+     Repository secrets are not bound to the `release` environment, so its reviewers do not protect them.
+  7. **The tagger.** The README describes a manual `git tag v1.2.3 && git push`. The history shows
+     something else: from `v0.0.5` on, every merge commit on `main` carries the next patch tag
+     (`v0.0.5` ... `v0.0.15`, lightweight tags; `v0.0.14` and `v0.0.15` are two merges of the same branch
+     on one day, and they are the audit-remediation merges). **No workflow, script or hook in the
+     repository or its history creates tags** (`git log --all -S"git tag"`, `-S"createRef"`,
+     `-S"tag_name"` over `.github` and `scripts`; `.github` holds only `actions`, `dependabot.yml`,
+     `workflows`). The mechanism is therefore outside the repository: an organisation-level workflow or
+     ruleset, a GitHub App, another repository's workflow with a token, or a person. A tag pushed with a
+     workflow's default `GITHUB_TOKEN` would not start `ci.yml`, so if these tags produce releases, the
+     tagger holds a personal access token, an App token or a deploy key with write access.
+- **Root cause:** Publication and signing are split across two jobs that share only a tag name, and the
+  release process depends on an undocumented actor and on repository settings that are not in code.
+- **Impact:** The approval gate does not cover what customers can pull; a signature can land on an image
+  other than the one tested; a version number does not identify one set of bits; and whether every merge
+  to `main` becomes a customer release (bucket upload, `latest.txt`) rests entirely on the `release`
+  environment having required reviewers, which cannot be checked from here. The tagger's credential is a
+  release-triggering secret that no review in this repository covers. Patch-only numbering for every
+  merge also means the version carries no compatibility meaning.
+- **Code excerpt:**
+  ```yaml
+  - name: Publish
+    if: github.event_name == 'push'
+    ...
+      for tag in $API_TAGS; do docker tag dsp-api:ci "$tag"; docker push "$tag"; done
+  ```
+  ```bash
+  digest="$(docker buildx imagetools inspect "$IMAGE_BASE-$part:$VERSION" --format '{{.Manifest.Digest}}')"
+  ref="$IMAGE_BASE-$part@$digest"
+  cosign sign --yes "$ref"
+  ```
+  ```yaml
+  - name: Upload the bundle to the release bucket
+    id: upload
+    if: steps.sign.outcome != 'failure'
+  ```
+- **Recommended fix:**
+  1. On a tag, have the `image` job push only an immutable, non-release reference (for example
+     `sha-<full sha>-<run id>`) and export its digest as a job output. In the `release` job, after
+     approval, verify the digest, add the version tags to that digest (`docker buildx imagetools create
+     -t <image>:<version> <image>@<digest>`), and sign and attest that digest.
+  2. Refuse to release a version that exists: fail early when `<image>:<version>` or
+     `s3://.../<version>/SHA256SUMS` is already there, unless a deliberate `workflow_dispatch` input says
+     to replace it. Turn on bucket versioning or Object Lock for the release prefix.
+  3. Tighten the documented identity to the release workflow on release tags:
+     `--certificate-identity-regexp '^https://github\.com/winllc/directory-services-portal/\.github/workflows/ci\.yml@refs/tags/v[0-9]'`.
+  4. Once a GPG key exists, make its absence a failure on release tags; until then say in the README
+     that `SHA256SUMS.asc` may be missing.
+  5. Move the AWS keys to environment-level secrets of `release` (or remove them now that the role path
+     exists) and pass them as step `env:` to the upload step only.
+  6. Find and document the tagger. Put it in the repository as a reviewed workflow (for example a
+     `workflow_dispatch` "release" job in the `release` environment that creates an annotated tag), or
+     document the external one, and protect `v*` with a tag ruleset (creation restricted to that identity,
+     no update, no delete). Confirm that the `release` environment has required reviewers and the
+     "selected tags: `v*`" rule the README describes.
+- **Effort / regression risk:** M / medium (release process change; rehearse with a `-rc` tag, which the
+  workflow already treats as non-`latest`).
+- **Regression test:** `actionlint` plus a dry-run job on pull requests that runs the release job's
+  digest check against a local registry; a release rehearsal on `v0.0.x-rc1` that is re-run once and
+  must fail at the "already released" check.
+- **Evidence:** `ci.yml`: `image` has `needs: [api-test, web-test, accessibility, helm, bundle]`,
+  `permissions: packages: write`, no `environment`; `release` has
+  `if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')`, `environment: release`.
+  `git for-each-ref refs/tags` lists 15 lightweight tags on merge commits;
+  `git log --first-parent` shows one tag per merge from `5b04576` (`v0.0.5`) to `2d1cf59` (`v0.0.15`).
+  What is sound here is listed under "Things I looked for and did not find".
+
+---
+- **Lead verification:** Workflow read by the lead (`image` job has no environment and publishes on every push; the `release` job signs the digest it finds under the tag; the documented identity pattern is `.../.github/workflows/.*`; the upload runs unless signing failed). Seen through the API: the three latest tag runs were started by a user account, about a minute after each merge, and each finished, release job included, 11 to 16 minutes later. The environment's settings cannot be read from here.
+
+#### P2-AUD-08: A HEC token with a line break in it is written to the log, the admin status and an audit event
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe, dummy value)**, effort S. First-pass gap.
+- **Status:** first-pass gap (code older than `5792c26`).
+- **Category / Severity / Confidence:** Security, secret disclosure / **Low** (needs a malformed token file) / **Confirmed** by
+  probe (`ProbeSplunkToken`, dummy value).
+- **Location:** `audit/SplunkHecForwarder.java:62-71` (`readToken` trims only the ends), `:123` (`setRequestProperty`);
+  `audit/AuditForwarder.java:180-192` (`failed`: message to the log, `lastError`, the listener);
+  `audit/AuditDelivery.java:147-150` (`audit.delivery-failed` with `detail("error", error)` and `.failed(error)`).
+- **What happens:** `ENS_AUDIT_SPLUNK_TOKEN_FILE` holds two lines (a comment, a second value, Windows line ends inside). The JDK
+  rejects the header with `IllegalArgumentException("Illegal character(s) in message header value: Splunk <the token>…")`. That
+  message becomes the application log line, `lastError` in `GET /api/admin/audit/status`, and after 15 minutes the `error` detail
+  and `reason` of an `audit.delivery-failed` event, which is stored, searchable, exported, forwarded to syslog and readable through
+  the pull API. `AuditDetails.isSecret` does not match the key `error`.
+- **Root cause:** an exception message that embeds the header value is treated as a safe error text.
+- **Impact:** the SIEM ingestion credential in places with a wider audience and a longer life than the secret file.
+- **Code excerpt** (`SplunkHecForwarder.java`, then `AuditForwarder.java`):
+  ```java
+        return Files.readString(Path.of(cfg.getTokenFile())).trim();
+  …
+      c.setRequestProperty("Authorization", "Splunk " + token);
+  ```
+  ```java
+    String message = e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage();
+    if (lastError == null || failingSince == null) log.warn("Audit output {} failed: {}; retrying with backoff", name, message);
+    lastError = AuditDetails.truncate(message);
+  ```
+- **Recommended fix:** validate at construction: a token with any whitespace or control character is not used
+  (`token = null`, and a start-up error that names the setting, never the value). Independently, in `send`, catch
+  `IllegalArgumentException` from `setRequestProperty` and rethrow `new IOException("The HEC token is not a valid header value")`.
+- **Effort / Regression risk:** S / Low.
+- **Regression test:** token file with an inner newline: `hasToken()` false or `deliverOnce()` fails with a message that does not
+  contain the token; assert the listener's `error` and `status().lastError()` do not contain it.
+- **Evidence:** probe: `status().lastError contains the token: true`, `audit.delivery-failed error contains the token: true`.
+- **Lead verification:** Not re-run by the lead.
+
+#### P2-ENT-06: The CSV formula guard looks only at the start of a cell: in a spreadsheet whose list separator is ";" a value such as `x;=1+1;` puts a formula at the start of a cell
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe) for the bytes written**, effort S. First-pass gap.
+- **Status:** first-pass gap (code older than 5792c26; SECURITY_REPORT lists "CSV export: guarded against formula injection" as fine).
+- **Category / Severity / Confidence:** Security / Low / Confirmed by probe for what is written (`p4`); how a spreadsheet reads it was not verified (none available).
+- **Location:** `backend/src/main/java/com/winllc/dsp/transfer/Csv.java:28-45` (`risky`, `cell`).
+- **What happens:** A cell is guarded with an apostrophe when it starts with `= + - @`, a tab or a carriage return, and quoted only when it holds a comma, a quote or a line break. A value with a semicolon inside is written as it is. Excel in a locale whose list separator is `;` (most of continental Europe) splits a `.csv` it opens at semicolons, not commas, so the text after an inner `;` starts a new cell, and a trailing `;` ends it. Any user who can store a value in an exported attribute can plant it; the person who opens the export is the target. The same holds for a tab inside a value when the file is opened as tab-separated.
+- **Root cause:** The guard assumes the reader splits cells where the writer did.
+- **Impact and growth:** A formula in an administrator's or auditor's spreadsheet (data exfiltration through links, or commands where DDE is still allowed). Low: it needs a particular locale and the usual spreadsheet warnings to be accepted.
+- **Code excerpt:**
+  ```java
+    if (risky(s)) s = "'" + s;
+    if (s.indexOf(',') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) s = "\"" + s.replace("\"", "\"\"") + "\"";
+  ```
+- **Recommended fix:** Treat `;` and a tab inside a value as cell boundaries for the guard: when the text after one (ignoring spaces) starts with `= + - @`, put the apostrophe there as well, or refuse to split by always quoting such cells and writing a `sep=,` first line only if the import side is taught to skip it. `unguard` must mirror whatever is chosen.
+- **Effort / Regression risk:** S / Low–Medium (the export's round trip through `unguard`).
+- **Regression test or measurement:** `Csv.cell("x;=1+1;")` must not leave `=1+1` unguarded after a `;`; export then import of such a value returns the original value. A manual check in Excel with a German locale.
+- **Evidence:** `p4/.../CsvProbe.java`: `x;=1+1  ->  id1,x;=1+1,end` and `x\u0009=1+1  ->  id1,x\u0009=1+1,end`. Also seen, not guarded and not known to be read as formulas: a leading no-break space, zero-width space or full-width `＝`.
+- **Lead verification:** Not re-run by the lead. How a spreadsheet reads the file was not verified.
+
+#### P2-ENT-09: Password attributes are still accepted in the filter of a definition and of a drop-down; only the preview tool refuses them
+
+- **Classification (lead):** severity **Low**, confidence **High confidence (gap); Potential (use)**, effort S. Fix incomplete (ENT-14).
+- **Status:** fix incomplete for ENT-14.
+- **Category / Severity / Confidence:** Security / Low / High confidence for the gap (code analysis); Potential for its use (most directories give `userPassword` no substring or ordering rule; not verified on a server).
+- **Location:** `backend/src/main/java/com/winllc/dsp/web/dto/DefinitionInput.java:23`; `model/DropdownSource.java:50`; `schema/FormLinter.java:29-42`; compare `web/AdminDirectoryController.java:56`.
+- **What happens:** Batch H refuses a password attribute as a list, search, title, value, label, sort, description or template attribute, and in the preview tool's filter ("Password attributes are never returned or searched on, here either"). The filter of a definition and the filter of a directory drop-down are checked for syntax and length only (`@LdapFilter`), so an administrator can still save `(userPassword=...)` or `(sambaNTPassword>=...)` there and read the answer from which entries a list or `POST /api/admin/forms/preview-options` shows: the same oracle ENT-14 describes, where the directory can evaluate such a filter.
+- **Root cause:** The hidden-attribute check was added per attribute role, not to the two filter fields.
+- **Impact and growth:** Administrators only; limited by the directory's matching rules.
+- **Code excerpt:**
+  ```java
+    List<String> roles = new ArrayList<>();
+    roles.add(l.labelAttribute());
+    roles.add(l.valueAttribute());
+  ```
+- **Recommended fix:** Move `AdminDirectoryController.filterAttributes` to a shared place and apply it to `DefinitionInput.filter` (in `AdminDefinitionsController.check`) and to `DropdownSource.Ldap.filter` (in `FormLinter`), with `EntryService.isHidden(a, index)`.
+- **Effort / Regression risk:** S / Low.
+- **Regression test or measurement:** Saving a definition with filter `(userPassword=x)` and a form whose drop-down filter is `(2.5.4.35=x)` both answer 400.
+- **Evidence:** Code reading; `grep -rn isHidden` shows no caller that inspects either filter.
+- **Lead verification:** Not run.
+
+#### P2-GRP-11: Any signed-in user can push other people's decided requests out of the kept history
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
+- **Status:** first-pass gap.
+- **Category / Severity / Confidence:** Integrity of the request history / **Low** / Confirmed by code analysis (not run).
+- **Location:** `groups/AccessRequests.java:797-801` (`TableStore.prune`), `:514-519` (`FileStore.prune`).
+- **What happens:** the store keeps the newest 5,000 closed requests of everyone, and a request the requester withdrew counts as one. Requesting and withdrawing in a loop (two calls each; session calls to `/api/groups` have no rate limit) replaces the whole history with the user's own withdrawn requests in 10,000 calls. Group history pages and the administrators' "decided" list lose their content. The audit log is not affected.
+- **Code excerpt:**
+  ```java
+  jdbc.update("DELETE FROM dsp_access_request WHERE id IN (SELECT id FROM dsp_access_request WHERE status <> 'pending' "
+      + "ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC OFFSET ?)", KEEP_CLOSED);
+  ```
+- **Recommended fix:** do not keep withdrawn requests beyond a few per requester (or delete them on withdrawal: the audit event remains), so the cap counts decisions only; or prune by age alone in the table, which has no size problem.
+- **Effort / Regression risk:** S / Low.
+- **Regression test:** 5,001 request-and-withdraw cycles by one user must leave another group's approved request in its history.
+- **Evidence:** code read; `SecurityConfig` rate-limits the integration API only.
+- **Lead verification:** Code analysis by the reviewer; not run.
+
+#### P2-GRP-12: A user whose login is `system` sees the requests the portal rejected for deleted groups
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. Fix incomplete (GRP-18).
+- **Status:** fix incomplete for GRP-18 (the same collision, with the sentinel the GRP-25 fix uses).
+- **Category / Severity / Confidence:** Security, information disclosure / **Low** / Confirmed by code analysis.
+- **Location:** `groups/GroupService.java:1300` (`closeRequestsOf`), `:1476` (`scope=decided`); `groups/AccessRequests.java:252-257` (`decided`).
+- **What happens:** requests closed by the portal are stored as rejected with `decided_by = 'system'`. `scope=decided` returns the approved and rejected, non-governed requests whose `decided_by` equals the caller's key, which for the default directory is the bare login. A user named `system` therefore sees each such request's requester, DN and reason.
+- **Code excerpt:**
+  ```java
+  requests.close(r.id(), AccessRequests.REJECTED, user != null ? user.key() : "system", user != null ? displayName(user) : PORTAL, note);
+  ```
+- **Recommended fix:** use a value no login can equal for both sentinels (for example a prefix that `SessionUser.key()` cannot produce), or store the decider's kind in a column of its own and filter on it.
+- **Effort / Regression risk:** S / Low.
+- **Regression test:** a user `system` calls `scope=decided` after a group with an open request was deleted in the editor: expect an empty list.
+- **Evidence:** code read.
+- **Lead verification:** Code analysis by the reviewer; not run.
+
+#### P2-INF-11: Misspelt chart values are accepted and ignored, including the security switches
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S–M. New.
+- **Status:** new.
+- **Category / Severity / Confidence:** Configuration safety / Low / Confirmed (probe 6).
+- **Location:** `deploy/helm/directory-services-portal/values.schema.json`.
+- **What happens:** The schema validates types and enumerations but 88 of its 96 object nodes do not set
+  `additionalProperties: false` (7 do; one is a string map). A wrong key is therefore valid and has no effect.
+- **Root cause:** JSON Schema objects accept unknown properties unless told otherwise, and Helm does not
+  warn about values no template reads.
+- **Impact:** `--set networkPolicy.enable=true`, `web.trustedProxy=...` or `api.replicaCounts=3` install
+  without an error and without the policy, the trusted proxies or the replicas. For the settings that
+  P2-INF-01 and the per-address limits depend on, a typo fails open and silently.
+- **Code excerpt:** (scripted count over `values.schema.json`) `additionalProperties` per object node:
+  unset 88, `false` 7, `{"type": "string"}` 1.
+- **Recommended fix:** Set `additionalProperties: false` on every object whose keys the chart defines,
+  leaving the free-form maps open (`annotations`, `labels`, `nodeSelector`, `resources`, `affinity`,
+  `extra*`, security contexts). `helm lint` over the `ci/*.yaml` files will show any key the schema forgot.
+- **Effort / regression risk:** S-M / an existing release with a stray key fails its next upgrade with a
+  clear message; mention it in the upgrade notes.
+- **Regression test:** CI: `helm template --set networkPolicy.enable=true` must fail.
+- **Evidence:** Probe 6 (exit 0, zero `NetworkPolicy` objects, no `WEB_TRUSTED_PROXIES`).
+
+---
+- **Lead verification:** Reviewer's render; not re-run.
+
+#### P2-INF-16: `env.template` tells operators to put the trust store password in `JAVA_TOOL_OPTIONS`, which the JVM prints at every start
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
+- **Status:** first-pass gap.
+- **Category / Severity / Confidence:** Security (secret in logs) / Low / Confirmed (JVM behaviour seen in
+  probes 8 and 9: `Picked up JAVA_TOOL_OPTIONS: ...` on stderr with the full value).
+- **Location:** `deploy/package/docker/env.template` (JVM section; the native `portal.env` is generated
+  from the same text by `scripts/package.sh`).
+- **What happens:** The template's example is
+  `-Djavax.net.ssl.trustStore=/data/truststore.p12 -Djavax.net.ssl.trustStorePassword=...` in
+  `JAVA_TOOL_OPTIONS`. The JVM writes that variable's whole value to stderr when it starts, so the
+  password lands in `docker logs` or the journal, and from there in any log shipper. The chart's
+  `values.yaml` warns about exactly this ("Printed by the JVM at startup, so never put a password here")
+  and passes the password another way.
+- **Root cause:** Two deployment paths document the same variable with opposite advice; only the chart's
+  is safe.
+- **Impact:** A credential in the logs on every start of the Docker and native packages when the
+  operator follows the template. A trust store password guards integrity rather than private keys, so
+  the severity is low, but the same line invites key store passwords too.
+- **Code excerpt:**
+  ```
+  # Extra JVM options for the API, e.g. -Xmx2g or a trust store for LDAPS:
+  #   -Djavax.net.ssl.trustStore=/data/truststore.p12 -Djavax.net.ssl.trustStorePassword=...
+  JAVA_TOOL_OPTIONS=
+  ```
+- **Recommended fix:** Change the example to `JAVA_OPTS` with the note the main README already has
+  ("keep `-XX:+ExitOnOutOfMemoryError` in it"), or better give the API `LDAP_TRUSTSTORE_FILE` /
+  `_PASSWORD_FILE` settings so no JVM option is needed, and repeat the chart's warning here. The `-Xmx2g`
+  example also exceeds the default 1,536 MiB container limit; drop it or pair it with `API_MEMORY_LIMIT`.
+- **Effort / regression risk:** S / none.
+- **Regression test:** none needed beyond a documentation check; optionally a startup WARN when
+  `JAVA_TOOL_OPTIONS` contains `assword=`.
+- **Evidence:** `deploy/package/docker/env.template` lines quoted above; `values.yaml`:
+  "JAVA_TOOL_OPTIONS ... Printed by the JVM at startup, so never put a password here".
+
+---
+- **Lead verification:** The JVM printing `JAVA_TOOL_OPTIONS` was seen by the reviewer; the template lines were not re-read by the lead.
+
+#### P2-INF-18: Build inputs that are not pinned: the Maven wrapper's download and the extra Maven repository
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New.
+- **Status:** new.
+- **Category / Severity / Confidence:** Supply chain / Low / Confirmed (files); exploitation needs a
+  compromised mirror or repository.
+- **Location:** `backend/.mvn/wrapper/maven-wrapper.properties`, `backend/pom.xml` (`<repositories>`),
+  `backend/Dockerfile` (build stage).
+- **What happens:**
+  1. The wrapper downloads Maven 3.10.0 with no `distributionSha256Sum`, although the `mvnw` script
+     supports it. CI runs tests, CodeQL and the dependency scan through that download. Everything else in
+     CI is pinned (actions by commit, Trivy and kubeconform by SHA-256, base images by digest).
+  2. The POM adds the Shibboleth repository for OpenSAML without restricting it. Maven asks a declared
+     repository for any artifact, not only `org.opensaml`/`net.shibboleth`, so that host can answer for
+     other coordinates as well. The build has no checksum or signature policy of its own.
+  3. The shipped jar is built by the Red Hat Maven and JDK inside the UBI builder image with
+     `-DskipTests`, while the unit tests run on Temurin with the wrapper's Maven. The released class
+     files are thus never the ones the unit tests ran against (the container smoke test does exercise them).
+- **Root cause:** The pinning discipline applied to actions, images and scanners stops at Maven's own
+  bootstrap and repositories.
+- **Impact:** A tampered Maven distribution on a mirror, or a compromise of the Shibboleth repository
+  host, would run in CI or put a substituted library into the jar without any check failing. No sign of
+  either; this is exposure, not an incident.
+- **Code excerpt:**
+  ```properties
+  wrapperVersion=3.3.4
+  distributionType=only-script
+  distributionUrl=https://repo.maven.apache.org/maven2/org/apache/maven/apache-maven/3.10.0/apache-maven-3.10.0-bin.zip
+  ```
+  ```xml
+  <repository>
+    <id>shibboleth-releases</id>
+    <url>https://build.shibboleth.net/maven/releases/</url>
+  ```
+- **Recommended fix:** Add `distributionSha256Sum=` (from the Apache download page) to the wrapper
+  properties. Restrict the Shibboleth repository to its own groups with Maven Resolver's remote
+  repository filtering (Maven 3.9 and later: a `groupId-shibboleth-releases.txt` listing `org.opensaml`
+  and `net.shibboleth`, switched on with `-Daether.remoteRepositoryFilter.groupId=true` in
+  `.mvn/maven.config`; take the file location from the Resolver documentation, I could not check it
+  offline). Item 3 is a trade-off to record rather than to change.
+- **Effort / regression risk:** S / a wrong group list fails the build at once, which is the test.
+- **Regression test:** the build itself.
+- **Evidence:** the properties file has three lines (`wrapperVersion`, `distributionType`,
+  `distributionUrl`); the `<repository>` has only `id`, `url` and the releases/snapshots switches;
+  `backend/.mvn/` holds only `wrapper/`.
+
+---
+- **Lead verification:** Files read by the reviewer.
+
+#### P2-INF-19: The demo OpenLDAP image is built on an Ubuntu interim release that is past its support, and CI never builds it
+
+- **Classification (lead):** severity **Low**, confidence **Potential**, effort S. First-pass gap.
+- **Status:** first-pass gap.
+- **Category / Severity / Confidence:** Maintainability (demo only) / Low / Potential (the archive's
+  state cannot be checked offline).
+- **Location:** `deploy/openldap/Dockerfile` (`FROM ubuntu:25.10@sha256:...`), `docker-compose.yml`
+  (`build: ./deploy/openldap`), `scripts/package.sh --with-openldap`.
+- **What happens:** Ubuntu 25.10 is a nine-month interim release (support ended in July 2026; today is
+  2026-12-22). The image runs `apt-get update && apt-get install slapd ldap-utils` at build time. CI uses
+  `package.sh --no-images --with-openldap` and the release bundle omits the image, so nothing builds or
+  scans it.
+- **Root cause:** An interim release was pinned and nothing in CI exercises the image, so its ageing is
+  invisible.
+- **Code excerpt:**
+  ```dockerfile
+  FROM ubuntu:25.10@sha256:...
+  RUN apt-get update \
+   && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends slapd ldap-utils \
+  ```
+- **Impact:** The development stack (`docker compose up --build`) and `package.sh --with-openldap` depend
+  on package archives that are removed after end of life, and the demo directory runs unpatched
+  packages. No customer deployment is affected.
+- **Recommended fix:** Move to the current LTS (`ubuntu:26.04`, digest-pinned), and build the image in
+  the CI job that already builds the other two so that a broken base shows up there.
+- **Effort / regression risk:** S / slapd's version changes; the demo LDIF load is the test.
+- **Regression test:** the CI build of the image proposed above.
+- **Evidence:** the `FROM` line; `grep -n -i openldap .github/workflows/ci.yml` shows only the
+  `--no-images --with-openldap` packaging and a compose-file check of the OpenLDAP overlay.
+  **Not verified:** whether `apt-get update` currently fails for 25.10.
+
+---
+- **Lead verification:** The archive's state cannot be checked offline.
+
+#### P2-JOB-05: The read-access re-check of a job result (MET-15) is skipped when the chart names its directory by slug
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's run)**, effort S. Fix incomplete (MET-15).
+- **Status:** fix incomplete for MET-15.
+- **Category / Severity / Confidence:** authorization (a revoked user keeps a result they computed while allowed) / **Low** / **Confirmed**, end to end.
+- **Location:** `web/MetricsController.java:89-99` (`readableOf`), `web/JobsController.java:93-104` (`requireStillAllowed`), `service/EntryService.java:152-157` (`definition` accepts an id or a slug).
+- **What happens:**
+  1. The engine resolves a widget's `definitionId` with `EntryService.definition`, which also matches the slug. `"definitionId":"groups"` therefore works like `"def-groups"`.
+  2. `readableOf` collects the directories to re-check by id only, so for the slug it returns an empty list.
+  3. The job is stored with `reads: []`. `requireStillAllowed` has nothing to check, and `/api/jobs/{id}/result` keeps serving the result after the user lost read access, for as long as the job is kept (24 hours).
+  4. By reading, not run: the reuse key contains `reads` too. When access is lost through a group membership change, not a configuration change, the key does not change, so the same request is also answered from the finished job (`recent()` returns it without a check) for up to 60 s, or 15 minutes for a background job.
+- **Root cause:** two lookups of the same field with different rules.
+- **Impact:** limited to aggregate results the user could see when they asked. It defeats the MET-15 re-check for anyone who writes the slug. A second gap in the same method, by reading: only directory read access is re-checked, so a user who was an administrator keeps results over attributes only administrators may chart.
+- **Code excerpt** (`MetricsController.java:89-95`):
+  ```java
+  private List<String> readableOf(SessionUser user, List<MetricWidget> widgets) {
+    Map<String, DirectoryDefinition> byId = new HashMap<>();
+    store.snapshot().definitions.forEach(d -> byId.put(d.id(), d));
+    return widgets.stream()
+        .map(MetricWidget::definitionId)
+        .filter(id -> id != null && byId.containsKey(id))
+        .distinct()
+  ```
+- **Recommended fix:** resolve each widget's definition once with `EntryService.definition` in the controller, replace `definitionId` by the definition's id before the key and `reads` are built (or refuse slugs with 400, as `AdminDashboardsController.widgets` already does), and make `requireStillAllowed` re-run the engine's own checks (`sources.resolve` and `requireAttribute`) for the stored widgets.
+- **Effort / regression risk:** S / Low.
+- **Regression test:** `MetricsTest`: start a slow evaluation with the slug, revoke read access, expect 403 from `/api/jobs/{id}/result` (today 200) and `reads` equal to the definition's id.
+- **Evidence:** session 2, as a non-administrator: the chart by id → job view `"reads":["def-groups"]`; by slug → `"reads":[]`. The admin then set `everyoneCanRead` to false on `def-groups`. A new evaluation answered `You do not have access to the directory "Groups"`; the result of the job started by id answered 403 "You no longer have access…"; the result of the job started by slug answered 200 with all six group names.
+- **Lead verification:** Not re-run by the lead.
+
+#### P2-SEC-04: The sign-in endpoint returns the directory's own error text to anonymous callers, and a bind refused with any code other than "invalid credentials" is neither counted nor audited
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's run)**, effort S. First-pass gap (ENT-24 was never scheduled).
+- **Status:** first-pass gap. ENT-24 (Low, "server diagnostic messages returned to clients") is in SECURITY_REPORT but not in the remediation plan's log, and is still open; this is its consequence on the one endpoint that is anonymous. The `catch`/`undo` in `AuthService.login` is older than `5792c26`.
+- **Category / Severity / Confidence:** Security, information disclosure and audit completeness / **Low** / (a) **Confirmed at runtime** for an unreachable directory; (b) conclusive code analysis for other result codes. Which codes a given server returns for locked, disabled or expired accounts was not verified here (as far as I know, 389 Directory Server answers 19 for a locked account and 53 for an inactivated one, while Active Directory answers 49, which is handled).
+- **Location:** `backend/src/main/java/com/winllc/dsp/service/AuthService.java` (`login`), `ldap/LdapDirectory.java` (`authenticate`, `wrap`, `unavailable`), `ldap/DirectoryException.java` (`from`), `web/ApiErrorHandler.java` (the `DirectoryException` handler returns `e.getMessage()`).
+- **What happens:**
+  - (a) Instance 3, directory at a closed port, anonymous `POST /api/auth/login`: 503 with a body that begins `Directory server unavailable: An error occurred while attempting to connect to server 127.0.0.1:1:  IOException(LDAPException(resultCode=91 (connect error) …` and ends with `ldapSDKVersion=7.0.5, revision=…`. During any directory outage an anonymous caller learns the internal directory host and port and the LDAP library's exact version.
+  - (b) When the server refuses the bind with a result code other than 49 or 32, `authenticate` throws; `login` undoes the failure count and rethrows; the `auth.login` draft is never recorded; the client gets an error status (400 or 502 in `DirectoryException.from`) with the server's diagnostic text. So a caller can tell such accounts from unknown names (which get 401), may read the directory's wording about the account's state, and can repeat the attempt without ever reaching the lockout or leaving an audit event. The per-address `SignInLimiter` still applies.
+- **Root cause:** `login` treats every exception from the bind as an infrastructure failure, and the generic directory error handler is reused for an anonymous endpoint.
+- **Impact and growth:** reconnaissance and unaudited sign-in attempts against accounts in a refused state; no growth with load.
+- **Code excerpt:**
+
+  ```java
+  // AuthService.login
+  } catch (RuntimeException e) {
+    throttle.undo(throttleKey);
+    throw e;
+  }
+  ```
+
+  ```java
+  // LdapDirectory
+  if (e.getResultCode() == ResultCode.INVALID_CREDENTIALS || e.getResultCode() == ResultCode.NO_SUCH_OBJECT) return false;
+  throw wrap(e);
+  ...
+  return new DirectoryException(DirectoryException.Code.UNAVAILABLE, "Directory server unavailable: " + e.getMessage());
+  ```
+- **Recommended fix:** in `AuthService.login`, catch `DirectoryException` around the bind. For `UNAVAILABLE`: undo the count, log the detail on the server, record the draft as failed with a fixed reason, and answer 503 with a fixed sentence ("Sign-in is unavailable at the moment"). For any other code: keep the count, record `failed("Bind refused by the directory (" + code + ")")` with the diagnostic text in the audit detail only, and answer the same 401 as a wrong password.
+- **Effort / regression risk:** S / low. Help-desk staff lose the directory's wording on the login page; it stays in the audit event and the log.
+- **Regression test:** with the in-memory test directory made to answer a bind with result 53 and a diagnostic message: the response is 401 "Invalid username or password", one `auth.login` failure is recorded, and the attempt after `LOGIN_MAX_FAILURES` is locked out. With the directory stopped: 503 whose body contains neither the host name nor `ldapSDKVersion`.
+- **Evidence:** read the four files above; runtime probe on instance 3 (`app3/`).
+- **Lead verification:** Not re-run by the lead. The first plan listed ENT-24 as a finding but no batch took it.
+
+#### P2-SEC-05: A revocation fetch is not held to its deadline during the TLS handshake or name resolution, and a fetch that fails for lack of time marks a healthy responder as down for everyone
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe) for the handshake**, effort S. Fix incomplete (SEC-07).
+- **Status:** fix incomplete for SEC-07 (the 15 s check budget added by the fix does not cover these steps).
+- **Category / Severity / Confidence:** Reliability and availability of certificate sign-in / **Low** / handshake **confirmed by probe**; name resolution and the failure memo by code analysis.
+- **Location:** `backend/src/main/java/com/winllc/dsp/x509/RevocationFetcher.java` (`exchange`, `checkTarget`), `x509/RevocationChecker.java` (`fetch`).
+- **What happens:**
+  1. *Handshake.* For an https responder or distribution point, `exchange` sets a read timeout and calls `ssl.startHandshake()`. The timeout is per read, and the `Deadlined` stream that re-checks the deadline before each read is only installed after the handshake. A peer (or a middlebox) that sends one handshake byte every few seconds holds the fetch indefinitely. Probe: local server sending one byte of a TLS record every 400 ms, fetch deadline 2 s; the fetch returned after 12.0 s, exactly when the server gave up. The request thread and one of the four fetch permits are held meanwhile; four such connections stall every other revocation fetch, whose sign-ins then wait out their 15 s and end as `UNKNOWN`.
+  2. *Name resolution.* `checkTarget` calls `resolver.resolve(...)` (`InetAddress.getAllByName`) with no bound; a slow resolver adds its own timeouts on top of the budget.
+  3. *Failure memo.* `RevocationChecker.fetch` records `failed.put(uri, now + 30 s)` for any `IOException` from the fetcher. A caller that obtained its permit with little time left fails at once in `timeout(...)` ("refused once it has passed"), and the responder, which was never slow, is then skipped for 30 s by every certificate that names it.
+- **Who can trigger it:** the URLs come from certificates that chain to a trusted CA (or from configuration), so this takes a faulty or hostile responder, a network device on the path, or a certificate issued with such a URL; not any anonymous client.
+- **Root cause:** the deadline is enforced by wrappers around reads rather than on the connection as a whole.
+- **Impact and growth:** with revocation required, certificate sign-in is refused for the affected certificates, in step 3 for all users of a healthy responder; grows with the number of concurrent certificate sign-ins.
+- **Code excerpt:**
+
+  ```java
+  ssl.setSoTimeout(timeout(READ_TIMEOUT_MS, deadline));
+  ssl.startHandshake();
+  channel = ssl;
+  ```
+
+  ```java
+  } catch (IOException e) {
+    if (failed.size() >= MAX_FAILURES_KEPT) failed.clear();
+    failed.put(uri, Instant.now().plus(FAILURE_TTL));
+    throw e;
+  ```
+- **Recommended fix:** bound the whole exchange with one watchdog: schedule `socket.close()` at the deadline on a shared `ScheduledExecutorService` and cancel it in `finally`; that covers connect, tunnel, handshake, writes and reads alike. Resolve names through a bounded future, or document the resolver's timeout as outside the budget. Record a failure in the memo only when the fetch had a fair chance, for example when at least `CONNECT_TIMEOUT_MS` remained at its start.
+- **Effort / regression risk:** S / low.
+- **Regression test:** the probe as a unit test: a server socket that trickles a TLS record; `fetch(..., deadline = now + 2 s)` must throw within about 2.5 s. For the memo: a fetch started with 50 ms left must not make the next call for the same URI fail with "it did not answer a moment ago".
+- **Evidence:** read both classes in full; ran `HandshakeProbe` (`misc-handshake.txt`).
+- **Lead verification:** Not re-run by the lead.
+
+#### P2-SEC-06: The failed-token limiter of the integration API counts per full address, so one IPv6 /64 is never limited, and each new address adds a bucket (and a database row with the shared database)
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe) for the key**, effort S. Fix incomplete (SEC-03).
+- **Status:** fix incomplete for SEC-03: Batch B grouped IPv6 clients by /64 for sign-in and for SSO starts, but `ApiTokenFilter` (unchanged since `5792c26`) still uses the address as is.
+- **Category / Severity / Confidence:** Security, rate limiting and resource use / **Low** / key format **confirmed by probe**, consequences by code analysis.
+- **Location:** `backend/src/main/java/com/winllc/dsp/integration/ApiTokenFilter.java` (`doFilterInternal`), `integration/ApiRateLimiter.java` (`buckets`, `acquireShared`).
+- **What happens:** a client with an ordinary IPv6 allocation sends each request with an invalid token from a new address of its /64. Every request has its own bucket, so the failed-token limit (`props.getApi().getFailedTokenLimitPerMinute()`) never refuses anything. Each request also adds an entry to `ApiRateLimiter.buckets`, which has no cap (entries leave two minutes after last use), and with the shared database runs an upsert into `dsp_rate_limit`, one row per address. Probe: after Spring's `ForwardedHeaderFilter` the key is `bad-token:[2001:db8:1:2:3:4:5:6]`, while `SignInLimiter.clientKey` gives `2001:db8:1:2:0:0:0:0/64` for the same client. Tokens are long random values, so guessing one this way is not practical; the effect is the unbounded map and the unauthenticated write per request to the shared database. Audit events are not affected (`AccessDenials` collapses per network block).
+- **Root cause:** the limiter key was not moved to the network-block form with the others.
+- **Impact and growth:** memory grows with the attacker's request rate for two to three minutes of history (on the order of 150 to 200 bytes an address); with the shared database, one write per request, shared by all replicas.
+- **Code excerpt:**
+
+  ```java
+  String client = "bad-token:" + request.getRemoteAddr();
+  long wait = limiter.acquireShared(client, props.getApi().getFailedTokenLimitPerMinute());
+  ```
+- **Recommended fix:** `"bad-token:" + SignInLimiter.clientKey(request.getRemoteAddr())`, and cap `buckets` the way `refused` is capped (`MAX_REFUSED`), sharing one overflow bucket when full.
+- **Effort / regression risk:** S / low.
+- **Regression test:** 100 invalid-token requests from 100 addresses of one /64 with a limit of 10 a minute: the 11th is answered 429, and one bucket (one `dsp_rate_limit` row) exists.
+- **Evidence:** read `ApiTokenFilter`, `ApiRateLimiter`, `SignInLimiter`; ran `StoreProbe` (`misc-store-probe.txt`).
+- **Lead verification:** Not re-run by the lead.
+
+#### P2-SEC-07: The "this looks like a proxy" warning never fires for an IPv6 proxy, and the web tier's sign-in limit counts per full IPv6 address
+
+- **Classification (lead):** severity **Informational**, confidence **Confirmed (reviewer's probe)**, effort S. New (Batch B).
+- **Status:** new (code added by Batch B for SEC-03).
+- **Category / Severity / Confidence:** Operability of a security control / **Informational** / first part **confirmed by probe**, second by reading the nginx entrypoint.
+- **Location:** `backend/src/main/java/com/winllc/dsp/service/SignInLimiter.java` (`privateAddress`, called from `warnIfProxy(request.getRemoteAddr(), …)`); `web/nginx/entrypoint.sh` (`limit_req_zone $binary_remote_addr`).
+- **What happens:** with `SERVER_FORWARD_HEADERS_STRATEGY=framework` (every packaged deployment), Spring reports a forwarded IPv6 client in brackets, for example `[fd00::7]`. `privateAddress` first requires `address.matches("[0-9A-Fa-f:.]+")`, which the brackets fail, so the hourly warning that tells an operator "every user behind it shares the limit; set WEB_TRUSTED_PROXIES" is never logged when the unlisted proxy has an IPv6 address. Probe: `privateAddress("fd00::7")` is true, `privateAddress("[fd00::7]")` is false. Separately, nginx keys its sign-in zone by the full address, so a client rotating inside a /64 is not limited at the web tier; the backend's /64 bucket still applies, so this only removes the first layer.
+- **Recommended fix:** strip the brackets before the test (as `RevocationFetcher.bare` does); in nginx, key the zone by a `map` that reduces an IPv6 address to its /64.
+- **Effort / regression risk:** S / none.
+- **Regression test:** `privateAddress("[fd00::7]")` is true; a sign-in flood from `[fd00::7]` logs the warning once.
+- **Evidence:** read `SignInLimiter`, the nginx entrypoint; ran `PrivProbe` and `StoreProbe`.
+- **Lead verification:** Not re-run by the lead.

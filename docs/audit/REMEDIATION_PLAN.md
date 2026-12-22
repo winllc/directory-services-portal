@@ -10,6 +10,8 @@ Audit date: 2026-12-12, revision `5792c26`.
 
 **Benefit:** stated qualitatively. Numbers appear only where they were measured.
 
+**Second pass (2026-12-22):** the audit was run again on revision `2d1cf59` (release `v0.0.15`), after Batches A to S were merged. It found 140 further findings, among them first-pass fixes that do not fully hold. The new plan, which is **awaiting approval**, is in [Second-pass plan](#second-pass-plan-2026-12-22-revision-2d1cf59-release-v0015) below, after the first plan and before the implementation log.
+
 ## Phase 1: Critical bugs and security vulnerabilities
 
 | # | Item (findings) | Change | Depends on | Effort | Expected benefit | Regression risk | Acceptance criteria |
@@ -103,6 +105,131 @@ Each batch ends with the same checks that CI runs:
 - `cd backend && ./mvnw -B test`, with Docker available so that the PostgreSQL tests (123 after Batch P) run with Testcontainers, or with `DSP_TEST_DATABASE_URL` (and `DSP_TEST_DATABASE_USERNAME`, `DSP_TEST_DATABASE_PASSWORD`) pointing at a PostgreSQL server the tests may create databases on;
 - `npm run typecheck`, `npm test -w web` and `npm run build -w web` from the repository root;
 - `npm run test:a11y -w web`. Benchmarks are compared against the baselines in PERFORMANCE_REPORT §2.
+
+## Second-pass plan (2026-12-22, revision `2d1cf59`, release `v0.0.15`)
+
+**Status: proposed, awaiting approval. Nothing in this section has been implemented.** It covers the 140 findings of the second audit pass (identifiers `P2-…`; see the second-pass sections of the other reports). Effort, benefit and batching conventions are as at the top of this document. Item numbers carry the prefix `R2-` so they cannot be confused with the first plan's items.
+
+The first plan above is complete as recorded, with one correction this pass makes to its log: several of its fixes do not fully hold. They are listed first.
+
+### First-pass items re-opened by the second pass
+
+| Second-pass finding | Severity | Relation | First-pass finding or batch |
+|---|---|---|---|
+| P2-JOB-01 | Critical | Fix incomplete | MET-04 |
+| P2-SEC-01 | Critical | Fix incomplete | MET-01, ENT-07 |
+| P2-AUD-01 | High | Fix incomplete | AUD-04 |
+| P2-AUD-02 | High | Fix incomplete | AUD-02 |
+| P2-GRP-01 | High | Regression | GRP-09 |
+| P2-JOB-02 | High | Fix incomplete | MET-04 |
+| P2-SEC-03 | High | Fix incomplete | AUD-04, SEC-01 |
+| P2-AUD-04 | Medium | Fix incomplete | AUD-06 |
+| P2-CLU-02 | Medium | Fix incomplete | HOOK-02, HOOK-06 |
+| P2-CLU-03 | Medium | Side effect of the fix | CLU-01 |
+| P2-ENT-02 | Medium | Fix incomplete | ENT-02 |
+| P2-ENT-03 | Medium | Regression | Batches C and G |
+| P2-FEC-03 | Medium | Fix incomplete | ENT-07 |
+| P2-FEC-04 | Medium | Fix incomplete | FE-04 |
+| P2-FEP-04 | Medium | Side effect of the fix | AUD-02 |
+| P2-GRP-02 | Medium | Fix incomplete | GRP-01, GRP-20 |
+| P2-GRP-04 | Medium | Fix incomplete | GRP-01 |
+| P2-GRP-05 | Medium | Fix incomplete | GRP-07 |
+| P2-GRP-06 | Medium | Fix incomplete | GRP-02 |
+| P2-TEST-02 | Medium | Fix incomplete | GRP-20 |
+| P2-AUD-06 | Low | Fix incomplete | AUD-10 |
+| P2-AUD-07 | Low | Regression | Batch M |
+| P2-CLU-07 | Low | Fix incomplete | CLU-06 |
+| P2-CLU-08 | Low | Side effect of the fix | — |
+| P2-ENT-09 | Low | Fix incomplete | ENT-14 |
+| P2-FEC-09 | Low | Fix incomplete | FE-03 |
+| P2-FEC-12 | Low | Fix incomplete | FE-15 |
+| P2-FEP-07 | Low | Fix incomplete | FE-10 |
+| P2-FEP-09 | Low | Fix incomplete | FE-15 |
+| P2-FEP-16 | Low | Fix incomplete | FE-13 |
+| P2-GRP-08 | Low | Side effect of the fix | GRP-23 |
+| P2-GRP-09 | Low | Fix incomplete | GRP-04 |
+| P2-GRP-12 | Low | Fix incomplete | GRP-18 |
+| P2-GRP-13 | Low | Fix incomplete | GRP-05 |
+| P2-INF-07 | Low | Fix incomplete | INF-04 |
+| P2-INF-12 | Low | Fix incomplete | Batch N |
+| P2-INF-14 | Low | Fix incomplete | INF-05 |
+| P2-INF-15 | Low | Fix incomplete | FE-18 |
+| P2-JOB-05 | Low | Fix incomplete | MET-15 |
+| P2-JOB-09 | Low | Fix incomplete | JOB-01 |
+| P2-SEC-04 | Low | Never scheduled | ENT-24 |
+| P2-SEC-05 | Low | Fix incomplete | SEC-07 |
+| P2-SEC-06 | Low | Fix incomplete | SEC-03 |
+| P2-TEST-04 | Low | Fix incomplete | AUD-01 |
+| P2-ENT-14 | Informational | Regression | Batch D |
+
+### Phase 1: Critical bugs and security vulnerabilities
+
+| Item | Findings | Change | Depends on | Effort | Expected benefit | Regression risk | Acceptance criteria |
+|---|---|---|---|---|---|---|---|
+| R2-1.1 | P2-JOB-01 (Critical), P2-JOB-02 (High) | A cell budget per breakdown and a key-and-cell budget per job, both checked inside an entry; one entry's pairs past a small bound go to the overflow row and column with a warning; refuse `splitBy` equal to `attribute`; charts that differ only in `limit`, `sort` or `includeMissing` share one aggregator | none | M | One chart request, or two users' requests together, can no longer end the server process | Low–Medium: charts past the budget show an "Other" bucket and a warning where they showed full detail (or ended the process) | B-13 passes: the P2-JOB-01 request answers and the process stays up at the packaged heap; the two-user run of P2-JOB-02 completes; new `AggregatorBudgetTest`; existing metrics tests unchanged |
+| R2-1.2 | P2-SEC-01 (Critical) | `RegexCheck` refuses a lookbehind inside any lookaround and a lookbehind without a fixed (or small bounded) width, and counts lookbehind windows against one total; stored patterns of the refused shapes are reported by the form linter and at startup | none | S–M | The chart threads can no longer be held until a restart by a pattern; closes MET-01 for the shape that was missed | Low: validation patterns with variable-width or nested lookbehinds are refused on save. Existing stored ones stop validating and are reported, so check the configuration of each installation before release | B-14: each hostile request refused in under 50 ms, no chart thread busy 5 s later; the new corpus cases in `SafeRegexTest`; the fuzz corpus the reviewers used still passes; a fixed-width lookbehind is still accepted |
+| R2-1.3 | P2-SEC-02 (High) | The session, request-header and consent filters decide with the matcher the authorization rules use (decoded path), and fail closed for everything that is not known static content; refuse request lines that percent-encode unreserved characters in nginx as a second layer | none | S | Restores the CSRF header check, the session time limits and the consent gate for every route that reaches a controller | Low: the portal's own client never sends such paths | New `EncodedPathTest`: every encoded variant of a state-changing route answers 403 without the header; a session past its absolute limit is refused on an encoded path; the SSO tests pass |
+| R2-1.4 | P2-AUD-01 (High), P2-SEC-03 (High) | Denials of a signed-in user collapse per user and reason with a sample of paths; anonymous IPv6 denials fall back to the /48 after a few /64 windows; the overflow window keeps a sample of networks. SSO refusals without an asserted identity go through the same collapsing, the SSO limiter runs before the consent refusal and covers the callback paths, and nginx limits `/api/auth/sso/` | none | S–M | Closes the remaining routes of AUD-04: neither a signed-in user nor an anonymous client can write thousands of synced audit events a minute | Low–Medium: the shape of `access.denied` events for signed-in users changes (one event with `paths` instead of one per path); a SIEM rule keyed on one event per path needs adjusting. The SSO callback limit must allow an office returning from the identity provider at once | B-15: at most 25 events for 1,000 distinct paths; `AccessDenialsTest` for 12,000 paths and 12,000 /64 blocks; 300 anonymous SSO callbacks leave at most 3 events; a valid SSO sign-in during the flood succeeds |
+| R2-1.5 | P2-GRP-03 (Medium) | Strip or refuse U+0000 and other control characters in request reasons and notes; import row by row when the batch fails, skip and log a refused row, and never let the import stop the application from starting | none | S | One stored request can no longer stop an upgraded release from starting on the shared database | Low | Test with a stored document that holds a NUL: the store starts, imports the rest and logs the refused id; a new request with a NUL answers 400 |
+| R2-1.6 | P2-INF-01 (Medium) | Honour `Forwarded` and `X-Forwarded-*` only from the web tier (the proxy secret nginx already can send, or a trusted-proxy list); chart: warn in NOTES while the NetworkPolicy is off, and take the metrics port off the Service the web tier uses | none | M | Per-address limits, lockout keys and the audit's source address can no longer be chosen by a client that reaches the API port directly | Medium: installations with their own proxy in front of the API must list it; decide the chart default with the operators (turning the NetworkPolicy on by default is a behaviour change and is **not** proposed here without that decision) | A request sent straight to the API with a forged `X-Forwarded-For` is limited and audited under its real peer; through nginx the client address is kept; `helm template` for all CI value files |
+| R2-1.7 | P2-ENT-02, P2-GRP-06, P2-GRP-05, P2-CLU-03, P2-FEC-06 (all Medium) | Self-service matching refused while any non-administrator can write either matched attribute through a form; the administrators' group guard follows nesting and SSO claim groups; a time-limited membership survives a DN change made outside the portal or is ended with an audit event; a replica that cannot check the database stops honouring cached tokens after a bounded time; a failed sign-out is shown as failed | none | L (five separate changes, S to M each) | Closes the configuration-dependent privilege paths and the fail-open cases | Medium for P2-ENT-02 (installations that match by `mail` lose self service until they change the matching or the form) and P2-CLU-03 (a database outage longer than the bound now also refuses API tokens); Low for the rest | Per finding: the regression test in each finding |
+
+### Phase 2: High-impact performance improvements
+
+| Item | Findings | Change | Depends on | Effort | Expected benefit | Regression risk | Acceptance criteria |
+|---|---|---|---|---|---|---|---|
+| R2-2.1 | P2-GRP-01 (High) | Count the user's own requests with a count query; read others' open requests grouped by group; decide ownership per definition with the batched DN read; keep the result per user for 30–60 s | none | M | Directory reads for the navigation badge no longer grow with open requests × signed-in users | Low: same numbers, fewer reads; the cache adds up to a minute of staleness, dropped when the user decides a request | B-16: at most 2 directory searches per call with 60 open requests; same counts as today in `GroupsTest` |
+| R2-2.2 | P2-AUD-02 (High), then P2-AUD-04 (Medium) | Replace the byte-at-a-time backward reader with one that slices lines out of each block (prototype in the finding); compare the event time as text before parsing; add a `beforeSeq` parameter so a cut search can continue. Then keep the rename map between History requests | P2-AUD-04 after P2-AUD-02 | S, then M | Deep searches, History and exports in file mode read several times more events inside the same 20 s; measured 24 µs a line today against about 1 µs forwards | Low: one private class with a fixed contract, pinned by a property test | B-17 under 300 ms for 100,000 lines; `ReverseLinesTest`; M-2's rare-match rows re-measured side by side; History on a 400,000-event store completes |
+| R2-2.3 | P2-ENT-03 (Medium), P2-ENT-08 (Low) | Background scans no longer hold the permits that the portal-sorted first page and the sponsored-entries query need (separate permits for interactive and background scans, or a short wait with a clear answer); bound the kept lists by size | none | S–M | A list page no longer waits up to 60 s and fails with 503 behind background reads | Low | The reviewer's probe as a test: with the background permits taken, a short scan answers in milliseconds |
+| R2-2.4 | P2-ENT-04, P2-FEC-02, P2-FEC-03 (Medium), P2-ENT-05 (Low) | Collapse white space before the label clean-up and compile its patterns once; make the dirty check of multi-valued fields linear and run it once; give the browser's pattern check the same refusals as `RegexCheck` and a length bound; make the schema-import pattern linear | R2-1.2 for the shared refusal rules | S each | Removes four quadratic or backtracking costs on request threads and in the browser tab | Low: output pinned by existing label and parity tests | The measurements in each finding repeated: a label with 64,000 white-space characters in milliseconds; a 5,000-member field edits without a long task; the parity fixture gains the refused patterns |
+| R2-2.5 | P2-CLU-01, P2-CLU-02 (Medium) | With the database: reschedule only the delivery that failed and index the claim; expire waiting deliveries. Without it: cap the outbox per webhook and write it outside the lock request threads need | none | M and S–M | A receiver that is down for hours no longer rewrites or sorts its whole backlog at every attempt, or fills the outbox for the others | Medium: delivery order and retention change for a dead receiver; document it | M-5 repeated: the reschedule touches one row; the claim uses the index; one dead receiver does not stop another's deliveries |
+| R2-2.6 | P2-GRP-02, P2-GRP-04 (Medium), P2-GRP-10 (Low) | A deadline over the whole governance call including the body, with permits and the breaker's probe released in `finally`; ask about all groups of a page within the time budget; batch "my requests" | none | S each | A stalled console no longer leaks lookup permits for good; governed groups show "Request access" on first view | Low | The stall probe as a test: permits return after the deadline; 100 groups answered within the budget by a fast console |
+| R2-2.7 | P2-FEC-07, P2-FEP-04 (Medium) | Pass an abort signal from the page to the request and cancel the server job or search when the browser drops it; debounce filter changes on the audit page | R2-2.2 shortens each scan | M | Superseded searches and charts stop holding server slots, so the request the user wants is not refused with 429 | Low–Medium: touches the job and search limiters | Five quick filter changes leave one running search; the explorer after five quick edits is not refused |
+
+### Phase 3: Reliability and scalability improvements
+
+| Item | Findings | Change | Depends on | Effort | Expected benefit | Regression risk | Acceptance criteria |
+|---|---|---|---|---|---|---|---|
+| R2-3.1 | P2-ENT-01 (Medium) | Do not let the pool re-send a write after a late answer; on an unknown outcome re-read the entry, report what happened, and audit and publish it | none | M | A slow directory no longer makes a change twice and report it, audit it and skip its follow-up as failed | Medium: a stale pooled connection would again surface as an error on a write unless the health check covers it; keep the retry for reads | The late-answer probe as a test: each write reaches the directory once; the response and the audit event match the directory |
+| R2-3.2 | P2-AUD-03, P2-FEP-03, P2-JOB-04 (Medium), P2-JOB-06 (Low) | An export cut by the search budget is refused or marked (header, audit event, page message); a comparison does not report a key as missing from a source that was not read to the end; the scan-limit boundary is counted once | none | S–M | Results that are incomplete say so, in the file, the audit trail and the page | Low | The regression tests in the findings |
+| R2-3.3 | P2-AUD-05 (Medium), P2-AUD-06, P2-AUD-07, P2-AUD-09, P2-AUD-10, P2-AUD-11, P2-AUD-08 (Low) | A write deadline and abort for the HEC forwarder; the integrity check tolerates a concurrent prune and a short line; an append on an interrupted thread does not poison the channel; a failed sync followed by a failed cut cannot reuse a sequence number; output status shows drops; a token file with a line break is refused without echoing it | none | S each | Audit delivery and integrity checks behave under the failure cases the fix batches introduced or left | Low | The probes in each finding as tests |
+| R2-3.4 | P2-JOB-03 (Medium), P2-JOB-05, P2-JOB-07, P2-CLU-07, P2-JOB-08, P2-JOB-09 (Low) | Drop foreground jobs after their reuse window and evict per user first; re-check read access when a chart names its directory by slug; remove a stored result when its analysis is deleted mid-run; a time budget for analysis and import jobs; no database call under the job lock | none | S each | One user's quick requests can no longer evict other users' results; smaller leftovers | Low | 520 quick requests leave another user's unsaved result readable; the tests in the findings |
+| R2-3.5 | P2-FEP-01, P2-FEP-02, P2-FEP-05, P2-FEP-06, P2-FEC-01, P2-FEC-04, P2-FEC-05 (Medium) | Key the analysis and dashboard editors by item; let the permissions and analysis pages work without the `form-builder` feature; reset the people list when the subject directory changes; show the server's save warnings; guard the lint against an emptied field; translate `\s-` in a character class correctly; keep typed spaces in the chart filter | none | S each | Removes the cases where the browser saves onto the wrong item, loses typed input or blocks valid input | Low | The render probes in the findings as component tests; the parity fixture gains the `\s-` cases |
+| R2-3.6 | P2-INF-02, P2-INF-03, P2-INF-04 (Medium), P2-INF-07, P2-INF-08, P2-INF-14, P2-INF-15, P2-INF-17 (Low) | HA values give the web tier replicas, a disruption budget and spread; log rotation in the compose files; choose the collector explicitly after measuring pauses at the default limit; keep the exit-on-out-of-memory flag whatever `api.javaOpts` holds; probes on the serving port; a stop grace period that matches the graceful shutdown; compression for proxied HTTP/1.0 requests; nginx temporary files off the memory budget | none; P2-INF-04 needs the pause measurement first | S each, M with the measurement | Removes the single web replica from the HA setup and the unbounded container logs | Low; P2-INF-04 Medium until measured | `helm template` with the HA values shows two web replicas and a budget; the collector decision recorded with GC logs under the default limit |
+| R2-3.7 | P2-TEST-01, P2-TEST-02, P2-TEST-03, P2-TEST-13 (Medium), P2-TEST-04, P2-TEST-06 (Low) | CI fails when the PostgreSQL tests skip; the governance-token test asserts the guard; one audit logger per test context; a migration test on a populated database; the prune test measures blocking; the race-dependent count becomes a bound | none | S each, M for the migration test | The suite verifies what the remediation log says it verifies | Low | The CI run shows the PostgreSQL test count; each changed test fails when its guard is removed |
+
+### Phase 4: Dependency and architectural improvements
+
+| Item | Findings | Change | Depends on | Effort | Expected benefit | Regression risk | Acceptance criteria |
+|---|---|---|---|---|---|---|---|
+| R2-4.1 | P2-INF-05 (Medium), P2-INF-06, P2-INF-18, P2-INF-19 (Low) | Publish images only after the approval gate; sign the digest that was built, not the tag's current digest; refuse to overwrite a released version; tighten the documented `cosign verify` identity; make the checksum signature mandatory; stamp the release version into the build; pin the Maven wrapper's download and the extra repository; rebase the demo OpenLDAP image | repository settings (environment rules, secrets) that only an administrator can change | M | A release cannot be published, replaced or mislabelled without the approval the workflow implies | Medium: release mechanics change; rehearse on a pre-release tag | A dry run on a pre-release tag: no registry push before approval; `/api/info` reports the tag's version; a re-run of a released tag fails |
+| R2-4.2 | P2-BUILD-01 (Low) | Take the Vite patch release; evaluate the `jsdom` major separately; add a weekly non-blocking report of development advisories | none | S | Development tooling without known advisories | Low for Vite; Medium for `jsdom` | `npm audit` clean for Vite; web typecheck, tests and build pass; bundle sizes unchanged |
+| R2-4.3 | Architecture risks A-2 and A-3 (ARCHITECTURE_REVIEW §10.4) | After R2-1.3, R2-1.4 and R2-1.6: one helper for "the request's path and client address" used by every filter and limiter, and one for "an audited refusal" used by every sign-in path, so the next path cannot miss them. A refactor, proposed separately for approval | R2-1.3, R2-1.4, R2-1.6 | M | Removes the cause the incomplete first-pass fixes share | Medium | No behaviour change: the tests of R2-1.3, R2-1.4 and R2-1.6 pass unchanged |
+| R2-4.4 | P2-INF-09, P2-INF-10, P2-INF-11, P2-INF-12, P2-INF-13, P2-INF-16 (Low) | Chart accepts `ldap.url` as a list; checksum annotations over the stored secret; a values schema that rejects misspelt keys; native package settings and limits in line with the containers; a backup that quiesces or snapshots the data directory; trust-store password out of `JAVA_TOOL_OPTIONS` in the template | none | S–M each | Fewer silent misconfigurations in the packages | Low–Medium: a values schema rejects files that were silently accepted | `helm lint` and `helm template` for all CI value files and the failing cases in the findings |
+
+### Phase 5: Lower-priority technical debt
+
+| Item | Findings | Change | Effort | Regression risk | Acceptance criteria |
+|---|---|---|---|---|---|
+| R2-5.1 | P2-SEC-04, P2-SEC-05, P2-SEC-06, P2-SEC-07, P2-ENT-06, P2-ENT-09, P2-GRP-11, P2-GRP-12 | Remaining security hardening: generic sign-in errors (ENT-24, never scheduled), revocation deadline over the handshake, /64 grouping for the token limiter, the IPv6 proxy warning, the CSV formula guard for other separators, password attributes in filters, kept request history per user, the `system` login | S each | Low | The regression test in each finding |
+| R2-5.2 | P2-ENT-07, P2-ENT-10, P2-ENT-11, P2-ENT-12, P2-ENT-13, P2-ENT-14, P2-GRP-07, P2-GRP-08, P2-GRP-09, P2-GRP-13, P2-GRP-14, P2-GRP-15, P2-GRP-16, P2-GRP-17, P2-CLU-04, P2-CLU-05, P2-CLU-06, P2-CLU-08, P2-CLU-09, P2-JOB-10, P2-JOB-11, P2-AUD-12 | Remaining backend correctness and edge cases | S each (P2-GRP-09 M) | Low | The regression test in each finding; the three that need Active Directory or OpenLDAP verified there |
+| R2-5.3 | P2-FEC-08, P2-FEC-09, P2-FEC-10, P2-FEC-11, P2-FEC-12, P2-FEC-13, P2-FEC-14, P2-FEC-15, P2-FEC-16, P2-FEC-17, P2-FEP-07, P2-FEP-08, P2-FEP-09, P2-FEP-10, P2-FEP-11, P2-FEP-12, P2-FEP-13, P2-FEP-14, P2-FEP-15, P2-FEP-16, P2-FEP-17, P2-FEP-18 | Remaining frontend items: dialogs that close mid-change, focus containment, an error boundary, pending states, an unsaved-changes guard, mis-labelled empty and error states, the notes | S each (P2-FEP-17 M with a conflict check) | Low | Component tests; the accessibility suite passes |
+| R2-5.4 | P2-TEST-05, P2-TEST-07, P2-TEST-08, P2-TEST-09, P2-TEST-10, P2-TEST-11, P2-TEST-12, P2-TEST-14 | Remaining test-suite hygiene: closed contexts, no stack-size dependence, assertions outside empty loops, wider time margins, restored singletons, contracts for the stand-ins, accessibility run on loaded pages, test timeouts | S each (P2-TEST-12 M) | Low | The suite passes 20 runs in a row locally and on CI |
+| R2-5.5 | P2-INF-20 | The informational deployment notes (the `.trivyignore` comment, CI concurrency on release runs, the PostgreSQL version floor) | S | Low | Notes resolved or recorded as accepted |
+
+### Suggested first batches (after approval)
+
+| Batch | Items | Why together | Rough size |
+|---|---|---|---|
+| P2-A | R2-1.1, R2-1.2, R2-1.3, R2-1.4, R2-1.5 | The two Critical findings, the two High security findings with their SSO companion, and the startup blocker. All are small, in code with tests to extend, and testable here | 1–1.5 weeks |
+| P2-B | R2-2.1, R2-2.2, R2-2.3, R2-2.4 | The two High performance findings and the cheap hot spots; all measurable here side by side | 1–1.5 weeks |
+| P2-C | R2-1.6, R2-1.7 | Security items that change behaviour for some installations and need a decision each (trusted proxies, self-service matching, token behaviour in a database outage) | 1.5–2 weeks |
+| P2-D | R2-3.1, R2-3.2, R2-3.3, R2-3.4 | Reliability of writes, results and audit delivery | 1.5–2 weeks |
+| P2-E | R2-2.5, R2-2.6, R2-2.7, R2-3.5 | Webhook outbox, governance client, cancellation and the frontend state fixes | 2 weeks |
+| P2-F | R2-3.6, R2-3.7, R2-4.1, R2-4.2, R2-4.4 | Deployment defaults, tests and the release pipeline; parts need repository settings and a cluster | 1.5–2 weeks |
+| Later | R2-4.3, Phase 5 | Refactor and low-priority items | |
+
+**Decisions the plan needs from the owner before the batches that contain them:** whether the chart's NetworkPolicy becomes on by default (R2-1.6); what happens to installations that match self service by an attribute others can write (R2-1.7); how long a replica may honour cached tokens without the database (R2-1.7); whether an audit export cut short is refused or delivered with a marker (R2-3.2); the entry-list defaults, after a measurement on a real directory (M-1).
 
 ## Implementation log
 
@@ -850,4 +977,3 @@ Found while fixing a CodeQL alert on pull request #82 (a slow trimming pattern i
 - **Regression tests:** new `service/FormatChecksTest` (server) and an "e-mail and phone checks" group in `web/src/__tests__/validation-parity.test.ts` (browser). Each compares the scans with the old expressions on seeded random values shaped like addresses and phone numbers (300,000 on the server, 100,000 in the browser; both answers come up over 500 times) and times 50,000-character values. Fourteen new cases in `shared/fixtures/validation-parity.json` are checked on both sides.
 - **On the code before the change:** the timing tests failed (server 45 s against a 1 s limit; browser 4.4 s against 250 ms). With a deliberate mistake in each scan (a "." allowed as the domain's first character; "ext." not taking its "."), the comparison tests failed with examples.
 - **After:** the server's 50,000-character cases take 22 ms. `ValidationParityTest`, the web parity tests and the typecheck pass.
-

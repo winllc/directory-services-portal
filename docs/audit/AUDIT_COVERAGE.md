@@ -2,6 +2,8 @@
 
 Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision `5792c26` (merge of PR #78), branch `claude/hopeful-curie-57fx5r`. The working tree was clean at the start and no pre-existing uncommitted changes existed. The only repository change made by the audit is this `docs/audit/` directory.
 
+**Second pass (2026-12-22):** the audit was run again on revision `2d1cf59` (release `v0.0.15`), after all the batches below were merged. Its results are in the "Second pass" section of this document; several first-pass fixes were found incomplete (see REMEDIATION_PLAN.md, "First-pass items re-opened by the second pass").
+
 ## 1. Method
 
 1. **Discovery and baseline (lead auditor):**
@@ -35,8 +37,8 @@ Audit date: 2026-12-12. Repository: `winllc/directory-services-portal`, revision
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT §6; ARCHITECTURE_REVIEW §6) |
 | 6 Reporting | Done (this directory) |
 | 7 Remediation approval | Batch A (items 1.2, 1.5, 1.7, 1.9, 1.10, 2.1), Batch B (items 1.1, 1.3, 1.4, 1.6, 1.8) Batch C (items 2.2, 2.3, 2.7, 2.9, 2.10) Batch D (items 2.5, 2.6, 2.8, 3.10), Batch E (items 3.4, 3.5, 3.9), Batch F (items 3.3, 3.6, 3.7), Batch G (item 2.4) Batch H (nine findings of item 3.11: SEC-05, SEC-06, SEC-09, SEC-10, SEC-16, ENT-05, ENT-14, MET-15, GRP-18) and Batch I (the other six of item 3.11: SEC-07, SEC-14, HOOK-05, GRP-20, GRP-21, LIC-05) approved on 2026-12-12; Batch J (items 3.1 and 3.2: DB-01, CLU-03, DB-04, JOB-01, CLU-01, LIC-02, LIC-03, SEC-15/AUD-18, AUD-08) approved on 2026-12-13; Batch K (item 3.8: CLU-02, AUD-13, AUD-14, INF-05) approved on 2026-12-13; Batch L (items 4.5, 4.6 and 4.7: Java dependency scanning, INF-04, LIC-01) approved on 2026-12-13; Batch M (items 4.2 and 4.4: AUD-09, AUD-20, AUD-21, FE-04, FE-12, ENT-22) approved on 2026-12-13; Batch N (item 4.3: FE-07, FE-18) approved on 2026-12-13; Batch O (item 4.1: GRP-13/CLU-05, GRP-03, GRP-24) approved on 2026-12-13; Batch P (item 5.2: ENT-15, ENT-16, ENT-18, ENT-20, ENT-21, GRP-16, GRP-17, GRP-19, MET-12, MET-13, SEC-08, SEC-11, SEC-12, SEC-13, SEC-17) approved on 2026-12-13; Batch Q (item 5.1: ENT-13, ENT-17, MET-10/ENT-19, MET-16, ANA-05, ANA-07, ANA-08, GRP-11, GRP-22, DB-02, DB-03, AUD-19, JOB-08) approved on 2026-12-13; Batch R (item 5.3: FE-09, FE-10, FE-11, FE-14, FE-15, FE-17, duplicate first-load requests) approved on 2026-12-13; Batch S (item 5.4: INF-06, INF-07, INF-08, MET-17, MET-18, ANA-10, HOOK-07, AUD-22, SEC-18 items, GRP-26, INF-09, INF-10) approved on 2026-12-13. The plan is complete |
-| 8 Implementation | Batches A to O done: all of Phases 1 to 4 (REMEDIATION_PLAN, Implementation log) |
-| 9 Final verification | Done for each of Batches A to O (REMEDIATION_PLAN, Implementation log, Verification); still to do for Phase 5 |
+| 8 Implementation | Batches A to S done: all five phases of the first plan (REMEDIATION_PLAN, Implementation log) |
+| 9 Final verification | Done for each of Batches A to S (REMEDIATION_PLAN, Implementation log, Verification). The second pass (§10) then re-checked the fixes independently and found some incomplete |
 
 ## 3. Modules and files reviewed
 
@@ -265,3 +267,116 @@ Every other finding carries the confidence assigned by its reviewer, who traced 
   - no repository source, configuration or test file was modified;
   - no secrets were read, printed or included in these reports;
   - demo credentials are referenced by file location only.
+
+## 10. Second pass (2026-12-22, revision `2d1cf59`, release `v0.0.15`)
+
+Sections 1 to 9 record the first pass and its remediation batches. This section records the second audit pass, run on the merged code after pull requests #82 and #83. The working tree was clean at the start; the branch was restarted from `origin/main` at `2d1cf59`. **The only repository change made by this pass is to the nine documents in `docs/audit/`.** No application source, test, configuration or deployment file was modified.
+
+### 10.1 Method
+
+1. **Discovery and baseline (lead).** Re-read the build files, workflows and the nine reports; counted the code; built and ran the backend suite (with the PostgreSQL tests against a local PostgreSQL 16), the web typecheck, tests and build, and the dependency scans.
+2. **Static review in ten slices by independent reviewers.** Each reviewer read one slice in full at `2d1cf59` with the callers and callees involved, was told which first-pass findings and fix batches touched the slice, and was asked for three things: defects in the fix code, first-pass fixes that do not hold, and defects the first pass missed. Each wrote small probe programs against the compiled classes (reviewers did not run the build or the test suite, to keep the machine free for measurements).
+3. **Runtime analysis (lead).** Two demo servers side by side, one built from the first-audit revision in a git worktree and one from `2d1cf59`, with the same seeded synthetic data; a third with the metrics port for counting directory operations; a fourth with the packaged heap for the resource-exhaustion reproductions; a scratch PostgreSQL database; a memory cgroup for the collector check.
+4. **Verification (lead).** Every Critical and High claim was reproduced over HTTP, re-measured with the lead's own harness, or re-run from the reviewer's probe, with one exception (P2-JOB-02, accepted on the reviewer's end-to-end run and stated as such). Medium findings were read in full and their code checked; Low and Informational findings were read and placed. Each finding carries a "Lead verification" line that says what was done.
+5. **Reporting.** A second-pass section in each of the nine documents. First-pass text is kept as history.
+
+### 10.2 Progress checklist (second pass)
+
+| Stage | Status |
+|---|---|
+| 1 Discovery | Done (ARCHITECTURE_REVIEW §10) |
+| 2 Baseline | Done (TESTING_AND_BENCHMARK_PLAN §7.1) |
+| 3 Static analysis | Done: ten slices, every main source file in a reviewer's reading list (§10.3); the test suite only in part (§10.6) |
+| 4 Runtime analysis | Done within the limits of §10.5 |
+| 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
+| 6 Reporting | Done (this commit) |
+| 7 Remediation approval | **Pending.** The second-pass plan is in REMEDIATION_PLAN.md; no fix has been started |
+| 8 Implementation | Not started |
+| 9 Final verification | Not started |
+
+### 10.3 Slices, files and findings
+
+| Slice | Scope | Critical | High | Medium | Low | Info | Total |
+|---|---|---|---|---|---|---|---|
+| SEC | Security and authentication: `config`, `sso`, `x509`, `integration`, `secrets`, sign-in services, `SafeRegex` | 1 | 2 | 0 | 3 | 1 | 7 |
+| ENT | Entries and LDAP: `ldap`, `schema`, `transfer`, `store`, `expiry`, `model`, `EntryService`, entry and admin controllers |  |  | 4 | 7 | 3 | 14 |
+| GRP | Groups, access requests, governance client, membership end dates |  | 1 | 5 | 8 | 3 | 17 |
+| AUD | Audit: stores, search, forwarders, denials, tokens, migration |  | 2 | 3 | 6 | 1 | 12 |
+| CLU | Cluster and shared database, webhooks, licensing and the license library, migrations |  |  | 3 | 5 | 1 | 9 |
+| JOB | Jobs, metrics, analysis | 1 | 1 | 2 | 5 | 2 | 11 |
+| FEP | Frontend pages (all 28) with hooks, client and shell |  |  | 6 | 11 | 1 | 18 |
+| FEC | Frontend components, API client, hooks, charts, the shared validation package |  |  | 7 | 7 | 3 | 17 |
+| INF | Deployment, build and CI: Dockerfiles, compose, nginx, Helm chart, packages, scripts, workflows, `pom.xml` |  |  | 5 | 14 | 1 | 20 |
+| TEST | The test suite: infrastructure in full, about half of the tests added since the first audit, pattern searches over the rest |  |  | 4 | 9 | 1 | 14 |
+| Lead | Dependency scan (P2-BUILD-01) | | | | 1 | | 1 |
+| **All** | | **2** | **6** | **39** | **76** | **17** | **140** |
+
+Files: all 222 Java files under `backend/src/main/java` except the bootstrap class `PortalApplication` appear in a reviewer's list of files read in full or in the stated part; likewise all 73 non-test files under `web/src`, the 5 files of `shared/src`, all 9 migrations, `application.yml` and `application-mtls.yml`, both Dockerfiles, the three compose files, the nginx configuration, the whole Helm chart with its 11 CI value files, the Docker and native packages, the packaging scripts and the three workflows.
+
+Critical execution paths traced end to end in this pass: chart request → job → scan → aggregator; request path through nginx, the servlet filters, authorization and controller mapping; navigation badge → request summary → directory; audit search, History and export from the page to the store reader; sign-in and SSO refusals to the audit store; webhook enqueue → outbox → sender with the shared database; tag push → image build → publish → approval → signing (by reading the workflow).
+
+### 10.4 Tests and tools executed
+
+| Tool or run | By | Result |
+|---|---|---|
+| Backend test suite with the PostgreSQL tests (`./mvnw -B -o test`, local PostgreSQL 16) | lead | 879 run, 0 failures, 0 errors, 1 skipped by design |
+| Web typecheck, unit tests, production build | lead | pass; 219 tests; sizes in TESTING_AND_BENCHMARK_PLAN §7.1 |
+| `npm audit --omit=dev --audit-level=high`; full `npm audit` | lead | 0; 3 development-only advisories (P2-BUILD-01) |
+| Demo servers of both revisions, load script (entry list, audit search) | lead | PERFORMANCE_REPORT P2.2, M-1 and M-2 |
+| Directory-operation counter on the metrics port | lead | M-4 (P2-GRP-01) |
+| Reproductions over HTTP: P2-JOB-01, P2-SEC-01, P2-SEC-02, P2-AUD-01; B-10 and B-11 re-checks | lead | TESTING_AND_BENCHMARK_PLAN §7.5 |
+| Harness on `FileAuditStore.ReverseLines` | lead | M-3 (P2-AUD-02) |
+| `psql` with `EXPLAIN (ANALYZE, BUFFERS)` on a scratch database of 200,000 synthetic deliveries | lead | M-5 (P2-CLU-01) |
+| Memory cgroup with `java -Xlog:gc -version` | lead | M-6 (P2-INF-04) |
+| `jstack`, `ps` on the lead's own servers | lead | thread states for P2-SEC-01 |
+| Re-run of reviewers' probes: late-answer writes, scan permits, governance stall, NUL import | lead | P2-ENT-01, P2-ENT-03, P2-GRP-02, P2-GRP-03 |
+| GitHub REST API (read only): tags, workflow runs for the release question | lead | P2-INF-05; the environments API was refused by the session's proxy |
+| About 90 probe programs (Java against `backend/target/classes`, Node against the real frontend modules, `helm lint` and `helm template` with Helm 3.16.4, regex fuzzing of about 213,000 patterns, a 1.5-million-case validation parity run) | reviewers | cited in the findings |
+| Not used in this pass: Java Flight Recorder, GC logs, heap dumps, a browser (Playwright, Lighthouse, DevTools), JMeter/Gatling/k6, Trivy, CodeQL (CI ran the last two on `v0.0.15`) | | |
+
+### 10.5 Environmental limitations
+
+- One VM with 4 vCPUs and 15 GB, no Docker, no Kubernetes; load generator and servers share it.
+- The directory is the embedded in-memory one. No OpenLDAP, 389 Directory Server or Active Directory in this pass.
+- PostgreSQL is local, on loopback, with `fsync` off: no network latency, no failover, no pooler.
+- No identity provider, certificate authority, governance console, Splunk or syslog collector: SAML, X.509 and the forwarders were reviewed by reading and with local stand-ins only.
+- No browser run: frontend claims rest on code reading and Node probes of the real modules.
+- The reviewers worked while the lead measured; the measurements that matter were repeated on an idle machine (M-1) or are ratios taken under the same conditions (M-2).
+- The `release` environment's protection rules and the identity that pushes version tags could not be read.
+
+### 10.6 Not reviewed, or only partly
+
+- **Tests.** The test infrastructure was read in full and about half of the tests added since the first audit. Not read: most of the older large classes (`GroupsTest`, most of `ApiIntegrationTest`, `StartupChecksTest`, `DirectoriesConfigTest`, the license library's tests), the rest of the changed backend tests, and 23 of the 30 frontend test files. Statements about "all tests" in P2-TEST findings come from pattern searches and say so.
+- **Shared-database behaviour across replicas** of the sign-in limits, the per-user session limit, the job mirror and the per-user job limit: code analysis only.
+- **SAML and X.509 sign-in at runtime; the SAML request round trip of the session serializer.**
+- **Per-object authorization** was reviewed inside each slice (entries, groups, metrics, jobs, audit); no reviewer swept all controllers for it as one question.
+- **The unused SQL dialect files of the license library** (`schema/h2.sql`, `schema/mysql.sql`), the demo OpenLDAP schema and demo data, `web/e2e` and the Playwright configuration, `docs/accessibility`.
+- **Benchmarks B-2 to B-4, B-6 to B-9 and B-12** were not repeated.
+
+### 10.7 Findings requiring further validation
+
+| Finding | What is missing |
+|---|---|
+| P2-JOB-02 | The lead did not repeat the two-user run |
+| P2-SEC-03 | Counts are the reviewer's; needs OIDC or SAML configured. The SAML assertion consumer path is code analysis only |
+| P2-AUD-01, anonymous IPv6 route | Class-level probe only; not sent over HTTP from rotating /64 blocks |
+| P2-ENT-02, P2-GRP-06, P2-ENT-09 | Depend on configuration or directory behaviour; not run |
+| P2-ENT-11, P2-ENT-12, P2-ENT-13 | Need Active Directory or OpenLDAP |
+| P2-GRP-09, P2-GRP-13 | Depend on the governance console's contract, which is not in the repository |
+| P2-INF-01 to P2-INF-03, P2-INF-08, P2-INF-14 | Read from the chart and compose files; no cluster or container run |
+| P2-INF-04 | Collector choice confirmed; pause lengths not measured |
+| P2-INF-05 | Workflow mechanics read; the tagger and the approval rules could not be inspected |
+| P2-AUD-05 | Shown against a local peer that stops reading; no real collector or load balancer |
+| P2-CLU-01 to P2-CLU-04 | Statement costs measured locally; two real replicas and a pooler not available |
+| All frontend findings marked "needs a browser" | Steps are in the findings |
+| M-1 | The cost of sorted pages on a real directory server |
+
+### 10.8 Side effects of the second pass
+
+- **Local processes, all started and stopped by the audit:** four demo servers on loopback ports (one from a temporary git worktree of `5792c26`; that revision writes `backend/data` inside its worktree, which was removed with it); the reviewers' short-lived stub servers; a throwaway PostgreSQL 16 cluster on a loopback port with scratch databases of synthetic data (stopped and deleted).
+- **Deliberate failures on throwaway servers:** one server was ended by the P2-JOB-01 reproduction, and two had their chart threads pinned by the P2-SEC-01 reproduction and were then stopped. One demo user's session was signed out by the P2-SEC-02 reproduction.
+- **Synthetic data only:** 20,008 seeded people per benchmark server, 5,000 people and one 5,000-member group for the memory reproduction, 60 groups with 60 open requests, about 20,200 audit events, 200,000 synthetic webhook rows, a 100,000-line synthetic audit file.
+- **Two memory cgroups** were created for the collector check and removed.
+- **External systems:** npm's advisory service through `npm audit`, and read-only GitHub REST calls on this repository (tags and workflow runs). No application data, credential or personal detail was sent anywhere.
+- **Not kept:** the probe programs, their outputs and the reviewers' working notes stayed in the session's scratch directory and are not in the repository. Each finding states its inputs; TESTING_AND_BENCHMARK_PLAN §7.4 and §7.5 hold the harness and the reproductions for the Critical and High findings.
+- **Repository and secrets:** no secret was read, printed or included in these reports; demo credentials are referenced by file location only.
