@@ -11,14 +11,17 @@ EnvironmentFile=/etc/directory-services-portal/portal.env
 WorkingDirectory=/var/lib/directory-services-portal
 # ExitOnOutOfMemoryError: a JVM out of heap stops (exit code 3) and Restart= starts it again, rather
 # than going on with the threads that hit the error dead and the rest half working.
-ExecStart=@JAVA@ -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError -jar /opt/directory-services-portal/api/directory-services-portal.jar
+# UseG1GC: the collector is named, the same in the containers and here (the JVM alone picks the
+# serial one on a small host or under a small MemoryMax; its pauses stop every request).
+ExecStart=@JAVA@ -XX:+UseG1GC -XX:MaxRAMPercentage=60.0 -XX:+ExitOnOutOfMemoryError -jar /opt/directory-services-portal/api/directory-services-portal.jar
 SuccessExitStatus=143
 Restart=on-failure
 RestartSec=5
-# The heap is 75% of the memory the JVM sees; this bounds the whole process (heap, metaspace, thread
-# stacks, direct buffers) at 90% of the host's, so a leak outside the heap restarts the service
-# instead of starving the host. Where the JVM reads this limit (cgroup v2) the heap is 75% of it,
-# otherwise 75% of the host's: under this cap either way.
+# The heap is 60% of the memory the JVM sees; this bounds the whole process (heap, metaspace, thread
+# stacks, the collector's own memory, direct buffers) at 90% of the host's, so a leak outside the
+# heap restarts the service instead of starving the host. Where the JVM reads this limit (cgroup
+# v2) the heap is 60% of it, otherwise 60% of the host's: under this cap either way, with the 350
+# to 460 MB the JVM was measured to use outside the heap fitting from a 2 GB host up.
 # Change both with a drop-in (systemctl edit directory-services-portal).
 MemoryMax=90%
 

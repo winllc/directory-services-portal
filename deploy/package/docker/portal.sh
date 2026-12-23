@@ -7,8 +7,16 @@
 #   ./portal.sh restart            restart the services
 #   ./portal.sh status             containers, health and where to open the portal
 #   ./portal.sh logs [service]     follow the logs (api, web or openldap)
-#   ./portal.sh backup [file]      archive the portal data (configuration, audit log, results)
-#   ./portal.sh restore <file>     replace the portal data with a backup (stops the API meanwhile)
+#   ./portal.sh backup [--stop] [file]
+#                                  archive the portal data (configuration, audit log, results) to
+#                                  file, and the license volume (the installation id the license is
+#                                  bound to, the installed license) to <file>.license.tar.gz next
+#                                  to it; both readable by this user only. --stop stops the API for
+#                                  the copy and starts it again: one moment's state, where a copy
+#                                  of a portal in use fails when a file changes while it is read
+#   ./portal.sh restore <file>     replace the portal data with a backup (stops the API meanwhile);
+#                                  asks whether to restore the license volume too when its archive
+#                                  is next to the file
 #   ./portal.sh license [--if-missing] <file>
 #                                  install an ENS license file: sets ENS_LICENSE in .env, which the
 #                                  API installs as it starts (and, without the shared database,
@@ -33,6 +41,13 @@ case "$cmd" in
     ;;
 esac
 dc() { compose "$@"; }
+# The license volume's archive that goes with a data archive: x.tar.gz -> x.license.tar.gz.
+license_archive_of() {
+  case "$1" in
+    *.tar.gz) echo "${1%.tar.gz}.license.tar.gz" ;;
+    *) echo "$1.license.tar.gz" ;;
+  esac
+}
 
 urls() {
   local files; files=":$(env_value COMPOSE_FILE):"
@@ -74,15 +89,65 @@ case "$cmd" in
   status) dc ps; echo; urls ;;
   logs) dc logs -f --tail=200 "$@" ;;
   backup)
+    # --stop: the API is stopped for the copy and started again. --leave-stopped (with --stop,
+    # for upgrade.sh): not started again, because the new version starts next.
+    stop=""; leave_stopped=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --stop) stop=1 ;;
+        --leave-stopped) leave_stopped=1 ;;
+        -*) die "Unknown option: $1 (./portal.sh backup [--stop] [file])" ;;
+        *) break ;;
+      esac
+      shift
+    done
+    [ -z "$leave_stopped" ] || [ -n "$stop" ] || die "--leave-stopped goes with --stop"
     file="${1:-portal-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
+    license_file="$(license_archive_of "$file")"
+    # Written to .part files and renamed when complete: a failed backup leaves no archive that
+    # looks like one. If it fails with the API stopped here, the API is started again.
+    stopped_here=""
+    # shellcheck disable=SC2329 # run by the trap
+    backup_ended() {
+      rm -f "$file.part" "$license_file.part"
+      if [ -n "$stopped_here" ]; then
+        stopped_here=""
+        dc up -d api >/dev/null 2>&1 && echo "The API was started again." >&2 \
+          || echo "The API is stopped: start it with ./portal.sh up" >&2
+      fi
+    }
+    trap backup_ended EXIT
+    if [ -n "$stop" ] && [ -n "$(engine_service_container api)" ]; then
+      say "Stopping the API for the backup"
+      dc stop api
+      stopped_here=1
+    fi
     say "Backing up the portal data to $file"
-    # Written to $file.part and renamed when complete: a failed backup leaves no archive that
-    # looks like one.
-    trap 'rm -f "$file.part"' EXIT
-    dc run --rm --no-deps -T --entrypoint tar api -cf - -C /data . | gzip > "$file.part"
+    # tar's own exit status decides: it reports a file that changed while it was read, and an
+    # archive of such a moment is not offered as a backup. Readable by this user only (it holds
+    # webhook signing secrets, token hashes and the audit trail).
+    if ! (umask 077 && dc run --rm --no-deps -T --entrypoint tar api -cf - -C /data . | gzip > "$file.part"); then
+      [ -n "$stop" ] || echo "If tar reported a file that changed as it was read, the API was writing: ./portal.sh backup --stop takes the copy with the API stopped." >&2
+      die "The backup failed (above); no archive was written"
+    fi
+    # The license volume: the installation id a license is bound to, and the installed license.
+    if ! (umask 077 && dc run --rm --no-deps -T --entrypoint tar api -cf - -C /var/lib/ens/directory-portal . | gzip > "$license_file.part"); then
+      die "The backup of the license volume failed (above); no archive was written"
+    fi
     mv -f "$file.part" "$file"
+    mv -f "$license_file.part" "$license_file"
+    if [ -n "$stopped_here" ] && [ -z "$leave_stopped" ]; then
+      dc up -d api
+      stopped_here=""
+      trap - EXIT
+      wait_healthy
+    fi
+    stopped_here=""
     trap - EXIT
-    say "Done ($(du -h "$file" | cut -f1))"
+    say "Done ($(du -h "$file" | cut -f1)); the license volume is in $license_file"
+    if [ -n "$(env_value DSP_DATABASE_URL)" ]; then
+      echo "    The shared database (DSP_DATABASE_URL) is not in these archives: back it up with its own tools (pg_dump)."
+    fi
     ;;
   restore)
     file="${1:-}"; [ -f "$file" ] || die "Usage: ./portal.sh restore <backup.tar.gz>"
@@ -92,6 +157,22 @@ case "$cmd" in
     fi
     read -r -p "Replace ALL portal data with $file? [y/N] " answer
     [ "$answer" = y ] || [ "$answer" = Y ] || exit 1
+    # The license volume's archive, when it is next to the file: asked for separately, and
+    # checked like the first before anything is stopped. No answer means no.
+    license_file="$(license_archive_of "$file")"; restore_license=""
+    if [ -f "$license_file" ]; then
+      echo "$license_file holds the license volume (this installation's id and the installed license)."
+      echo "Restore it on a new host, where the license must find the id it was issued for; going back"
+      echo "after an upgrade does not need it."
+      answer=""
+      read -r -p "Replace the license volume with it too? [y/N] " answer || true
+      if [ "$answer" = y ] || [ "$answer" = Y ]; then
+        if ! gzip -t "$license_file" 2>/dev/null || ! tar -tzf "$license_file" >/dev/null; then
+          die "$license_file is not a complete archive (gzip-compressed tar); nothing was changed"
+        fi
+        restore_license=1
+      fi
+    fi
     dc stop api
     # Extracted into a staging directory in the volume first; the data is replaced only once the
     # whole archive is out, so a failure leaves it as it was.
@@ -104,6 +185,16 @@ case "$cmd" in
           && find "$stage" -mindepth 1 -maxdepth 1 -exec mv {} /data/ \; && rmdir "$stage"'; then
       dc up -d api
       die "Could not restore $file (see above); the API was started again"
+    fi
+    # shellcheck disable=SC2016 # expanded by the container's shell
+    if [ -n "$restore_license" ] && ! gzip -dc "$license_file" | dc run --rm --no-deps -T --entrypoint sh api -c '
+        dir=/var/lib/ens/directory-portal; stage="$dir/.portal-restore"
+        rm -rf "$stage" && mkdir "$stage" || exit 1
+        tar -xf - -C "$stage" || { rm -rf "$stage"; exit 1; }
+        find "$dir" -mindepth 1 -maxdepth 1 ! -name .portal-restore -exec rm -rf {} + \
+          && find "$stage" -mindepth 1 -maxdepth 1 -exec mv {} "$dir"/ \; && rmdir "$stage"'; then
+      dc up -d api
+      die "The data was restored, but the license volume could not be (see above); the API was started again"
     fi
     dc up -d api
     wait_healthy

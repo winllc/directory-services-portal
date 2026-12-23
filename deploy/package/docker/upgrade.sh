@@ -6,7 +6,8 @@
 #   ./upgrade.sh [PREVIOUS-DIR] [options]
 #     PREVIOUS-DIR   the unpacked package of the running version: its .env, license/ and certs/
 #                    are copied here first (nothing that already exists here is overwritten)
-#     --no-backup    don't back up the portal data before upgrading
+#     --no-backup    don't back up the portal data before upgrading (the backup stops the API
+#                    for the copy, so the portal is down a little longer than without it)
 #     --no-start     prepare everything but don't restart the portal
 #     --skip-verify  don't check SHA256SUMS
 #     --engine ENGINE  docker or podman; default: CONTAINER_ENGINE in .env (an .env from a package
@@ -80,13 +81,38 @@ if [ -n "$(env_value DSP_DATABASE_URL)" ]; then
     [ "$answer" = y ] || [ "$answer" = Y ] || die "Stopped before the images were switched. Back up the database and run ./upgrade.sh again."
   fi
 fi
+# The API is stopped for the copy: it is about to be replaced anyway, and a copy of a directory
+# the API writes to is either refused by tar (a file changed while it was read) or not one
+# moment's state. From here until the new version starts the portal is down; if this script ends
+# before that, .env goes back to what it was and the version that was running is started again.
+api_stopped=""; env_bak=""
+# shellcheck disable=SC2329 # run by the trap
+back_to_running() {
+  [ -n "$api_stopped" ] || return 0
+  api_stopped=""
+  printf '\033[31mError:\033[0m %s\n' "The upgrade stopped before the new version was started." >&2
+  if [ -n "$env_bak" ] && [ -f "$env_bak" ]; then cp -p "$env_bak" .env; fi
+  if compose up -d api >/dev/null 2>&1; then
+    echo "       .env is as it was, and the version that was running was started again." >&2
+  else
+    echo "       The API is stopped: check .env${env_bak:+ (the copy from before is $env_bak)} and run ./portal.sh up." >&2
+  fi
+}
+trap back_to_running EXIT
 if [ -n "$backup" ] && "$ENGINE" volume inspect "${project}_portal-data" >/dev/null 2>&1; then
-  mkdir -p backups
-  ./portal.sh backup "backups/pre-upgrade-$VERSION-$(date +%Y%m%d-%H%M%S).tar.gz"
+  [ -d backups ] || (umask 077 && mkdir backups)
+  backup_file="backups/pre-upgrade-$VERSION-$(date +%Y%m%d-%H%M%S).tar.gz"
+  if [ -n "$start" ]; then
+    ./portal.sh backup --stop --leave-stopped "$backup_file"
+    api_stopped=1
+  else
+    ./portal.sh backup --stop "$backup_file"   # --no-start: the running version goes on
+  fi
 fi
 
 # --- Point .env at this version's images ------------------------------------------
-cp -p .env ".env.bak-$(date +%Y%m%d%H%M%S)"
+env_bak=".env.bak-$(date +%Y%m%d%H%M%S)"
+cp -p .env "$env_bak"
 setenv API_IMAGE "$API_IMAGE"
 setenv WEB_IMAGE "$WEB_IMAGE"
 if "$ENGINE" image inspect "$OPENLDAP_IMAGE" >/dev/null 2>&1; then setenv OPENLDAP_IMAGE "$OPENLDAP_IMAGE"; fi
@@ -102,6 +128,7 @@ if [ -f license/license.lic ]; then
 fi
 
 if [ -n "$start" ]; then
+  api_stopped=""   # from here the new version is what starts; portal.sh says why if it does not
   ./portal.sh up
 else
   echo "    Start the new version with: ./portal.sh up"

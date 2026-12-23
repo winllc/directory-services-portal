@@ -121,9 +121,14 @@ public class GovernanceClient {
   }
 
   GovernanceClient(GovernanceProperties props, JsonMapper mapper, Clock clock) {
+    this(props, mapper, clock, HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).followRedirects(HttpClient.Redirect.NEVER).build());
+  }
+
+  /** With the HTTP client to send with: a test routes it to its own listener to see what would leave. */
+  GovernanceClient(GovernanceProperties props, JsonMapper mapper, Clock clock, HttpClient http) {
     this.props = props;
     this.mapper = mapper;
-    this.http = HttpClient.newBuilder().connectTimeout(CONNECT_TIMEOUT).followRedirects(HttpClient.Redirect.NEVER).build();
+    this.http = http;
     this.clock = clock;
   }
 

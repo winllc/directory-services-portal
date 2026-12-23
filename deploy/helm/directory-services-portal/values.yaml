@@ -71,8 +71,16 @@ api:
 
   # JVM options for the API (the image's entrypoint passes JAVA_OPTS to java). The chart adds
   # -XX:+ExitOnOutOfMemoryError (a JVM out of heap stops and the pod restarts) unless these options
-  # mention OutOfMemoryError themselves, e.g. -XX:-ExitOnOutOfMemoryError to turn it off.
-  javaOpts: "-XX:MaxRAMPercentage=75.0"
+  # set that flag themselves (-XX:-ExitOnOutOfMemoryError turns it off) or ask for a crash
+  # (-XX:+CrashOnOutOfMemoryError). A heap dump (-XX:+HeapDumpOnOutOfMemoryError
+  # -XX:HeapDumpPath=...) keeps the flag; point the dump at a volume with room for the whole heap
+  # (the root filesystem is read-only, and /tmp is not kept when the pod is replaced).
+  # The collector and the heap's share of the memory limit go together: G1 keeps pauses short
+  # (the JVM alone picks the serial collector under about 1792Mi) and needs 350 to 460 MB outside
+  # the heap, which 40% of the default 1536Mi limit gives it. With a limit of 2560Mi or more,
+  # -XX:MaxRAMPercentage=75.0 leaves the same room. Options set here replace these: repeat what
+  # you keep.
+  javaOpts: "-XX:+UseG1GC -XX:MaxRAMPercentage=60.0"
   # JAVA_TOOL_OPTIONS (env.template: extra JVM options). Printed by the JVM at startup, so never
   # put a password here; use ldap.truststore for an LDAPS trust store.
   javaToolOptions: ""
@@ -89,6 +97,9 @@ api:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # Empty with more than one replica: the chart spreads the pods over nodes where it can
+  # (maxSkew 1 on kubernetes.io/hostname, ScheduleAnyway, so it never keeps a pod from starting).
+  # Set your own constraints (for example DoNotSchedule, or a zone key) to replace that.
   topologySpreadConstraints: []
   priorityClassName: ""
 
@@ -119,8 +130,10 @@ api:
 
   # Spring Boot's probes, no license or sign-in needed: liveness (the API itself) for the startup
   # and liveness probes, readiness (the directory answers, the audit log is writable, the data disk
-  # has room) for the readiness probe. On the management port with metrics.enabled
-  # (/actuator/health/liveness, /readiness), else on 3001 (/livez, /readyz). The startup probe
+  # has room) for the readiness probe. Readiness is always asked on the port that serves users
+  # (3001, /readyz), so a pod whose request threads are all busy leaves the Service until it
+  # answers again. Startup and liveness are asked on the management port with metrics.enabled
+  # (/actuator/health/liveness), else on 3001 (/livez): a busy pod is not restarted. The startup probe
   # allows 3 minutes for the first start (configuration seeding, audit store check). Converting
   # original audit files and the first import of the audit files into the database run after it
   # has passed, while readiness is down, so they may take longer.
@@ -169,8 +182,14 @@ web:
     tag: ""
     pullPolicy: IfNotPresent
 
-  # The web tier is stateless and may run more than one replica.
+  # The web tier is stateless and may run more than one replica. Every request passes through
+  # it: with several API replicas (high availability) run at least two web replicas as well, or a
+  # drained or failed node still takes the portal down. The web tier's sign-in limit
+  # (web.signInLimitPerMinute) is counted per web pod; the API's own limits are not affected.
   replicaCount: 1
+  # A PodDisruptionBudget for the web tier, rendered while replicaCount > 1.
+  podDisruptionBudget:
+    minAvailable: 1
 
   resources:
     requests:
@@ -184,8 +203,12 @@ web:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # As api.topologySpreadConstraints: empty with more than one replica spreads the pods over nodes.
   topologySpreadConstraints: []
   priorityClassName: ""
+  # The most node disk nginx's temporary files (/tmp: request bodies above 16 kB and the buffered
+  # part of large downloads) may take; a pod over it is evicted and replaced. "": no limit.
+  tmpSizeLimit: 1Gi
 
   podSecurityContext:
     runAsNonRoot: true

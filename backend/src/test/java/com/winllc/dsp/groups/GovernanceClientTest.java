@@ -38,6 +38,8 @@ class GovernanceClientTest {
   HttpServer console;
   ExecutorService handlers;
   final AtomicInteger calls = new AtomicInteger();
+  /** The Authorization header of the last call that arrived. */
+  final AtomicReference<String> authorization = new AtomicReference<>();
   /** The status the console answers with. */
   volatile int status = 200;
   /** When set, answers every call instead of the default answers. */
@@ -55,6 +57,7 @@ class GovernanceClientTest {
     console.setExecutor(handlers);
     console.createContext("/api/v1/governance/", ex -> {
       calls.incrementAndGet();
+      authorization.set(ex.getRequestHeaders().getFirst("Authorization"));
       com.sun.net.httpserver.HttpHandler custom = answer;
       if (custom != null) {
         try {
@@ -510,11 +513,36 @@ class GovernanceClientTest {
     assertThat(r.detail()).isEmpty();
   }
 
+  /**
+   * A client whose requests all arrive at the console stub, whatever host the address names (the
+   * stub stands in as its HTTP proxy): what the client is willing to send to another host is then
+   * seen, where a name that doesn't resolve would fail the same way with or without the guard
+   * (P2-TEST-02).
+   */
+  GovernanceClient clientRoutedToTheStub() {
+    java.net.http.HttpClient routed = java.net.http.HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
+        .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+        .proxy(java.net.ProxySelector.of(new java.net.InetSocketAddress("127.0.0.1", console.getAddress().getPort()))).build();
+    return new GovernanceClient(props, JsonMapper.builder().build(), Clock.systemUTC(), routed);
+  }
+
   @Test
   void theTokenIsNotSentOverHttpToAnotherHost() {
-    props.setUrl("http://governance.invalid:" + console.getAddress().getPort());
+    props.setUrl("http://governance.example:" + console.getAddress().getPort());
+    client = clientRoutedToTheStub();
     assertThat(failure(dn(1)).getMessage()).isEqualTo(GovernanceClient.UNREACHABLE);
     assertThatThrownBy(() -> client.submit("alice", "e-1", "why")).isInstanceOf(ApiException.class);
-    assertThat(calls.get()).isZero();
+    assertThat(calls.get()).as("requests that left for the other host").isZero();
+  }
+
+  @Test
+  void theRoutedClientDoesReachTheStubWhereHttpIsAllowed() {
+    // The check above means something only if a request to that host would have arrived.
+    props.setUrl("http://governance.example:" + console.getAddress().getPort());
+    props.setAllowHttp(true);
+    client = clientRoutedToTheStub();
+    client.lookup("sys-1", dn(1));
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(authorization.get()).isEqualTo("Bearer sdt_test");
   }
 }

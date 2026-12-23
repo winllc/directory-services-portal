@@ -67,6 +67,59 @@ Each package has its own README (`deploy/package/docker/README.md`,
 installers verify. Building from source, the demo compose stack in this repository and
 `docker build` are for development only (see [Development](#development)).
 
+### Upgrade notes: deployment defaults, packages and releases
+
+No new required setting and no database migration. What an installation notices:
+
+- **The API runs the G1 collector with 60% of its memory limit as heap** (image, chart and
+  systemd unit; before: the collector the JVM picked, the serial one under about 1792Mi, with
+  75%). Under the default 1536Mi limit the longest pause measured in a load test fell from
+  435 ms to 22 ms. G1 needs more memory outside the heap, so the heap is smaller: the memory a
+  chart may use is about a fifth less (58 MB a job instead of 72 MB at that limit), and exports
+  ran slower in the same test. A `JAVA_OPTS` (Helm `api.javaOpts`) you set yourself is used as it
+  is, as before: add `-XX:+UseG1GC` and lower `-XX:MaxRAMPercentage` there to get the same.
+- **`/api/info` and every audit event report the release's version** (`1.2.3`). They said
+  `0.1.0` in every release so far; a build that is not a release says `0.0.0-dev`. A SIEM rule or
+  dashboard that matches the old constant needs the new value.
+- **Docker and Podman package.** Container logs are bounded where the engine would keep them
+  without limit (Docker's `json-file`: 50 MB in 5 files a container; Podman's `k8s-file`: 50 MB;
+  `LOG_MAX_SIZE`, `LOG_MAX_FILES`, `LOG_ROTATION=off` in `.env`; another log driver is left as
+  it is). Containers get time to finish requests when stopped (API 45 s, web 40 s).
+  `./portal.sh backup` writes archives only the user who ran it can read, adds
+  `<file>.license.tar.gz` with the license volume (the installation id a license is bound to),
+  and takes `--stop` for a copy with the API stopped. `./upgrade.sh` now takes its backup that
+  way, so the portal is down from the copy until the new version is healthy; if the upgrade ends
+  in between, `.env` is put back and the running version is started again. A scheduled
+  `./portal.sh backup` of a busy portal that failed now and then ("file changed as we read it")
+  still fails, and now says to use `--stop`.
+- **Native package.** `install.sh` writes the nginx site from `portal.env` on every run
+  (`MAX_BODY_SIZE`, `ENS_CSP_REPORT_ONLY` and the two web-tier limits now take effect; they were
+  offered in `portal.env` and ignored), and a change made by hand in the installed site is
+  replaced (the old site is kept as `/etc/directory-services-portal/nginx-site.previous`). When
+  nginx refuses the new site, the previous one is put back and **`install.sh` ends with an
+  error**, where it used to report success and leave a site nginx could not load. An option it
+  does not know is refused, not ignored. On an upgrade, `--start` stops the API, archives its
+  data to `/var/backups/directory-services-portal` and keeps the previous jar next to the new one.
+- **Helm chart.** A values key the chart does not know (a misspelling such as
+  `networkPolicy.enable`, or a key from another chart version) now fails `helm install` and
+  `helm upgrade` with *Additional property ... is not allowed*: run `helm template` with your
+  values file before upgrading. `api.javaOpts` has the new default above. Readiness is always
+  asked on the port that serves users. With more than one replica, pods are spread over nodes
+  where possible, and the web tier gets a PodDisruptionBudget; with several API replicas run at
+  least two web replicas (`web.replicaCount`), since every request passes through the web tier.
+  nginx's temporary files are limited to 1Gi a pod (`web.tmpSizeLimit`). The restart annotations
+  for a chart-generated proxy secret or secrets key describe the value that is stored from the
+  first install on, so the first upgrade after an install no longer restarts the pods for that
+  reason alone.
+- **Web tier.** Responses are compressed for clients that reach nginx through a proxy or load
+  balancer speaking HTTP/1.0 or adding `Via` (they got them uncompressed, three to eleven times
+  larger in our measurements), and a slow download buffers at most 8 MB on disk a request
+  instead of up to 1 GB, nginx's default.
+- **Releases** (this repository's administrators): the images of a release tag are published
+  under the version's tags only once the `release` job is approved, a version that is already
+  released is not replaced, and two optional repository variables are new. See
+  [Releases](#releases).
+
 ### Upgrade notes: webhook backlog, governance console, abandoned searches and editors
 
 One optional setting is new: `WEBHOOK_MAX_AGE` (Helm `integrations.webhooks.maxAge`, default
@@ -419,12 +472,16 @@ administrator sets it, and stored definitions and requests are read as before. W
 ## Releases
 
 Cut a release by pushing a tag: `git tag v1.2.3 && git push origin v1.2.3`. The CI `image` job
-then tests and publishes the images (`ghcr.io/winllc/directory-services-portal-api|web:1.2.3`)
-packages the Helm chart (`deploy/helm/directory-services-portal`, version and appVersion set to the
-release) and pushes it to `oci://ghcr.io/winllc/charts`, and builds the customer bundle from
-exactly those images with
+then builds and tests the images (the API jar is stamped with the version, which `/api/info`
+reports and the smoke test checks), packages the Helm chart
+(`deploy/helm/directory-services-portal`, version and appVersion set to the release) and builds
+the customer bundle from exactly those images with
 `scripts/release-bundle.sh --chart <chart.tgz> <version> <api-image> <web-image>` (runnable
-locally too):
+locally too). It pushes the images under a candidate tag only
+(`candidate-<version>-<run>-<attempt>`), which no package or chart refers to. The `release` job,
+once approved, gives those same images, by digest, the tags customers pull
+(`ghcr.io/winllc/directory-services-portal-api|web:1.2.3`, and `1.2` unless the version has a
+`-suffix`), and pushes the chart to `oci://ghcr.io/winllc/charts`:
 
 | File | |
 |---|---|
@@ -433,18 +490,36 @@ locally too):
 | `directory-services-portal-<version>.tgz` | the Helm chart (also pushed to `oci://ghcr.io/winllc/charts/directory-services-portal`) |
 | `sbom-directory-services-portal-api.spdx.json`, `sbom-...-web.spdx.json` | SPDX SBOMs of the images (syft) |
 | `SHA256SUMS` | checksums of the files above |
-| `SHA256SUMS.asc` | GPG detached signature of `SHA256SUMS` (when a signing key is configured) |
+| `SHA256SUMS.asc` | GPG detached signature of `SHA256SUMS` (when a signing key is configured; `RELEASE_REQUIRE_GPG` makes it mandatory) |
 
 **Releases are delivered from the S3 bucket**, not from GitHub Releases: nothing is attached to a
 GitHub Release, whose own "Source code" archives are not an installable package. On a release tag the
 `image` job first checks that `RELEASE_S3_BUCKET` and the AWS role (or, until it exists, the access
-keys) below are set, and fails before anything is built or published if they aren't. It builds,
-tests and publishes the images and builds the bundle; the **`release` job** then, in the GitHub
-environment `release`, pushes the chart, signs the images and chart (cosign), signs `SHA256SUMS`
-(GPG) and uploads the bundle with short-lived credentials from an IAM role assumed through GitHub
-OIDC. Only that job gets `id-token: write`, and only on a release tag: pull requests never reach it. Customers get the files from the bucket, for
-example through a presigned link (`aws s3 presign`, valid for up to 7 days) or a download site in front
-of it.
+keys) below are set, and fails before anything is built or published if they aren't. It builds
+and tests the images, pushes them as candidates and builds the bundle; the **`release` job** then,
+in the GitHub environment `release`, checks that the version is not released already, tags the
+images, pushes the chart, signs the images and chart (cosign, by digest), checks those signatures
+the way a customer would, signs `SHA256SUMS` (GPG) and uploads the bundle with short-lived
+credentials from an IAM role assumed through GitHub OIDC. Only that job gets `id-token: write`,
+and only on a release tag: pull requests never reach it (they rehearse the tagging against a
+registry on the runner). Customers get the files from the bucket, for example through a presigned
+link (`aws s3 presign`, valid for up to 7 days) or a download site in front of it.
+
+**A released version is one set of files.** Building a tag again (all jobs re-run, or the tag
+moved and pushed again) makes other images and another bundle, and the `release` job refuses to
+put them in place of what customers may already have: it compares the registry's `<version>` tags
+with the digests it was handed, and the bucket's `SHA256SUMS` with its own. Re-running the
+`release` job alone after a failure further on is the same build and goes through. To replace a
+release on purpose, set the repository variable `RELEASE_ALLOW_REPLACE` to exactly that version
+for the run, and remove it afterwards; the run says so in a warning. The better fix for a bad
+release is a new version.
+
+**Who can release.** A release starts from any `v*` tag anyone with write access pushes, and is
+published when the `release` environment lets its job run. Nothing in this repository restricts
+either, so set both up in GitHub (Settings): a tag ruleset for `v*` that limits who may create,
+move or delete those tags, and required reviewers on the `release` environment (step 3 below).
+Until reviewers are set, the candidate images of every tag are tagged and uploaded without
+anyone approving.
 
 The files are uploaded to `s3://<bucket>/directory-services-portal/<version>/`, and for versions
 without a `-suffix` `directory-services-portal/latest.txt` is set to the version. They are also
@@ -464,6 +539,8 @@ Settings > Environments):
 | variable | `RELEASE_S3_ENDPOINT` | repository | S3 endpoint URL for Cloudflare R2 / MinIO (empty for AWS) |
 | secret | `RELEASE_GPG_PRIVATE_KEY` | environment `release` | ASCII-armored private signing key |
 | secret | `RELEASE_GPG_PASSPHRASE` | environment `release` | its passphrase (if any) |
+| variable | `RELEASE_REQUIRE_GPG` | repository | `true`: a release without the signing key fails before anything is tagged or uploaded. Set it once the key exists; unset, a missing key is a warning and `SHA256SUMS.asc` is not made |
+| variable | `RELEASE_ALLOW_REPLACE` | repository | normally unset; a version, to let that one release be replaced (above) |
 | secret | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | repository | **fallback only**, while `AWS_RELEASE_ROLE_ARN` is unset (R2 and MinIO, which have no IAM roles, keep using them); both jobs warn |
 
 The variables stay at repository level because the `image` job checks them before anything is
@@ -491,9 +568,16 @@ administrator sets up once:
 
    ```json
    {"Version": "2012-10-17", "Statement": [
-     {"Effect": "Allow", "Action": ["s3:PutObject"], "Resource": "arn:aws:s3:::<bucket>/directory-services-portal/*"}
+     {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": "arn:aws:s3:::<bucket>/directory-services-portal/*"},
+     {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::<bucket>",
+      "Condition": {"StringLike": {"s3:prefix": "directory-services-portal/*"}}}
    ]}
    ```
+
+   `s3:GetObject` and `s3:ListBucket` are for the check that a version is not uploaded already
+   (with `ListBucket`, S3 answers "not found" for a new version instead of "forbidden"). A role
+   that may only write still releases: the job warns that it could not ask the bucket, and relies
+   on the registry's tags.
 
    A job in an environment gets `sub` = `repo:<owner>/<repo>:environment:<name>`, so the role can
    be assumed by the `release` environment of this repository only; step 3 limits that
@@ -518,20 +602,30 @@ API jar's Java libraries with Trivy (`--severity HIGH,CRITICAL --ignore-unfixed`
 with their reason and a review date, go in `.trivyignore`). The library scan and the npm audit
 also run every Monday (`.github/workflows/dependencies.yml`), so an advisory against a library
 that hasn't changed fails a run without waiting for the next pull request; GitHub e-mails a failed
-scheduled run to whoever last changed that workflow's schedule line. On a release tag, both images (by digest) and the chart are signed with
+scheduled run to whoever last changed that workflow's schedule line. Advisories against
+development-only npm packages (the test and build tools, which are not in what ships) do not fail
+a build; the Monday run lists them in its summary and warns on high and critical ones. The build's
+own inputs are pinned as well: the Maven wrapper checks the SHA-256 of the Maven it downloads
+(`backend/.mvn/wrapper/maven-wrapper.properties`), and the one repository besides Maven Central
+(Shibboleth's, for OpenSAML) is asked after Central and only for the `org.opensaml` and
+`net.shibboleth` groups (`backend/.mvn/repository-filters/`), so it cannot supply any other
+library. On a release tag, both images (by digest) and the chart are signed with
 cosign (keyless, GitHub OIDC), and each image gets its SPDX SBOM as an attestation. Verify an image
 with:
 
 ```bash
 cosign verify ghcr.io/winllc/directory-services-portal-api@<digest> \
-  --certificate-identity-regexp 'https://github.com/winllc/directory-services-portal/.github/workflows/.*' \
+  --certificate-identity-regexp '^https://github\.com/winllc/directory-services-portal/\.github/workflows/ci\.yml@refs/tags/v[0-9]' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 cosign verify-attestation --type spdxjson ghcr.io/winllc/directory-services-portal-api@<digest> \
-  --certificate-identity-regexp 'https://github.com/winllc/directory-services-portal/.github/workflows/.*' \
+  --certificate-identity-regexp '^https://github\.com/winllc/directory-services-portal/\.github/workflows/ci\.yml@refs/tags/v[0-9]' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-(and the same for `-web` and `ghcr.io/winllc/charts/directory-services-portal@<digest>`).
+(and the same for `-web` and `ghcr.io/winllc/charts/directory-services-portal@<digest>`). The
+identity names the release workflow at a release tag: a looser pattern (any workflow of this
+repository) would also accept something signed from a branch. The `release` job runs these checks
+itself after signing and reports the result in its summary.
 
 A customer verifies a download (with the ENS release signing key imported) before unpacking:
 
@@ -1242,7 +1336,7 @@ error on its own; the dashboard's other charts are unaffected.
   10,000 of one entry (a group with thousands of members, split by its members); the rest are
   counted under "Other" and the chart says so. What the charts of one request keep in memory
   while a directory is read is limited too: a quarter of the heap shared by the chart threads
-  (72 MB with the packaged heap), or `METRICS_JOB_MEMORY_MB`. A chart that would pass it fails
+  (58 MB with the packaged heap), or `METRICS_JOB_MEMORY_MB`. A chart that would pass it fails
   with "This chart has more distinct values than one request may keep in memory" and the
   others finish. Charts that differ only in how many values they show, their order, or whether
   entries without a value are shown are counted once.
@@ -2523,9 +2617,10 @@ docker run -d --name dsp-api -p 3001:3001 -v dsp-data:/data -v dsp-license:/var/
   directory-services-portal-api:0.1.0
 # then upload the license on the license screen, or copy it into the volume:
 docker exec -i dsp-api sh -c 'cat > /var/lib/ens/directory-portal/license.lic' < acme.lic
-# JAVA_OPTS defaults to -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError: a JVM out of heap
-# stops (exit code 3) so that --restart, Compose or Kubernetes starts it again. If you set
-# JAVA_OPTS yourself, keep -XX:+ExitOnOutOfMemoryError in it.
+# JAVA_OPTS defaults to -XX:+UseG1GC -XX:MaxRAMPercentage=60.0 -XX:+ExitOnOutOfMemoryError:
+# the G1 collector, a heap of 60% of the container's memory limit (the JVM uses another 350 to
+# 460 MB outside it), and a JVM out of heap stops (exit code 3) so that --restart, Compose or
+# Kubernetes starts it again. If you set JAVA_OPTS yourself, repeat what you keep.
 ```
 
 ### Building deployment packages

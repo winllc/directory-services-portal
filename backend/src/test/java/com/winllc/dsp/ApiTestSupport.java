@@ -47,32 +47,50 @@ abstract class ApiTestSupport {
   /** The ENS_AUDIT_FILE output of the test context (checked for secrets). */
   static final java.nio.file.Path AUDIT_FILE = java.nio.file.Path.of(tempDir(), "ens", "audit.jsonl");
 
+  @Autowired com.winllc.dsp.service.LoginThrottle loginThrottle;
   @Autowired com.winllc.dsp.audit.AuditLog auditForOutput;
 
   /**
    * The ENS_AUDIT_FILE output so far, once the events stored are written to it: the outputs are
-   * written on a thread of their own (AUD-09).
+   * written on a thread of their own (AUD-09). Every test context of the JVM writes to this one
+   * file, so this is for checks that something is absent (a secret): for a check that an event
+   * is there, use {@link #auditOutputOfThisTest()}, which an earlier test cannot satisfy.
    */
   String auditOutput() throws java.io.IOException {
     org.assertj.core.api.Assertions.assertThat(auditForOutput.flushOutputs(java.time.Duration.ofSeconds(10))).as("audit outputs written").isTrue();
     return java.nio.file.Files.readString(AUDIT_FILE);
   }
 
+  /** The size of {@link #AUDIT_FILE} when this test began, the events of earlier tests written. */
+  private long auditOutputBefore;
+
+  /** What this test has written to the ENS_AUDIT_FILE output (P2-TEST-03). */
+  String auditOutputOfThisTest() throws java.io.IOException {
+    org.assertj.core.api.Assertions.assertThat(auditForOutput.flushOutputs(java.time.Duration.ofSeconds(10))).as("audit outputs written").isTrue();
+    byte[] all = java.nio.file.Files.readAllBytes(AUDIT_FILE);
+    int from = (int) Math.min(auditOutputBefore, all.length);
+    return new String(all, from, all.length - from, java.nio.charset.StandardCharsets.UTF_8);
+  }
+
   @Autowired com.winllc.dsp.audit.AuditProperties auditProperties;
 
   /**
    * The audit outputs are appenders on the JVM-wide {@code ens.audit} logger, set up by each
-   * application context as it starts. A context of another test class started after this one
-   * (ManagementPortTest, with no audit file) leaves the logger without {@link #AUDIT_FILE}: set this
-   * context's outputs up again when that happened.
+   * application context as it starts. Any application started or stopped in this JVM after this
+   * context (a test class with other audit settings such as ManagementPortTest, with no audit
+   * file; the demo server A11yDemoServerTest starts and closes) leaves the logger without
+   * {@link #AUDIT_FILE}: set this context's outputs up again when that happened. Then note where
+   * the file ends, for {@link #auditOutputOfThisTest()}.
    */
   @BeforeEach
-  void auditOutputsOfThisContext() {
+  void auditOutputsOfThisContext() throws IOException {
     if (org.slf4j.LoggerFactory.getILoggerFactory() instanceof ch.qos.logback.classic.LoggerContext ctx
         && !(ctx.getLogger(com.winllc.dsp.audit.AuditLog.LOGGER).getAppender("ENS_AUDIT_FILE") instanceof ch.qos.logback.core.FileAppender<?> file
             && AUDIT_FILE.toAbsolutePath().toString().equals(file.getFile()))) {
       new com.winllc.dsp.audit.AuditOutputs(auditProperties);
     }
+    auditForOutput.flushOutputs(java.time.Duration.ofSeconds(10));
+    auditOutputBefore = Files.exists(AUDIT_FILE) ? Files.size(AUDIT_FILE) : 0;
   }
 
   @Autowired MockMvc mvc;
@@ -147,6 +165,11 @@ abstract class ApiTestSupport {
   @BeforeEach
   void resetState() throws IOException {
     TestLicensing.use(TestLicenses.full());
+    // Failed sign-ins counted by an earlier test (of any class that shares this context) are not
+    // this test's: AuditLogTest locks carol out on purpose, and with the classes in alphabetical
+    // order ConcurrentEditsTest then could not sign her in (P2-TEST-03). A window of -1 ms has
+    // passed for every count.
+    loginThrottle.sweep(-1);
     embedded.reset();
     // Lists kept from before the reset are of another directory.
     entryLists.clear();

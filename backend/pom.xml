@@ -41,6 +41,15 @@
     <!-- Guava, which OpenSAML pulls in for SAML sign-in at 33.0.0-jre: Trivy CVE-2026-102554 (HIGH), fixed in
          33.7.2. Remove once OpenSAML depends on it or newer. -->
     <guava.version>33.7.2-jre</guava.version>
+    <!-- Test classes run in one fixed order on every machine, so that a failure that depends on
+         the order shows everywhere and reproduces (the default is the file system's order).
+         Another order: -Dsurefire.runOrder=random prints its seed; the weekly "Test order"
+         workflow runs that (P2-TEST-03). -->
+    <surefire.runOrder>alphabetical</surefire.runOrder>
+    <!-- What a build that is not a release calls itself (P2-INF-06). -->
+    <release.version>0.0.0-dev</release.version>
+    <!-- An ISO-8601 instant in UTC, as the build-info goal reads it. -->
+    <maven.build.timestamp.format>yyyy-MM-dd'T'HH:mm:ss'Z'</maven.build.timestamp.format>
   </properties>
 
   <dependencyManagement>
@@ -179,8 +188,22 @@
   </dependencies>
 
   <!-- OpenSAML, which Spring Security's SAML 2.0 support is built on, is published only to the
-       Shibboleth project's repository (as Spring Security's own documentation sets up). -->
+       Shibboleth project's repository (as Spring Security's own documentation sets up).
+       Maven Central is declared first on purpose: Maven asks repositories in this order, so the
+       Shibboleth host is asked only for what Central does not have, and cannot answer for any
+       other library. Where Maven can apply it (3.9.2 and later, which the wrapper is), that host
+       is further limited to its own groups by .mvn/repository-filters (see .mvn/maven.config). -->
   <repositories>
+    <repository>
+      <id>central</id>
+      <url>https://repo.maven.apache.org/maven2</url>
+      <releases>
+        <enabled>true</enabled>
+      </releases>
+      <snapshots>
+        <enabled>false</enabled>
+      </snapshots>
+    </repository>
     <repository>
       <id>shibboleth-releases</id>
       <url>https://build.shibboleth.net/maven/releases/</url>
@@ -206,6 +229,21 @@
             <goals>
               <goal>build-info</goal>
             </goals>
+            <configuration>
+              <!-- When the build ran, said outright: the goal's default is
+                   project.build.outputTimestamp, which newer Maven versions (the wrapper's 3.10
+                   among them) set to 1980-02-01 for reproducible archives. A jar built that way
+                   had a release date of 1980, and every perpetual license's maintenance covered
+                   it. -->
+              <time>${maven.build.timestamp}</time>
+              <!-- The version the running API reports (/api/info) and writes into every audit
+                   event: the release's, given by the build (-Drelease.version=1.2.3; the image
+                   and package builds pass the tag's version). The goal has no parameter for it;
+                   an additional property of the same name replaces the project's version. -->
+              <additionalProperties>
+                <version>${release.version}</version>
+              </additionalProperties>
+            </configuration>
           </execution>
         </executions>
       </plugin>

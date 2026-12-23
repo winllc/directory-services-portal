@@ -57,7 +57,7 @@ class LicenseClockApiTest extends ApiTestSupport {
     assertThat(Instant.parse(Files.readString(RECORDED).trim())).isBefore(Instant.now().plusSeconds(1));
     assertThat(body(admin.get("/api/license")).get("details").has("clock")).isFalse();
 
-    String audit = auditOutput();
+    String audit = auditOutputOfThisTest();
     assertThat(audit).contains("\"action\":\"license.clock-reset\"").contains(ahead.toString());
 
     // Nothing left to reset.

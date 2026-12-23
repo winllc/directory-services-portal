@@ -234,7 +234,7 @@ class EntryExpiryTest extends ApiTestSupport {
     Mailer.Sent sent = mailer.recent().get(0);
     assertThat(sent.to()).containsExactly("carol@example.com");
     assertThat(sent.subject()).contains("in 3 days");
-    assertThat(auditOutput()).contains("\"action\":\"entry.expiring\"");
+    assertThat(auditOutputOfThisTest()).contains("\"action\":\"entry.expiring\"");
     // Ten days away: not yet.
     setAlice(TODAY.plusDays(10).toString());
     assertThat(expiry.run().notified()).isZero();
@@ -265,7 +265,7 @@ class EntryExpiryTest extends ApiTestSupport {
     assertThat(body(ok).get("endDate").asString()).isEqualTo(TODAY.plusDays(30).toString());
     JsonNode entry = body(admin.get("/api/directories/def-staff/entry" + q(ALICE)));
     assertThat(entry.toString()).contains(TODAY.plusDays(30).toString());
-    assertThat(auditOutput()).contains("\"via\":\"sponsor-renewal\"");
+    assertThat(auditOutputOfThisTest()).contains("\"via\":\"sponsor-renewal\"");
     // Thirty days away now: no notice.
     mailer.clear();
     assertThat(expiry.run().notified()).isZero();

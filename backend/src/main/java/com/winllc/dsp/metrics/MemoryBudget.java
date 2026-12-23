@@ -37,8 +37,8 @@ final class MemoryBudget {
 
   /**
    * The limit for one scan when none is configured: a quarter of the heap shared by the chart jobs
-   * that can run at once, and never less than {@link #MIN_BYTES}. With the packaged 1,152 MB heap
-   * and four chart threads that is 72 MB a job.
+   * that can run at once, and never less than {@link #MIN_BYTES}. With the packaged 922 MB heap
+   * (60% of the 1,536 MB limit) and four chart threads that is 58 MB a job.
    */
   static long defaultLimit(long maxHeapBytes, int concurrentJobs) {
     long share = maxHeapBytes / 4 / Math.max(1, concurrentJobs);

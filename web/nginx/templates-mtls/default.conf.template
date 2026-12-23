@@ -55,9 +55,14 @@ server {
     # Level 5 instead of nginx's 1: the app's main script is about a sixth smaller for a few
     # milliseconds more, once per release per browser (FE-18). text/javascript is how newer MIME
     # tables name .js files; Vary keeps a shared cache from giving gzip to a client without it.
+    # Also for requests that come through another proxy: nginx by default compresses nothing for
+    # an HTTP/1.0 request (what an nginx in front sends unless told otherwise) or for one with a
+    # Via header (load balancers, CDNs), so behind a TLS proxy everything went out uncompressed.
     gzip on;
     gzip_comp_level 5;
     gzip_vary on;
+    gzip_proxied any;
+    gzip_http_version 1.0;
     gzip_types text/css application/javascript text/javascript application/json image/svg+xml;
 
     # The client's address behind trusted proxies in front of this server (WEB_TRUSTED_PROXIES):
@@ -96,6 +101,12 @@ server {
         proxy_set_header X-Forwarded-Prefix "";
         proxy_set_header X-Forwarded-Port "";
         proxy_read_timeout 120s;
+        # What a client reads more slowly than the API writes it, nginx keeps in a temporary file,
+        # and in the containers /tmp is memory inside the web tier's limit. At most 8m of one
+        # answer is kept there (nginx's default is 1024m): nearly every answer still leaves the
+        # API at once, and of a larger one (a big export to a slow client) nginx reads the rest
+        # from the API as the client reads it.
+        proxy_max_temp_file_size 8m;
         # The security headers come from this server block; drop the API's copies so each is sent once.
         proxy_hide_header Content-Security-Policy;
         proxy_hide_header Content-Security-Policy-Report-Only;

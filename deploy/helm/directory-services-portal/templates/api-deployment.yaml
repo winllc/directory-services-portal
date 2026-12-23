@@ -416,7 +416,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $v.api.topologySpreadConstraints }}
+      {{- with include "dsp.spread" (dict "root" . "component" "api" "values" $v.api) }}
       topologySpreadConstraints:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}

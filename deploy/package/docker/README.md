@@ -215,7 +215,8 @@ API container (a compose override) and set `ENS_X509_CRL_DIR` to it.
 ```bash
 ./portal.sh status                # containers, health, URL
 ./portal.sh logs api              # follow the API log (audit events are raw JSON lines on it, logger ens.audit)
-./portal.sh backup                # portal-backup-<date>.tar.gz: configuration, audit log, analysis results
+./portal.sh backup [--stop]       # portal-backup-<date>.tar.gz: configuration, audit log, analysis results,
+                                  # and portal-backup-<date>.license.tar.gz: the license volume
 ./portal.sh restore <file>        # checks the archive first; the data is replaced only once it is all extracted
 ./portal.sh license <file.lic>    # install or replace the ENS license (or upload it on the license screen)
 ./portal.sh down                  # stop (data is kept in the portal-data volume)
@@ -226,6 +227,52 @@ log) is in the volume `directory-services-portal_portal-data` (Docker or Podman)
 in your LDAP server. With `ENS_AUDIT_FILE` set in `.env`, the rolling audit file is in the
 `ens-audit` volume (`/var/log/ens` in the container) for a log forwarder to read; Splunk HEC and
 syslog delivery are configured in `.env` too (see the main README, Audit logging).
+
+### Backups
+
+`./portal.sh backup [file]` writes two archives, both readable by the user who ran it only (they
+hold webhook signing secrets, token hashes and the audit trail): the data volume, and next to it
+`<file>.license.tar.gz` with the license volume, which holds this installation's id. A license is
+issued for that id, so a portal rebuilt on a new host needs the license archive as well as the
+data. Not in either: `.env` (keep a copy, with the secrets key it names), `certs/`, and, with
+`DSP_DATABASE_URL`, the shared database (back it up with `pg_dump`).
+
+- **A copy of a portal in use can fail.** `tar` reports a file that changed while it was read (the
+  audit log, typically), and such a copy is not kept as a backup: the command ends with an error
+  and no archive. `./portal.sh backup --stop` stops the API for the copy and starts it again, a
+  few seconds of downtime for one moment's state; use it for scheduled backups of a busy portal
+  and before an upgrade (`upgrade.sh` does).
+- **Restore.** `./portal.sh restore <file>` replaces the data volume. When the license archive is
+  next to the file it asks, separately, whether to replace the license volume too: say yes on a
+  new host, no when going back after an upgrade.
+
+### Container logs
+
+The API writes its log and, by default, every audit event to its output; the web tier writes one
+line per request. Where the engine would keep all of that without bound, the scripts
+(`install.sh`, `portal.sh`, `upgrade.sh`) limit it:
+
+| Engine and its log driver | What the scripts do |
+|---|---|
+| Docker with `json-file` (Docker's default) | add `docker-compose.logging.yml`: `LOG_MAX_FILES` files (default 5) of `LOG_MAX_SIZE` (default `50m`) per container |
+| Podman with `k8s-file` | add `docker-compose.logging.podman.yml`: one file of `LOG_MAX_SIZE` per container |
+| any other driver (`journald`, `local`, a remote one) | nothing: that driver has its own limits, and may be what ships your logs |
+
+`LOG_ROTATION=off` in `.env` leaves the engine's own settings in force. A change of these
+settings applies when the containers are next created (`./portal.sh up` after `./portal.sh down`).
+If you run the compose command yourself instead of `portal.sh`, name the file with `-f` after the
+others.
+
+Lines older than the rotation are gone from `./portal.sh logs`, audit events on the API's output
+included. If something reads the audit events from the container's output, it must keep up with
+the rotation; the audit file (`ENS_AUDIT_FILE`), Splunk and syslog outputs do not depend on it,
+and neither does the audit store. Before this package version the logs were not limited: a host
+that has run for a long time may hold large log files, which are removed when the containers are
+re-created by the upgrade.
+
+`./portal.sh down`, `restart` and an upgrade give the API 45 seconds to stop (requests in
+progress get up to 30 seconds to finish, then the API records that it stopped and closes its
+connections) and the web tier 40; before, the engine's 10 seconds applied.
 
 ## Upgrade
 
@@ -249,6 +296,14 @@ backup. With the shared database (`DSP_DATABASE_URL`) the configuration and lice
 the database, which the upgrade does not back up and the new version may update as it starts:
 back it up first (`pg_dump`). `upgrade.sh` warns about it, and asks before going on when run
 from a terminal.
+
+The backup is taken with the API stopped (`./portal.sh backup --stop`): the upgrade is about to
+replace it anyway, and a copy of a directory the API is writing to is either refused by `tar`
+("file changed as we read it") or not one moment's state. So the portal is down from the start of
+the copy until the new version is healthy, a little longer than the restart alone; `--no-backup`
+skips the copy. If the upgrade ends between the copy and the start of the new version (settings
+the compose files refuse, for one), `.env` is put back and the version that was running is started
+again.
 
 From a package before Podman support, the upgrade keeps what the portal publishes and where:
 earlier, `docker-compose.yml` published nothing and `docker-compose.publish.yml` published

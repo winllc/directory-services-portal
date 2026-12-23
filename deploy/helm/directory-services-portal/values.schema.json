@@ -41,7 +41,8 @@
         "automountServiceAccountToken": {
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "openshift": {
       "type": "object",
@@ -49,7 +50,8 @@
         "enabled": {
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "api": {
       "type": "object",
@@ -77,7 +79,8 @@
           },
           "required": [
             "repository"
-          ]
+          ],
+          "additionalProperties": false
         },
         "resources": {
           "type": "object"
@@ -127,7 +130,8 @@
             "failureThreshold": {
               "type": "integer"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "readinessProbe": {
           "type": "object",
@@ -147,7 +151,8 @@
             "failureThreshold": {
               "type": "integer"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "extraEnv": {
           "type": "array"
@@ -189,7 +194,8 @@
             "failureThreshold": {
               "type": "integer"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "service": {
           "type": "object",
@@ -200,7 +206,8 @@
             "annotations": {
               "type": "object"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "updateStrategy": {
           "type": "string",
@@ -219,7 +226,8 @@
                 "string"
               ]
             }
-          }
+          },
+          "additionalProperties": false
         },
         "preStopDelaySeconds": {
           "type": "integer",
@@ -228,8 +236,19 @@
         "terminationGracePeriodSeconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "trustedProxies": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9A-Fa-f.:]+(/[0-9]{1,3})?$",
+            "not": {
+              "pattern": "/0$"
+            }
+          }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "web": {
       "type": "object",
@@ -257,7 +276,8 @@
           },
           "required": [
             "repository"
-          ]
+          ],
+          "additionalProperties": false
         },
         "resources": {
           "type": "object"
@@ -307,7 +327,8 @@
             "failureThreshold": {
               "type": "integer"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "readinessProbe": {
           "type": "object",
@@ -327,7 +348,8 @@
             "failureThreshold": {
               "type": "integer"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "trustedProxies": {
           "type": "array",
@@ -370,8 +392,25 @@
         "terminationGracePeriodSeconds": {
           "type": "integer",
           "minimum": 1
+        },
+        "podDisruptionBudget": {
+          "type": "object",
+          "properties": {
+            "minAvailable": {
+              "type": [
+                "integer",
+                "string"
+              ]
+            }
+          },
+          "additionalProperties": false
+        },
+        "tmpSizeLimit": {
+          "type": "string",
+          "pattern": "^$|^[0-9]+(\\.[0-9]+)?(Ki|Mi|Gi|Ti|k|M|G|T)?$"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "persistence": {
       "type": "object",
@@ -400,7 +439,8 @@
             "annotations": {
               "type": "object"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "data": {
           "type": "object",
@@ -426,9 +466,11 @@
             "annotations": {
               "type": "object"
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "license": {
       "type": "object",
@@ -442,7 +484,8 @@
         "menuVisible": {
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "directory": {
       "type": "object",
@@ -454,7 +497,8 @@
             "memory"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "ldap": {
       "type": "object",
@@ -517,7 +561,8 @@
             "existingSecretKey": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "baseDn": {
           "type": "string"
@@ -565,11 +610,14 @@
                 "existingSecretKey": {
                   "type": "string"
                 }
-              }
+              },
+              "additionalProperties": false
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "admin": {
       "type": "object",
@@ -586,7 +634,8 @@
             "string"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "directories": {
       "type": "array",
@@ -641,7 +690,8 @@
               "existingSecretKey": {
                 "type": "string"
               }
-            }
+            },
+            "additionalProperties": false
           },
           "startTls": {
             "type": "boolean"
@@ -702,7 +752,8 @@
                   }
                 ]
               }
-            }
+            },
+            "additionalProperties": false
           },
           "x509": {
             "type": "boolean"
@@ -716,7 +767,8 @@
           "ssoUserFilter": {
             "type": "string"
           }
-        }
+        },
+        "additionalProperties": false
       }
     },
     "server": {
@@ -763,7 +815,8 @@
             "background": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "maxHttpRequestHeaderSize": {
           "type": "string"
@@ -780,7 +833,8 @@
             "text": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "session": {
           "type": "object",
@@ -801,7 +855,8 @@
               "type": "integer",
               "minimum": 0
             }
-          }
+          },
+          "additionalProperties": false
         },
         "groupRefreshInterval": {
           "type": "string",
@@ -822,12 +877,14 @@
               "type": "integer",
               "minimum": 0
             }
-          }
+          },
+          "additionalProperties": false
         },
         "publicUrl": {
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "metrics": {
       "type": "object",
@@ -864,7 +921,8 @@
             "labels": {
               "type": "object"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "allowFrom": {
           "type": "array",
@@ -872,7 +930,8 @@
             "type": "object"
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "analysis": {
       "type": "object",
@@ -880,7 +939,8 @@
         "maxIssues": {
           "type": "integer"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "jobs": {
       "type": "object",
@@ -897,7 +957,8 @@
         "retainMinutes": {
           "type": "integer"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "audit": {
       "type": "object",
@@ -947,9 +1008,11 @@
                 "annotations": {
                   "type": "object"
                 }
-              }
+              },
+              "additionalProperties": false
             }
-          }
+          },
+          "additionalProperties": false
         },
         "retentionDays": {
           "type": "integer"
@@ -972,7 +1035,8 @@
                 "existingSecretKey": {
                   "type": "string"
                 }
-              }
+              },
+              "additionalProperties": false
             },
             "index": {
               "type": "string"
@@ -983,7 +1047,8 @@
             "insecure": {
               "type": "boolean"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "syslog": {
           "type": "object",
@@ -1008,9 +1073,11 @@
             "facility": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "x509": {
       "type": "object",
@@ -1036,7 +1103,8 @@
             "existingSecretKey": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "trustedCa": {
           "type": "object",
@@ -1050,7 +1118,8 @@
             "existingSecretKey": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "checkRevocation": {
           "type": "boolean"
@@ -1096,7 +1165,10 @@
             },
             "allowedHosts": {
               "description": "ENS_X509_REVOCATION_ALLOWED_HOSTS: hosts of certificates' OCSP responders and CRL distribution points that may be loopback addresses.",
-              "type": ["array", "string"]
+              "type": [
+                "array",
+                "string"
+              ]
             },
             "fail": {
               "description": "ENS_X509_REVOCATION_FAIL. Empty: open while mode is empty, closed once mode is set.",
@@ -1125,9 +1197,11 @@
                     "type": "string"
                   }
                 }
-              }
+              },
+              "additionalProperties": false
             }
-          }
+          },
+          "additionalProperties": false
         },
         "allowedIssuers": {
           "type": [
@@ -1135,7 +1209,8 @@
             "string"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "tls": {
       "type": "object",
@@ -1158,7 +1233,8 @@
         "httpsPortSuffix": {
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "service": {
       "type": "object",
@@ -1194,7 +1270,8 @@
             "Local"
           ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "ingress": {
       "type": "object",
@@ -1227,10 +1304,12 @@
                     "pathType": {
                       "type": "string"
                     }
-                  }
+                  },
+                  "additionalProperties": false
                 }
               }
-            }
+            },
+            "additionalProperties": false
           }
         },
         "tls": {
@@ -1247,10 +1326,12 @@
                   "type": "string"
                 }
               }
-            }
+            },
+            "additionalProperties": false
           }
         }
-      }
+      },
+      "additionalProperties": false
     },
     "route": {
       "type": "object",
@@ -1295,9 +1376,11 @@
             "destinationCACertificate": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "networkPolicy": {
       "type": "object",
@@ -1329,7 +1412,8 @@
                     "type": "string"
                   }
                 }
-              }
+              },
+              "additionalProperties": false
             },
             "audit": {
               "type": "object",
@@ -1346,7 +1430,8 @@
                     "type": "string"
                   }
                 }
-              }
+              },
+              "additionalProperties": false
             },
             "extra": {
               "type": "array"
@@ -1366,7 +1451,8 @@
                     "type": "string"
                   }
                 }
-              }
+              },
+              "additionalProperties": false
             },
             "sso": {
               "type": "object",
@@ -1383,7 +1469,8 @@
                     "type": "string"
                   }
                 }
-              }
+              },
+              "additionalProperties": false
             },
             "webhooks": {
               "type": "object",
@@ -1400,11 +1487,14 @@
                     "type": "string"
                   }
                 }
-              }
+              },
+              "additionalProperties": false
             }
-          }
+          },
+          "additionalProperties": false
         }
-      }
+      },
+      "additionalProperties": false
     },
     "tests": {
       "type": "object",
@@ -1412,7 +1502,8 @@
         "enabled": {
           "type": "boolean"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "logFormat": {
       "type": "string",
@@ -1442,7 +1533,8 @@
             "existingSecretKey": {
               "type": "string"
             }
-          }
+          },
+          "additionalProperties": false
         },
         "poolSize": {
           "type": "integer",
@@ -1452,9 +1544,13 @@
           "type": "string"
         },
         "statementTimeout": {
-          "type": ["string", "integer"]
+          "type": [
+            "string",
+            "integer"
+          ]
         }
-      }
+      },
+      "additionalProperties": false
     },
     "sso": {
       "type": "object",
@@ -1502,7 +1598,8 @@
                 "existingSecretKey": {
                   "type": "string"
                 }
-              }
+              },
+              "additionalProperties": false
             },
             "adminGroups": {
               "type": "array",
@@ -1510,7 +1607,8 @@
                 "type": "string"
               }
             }
-          }
+          },
+          "additionalProperties": false
         },
         "saml": {
           "type": "object",
@@ -1570,14 +1668,17 @@
                 "privateKeyKey": {
                   "type": "string"
                 }
-              }
+              },
+              "additionalProperties": false
             }
-          }
+          },
+          "additionalProperties": false
         },
         "idpAdminSessionLifetime": {
           "type": "string"
         }
-      }
+      },
+      "additionalProperties": false
     },
     "integrations": {
       "type": "object",
@@ -1705,5 +1806,6 @@
         }
       }
     }
-  }
+  },
+  "additionalProperties": false
 }

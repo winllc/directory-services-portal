@@ -1,0 +1,29 @@
+# Log rotation for the Directory Services Portal @VERSION@ containers with Docker. The API writes
+# its log and (by default) every audit event to its output, and the web tier one line per
+# request. Docker's json-file log driver keeps all of it, in one file per container that grows
+# until the disk is full, unless it is given a size.
+#
+# portal.sh, install.sh and upgrade.sh add this file by themselves when Docker's log driver is
+# json-file, and never for another driver (journald, local, a remote one), which has its own
+# limits and may be what ships your logs. With Podman they add docker-compose.logging.podman.yml
+# instead. LOG_ROTATION=off in .env leaves both out. Sizes come from .env: LOG_MAX_SIZE
+# (default 50m) per file, LOG_MAX_FILES (default 5) files per container. If you run
+# "docker compose" yourself, name this file with -f after the others.
+#
+# Audit events on the API's output are subject to this rotation like every other line: a log
+# shipper must keep up with it, or read the audit file output instead (ENS_AUDIT_FILE, which
+# rolls by day and size and is kept ENS_AUDIT_FILE_KEEP days). The audit store itself is not
+# affected.
+services:
+  api:
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-50m}"
+        max-file: "${LOG_MAX_FILES:-5}"
+  web:
+    logging:
+      driver: json-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-50m}"
+        max-file: "${LOG_MAX_FILES:-5}"

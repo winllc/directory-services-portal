@@ -14,7 +14,8 @@ import org.springframework.web.bind.annotation.RestController;
 
 @RestController
 public class InfoController {
-  public static final String VERSION = "0.1.0";
+  /** The build's version (the release's; "0.0.0-dev" from a build that is not one): the same value every audit event carries. */
+  private final String version;
 
   private final Directories directories;
   private final PortalProperties props;
@@ -32,7 +33,10 @@ public class InfoController {
   static final java.time.Duration REACH_WAIT = java.time.Duration.ofSeconds(2);
 
   public InfoController(Directories directories, PortalProperties props, X509AuthService x509, ConsentService consent,
-      com.winllc.dsp.sso.SsoSecurity sso, DirectoryReachability reachability) {
+      com.winllc.dsp.sso.SsoSecurity sso, DirectoryReachability reachability,
+      org.springframework.beans.factory.ObjectProvider<org.springframework.boot.info.BuildProperties> build) {
+    org.springframework.boot.info.BuildProperties b = build.getIfAvailable();
+    this.version = b != null && b.getVersion() != null ? b.getVersion() : "dev";
     this.sso = sso;
     this.reachability = reachability;
     this.directories = directories;
@@ -78,6 +82,6 @@ public class InfoController {
     ServerInfo.Consent notice = consent.enabled() ? new ServerInfo.Consent(consent.title(), consent.text()) : null;
     // Shared with the readiness check: one ping at a time, reused for REACH_TTL after it finishes.
     DirectoryReachability.Result r = reachability.check(primary, REACH_WAIT, REACH_TTL, REACH_TTL);
-    return new ServerInfo(mode, url, baseDn, r.up(), admin ? r.error() : null, VERSION, auth, hint, banner, notice);
+    return new ServerInfo(mode, url, baseDn, r.up(), admin ? r.error() : null, version, auth, hint, banner, notice);
   }
 }

@@ -172,10 +172,12 @@ class AuditGroupCommitTest {
 
   @Test
   void aBlockedOutputHoldsNothingUp() throws Exception {
+    CountDownLatch taken = new CountDownLatch(1);
     CountDownLatch blocked = new CountDownLatch(1);
     List<String> written = new CopyOnWriteArrayList<>();
     AtomicInteger dropped = new AtomicInteger();
     AuditEmitter outputs = new AuditEmitter(line -> {
+      taken.countDown();
       try {
         blocked.await(30, TimeUnit.SECONDS);
       } catch (InterruptedException e) {
@@ -185,7 +187,12 @@ class AuditGroupCommitTest {
     }, dropped::incrementAndGet, 50);
     FileAuditStore store = new FileAuditStore(dir);
     long start = System.nanoTime();
-    for (int i = 1; i <= 60; i++) store.append(event(i), s -> outputs.submit(s.line()));
+    store.append(event(1), s -> outputs.submit(s.line()));
+    // The first line is with the blocked output before the rest arrive: the counts below are then
+    // exact, however fast the appends are (on a memory-backed temp directory the other 59 could
+    // be queued before the output's thread had taken the first, and 10 were dropped; P2-TEST-06).
+    assertThat(taken.await(10, TimeUnit.SECONDS)).as("the output took the first line").isTrue();
+    for (int i = 2; i <= 60; i++) store.append(event(i), s -> outputs.submit(s.line()));
     long millis = (System.nanoTime() - start) / 1_000_000;
     assertThat(millis).as("60 appends with stdout blocked").isLessThan(5_000);
     assertThat(store.headSeq()).isEqualTo(60);

@@ -7,7 +7,9 @@
 #
 # For Docker Compose v2 and podman-compose 1.0.6+. docker-compose.mtls.yml adds HTTPS (HTTPS_PORT).
 # docker-compose.no-publish.yml, used instead of this file, is the same without the published
-# port (for a reverse proxy on the compose network).
+# port (for a reverse proxy on the compose network). docker-compose.logging.yml and, for
+# Podman, docker-compose.logging.podman.yml (added by the scripts where the engine would keep
+# the containers' logs without bound) rotate the logs.
 # The project name is COMPOSE_PROJECT_NAME in .env (no top-level "name:": docker-compose v1
 # rejects it).
 
@@ -24,6 +26,10 @@ services:
     tmpfs:
       - /tmp
     mem_limit: ${API_MEMORY_LIMIT:-1536m}
+    # Time to stop before the engine kills the container (its default is 10 s): the API lets
+    # requests in progress finish for up to 30 s, then writes the system.stopped audit event and
+    # closes its connections.
+    stop_grace_period: 45s
     environment:
       # Fixed by the container layout; everything else comes from .env.
       DATA_DIR: /data
@@ -60,6 +66,8 @@ services:
       - /opt/app-root/etc/dsp.d
       - /var/log/nginx
     mem_limit: ${WEB_MEMORY_LIMIT:-256m}
+    # nginx finishes the requests in progress when it is told to stop.
+    stop_grace_period: 40s
     depends_on:
       - api
     environment:

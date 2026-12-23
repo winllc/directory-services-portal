@@ -54,6 +54,16 @@
 # Docker and Podman alike (podman-compose works with the same commands): every image is built
 # here (on fully qualified Red Hat UBI 9 bases), and the bind mount carries :Z for SELinux hosts,
 # which Docker without SELinux ignores.
+# Container logs. The API writes its log and (by default) every audit event to its output and
+# the web tier one line per request; the file log driver keeps all of it unless it is given a
+# size. Each service below keeps one log file of at most LOG_MAX_SIZE (default 100m); older lines
+# are gone from "docker compose logs". Only the size is set: it is the one option Docker's
+# json-file driver and Podman's (where json-file is its k8s-file driver) both document.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "${LOG_MAX_SIZE:-100m}"
+
 services:
   # Copies ./license/license.lic (if present) into the demo-license volume when it has no license
   # yet, then exits. Runs from the API image, which owns the volume's directory.
@@ -89,6 +99,11 @@ services:
     tmpfs:
       - /tmp
     mem_limit: ${API_MEMORY_LIMIT:-1536m}
+    logging: *logging
+    # Time to stop before the engine kills the container (its default is 10 s): the API lets
+    # requests in progress finish for up to 30 s, then writes the system.stopped audit event and
+    # closes its connections.
+    stop_grace_period: 45s
     depends_on:
       license-init:
         condition: service_completed_successfully
@@ -129,6 +144,9 @@ services:
       - /opt/app-root/etc/dsp.d
       - /var/log/nginx
     mem_limit: ${WEB_MEMORY_LIMIT:-256m}
+    logging: *logging
+    # nginx finishes the requests in progress when it is told to stop.
+    stop_grace_period: 40s
     depends_on:
       - api
     environment:

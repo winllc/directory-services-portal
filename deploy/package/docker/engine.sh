@@ -13,7 +13,9 @@
 #
 # Sets ENGINE (docker or podman), ENGINE_ROOTLESS (true or false) and COMPOSE (the compose
 # command, an array), and says which (unless ENGINE_QUIET is set); compose() runs the compose
-# command with this deployment's files and project name.
+# command with this deployment's files and project name, and with the log rotation file
+# (docker-compose.logging.yml, for Podman docker-compose.logging.podman.yml) where the engine
+# would otherwise keep the containers' logs without bound.
 
 engine_warn() { printf '\033[33mWarning:\033[0m %s\n' "$*" >&2; }
 
@@ -103,6 +105,34 @@ engine_select() { # engine_select [ENGINE]: ENGINE from --engine, if one was giv
 # The compose project name (volumes are <project>_portal-data, ...).
 engine_project() { local p; p="$(engine_env_value COMPOSE_PROJECT_NAME)"; echo "${p:-directory-services-portal}"; }
 
+# The engine's log driver for new containers (empty if it cannot be read).
+engine_log_driver() {
+  if [ "$ENGINE" = podman ]; then podman info --format '{{.Host.LogDriver}}' 2>/dev/null || true
+  else docker info --format '{{.LoggingDriver}}' 2>/dev/null || true; fi
+}
+
+# The compose file compose() adds for log rotation, or nothing: only for the driver that keeps
+# everything unless told a size (Docker's json-file, Podman's k8s-file, each with its own file,
+# since they take different options), never for another driver (journald, local, a remote one),
+# which has its own limits and may be what ships the logs, and not with LOG_ROTATION=off in .env.
+# Worked out once per script run.
+engine_log_rotation() {
+  if [ -z "${ENGINE_LOG_ROTATION+set}" ]; then
+    ENGINE_LOG_ROTATION=""
+    case "$(engine_env_value LOG_ROTATION | tr '[:upper:]' '[:lower:]')" in
+      off|false|no|0) ;;
+      *)
+        case "$ENGINE:$(engine_log_driver)" in
+          docker:json-file) ENGINE_LOG_ROTATION=docker-compose.logging.yml ;;
+          podman:k8s-file) ENGINE_LOG_ROTATION=docker-compose.logging.podman.yml ;;
+        esac
+        [ -z "$ENGINE_LOG_ROTATION" ] || [ -f "$ENGINE_LOG_ROTATION" ] || ENGINE_LOG_ROTATION=""
+        ;;
+    esac
+  fi
+  [ -n "$ENGINE_LOG_ROTATION" ]
+}
+
 # The compose command with this deployment's files (COMPOSE_FILE in .env) and project name, given
 # explicitly: not every compose implementation reads COMPOSE_FILE from .env.
 compose() {
@@ -110,6 +140,7 @@ compose() {
   files="$(engine_env_value COMPOSE_FILE)"
   IFS=: read -ra list <<<"${files:-docker-compose.yml}"
   for f in "${list[@]}"; do [ -z "$f" ] || args+=(-f "$f"); done
+  if engine_log_rotation; then args+=(-f "$ENGINE_LOG_ROTATION"); fi
   "${COMPOSE[@]}" "${args[@]}" -p "$(engine_project)" "$@"
 }
 

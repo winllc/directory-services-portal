@@ -13,7 +13,13 @@
 #     installs 127.0.0.1:8080, this host only) and proxies /api
 # Requires root, Java 21+ and systemd; nginx is configured if installed.
 #
-#   sudo ./install.sh [--start]
+#   sudo ./install.sh [--start] [--no-backup]
+#
+# --start (re)starts the API when everything is in place. On an upgrade (another version is
+# installed) that makes the new version run at once, so the API is stopped first and its data,
+# license directory and settings are archived to /var/backups/directory-services-portal
+# (--no-backup skips that). Without --start nothing is restarted: the new version runs from
+# the next restart, and the backup is yours to take before it.
 set -euo pipefail
 cd "$(dirname "$0")"
 VERSION="@VERSION@"
@@ -24,7 +30,14 @@ LICENSE_DIR=/var/lib/ens/directory-portal
 
 say() { printf '\033[1m==>\033[0m %s\n' "$*"; }
 die() { printf '\033[31mError:\033[0m %s\n' "$*" >&2; exit 1; }
-start=""; [ "${1:-}" = "--start" ] && start=1
+start=""; no_backup=""
+for arg in "$@"; do
+  case "$arg" in
+    --start) start=1 ;;
+    --no-backup) no_backup=1 ;;
+    *) die "Unknown option $arg (sudo ./install.sh [--start] [--no-backup])" ;;
+  esac
+done
 
 [ "$(id -u)" = 0 ] || die "Run as root (sudo ./install.sh)."
 command -v systemctl >/dev/null || die "systemd is required."
@@ -41,9 +54,58 @@ fi
 
 id dsp >/dev/null 2>&1 || { say "Creating system user dsp"; useradd --system --home-dir "$DATA" --shell /sbin/nologin dsp; }
 
+# An upgrade: another API than this package's is installed. With --start the new version runs
+# at once, so its data is archived first, with the API stopped (a copy taken while it writes is
+# not one moment's state). If the archive cannot be written, nothing has been changed yet and
+# the installed version is started again.
+upgrade=""
+if [ -f "$PREFIX/api/directory-services-portal.jar" ] \
+    && ! cmp -s api/directory-services-portal.jar "$PREFIX/api/directory-services-portal.jar"; then
+  upgrade=1
+fi
+stopped=""; backup_file=""; site=""
+# Stopped here for the backup, and this run ends early (a setting it refuses, a full disk): the
+# API is started again, so that an error in this script is not an outage as well.
+restart_if_stopped() {
+  [ -z "$site" ] || rm -f "$site"
+  [ -n "$stopped" ] || return 0
+  stopped=""
+  if systemctl start directory-services-portal; then
+    echo "The API, stopped for the backup, was started again (journalctl -u directory-services-portal)." >&2
+  else
+    echo "The API was stopped for the backup and did not start again: systemctl status directory-services-portal" >&2
+  fi
+}
+trap restart_if_stopped EXIT
+if [ -n "$upgrade" ] && [ -n "$start" ] && [ -z "$no_backup" ]; then
+  backup_dir=/var/backups/directory-services-portal
+  backup_file="$backup_dir/before-$VERSION-$(date +%Y%m%d-%H%M%S).tar.gz"
+  say "Stopping the API and backing up its data to $backup_file"
+  systemctl stop directory-services-portal
+  stopped=1
+  paths=()
+  for path in "$DATA" "$LICENSE_DIR" "$ETC"; do
+    if [ -e "$path" ]; then paths+=("${path#/}"); fi
+  done
+  if ! (umask 077 && install -d -m 700 "$backup_dir" \
+        && tar -C / -czf "$backup_file.part" "${paths[@]}" && mv -f "$backup_file.part" "$backup_file"); then
+    rm -f "$backup_file.part"
+    die "The backup could not be written; nothing was changed. Free space under $backup_dir, or take a backup yourself and run with --no-backup."
+  fi
+  if [ -f "$ETC/portal.env" ] && grep -q '^DSP_DATABASE_URL=.' "$ETC/portal.env"; then
+    say "Note: the shared database (DSP_DATABASE_URL) is not in that archive: back it up with the database's own tools"
+  fi
+fi
+
 say "Installing to $PREFIX"
 install -d -m 755 "$PREFIX/api" "$PREFIX/web"
-install -m 644 api/directory-services-portal.jar "$PREFIX/api/"
+if [ -n "$upgrade" ]; then
+  # The API that was installed, for a way back (README, Upgrade).
+  cp -p "$PREFIX/api/directory-services-portal.jar" "$PREFIX/api/directory-services-portal.jar.previous"
+fi
+# In one step: a copy that fails half-way (a full disk) must not leave half a jar to start.
+install -m 644 api/directory-services-portal.jar "$PREFIX/api/directory-services-portal.jar.new"
+mv -f "$PREFIX/api/directory-services-portal.jar.new" "$PREFIX/api/directory-services-portal.jar"
 rm -rf "$PREFIX/web.new" && cp -r web "$PREFIX/web.new" && rm -rf "$PREFIX/web" && mv "$PREFIX/web.new" "$PREFIX/web"
 chmod -R a+rX "$PREFIX"
 install -d -m 750 -o dsp -g dsp "$DATA"
@@ -108,17 +170,23 @@ sed "s|@JAVA@|$JAVA|" directory-services-portal.service > /etc/systemd/system/di
 systemctl daemon-reload
 systemctl enable directory-services-portal >/dev/null
 
+nginx_rejected=""
 if command -v nginx >/dev/null; then
   conf=/etc/nginx/conf.d/directory-services-portal.conf
   [ -d /etc/nginx/conf.d ] || conf=/etc/nginx/sites-enabled/directory-services-portal.conf
-  install -m 644 nginx/directory-services-portal.conf "$conf"
+  # The site is made here first, from the packaged file and the settings in portal.env, and
+  # replaces the installed one only if nginx accepts it. Every run writes it anew: what the
+  # site should do differently belongs in portal.env (the settings below), not in the file.
+  site="$(mktemp)"
+  cp nginx/directory-services-portal.conf "$site"
+  setting() { sed -n "s/^$1=//p" "$ETC/portal.env" | tail -n 1 | tr -d '"'"'"' '; }
   # PUBLIC_HOST in portal.env: the host[:port] users open, sent to the API as X-Forwarded-Host
   # (redirect URIs and the SAML entity id) instead of the client's Host header.
-  public_host=$(sed -n 's/^PUBLIC_HOST=//p' "$ETC/portal.env" | tail -n 1 | tr -d '"'"'"' ')
+  public_host="$(setting PUBLIC_HOST)"
   case "$public_host" in
     "") ;;
     *[!A-Za-z0-9.:-]*) say "PUBLIC_HOST in $ETC/portal.env must be a host name with an optional :port; ignored" ;;
-    *) sed -i "s|proxy_set_header X-Forwarded-Host \"\$http_host\";|proxy_set_header X-Forwarded-Host \"$public_host\";|" "$conf"
+    *) sed -i "s|proxy_set_header X-Forwarded-Host \"\$http_host\";|proxy_set_header X-Forwarded-Host \"$public_host\";|" "$site"
        say "nginx sends X-Forwarded-Host $public_host (PUBLIC_HOST)" ;;
   esac
   # WEB_TRUSTED_PROXIES in portal.env: proxies in front of nginx (a TLS proxy on this host:
@@ -134,12 +202,12 @@ if command -v nginx >/dev/null; then
     fi
   done
   if [ -n "$real_ip" ]; then
-    sed -i "s|# WEB_TRUSTED_PROXIES in portal.env: none (install.sh writes them here)|${real_ip}real_ip_header X-Forwarded-For; real_ip_recursive on;|" "$conf"
+    sed -i "s|# WEB_TRUSTED_PROXIES in portal.env: none (install.sh writes them here)|${real_ip}real_ip_header X-Forwarded-For; real_ip_recursive on;|" "$site"
     say "nginx takes the client address from X-Forwarded-For when the connection comes from: ${real_ip//set_real_ip_from /}(WEB_TRUSTED_PROXIES)"
   fi
   # NGINX_LISTEN in portal.env: where the site listens (plain HTTP). New installs: this host only.
   # A portal.env from an earlier release has none: every interface on 8080, as it was.
-  listen=$(sed -n 's/^NGINX_LISTEN=//p' "$ETC/portal.env" | tail -n 1 | tr -d '"'"'"' ')
+  listen="$(setting NGINX_LISTEN)"
   listen_re='^(([0-9]{1,3}[.]){3}[0-9]{1,3}:|[[][0-9A-Fa-f:]+[]]:)?[0-9]{1,5}$'
   if [ -z "$listen" ]; then
     listen=8080
@@ -147,15 +215,94 @@ if command -v nginx >/dev/null; then
   elif ! [[ "$listen" =~ $listen_re ]]; then
     die "NGINX_LISTEN in $ETC/portal.env must be PORT, ADDRESS:PORT or [IPv6]:PORT (e.g. 127.0.0.1:8080)"
   fi
-  sed -i "s|^\([[:space:]]*\)listen 8080;|\1listen $listen;|" "$conf"
-  nginx -t >/dev/null 2>&1 && systemctl reload nginx 2>/dev/null || say "Check the nginx configuration ($conf): nginx -t"
-  say "nginx serves the portal on $listen ($conf)"
-  case "$listen" in
-    127.*|"[::1]":*) echo "    This host only: put a TLS proxy on this host in front of it and set ENS_COOKIE_SECURE=true in portal.env." ;;
-    *) echo "    Warning: plain HTTP on $listen is reachable from the network: passwords and session cookies cross it in clear."
-       echo "             Terminate TLS in nginx or a proxy in front (and set ENS_COOKIE_SECURE=true in portal.env), or set"
-       echo "             NGINX_LISTEN=127.0.0.1:8080 in portal.env and run install.sh again." ;;
+  sed -i "s|^\([[:space:]]*\)listen 8080;|\1listen $listen;|" "$site"
+  # MAX_BODY_SIZE in portal.env: the largest upload nginx passes on (raise it with
+  # IMPORT_MAX_BYTES). The packaged site has 5m.
+  body="$(setting MAX_BODY_SIZE)"
+  body_re='^[0-9]+[kKmM]?$'
+  if [ -n "$body" ] && [ "$body" != 5m ]; then
+    [[ "$body" =~ $body_re ]] || die "MAX_BODY_SIZE in $ETC/portal.env must be a size such as 5m, 10m or 5242880"
+    sed -i "s|^\([[:space:]]*\)client_max_body_size 5m;|\1client_max_body_size $body;|" "$site"
+    grep -q "client_max_body_size $body;" "$site" || die "The packaged nginx site has no client_max_body_size line to set"
+    say "nginx accepts uploads up to $body (MAX_BODY_SIZE)"
+  fi
+  # ENS_CSP_REPORT_ONLY in portal.env: the page's Content-Security-Policy is only reported, as
+  # the API's is with the same setting.
+  case "$(setting ENS_CSP_REPORT_ONLY)" in
+    ""|false) ;;
+    true) sed -i 's|^\([[:space:]]*\)add_header Content-Security-Policy "|\1add_header Content-Security-Policy-Report-Only "|' "$site"
+          grep -q 'add_header Content-Security-Policy-Report-Only "' "$site" || die "The packaged nginx site has no Content-Security-Policy header to change"
+          say "nginx only reports the Content-Security-Policy (ENS_CSP_REPORT_ONLY=true): turn it off again once the page is fixed" ;;
+    *) die "ENS_CSP_REPORT_ONLY in $ETC/portal.env must be true or false" ;;
   esac
+  # WEB_SIGN_IN_LIMIT_PER_MINUTE and WEB_SSO_LIMIT_PER_MINUTE in portal.env: requests per client
+  # address a minute that nginx passes to the API, in a burst of as many; 0 = no limit here.
+  limit() {  # setting, zone, the packaged value
+    local value
+    value="$(setting "$1")"
+    [ -n "$value" ] || return 0
+    [[ "$value" =~ ^[0-9]+$ ]] || die "$1 in $ETC/portal.env must be a whole number (0 = no limit)"
+    value="$((10#$value))"
+    [ "$value" != "$3" ] || return 0
+    if [ "$value" = 0 ]; then
+      sed -i -e "s|^limit_req_zone \$binary_remote_addr zone=$2:10m rate=${3}r/m;|# $1=0: no such limit in nginx|" \
+             -e "s|limit_req zone=$2 burst=$3 nodelay; limit_req_status 429;|# no limit here ($1=0)|" "$site"
+      ! grep -q "zone=$2" "$site" || die "The packaged nginx site's $2 limit could not be removed"
+    else
+      sed -i -e "s|zone=$2:10m rate=${3}r/m;|zone=$2:10m rate=${value}r/m;|" \
+             -e "s|limit_req zone=$2 burst=$3 nodelay;|limit_req zone=$2 burst=$value nodelay;|" "$site"
+      grep -q "zone=$2:10m rate=${value}r/m;" "$site" && grep -q "limit_req zone=$2 burst=$value nodelay;" "$site" \
+        || die "The packaged nginx site's $2 limit could not be set"
+    fi
+    say "nginx passes $value requests a minute per address for $1"
+  }
+  limit WEB_SIGN_IN_LIMIT_PER_MINUTE dsp_sign_in 60
+  limit WEB_SSO_LIMIT_PER_MINUTE dsp_sso 1200
+
+  # Put it in place. The site that was installed is kept (outside nginx's directories: Debian's
+  # sites-enabled loads every file in it) and comes back if nginx refuses the new one, so a
+  # site nginx cannot load is never left for the next reload or restart of nginx to trip over.
+  previous=""
+  if [ -f "$conf" ]; then
+    if cmp -s "$conf" "$site"; then
+      previous=same
+    else
+      install -m 600 "$conf" "$ETC/nginx-site.previous"
+      previous=kept
+    fi
+  fi
+  install -m 644 "$site" "$conf"
+  if nginx_out="$(nginx -t 2>&1)"; then
+    rm -f "$site" "$ETC/nginx-site.rejected"
+    if [ "$previous" = kept ]; then
+      say "The nginx site was replaced; the one that was installed is kept as $ETC/nginx-site.previous"
+      echo "    (settings come from portal.env on every run; anything else changed by hand in the old file must be done again)"
+    fi
+    systemctl reload nginx 2>/dev/null || say "nginx is not running: start it (systemctl enable --now nginx)"
+    say "nginx serves the portal on $listen ($conf)"
+    case "$listen" in
+      127.*|"[::1]":*) echo "    This host only: put a TLS proxy on this host in front of it and set ENS_COOKIE_SECURE=true in portal.env." ;;
+      *) echo "    Warning: plain HTTP on $listen is reachable from the network: passwords and session cookies cross it in clear."
+         echo "             Terminate TLS in nginx or a proxy in front (and set ENS_COOKIE_SECURE=true in portal.env), or set"
+         echo "             NGINX_LISTEN=127.0.0.1:8080 in portal.env and run install.sh again." ;;
+    esac
+  else
+    nginx_rejected=1
+    install -m 600 "$site" "$ETC/nginx-site.rejected"
+    rm -f "$site"
+    case "$previous" in
+      kept) install -m 644 "$ETC/nginx-site.previous" "$conf" ;;
+      "") rm -f "$conf" ;;
+    esac
+    printf '%s\n' "$nginx_out" >&2
+    printf '\033[31mError:\033[0m nginx does not accept its configuration with the new site (above).\n' >&2
+    case "$previous" in
+      kept) echo "    The site that was installed before is back in place, and nginx was not reloaded." >&2 ;;
+      same) echo "    The site is the one that was already installed; nginx was not reloaded." >&2 ;;
+      *) echo "    No site was installed, so that nginx keeps loading its other sites." >&2 ;;
+    esac
+    echo "    The refused site is $ETC/nginx-site.rejected. Fix what nginx reports and run install.sh again." >&2
+  fi
   if command -v getenforce >/dev/null && [ "$(getenforce)" = Enforcing ]; then
     echo "    SELinux: allow nginx to reach the API with: setsebool -P httpd_can_network_connect 1"
   fi
@@ -183,4 +330,25 @@ if [ ! -f "$LICENSE_DIR/license.lic" ]; then
 fi
 [ -f "$ETC/license.lic" ] && echo "    Note: $ETC/license.lic (the old license format) is no longer used; ENS portal licenses replace it."
 echo "    systemctl restart directory-services-portal && journalctl -u directory-services-portal -f"
-if [ -n "$start" ]; then systemctl restart directory-services-portal; fi
+if [ -n "$upgrade" ]; then
+  echo
+  echo "    Upgrade: the API that was installed is kept as $PREFIX/api/directory-services-portal.jar.previous."
+  if [ -n "$backup_file" ]; then
+    echo "    Its data, license directory and settings were archived to $backup_file (root only)."
+  elif [ -z "$start" ]; then
+    echo "    The new version runs from the next restart. Back the data up first, with the API stopped:"
+    echo "      systemctl stop directory-services-portal"
+    echo "      (umask 077; tar -C / -czf /root/dsp-before-$VERSION.tar.gz ${DATA#/} ${LICENSE_DIR#/} ${ETC#/})"
+  else
+    echo "    No backup was taken (--no-backup)."
+  fi
+  echo "    To go back: stop the API, move the .previous jar back over the jar, restore the archive"
+  echo "    (tar -C / -xzf ...: a newer version may have changed the data), and start the API."
+fi
+if [ -n "$start" ]; then
+  systemctl restart directory-services-portal
+  stopped=""
+fi
+if [ -n "$nginx_rejected" ]; then
+  die "The API is installed, but nginx refused the portal's site (see above): the portal is not served through nginx until that is fixed."
+fi

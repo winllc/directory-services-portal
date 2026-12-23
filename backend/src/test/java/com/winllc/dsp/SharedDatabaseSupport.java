@@ -73,7 +73,11 @@ public final class SharedDatabaseSupport {
 
   /** Points the context at a new database. */
   static void register(DynamicPropertyRegistry registry) {
-    String url = newDatabase();
+    register(registry, newDatabase());
+  }
+
+  /** Points the context at the database with this JDBC URL (one a test prepared). */
+  static void register(DynamicPropertyRegistry registry, String url) {
     registry.add("portal.database.url", () -> url);
     registry.add("portal.database.username", SharedDatabaseSupport::username);
     registry.add("portal.database.password", SharedDatabaseSupport::password);

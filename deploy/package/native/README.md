@@ -39,7 +39,9 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   `/etc/directory-services-portal/` (root and `dsp` only) rather than a password in `portal.env`.
 - The unit runs the API without capabilities or devices, with `SystemCallFilter=@system-service`,
   `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `ProtectSystem=strict` and `UMask=0077`.
-- Memory: the API's heap is 75% of the memory the JVM sees (`-XX:MaxRAMPercentage=75.0`) and the
+- Memory: the API runs the G1 collector (`-XX:+UseG1GC`, named so that a small host doesn't get
+  the serial one and its long pauses), its heap is 60% of the memory the JVM sees
+  (`-XX:MaxRAMPercentage=60.0`; the JVM uses another 350 to 460 MB outside the heap) and the
   unit caps the whole service at 90% of the host's memory (`MemoryMax=90%`). Out of heap, the JVM
   stops (`-XX:+ExitOnOutOfMemoryError`, exit code 3) and systemd starts it again after 5 s, rather
   than going on with some of its threads dead. To change these, use a drop-in
@@ -95,6 +97,34 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   Otherwise every user has the proxy's address, and sign-in throttling, the single sign-on start
   limit and the audit trail count them as one.
 - With SELinux enforcing, nginx needs `setsebool -P httpd_can_network_connect 1` to reach the API.
-- Upgrade: run the new package's `install.sh`; settings and data are kept. It generates the X.509
-  proxy secret if there is none yet; restart the API afterwards
-  (`systemctl restart directory-services-portal`).
+- The nginx site is written anew by every run of `install.sh`, from the packaged site and these
+  settings in `portal.env`: `NGINX_LISTEN`, `PUBLIC_HOST`, `WEB_TRUSTED_PROXIES`, `MAX_BODY_SIZE`
+  (the largest upload nginx passes on; raise it together with `IMPORT_MAX_BYTES`),
+  `ENS_CSP_REPORT_ONLY`, `WEB_SIGN_IN_LIMIT_PER_MINUTE` and `WEB_SSO_LIMIT_PER_MINUTE` (0 = no
+  limit in nginx). Change one, then run `install.sh` again. A change made in the installed site
+  file itself does not survive the next run: the site that was installed is kept as
+  `/etc/directory-services-portal/nginx-site.previous` to compare with. For anything the settings
+  do not cover (TLS in nginx, another location), use a site of your own that includes or copies
+  the packaged one.
+- If nginx refuses its configuration with the new site, `install.sh` puts the site that was
+  installed back (or installs none), does not reload nginx, keeps the refused site as
+  `/etc/directory-services-portal/nginx-site.rejected`, prints what nginx reported and ends with
+  an error. A site nginx cannot load is never left in place for the next restart of nginx to fail
+  on.
+- The site accepts request headers up to 32 KB (`large_client_header_buffers 4 32k`), as the API
+  and the container's nginx do; a stock nginx refuses a `Cookie` header over 8 KB with 400.
+- Upgrade: run the new package's `install.sh`; settings and data are kept, and it generates the
+  X.509 proxy secret if there is none yet. The new version runs from the next restart of the API:
+  - `sudo ./install.sh --start` stops the API, archives its data, the license directory and
+    `/etc/directory-services-portal` to
+    `/var/backups/directory-services-portal/before-<version>-<time>.tar.gz` (root only), installs
+    and starts the new version. `--no-backup` skips the archive. If the archive cannot be written,
+    nothing is changed and the API is started again.
+  - Without `--start`, nothing is stopped or restarted: take the backup yourself with the API
+    stopped (the installer prints the commands), then `systemctl restart directory-services-portal`.
+  - With `DSP_DATABASE_URL` the shared database is not in the archive: back it up with `pg_dump`
+    first, since the new version may update its tables as it starts.
+  - The API that was installed is kept as
+    `/opt/directory-services-portal/api/directory-services-portal.jar.previous`. To go back: stop
+    the API, move that file back over the jar, restore the archive (`tar -C / -xzf <archive>`; a
+    newer version may have changed the data) and start the API.

@@ -175,7 +175,12 @@ spec:
         - name: rendered-config
           emptyDir: {}
         - name: tmp
+          {{- if $v.web.tmpSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ $v.web.tmpSizeLimit }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
         - name: nginx-log
           emptyDir: {}
         {{- if $v.tls.enabled }}
@@ -217,7 +222,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $v.web.topologySpreadConstraints }}
+      {{- with include "dsp.spread" (dict "root" . "component" "web" "values" $v.web) }}
       topologySpreadConstraints:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}
