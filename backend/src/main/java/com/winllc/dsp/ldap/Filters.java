@@ -12,7 +12,12 @@ public final class Filters {
 
   private Filters() {}
 
-  /** The attributes a filter tests, as written in it (names, aliases or OIDs, options included), in order. */
+  /**
+   * The attributes a filter tests (names, aliases or OIDs, options included), in order. As written
+   * in it, but for what some servers accept around a name and take no notice of: spaces, and the
+   * {@code OID.} some write before a numeric OID. Left on, {@code (userPassword =a*)} would name an
+   * attribute nothing knows, and pass every check on the names.
+   */
   public static Set<String> attributes(Filter filter) {
     Set<String> out = new LinkedHashSet<>();
     collect(filter, out);
@@ -35,7 +40,15 @@ public final class Filters {
         for (Filter c : f.getComponents()) collect(c, out);
       }
       case Filter.FILTER_TYPE_NOT -> collect(f.getNOTComponent(), out);
-      default -> out.add(f.getAttributeName() == null ? EVERY_ATTRIBUTE : f.getAttributeName());
+      default -> out.add(f.getAttributeName() == null ? EVERY_ATTRIBUTE : plain(f.getAttributeName()));
     }
+  }
+
+  private static String plain(String name) {
+    String n = name.strip();
+    if (n.regionMatches(true, 0, "OID.", 0, 4)) n = n.substring(4).strip();
+    int option = n.indexOf(';');
+    // Around the name itself too: "userPassword ;binary".
+    return option < 0 ? n : n.substring(0, option).strip() + n.substring(option).strip();
   }
 }

@@ -81,7 +81,9 @@ public class ApiTokenFilter extends OncePerRequestFilter {
       // across replicas with the shared database; a valid token is never blocked by them.
       long wait = clients.admit(request, "bad-token", props.getApi().getFailedTokenLimitPerMinute(),
           r -> {
-            if (denials != null) denials.denied(r, "rate_limited", TOO_MANY);
+            // A reason of its own: with the one the sign-in pages' limit records, the two were
+            // counted into one event of a network, under whichever message came first.
+            if (denials != null) denials.denied(r, "api_token_rate_limited", TOO_MANY);
           });
       if (wait > 0) {
         response.setHeader("Retry-After", Long.toString(wait));

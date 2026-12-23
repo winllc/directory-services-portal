@@ -290,7 +290,7 @@ class IntegrationApiTest extends ApiTestSupport {
       int recorded = 0;
       for (JsonNode e : events(login("admin"), "access.denied")) {
         JsonNode d = e.get("details");
-        if (!"rate_limited".equals(d.path("reasonCode").asString(""))) continue;
+        if (!"api_token_rate_limited".equals(d.path("reasonCode").asString(""))) continue;
         if (!e.path("source").path("ip").asString("").contains("2001:db8:77:1:")) continue;
         recorded += d.get("count").asInt();
       }

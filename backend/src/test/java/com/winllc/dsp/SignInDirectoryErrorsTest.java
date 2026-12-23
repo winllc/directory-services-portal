@@ -122,4 +122,32 @@ class SignInDirectoryErrorsTest extends ApiTestSupport {
     assertThat(failures.toString()).doesNotContain("ds1.internal");
     assertThat(events("auth.lockout")).isEmpty();
   }
+
+  /**
+   * A bind that fails with a code that says the directory, or the exchange with it, failed is not
+   * a wrong password either: operationsError is what several servers answer for an internal
+   * error, and the 8x and 9x codes are the LDAP library's own for an exchange that broke. They
+   * were counted, so three such answers locked a user with the right password out.
+   */
+  @Test
+  void aBindThatFailsForTheDirectorysOwnReasonsIsNotAWrongPassword() throws Exception {
+    props.getLogin().setMaxFailures(3);
+    List<ResultCode> faults = List.of(ResultCode.OPERATIONS_ERROR, ResultCode.PROTOCOL_ERROR, ResultCode.TIME_LIMIT_EXCEEDED,
+        ResultCode.ADMIN_LIMIT_EXCEEDED, ResultCode.BUSY, ResultCode.OTHER, ResultCode.LOCAL_ERROR, ResultCode.DECODING_ERROR,
+        ResultCode.NO_MEMORY);
+    int n = 0;
+    for (ResultCode fault : faults) {
+      String address = "10.71.3." + (++n);
+      bindsAsDaveAreAnswered(fault, "internal error at ds1.internal.example");
+      for (int i = 0; i < 3; i++) {
+        MvcResult unavailable = attempt(address, "dave", "password");
+        assertThat(status(unavailable)).as("%s", fault).isEqualTo(503);
+        assertThat(body(unavailable).get("error").asString()).isEqualTo(AuthService.SIGN_IN_UNAVAILABLE);
+        assertThat(unavailable.getResponse().getContentAsString()).doesNotContain("ds1.internal");
+      }
+      embedded.intercept(null);
+      assertThat(status(attempt(address, "dave", "password"))).as("the right password after %s", fault).isEqualTo(200);
+    }
+    assertThat(events("auth.lockout")).isEmpty();
+  }
 }

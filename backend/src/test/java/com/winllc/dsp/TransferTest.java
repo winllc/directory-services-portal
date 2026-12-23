@@ -107,6 +107,27 @@ class TransferTest extends ApiTestSupport {
     assertThat(count).isEqualTo(Integer.parseInt(r.getResponse().getHeader("X-DSP-Export-Count"))).isPositive();
   }
 
+  /**
+   * The export writes the dn through the formula guard like every cell, so a DN that holds ";="
+   * carries an apostrophe in the file. The import took the dn cell as it stood and looked for an
+   * entry of that name: an export could not be imported again (P2-ENT-06, found in review).
+   */
+  @Test
+  void anExportedDnThatNeededAGuardIsFoundAgainOnImport() throws Exception {
+    Client admin = login("admin");
+    String dn = "cn=LT\\;=77,ou=devices," + B;
+    assertThat(status(admin.post("/api/directories/devices/entries", Map.of("values",
+        Map.of("cn", "LT;=77", "acmeDeviceSerial", "SN-GUARD", "acmeDeviceType", "Laptop", "acmeDeviceStatus", "In stock"))))).isEqualTo(201);
+    String csv = admin.post("/api/directories/devices/export", null).getResponse().getContentAsString(StandardCharsets.UTF_8);
+    assertThat(csv).contains("cn=LT\\;'=77,ou=devices");
+
+    JsonNode run = imported(admin, "/api/directories/devices/import", "text/csv", csv);
+    assertThat(run.get("failed").asInt()).as(run.toString()).isZero();
+    assertThat(run.get("created").asInt()).isZero();
+    assertThat(run.get("unchanged").asInt()).isEqualTo(run.get("rows").size());
+    assertThat(status(admin.del("/api/directories/devices/entry" + q(dn)))).isIn(200, 204);
+  }
+
   @Test
   void importsCsvWithADryRunFirst() throws Exception {
     Client admin = login("admin");

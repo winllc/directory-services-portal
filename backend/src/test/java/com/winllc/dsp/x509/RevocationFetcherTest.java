@@ -210,6 +210,53 @@ class RevocationFetcherTest {
     assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofMillis(2500));
   }
 
+  /**
+   * One name that does not resolve takes one lookup thread, however many checks ask for it: with a
+   * thread for each, a handful of certificates naming a dead responder held them all, and the
+   * lookup of a responder that answers waited behind them until its own deadline had passed.
+   */
+  @Test
+  void aNameThatDoesNotResolveDoesNotHoldUpTheLookupOfAnother() throws Exception {
+    java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+    AtomicInteger deadLookups = new AtomicInteger();
+    RevocationFetcher names = new RevocationFetcher(host -> {
+      if (host.equals("ocsp.dead.test")) {
+        deadLookups.incrementAndGet();
+        try {
+          release.await(20, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        throw new java.net.UnknownHostException(host);
+      }
+      return new InetAddress[] {InetAddress.getByName("127.0.0.1")};
+    });
+    java.util.concurrent.ExecutorService callers = java.util.concurrent.Executors.newFixedThreadPool(8);
+    try {
+      List<java.util.concurrent.Future<String>> dead = new java.util.ArrayList<>();
+      for (int i = 0; i < 8; i++) {
+        dead.add(callers.submit(() -> {
+          try {
+            names.fetch(URI.create("http://ocsp.dead.test/x"), null, null, 1000, Instant.now().plusMillis(600), true);
+            return "fetched";
+          } catch (IOException e) {
+            return e.getMessage();
+          }
+        }));
+      }
+      for (java.util.concurrent.Future<String> f : dead) assertThat(f.get(10, java.util.concurrent.TimeUnit.SECONDS)).contains("ran out of time");
+      // The dead name is still being looked up (a lookup cannot be stopped): once, not eight times.
+      assertThat(deadLookups.get()).isEqualTo(1);
+      long t0 = System.nanoTime();
+      assertThat(names.fetch(URI.create("http://ocsp.alive.test:" + server.getAddress().getPort() + "/small"), null, null, 1000,
+          Instant.now().plusSeconds(3), true)).hasSize(100);
+      assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofMillis(2000));
+    } finally {
+      release.countDown();
+      callers.shutdownNow();
+    }
+  }
+
   /** An address is not looked up, and a name that resolves at once is fetched as before. */
   @Test
   void aNameThatResolvesIsFetchedThroughTheBoundedLookup() throws Exception {

@@ -38,7 +38,24 @@ public final class RequestClient {
    */
   public static String limitKey(String address) {
     if (address == null || address.indexOf(':') < 0) return address == null ? "unknown" : address;
-    return AddressBlocks.of(address);
+    String v4 = mappedIpv4(address);
+    return v4 != null ? v4 : AddressBlocks.of(address);
+  }
+
+  /**
+   * The IPv4 address an IPv4-mapped IPv6 literal ({@code ::ffff:192.0.2.10}) stands for, or null.
+   * A proxy listening on one socket for both families reports IPv4 clients this way; counted as an
+   * IPv6 address, the client shared a limit with the 255 other addresses of its /24.
+   */
+  private static String mappedIpv4(String address) {
+    String literal = bare(address);
+    if (literal == null || literal.indexOf('.') < 0 || !LITERAL.matcher(literal).matches()) return null;
+    try {
+      InetAddress a = InetAddress.getByName(literal);
+      return a instanceof java.net.Inet4Address ? a.getHostAddress() : null;
+    } catch (UnknownHostException e) {
+      return null;
+    }
   }
 
   /** The literal without the brackets a forwarded IPv6 address comes in, and without a zone. */

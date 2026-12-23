@@ -407,6 +407,38 @@ class SharedAccessRequestsTest extends ApiTestSupport {
   }
 
   /**
+   * One requester's withdrawals beyond the few kept for them take nobody else's place: the total
+   * counts what the requester's own limit keeps. The table counted every withdrawn row, so one
+   * person asking and withdrawing a thousand times removed everyone else's withdrawn requests from
+   * their lists; the file store never did. Both stores alike.
+   */
+  @Test
+  void oneRequestersManyWithdrawalsDoNotRemoveTheOthers() throws Exception {
+    for (AccessRequests store : List.of(requests, alone())) {
+      store.limits(30, 2, 4);
+      try {
+        List<String> others = new ArrayList<>();
+        for (String uid : List.of("erin", "bob", "carol")) {
+          Request r = ask(store, uid, SALES, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:" + uid, uid, null);
+          others.add(r.id());
+        }
+        List<String> daves = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+          Request r = ask(store, "dave", ENGINEERING, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:dave", "dave", null);
+          daves.add(r.id());
+        }
+        // Dave's newest two, and the two newest of the others: four in all.
+        assertThat(store.list(Request::withdrawn)).extracting(Request::id)
+            .containsExactly(daves.get(11), daves.get(10), others.get(2), others.get(1));
+      } finally {
+        store.defaultLimits();
+      }
+    }
+  }
+
+  /**
    * P2-GRP-12: what the portal closed is nobody's decision, whatever a user's login is, in either
    * store; so is a row an earlier release wrote, which has the same key and name.
    */
@@ -415,20 +447,26 @@ class SharedAccessRequestsTest extends ApiTestSupport {
     for (AccessRequests store : List.of(requests, alone())) {
       Request byPortal = ask(store, "dave", SALES, 5);
       store.closeByPortal(byPortal.id(), AccessRequests.REJECTED, "The group was deleted.");
+      // What an earlier release wrote has the same key and name.
       Request earlierRelease = ask(store, "erin", SALES, 5);
-      store.close(earlierRelease.id(), AccessRequests.REJECTED, "system", "Directory Services Portal", "The group was deleted.");
+      store.closeByPortal(earlierRelease.id(), AccessRequests.REJECTED, "The group was deleted.");
       // A user whose login is "system" decided this one, under their own name.
       Request own = ask(store, "dave", ENGINEERING, 5);
       store.close(own.id(), AccessRequests.APPROVED, "system", "Sy Stem", null);
       // And one whose name was not recorded.
       Request unnamed = ask(store, "erin", ENGINEERING, 5);
       store.close(unnamed.id(), AccessRequests.REJECTED, "system", null, null);
+      // And a user who has the portal's name too: the pair is the portal's alone, so theirs is
+      // recorded under the login.
+      Request namesake = ask(store, "bob", ENGINEERING, 5);
+      store.close(namesake.id(), AccessRequests.REJECTED, "system", "Directory Services Portal", null);
 
-      assertThat(store.decided("system")).extracting(Request::id).containsExactlyInAnyOrder(own.id(), unnamed.id());
+      assertThat(store.decided("system")).extracting(Request::id).containsExactlyInAnyOrder(own.id(), unnamed.id(), namesake.id());
       assertThat(store.decided(null)).extracting(Request::id)
-          .containsExactlyInAnyOrder(byPortal.id(), earlierRelease.id(), own.id(), unnamed.id());
+          .containsExactlyInAnyOrder(byPortal.id(), earlierRelease.id(), own.id(), unnamed.id(), namesake.id());
       assertThat(store.find(byPortal.id()).byPortal()).isTrue();
       assertThat(store.find(own.id()).byPortal()).isFalse();
+      assertThat(store.find(namesake.id()).byPortal()).isFalse();
     }
   }
 

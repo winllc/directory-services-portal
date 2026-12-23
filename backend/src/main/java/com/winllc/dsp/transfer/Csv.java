@@ -62,6 +62,22 @@ public final class Csv {
     return risky(i == 0 ? s : s.substring(i));
   }
 
+  /**
+   * As {@link #guarded}, for text after a semicolon, tab or line break inside a value, where a
+   * reader that starts a cell there takes the value's own quotes for the cell's: a double quote
+   * (written {@code ""}) before the formula is then an empty quoted text, and the formula what is
+   * left. So quotes and spaces before it do not hide it. LibreOffice Calc 24.2 reads such a cell
+   * as text; this is for readers that do not.
+   */
+  private static boolean guardedInside(String stretch) {
+    if (guarded(stretch)) return true;
+    int i = 0;
+    while (i < stretch.length() && stretch.charAt(i) == '\'') i++;
+    boolean quote = false;
+    while (i < stretch.length() && (stretch.charAt(i) == '"' || stretch.charAt(i) == ' ')) quote |= stretch.charAt(i++) == '"';
+    return quote && risky(stretch.substring(i));
+  }
+
   /** The value with an apostrophe wherever a spreadsheet might otherwise find a formula ({@link #unguard} is its reverse). */
   static String guard(String s) {
     if (s.isEmpty()) return s;
@@ -72,7 +88,7 @@ public final class Csv {
       if (!boundary(s.charAt(i))) continue;
       out.append(s, start, i + 1);
       start = i + 1;
-      if (guarded(s.substring(start, stretchEnd(s, start)))) out.append('\'');
+      if (guardedInside(s.substring(start, stretchEnd(s, start)))) out.append('\'');
     }
     return out.append(s, start, s.length()).toString();
   }
@@ -125,8 +141,10 @@ public final class Csv {
    * Removes the formula guards an export added ({@link #guard}): a {@code '} at the start of the
    * cell, or after a semicolon, tab or line break in it, when the text it stands before is what the
    * guard protects. Only then: an apostrophe before anything else is part of the value. What this
-   * writer exported is read back exactly. A file from elsewhere is ambiguous by nature: a value that
-   * starts with {@code '} followed by such text (e.g. {@code '=x}) is read without that apostrophe.
+   * writer exported is read back exactly. A file from elsewhere is ambiguous by nature, and so is
+   * one an earlier release exported, which guarded the start of a cell only: a value that holds
+   * {@code '} followed by such text, at its start ({@code '=x}) or after a semicolon, tab or line
+   * break ({@code a;'-b}), is read without that apostrophe.
    */
   public static String unguard(String cell) {
     if (cell.length() > 1 && cell.charAt(0) == '\'') {
@@ -143,7 +161,7 @@ public final class Csv {
     for (int i = 0; i < s.length(); i++) {
       if (!boundary(s.charAt(i))) continue;
       int next = i + 1;
-      if (next < s.length() && s.charAt(next) == '\'' && guarded(s.substring(next + 1, stretchEnd(s, next + 1)))) {
+      if (next < s.length() && s.charAt(next) == '\'' && guardedInside(s.substring(next + 1, stretchEnd(s, next + 1)))) {
         if (out == null) out = new StringBuilder(s.length());
         out.append(s, start, next);
         start = next + 1;

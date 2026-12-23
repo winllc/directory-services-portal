@@ -235,7 +235,8 @@ public class EntryTransfer {
       for (int i = 0; i < Math.min(header.size(), r.cells().size()); i++) {
         String cell = r.cells().get(i);
         if (i == dnColumn) {
-          dn = cell.isBlank() ? null : cell.trim();
+          // Exported through the same guard as every cell: a DN may hold ";=" (P2-ENT-06).
+          dn = cell.isBlank() ? null : Csv.unguard(cell).trim();
           continue;
         }
         FormField f = columns.get(i);

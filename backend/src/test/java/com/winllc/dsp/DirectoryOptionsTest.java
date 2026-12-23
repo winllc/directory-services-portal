@@ -233,7 +233,29 @@ class DirectoryOptionsTest extends ApiTestSupport {
       assertThat(status(refused)).as(filter + ": " + refused.getResponse().getContentAsString()).isEqualTo(400);
       assertThat(body(refused).get("details").get("filter").asString()).contains("Password attributes");
     }
+    // Spaces around the name and "OID." before a numeric OID, which some servers accept, hide nothing.
+    for (String filter : List.of("(userPassword =a*)", "( userPassword=a)", "(OID.2.5.4.35=a)", "(oid.2.5.4.35 =a)", "(userPassword ;binary=*)")) {
+      assertThat(com.winllc.dsp.ldap.Filters.attributes(filter)).as(filter).isNotEmpty().allMatch(a -> a.equals(a.strip()) && !a.contains(" "));
+      def.put("filter", filter);
+      MvcResult refused = admin.post("/api/admin/definitions", def);
+      assertThat(status(refused)).as(filter + ": " + refused.getResponse().getContentAsString()).isEqualTo(400);
+      assertThat(refused.getResponse().getContentAsString()).as(filter).contains("\"filter\":\"Password attributes");
+    }
     def.put("filter", "(objectClass=inetOrgPerson)");
+    // The two filters of its group access, each on its own.
+    for (String which : List.of("requestFilter", "openFilter")) {
+      for (String filter : List.of("(userPassword=x)", "(!(2.5.4.35=x))", "(:caseExactMatch:=secret)")) {
+        Map<String, Object> groups = new HashMap<>(Map.of("enabled", true, "memberAttribute", "member", "ownerAttribute", "owner",
+            "requireReason", false, "allowLeave", true));
+        groups.put(which, filter);
+        def.put("groups", groups);
+        MvcResult refused = admin.post("/api/admin/definitions", def);
+        assertThat(status(refused)).as(which + " " + filter + ": " + refused.getResponse().getContentAsString()).isEqualTo(400);
+        assertThat(refused.getResponse().getContentAsString()).contains("\"groups." + which + "\":\"Password attributes")
+            .doesNotContain("\"filter\":");
+      }
+    }
+    def.remove("groups");
     MvcResult saved = admin.post("/api/admin/definitions", def);
     assertThat(status(saved)).as(saved.getResponse().getContentAsString()).isEqualTo(201);
     admin.del("/api/admin/definitions/" + body(saved).get("id").asString());

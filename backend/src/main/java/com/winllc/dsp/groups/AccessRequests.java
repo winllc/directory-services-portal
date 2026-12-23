@@ -385,11 +385,19 @@ public class AccessRequests {
 
   /** Closes a pending request as the portal itself: no user decided it ({@link #PORTAL_KEY}). */
   public Request closeByPortal(String id, String status, String note) {
-    return close(id, status, PORTAL_KEY, PORTAL_NAME, note, null);
+    return closeAs(id, status, PORTAL_KEY, PORTAL_NAME, note, null);
   }
 
-  /** As above; {@code grantedUntil}: the end date an approval gives the membership (null: none). */
+  /**
+   * As above; {@code grantedUntil}: the end date an approval gives the membership (null: none).
+   * The portal's own pair of key and name is its alone: a user whose login and display name are
+   * that pair is recorded under the login, so what reads as closed by the portal was.
+   */
   public Request close(String id, String status, String by, String byName, String note, String grantedUntil) {
+    return closeAs(id, status, by, PORTAL_KEY.equals(by) && PORTAL_NAME.equals(byName) ? by : byName, note, grantedUntil);
+  }
+
+  private Request closeAs(String id, String status, String by, String byName, String note, String grantedUntil) {
     String at = now();
     return store.close(id, r -> r.closed(status, at, by, byName, note, grantedUntil));
   }
@@ -1072,10 +1080,14 @@ public class AccessRequests {
      */
     private void prune() {
       jdbc.update("DELETE FROM dsp_access_request WHERE status <> 'pending' AND decided_at < ?", Timestamp.from(clock.instant().minus(KEEP_FOR)));
-      jdbc.update("DELETE FROM dsp_access_request WHERE id IN (SELECT id FROM (SELECT id, "
-          + "row_number() OVER (PARTITION BY requester ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC) AS own, "
-          + "row_number() OVER (ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC) AS every "
-          + "FROM dsp_access_request WHERE " + WITHDRAWN + ") w WHERE own > ? OR every > ?)", keepWithdrawnEach, keepWithdrawn);
+      // "every" counts only what the requester's own limit keeps, as the file store does: a
+      // requester's withdrawals past that limit take nobody else's place among those kept.
+      jdbc.update("DELETE FROM dsp_access_request WHERE id IN (SELECT id FROM (SELECT id, own, "
+          + "count(*) FILTER (WHERE own <= ?) OVER (ORDER BY closed DESC, seq DESC) AS every FROM (SELECT id, seq, "
+          + "COALESCE(decided_at, created_at) AS closed, "
+          + "row_number() OVER (PARTITION BY requester ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC) AS own "
+          + "FROM dsp_access_request WHERE " + WITHDRAWN + ") w) k WHERE own > ? OR every > ?)", keepWithdrawnEach, keepWithdrawnEach,
+          keepWithdrawn);
       jdbc.update("DELETE FROM dsp_access_request WHERE id IN (SELECT id FROM dsp_access_request WHERE status <> 'pending' "
           + "AND NOT (" + WITHDRAWN + ") ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC OFFSET ?)", keepClosed);
     }

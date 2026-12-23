@@ -48,4 +48,28 @@ class StoredPatternNoticesTest {
     assertThat(notices.get(2)).contains("Analysis \"Quality\"", "rule on mail", "inside another lookaround");
     assertThat(StoredPatternNotices.notices(new StoreData())).isEmpty();
   }
+
+  /**
+   * P2-ENT-09: a directory filter that tests a password attribute, stored before such filters were
+   * refused, is still used and was named nowhere; the next save of the directory was refused
+   * without the administrator having touched the filter.
+   */
+  @Test
+  void storedDirectoryFiltersThatTestPasswordsAreNamed() {
+    StoreData data = new StoreData();
+    data.definitions.add(MAPPER.convertValue(java.util.Map.of("id", "d1", "name", "Staff", "everyoneCanRead", false, "filter", "(&(objectClass=person)(userPassword=a*))"),
+        com.winllc.dsp.model.DirectoryDefinition.class));
+    data.definitions.add(MAPPER.convertValue(java.util.Map.of("id", "d2", "name", "Teams", "everyoneCanRead", false, "filter", "(objectClass=groupOfNames)",
+        "groups", java.util.Map.of("enabled", true, "requireReason", false, "allowLeave", false, "requestFilter", "( userPassword =x)",
+            "openFilter", "(:caseExactMatch:=secret)")),
+        com.winllc.dsp.model.DirectoryDefinition.class));
+    data.definitions.add(MAPPER.convertValue(java.util.Map.of("id", "d3", "name", "Devices", "everyoneCanRead", false, "filter", "(objectClass=device)"),
+        com.winllc.dsp.model.DirectoryDefinition.class));
+
+    List<String> notices = StoredPatternNotices.notices(data);
+    assertThat(notices).hasSize(3);
+    assertThat(notices.get(0)).contains("Directory \"Staff\"", "its filter", "userPassword", "STILL USED");
+    assertThat(notices.get(1)).contains("Directory \"Teams\"", "group request filter", "userPassword");
+    assertThat(notices.get(2)).contains("Directory \"Teams\"", "group open-access filter", "every attribute");
+  }
 }

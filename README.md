@@ -114,6 +114,34 @@ No new required setting and no database migration. What an installation notices:
   request that happened to write it. A search (file store) no longer shows an event whose write
   to disk has not finished.
 
+### Upgrade notes: client limits, sign-in answers, filters, exports and request history
+
+- **Sign-in while the directory has trouble** is answered 503 (`directory_unavailable`) and not
+  counted towards the lockout: when the directory can't be reached, and when it answers the
+  sign-in with an error of its own (operations error, protocol error, busy, unavailable, a time
+  or administrative limit). A sign-in the directory refuses because of the account (locked,
+  inactivated, password to be changed) gets the same 401 as a wrong password and counts.
+- **Per-client limits count an IPv6 client by its /64 network**, in the web tier and in the API
+  (sign-in, single sign-on, invalid API tokens). An IPv4 client that a proxy reports in its IPv6
+  form (`::ffff:192.0.2.10`) counts as that IPv4 address.
+- **Invalid API tokens over the limit are audited**: `access.denied` with the reason
+  `api_token_rate_limited`, one event per network and minute with a count. They were not
+  recorded before; a SIEM rule on `access.denied` will see them.
+- **A filter that tests a password attribute is refused** when a directory, its group access or a
+  drop-down is saved (by any name, option or OID of the attribute, with spaces around the name,
+  or through a match on every attribute). A filter of that kind stored before the upgrade is
+  **still used as it is**: the API names each one in its log at startup (a warning that starts
+  with `Directory "<name>": its filter tests`), and the directory's settings can't be saved
+  again until the filter is changed.
+- **CSV exports** guard formula-like text inside a value too (after a `;`, a tab or a line
+  break), not only at the start of a cell, and the import removes those apostrophes again, in
+  the `dn` column as well. Re-importing a file an earlier release exported changes a value only
+  if it holds `'` followed by `=`, `+`, `-` or `@` right after a `;`, a tab or a line break.
+- **Request history**: requests their requester withdrew are counted apart from decisions (the
+  newest 20 of each requester, 1,000 in all). Older withdrawn requests beyond that are dropped
+  at the first change after the upgrade; the audit trail keeps every one. A request cancelled in
+  the governance console counts as a decision.
+
 ### Upgrade notes: deployment defaults, packages and releases
 
 No new required setting and no database migration. What an installation notices:
@@ -1557,7 +1585,7 @@ curl -H "Authorization: Bearer $DSP_TOKEN" "https://portal.example.com/api/v1/di
   several replicas a token can make up to the limit on each. An address that presents more than
   `API_FAILED_TOKEN_LIMIT_PER_MINUTE` (30) unknown, expired or revoked tokens a minute gets 429
   instead of 401 for further bad ones (an IPv6 client counts by its /64 network; the refusals
-  are recorded as `access.denied` with the reason `rate_limited`, folded per network and minute). Only failures count, and a request with a valid token is
+  are recorded as `access.denied` with the reason `api_token_rate_limited`, folded per network and minute). Only failures count, and a request with a valid token is
   never refused by it; the address is the client's as the web tier forwards it (the same one
   sign-in throttling uses), so integrations behind one proxy don't lock each other out. That needs
   `SERVER_FORWARD_HEADERS_STRATEGY=framework` behind a proxy that overwrites `X-Forwarded-For`
@@ -1687,10 +1715,12 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   values in one cell separated by `|` (`\|` and `\\` inside a value). Cells a spreadsheet would
   run as a formula (`=`, `+`, `-` or `@` first, also after leading spaces, tabs or line breaks, or a
   tab or CR first) get a leading `'`, which an import removes again. So does such text after a
-  `;`, a tab or a line break inside a value: a spreadsheet whose list separator is the semicolon,
-  or one that takes the file for tab-separated, starts a cell there. An apostrophe is removed only
-  before such text, and what the portal exported imports unchanged; in a file from elsewhere, a
-  value that really starts with `'=` is read without its apostrophe. Audited as
+  `;`, a tab or a line break inside a value, also behind a double quote there: a spreadsheet whose
+  list separator is the semicolon, or one that takes the file for tab-separated, starts a cell
+  there. The `dn` column is written and read the same way. An apostrophe is removed only before
+  such text, and what the portal exported imports unchanged; in a file from elsewhere, or one an
+  earlier release exported, a value that really holds `'=` at its start or after a `;`, a tab or
+  a line break is read without that apostrophe. Audited as
   `data.exported`. A group's page exports its members (CSV or LDIF). Both downloads are `POST`
   requests with the `X-DSP-Request` header (`/api/directories/{id}/export` and
   `/api/directories/{id}/members/export`, parameters in the query string), so a link, image or
@@ -2560,9 +2590,11 @@ either signature or both:
   out (see [Sessions](#sessions)). A sign-in the directory refuses for any reason (a wrong
   password, a locked or inactivated account, a password that must be changed) gets the same 401
   and counts as a failure; the directory's answer is in the `auth.login` event
-  (`details.directoryAnswer`), not in the response. When the directory can't be asked at all, the
-  answer is 503 (`directory_unavailable`), nothing is counted, and no host name or other detail
-  of the directory is in it; an error of the directory for someone not signed in is likewise
+  (`details.directoryAnswer`), not in the response. When the directory can't be asked at all, or
+  answers the sign-in with an error of its own (an operations or protocol error, busy,
+  unavailable, a limit it ran into, or an exchange that broke off), the answer is 503
+  (`directory_unavailable`), nothing is counted, and no host name or other detail of the
+  directory is in it; an error of the directory for someone not signed in is likewise
   answered with a fixed sentence and logged in full.
 - Sessions are held in server memory, or with `DSP_DATABASE_URL` in the shared database (Spring
   Session JDBC; see [High availability](#high-availability-several-api-instances)). Run a single

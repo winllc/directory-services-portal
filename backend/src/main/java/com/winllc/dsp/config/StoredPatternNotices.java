@@ -1,10 +1,13 @@
 package com.winllc.dsp.config;
 
 import com.winllc.dsp.analysis.AnalysisDefinition;
+import com.winllc.dsp.ldap.Filters;
 import com.winllc.dsp.metrics.Dashboard;
 import com.winllc.dsp.metrics.MetricWidget;
 import com.winllc.dsp.model.FormDefinition;
+import com.winllc.dsp.model.DirectoryDefinition;
 import com.winllc.dsp.model.FormField;
+import com.winllc.dsp.service.EntryService;
 import com.winllc.dsp.store.ConfigStore;
 import com.winllc.dsp.store.StoreData;
 import com.winllc.dsp.util.LogSafe;
@@ -20,6 +23,7 @@ import org.springframework.stereotype.Component;
 /**
  * Says at startup which stored patterns the server no longer runs, so that an upgrade doesn't change
  * what a form checks, or what a chart or an analysis shows, without a word (nothing fails to start).
+ * And which stored directory filters would be refused if they were entered now.
  *
  * <p>A form field's pattern no time limit could stop is not applied: the field is saved unchecked
  * against it until an administrator changes the pattern. A chart's or an analysis rule's pattern the
@@ -47,7 +51,7 @@ public class StoredPatternNotices {
       return;
     }
     notices.stream().limit(MAX_NOTICES).forEach(n -> log.warn("{}", LogSafe.of(n)));
-    if (notices.size() > MAX_NOTICES) log.warn("... and {} more stored patterns that are not used", notices.size() - MAX_NOTICES);
+    if (notices.size() > MAX_NOTICES) log.warn("... and {} more stored patterns or filters to look at", notices.size() - MAX_NOTICES);
   }
 
   /** One line for each stored pattern that is not run, or that fails where it is used. */
@@ -81,7 +85,33 @@ public class StoredPatternNotices {
         }
       }
     }
+    for (DirectoryDefinition d : data.definitions) {
+      storedFilter(out, d, "filter", d.filter());
+      if (d.groups() != null) {
+        storedFilter(out, d, "group request filter", d.groups().requestFilter());
+        storedFilter(out, d, "group open-access filter", d.groups().openFilter());
+      }
+    }
     return out;
+  }
+
+  /**
+   * A filter that tests a password attribute is refused when it is entered (P2-ENT-09); one stored
+   * before that is still used as it is, and nothing said so. By the attribute's names only: the
+   * directory's schema, which knows its aliases and OID, is not read at startup.
+   */
+  private static void storedFilter(List<String> out, DirectoryDefinition d, String which, String filter) {
+    String tested;
+    try {
+      tested = EntryService.hiddenIn(filter, null);
+    } catch (RuntimeException e) {
+      return;
+    }
+    if (tested == null) return;
+    out.add("Directory \"" + d.name() + "\": its " + which + " tests "
+        + (Filters.EVERY_ATTRIBUTE.equals(tested) ? "every attribute, passwords included" : "the password attribute " + tested)
+        + ". It was stored before such filters were refused and is STILL USED as it is; the directory's settings can't be saved again until the"
+        + " filter is changed.");
   }
 
   /** Why a pattern a user would supply now is refused, or null. */

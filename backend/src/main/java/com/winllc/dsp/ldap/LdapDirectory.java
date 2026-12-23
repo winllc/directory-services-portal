@@ -1275,9 +1275,26 @@ public class LdapDirectory implements AutoCloseable {
         return true;
       } catch (LDAPException e) {
         if (e.getResultCode() == ResultCode.INVALID_CREDENTIALS || e.getResultCode() == ResultCode.NO_SUCH_OBJECT) return false;
+        if (bindFault(e.getResultCode())) throw unavailable(e);
         throw wrap(e);
       }
     });
+  }
+
+  /**
+   * A bind that failed because the directory, or the exchange with it, did: not an answer about
+   * the account or its password. The result codes a server gives for its own trouble
+   * (operationsError, protocolError, a limit it ran into, busy, unavailable, other) and every code
+   * the LDAP library makes up itself when no usable answer came (connection lost, could not
+   * decode, out of memory). Sign-in must not count these as wrong passwords: a directory in
+   * trouble would otherwise lock its users out of the portal.
+   */
+  static boolean bindFault(ResultCode rc) {
+    if (rc.isClientSideResultCode()) return true;
+    return switch (rc.intValue()) {
+      case 1, 2, 3, 4, 11, 51, 52, 54, 80 -> true;
+      default -> false;
+    };
   }
 
   /** Read the subschema subentry advertised by the root DSE. */

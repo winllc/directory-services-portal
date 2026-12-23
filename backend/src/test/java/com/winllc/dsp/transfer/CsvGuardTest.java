@@ -35,6 +35,24 @@ class CsvGuardTest {
     assertThat(Csv.cell("\t=1+1")).isEqualTo("'\t'=1+1");
   }
 
+  /**
+   * A reader that starts a cell at the semicolon sees the value's doubled quote first: to some, an
+   * empty quoted text with the formula after it.
+   */
+  @Test
+  void aQuoteBeforeTheFormulaDoesNotHideIt() {
+    assertThat(Csv.guard("x;\"=1+1;y")).isEqualTo("x;'\"=1+1;y");
+    assertThat(Csv.guard("x; \"\" @SUM(1)")).isEqualTo("x;' \"\" @SUM(1)");
+    assertThat(Csv.guard("a\n\"-cmd")).isEqualTo("a\n'\"-cmd");
+    // Not at the start of the cell: there the quote is the cell's own, to every reader.
+    assertThat(Csv.guard("\"=1+1\"")).isEqualTo("\"=1+1\"");
+    // A quoted word is no formula.
+    for (String plain : List.of("x;\"y\"", "x;\"5\";y", "say;\"hello\" - bye", "a; \"")) assertThat(Csv.guard(plain)).as(plain).isEqualTo(plain);
+    for (String value : List.of("x;\"=1+1;y", "x;'\"=1", "x;''\" \"-a", "\t\"=1", ";\"\"=", "a;\" =b\n\"+c")) {
+      assertThat(Csv.unguard(Csv.guard(value))).as(value).isEqualTo(value);
+    }
+  }
+
   @Test
   void whatIsNotAFormulaIsWrittenAsItIs() {
     for (String plain : List.of("x;y", "a;b;c", "-5", "x;-5;y", "x; 3.5", "cn=Ann;ou=People", "tab\there", "a;'quoted'", "semi;", ";", "o'neil;x")) {
@@ -63,8 +81,15 @@ class CsvGuardTest {
       String guarded = Csv.guard(value);
       assertThat(Csv.unguard(guarded)).as("round trip of [%s]", value).isEqualTo(value);
       assertThat(Csv.risky(guarded)).as("the cell of [%s]", value).isFalse();
+      boolean first = true;
       for (String cell : stretches(guarded)) {
         assertThat(Csv.risky(cell)).as("a cell [%s] of [%s]", cell, value).isFalse();
+        // After a boundary, neither behind the quotes and spaces a reader may drop.
+        String bare = cell.replaceFirst("^[\" ]*", "");
+        if (!first && bare.length() < cell.length() && cell.contains("\"") && cell.indexOf('"') < cell.length() - bare.length()) {
+          assertThat(Csv.risky(bare)).as("behind the quotes of a cell [%s] of [%s]", cell, value).isFalse();
+        }
+        first = false;
       }
     }
   }

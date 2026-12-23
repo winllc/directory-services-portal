@@ -23,6 +23,17 @@ cleanup() {
 trap cleanup EXIT
 
 failed=0
+# The limits are counted by that key only if the zones name it. The containers' zone lines are
+# written by the entrypoint (scripts/package.sh checks the native site's): each must use the key
+# this script tests, or the checks below pass on a map nothing uses.
+entrypoint="$ROOT/web/nginx/entrypoint.sh"
+zones="$(grep -c 'limit_req_zone ' "$entrypoint" || true)"
+# shellcheck disable=SC2016 # the nginx variable as the entrypoint writes it
+keyed="$(grep -c 'limit_req_zone \\$dsp_client_network zone=' "$entrypoint" || true)"
+if [ "$zones" -lt 2 ] || [ "$zones" != "$keyed" ]; then
+  echo "web/nginx/entrypoint.sh: $zones limit zone(s), $keyed of them counted by \$dsp_client_network (expected all, at least 2)" >&2
+  failed=1
+fi
 for template in "$ROOT/web/nginx/templates/default.conf.template" "$ROOT/web/nginx/templates-mtls/default.conf.template"; do
   name="$(basename "$(dirname "$template")")"
   # The map as the template has it: from its first line to the closing brace.

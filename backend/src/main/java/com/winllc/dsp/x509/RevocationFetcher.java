@@ -67,6 +67,8 @@ class RevocationFetcher {
   }
 
   private final Resolver resolver;
+  /** The name lookups that are running, by name ({@link #resolve}). */
+  private final java.util.concurrent.ConcurrentHashMap<String, Future<InetAddress[]>> inFlight = new java.util.concurrent.ConcurrentHashMap<>();
 
   /**
    * Closes a connection at its fetch's deadline, whatever it is doing then. The socket timeouts
@@ -173,15 +175,50 @@ class RevocationFetcher {
     if (deadline == null || host.indexOf(':') >= 0 || host.matches("[0-9.]+")) return resolver.resolve(host);
     long left = Duration.between(Instant.now(), deadline).toMillis();
     if (left <= 0) throw new SocketTimeoutException(OUT_OF_TIME);
-    Future<InetAddress[]> lookup = LOOKUPS.submit(() -> resolver.resolve(host));
+    // One lookup of a name at a time, shared by whoever asks meanwhile: a lookup cannot be
+    // stopped, so every check of a certificate whose responder's name does not resolve would
+    // otherwise hold one of the few lookup threads for as long as the resolver takes, and the
+    // lookups of the responders that do answer would wait behind them past their deadlines.
+    String key = host.toLowerCase(java.util.Locale.ROOT);
+    java.util.concurrent.FutureTask<InetAddress[]> mine = new java.util.concurrent.FutureTask<>(() -> resolver.resolve(host));
+    Future<InetAddress[]> lookup = inFlight.putIfAbsent(key, mine);
+    if (lookup == null) {
+      lookup = mine;
+      LOOKUPS.execute(() -> {
+        try {
+          mine.run();
+        } finally {
+          inFlight.remove(key, mine);
+        }
+      });
+    }
     try {
       return lookup.get(left, TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
-      lookup.cancel(true);
+      // Not cancelled: others may be waiting for the same lookup, and it could not be stopped anyway.
       throw new SocketTimeoutException(OUT_OF_TIME + " while the name " + host + " was looked up");
     } catch (ExecutionException e) {
       if (e.getCause() instanceof UnknownHostException unknown) throw unknown;
       throw new IOException("Could not look up " + host, e.getCause());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("interrupted");
+    }
+  }
+
+  /** The address of the JVM's proxy, by the system's resolver: it is the operator's setting, not a name a certificate gave. */
+  private InetAddress proxyAddress(String host, Instant deadline) throws IOException {
+    if (host.indexOf(':') >= 0 || host.matches("[0-9.]+")) return InetAddress.getByName(host);
+    long left = Duration.between(Instant.now(), deadline).toMillis();
+    if (left <= 0) throw new SocketTimeoutException(OUT_OF_TIME);
+    Future<InetAddress> lookup = LOOKUPS.submit(() -> InetAddress.getByName(host));
+    try {
+      return lookup.get(left, TimeUnit.MILLISECONDS);
+    } catch (TimeoutException e) {
+      throw new SocketTimeoutException(OUT_OF_TIME + " while the name of the proxy " + host + " was looked up");
+    } catch (ExecutionException e) {
+      if (e.getCause() instanceof UnknownHostException unknown) throw unknown;
+      throw new IOException("Could not look up the proxy " + host, e.getCause());
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new IOException("interrupted");
@@ -221,7 +258,8 @@ class RevocationFetcher {
     }, left, TimeUnit.MILLISECONDS);
     try {
       InetSocketAddress target = proxy == null ? new InetSocketAddress(address, port) : (InetSocketAddress) proxy.address();
-      if (target.isUnresolved()) target = new InetSocketAddress(target.getHostString(), target.getPort());
+      // The proxy's name is looked up within the deadline too, like the responder's.
+      if (target.isUnresolved()) target = new InetSocketAddress(proxyAddress(target.getHostString(), deadline), target.getPort());
       socket.connect(target, timeout(CONNECT_TIMEOUT_MS, deadline));
       socket.setSoTimeout(timeout(READ_TIMEOUT_MS, deadline));
       Socket channel = socket;
