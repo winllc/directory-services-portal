@@ -237,10 +237,28 @@ describe('permissions page', () => {
     await u.click(screen.getByRole('button', { name: 'Grant access' }));
     await screen.findByText('Granted read access to Robert Builder (bob)');
     expect(api.sent.at(-1)?.body).toMatchObject({ subject: 'bob', subjectLabel: 'Robert Builder (bob)', directory: 'partner' });
+  });
 
-    // Typing on within one directory keeps the list on screen (no flicker), as before.
-    await u.type(screen.getByLabelText('Search users'), 'u');
+  // Typing on within one directory keeps what was found on screen until the next answer is there (no flicker), as before.
+  it('keeps the people found while the next search of the same directory runs', async () => {
+    const u = userEvent.setup();
+    let release!: (rows: unknown[]) => void;
+    const longer = new Promise<unknown[]>((r) => (release = r));
+    const api = server({
+      subjects: (q) => (q.get('q') === 'bo' ? longer : [{ type: 'user', id: 'bob', label: 'Bob Baker (bob)', dn: `uid=bob,ou=people,${B}` }]),
+    });
+    renderAt('/admin/permissions?definition=def-devices');
+    await u.type(await screen.findByLabelText('Search users'), 'b');
+    expect(await screen.findByRole('button', { name: /^User Bob Baker/ })).toBeInTheDocument();
+
+    await u.type(screen.getByLabelText('Search users'), 'o');
+    await waitFor(() => expect(api.searches.some((url) => new URL(url, 'http://x').searchParams.get('q') === 'bo')).toBe(true));
+    // That search has not answered: Bob is still offered, and nothing says nobody was found.
+    expect(screen.getByRole('button', { name: /^User Bob Baker/ })).toBeInTheDocument();
     expect(screen.queryByText('No users found.')).toBeNull();
+    release([{ type: 'user', id: 'boris', label: 'Boris Blake (boris)', dn: `uid=boris,ou=people,${B}` }]);
+    expect(await screen.findByRole('button', { name: /^User Boris Blake/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^User Bob Baker/ })).toBeNull();
   });
 
   it('does not search before it knows which directories there are', async () => {

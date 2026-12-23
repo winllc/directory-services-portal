@@ -110,7 +110,8 @@ public class AuditSearch {
    * still waited for it: two of them took both places, and the search the person wanted got 429.
    */
   public Page page(Query query, int page, int pageSize, boolean exactTotal, Long beforeSeq, String scope) {
-    if (scope == null) return pageUnless(() -> false, query, page, pageSize, exactTotal, beforeSeq);
+    // Nothing replaces a search without a scope: it waits for its place in one go (null).
+    if (scope == null) return pageUnless(null, query, page, pageSize, exactTotal, beforeSeq);
     Object mine = new Object();
     newest.put(scope, mine);
     try {
@@ -146,7 +147,7 @@ public class AuditSearch {
           scanned[0]--;
           return false;
         }
-        if ((scanned[0] & 255) == 0 && replaced.getAsBoolean()) {
+        if (replaced != null && (scanned[0] & 255) == 0 && replaced.getAsBoolean()) {
           gaveWay[0] = true;
           return false;
         }
@@ -208,18 +209,23 @@ public class AuditSearch {
    * slowed every other audit read and the retention job.
    */
   private <T> T limited(java.util.function.Supplier<T> search) {
-    return limited(() -> false, search);
+    return limited(null, search);
   }
 
-  /** As above; a search that is {@code replaced} while it waits for its turn stops waiting. */
+  /**
+   * As above; a search that is {@code replaced} while it waits for its turn stops waiting. It
+   * waits in short steps to notice, taking its place in the line again at each: one that nothing
+   * can replace ({@code replaced} null: exports, an entry's history, searches without a scope)
+   * waits in one go and keeps its place, as before.
+   */
   private <T> T limited(java.util.function.BooleanSupplier replaced, java.util.function.Supplier<T> search) {
     boolean got = false;
     try {
       long until = System.nanoTime() + busyWaitMillis * 1_000_000L;
       long left;
       while (!got && (left = until - System.nanoTime()) > 0) {
-        got = running.tryAcquire(Math.min(left, 100_000_000L), java.util.concurrent.TimeUnit.NANOSECONDS);
-        if (replaced.getAsBoolean()) {
+        got = running.tryAcquire(replaced == null ? left : Math.min(left, 100_000_000L), java.util.concurrent.TimeUnit.NANOSECONDS);
+        if (replaced != null && replaced.getAsBoolean()) {
           if (got) running.release();
           throw superseded();
         }

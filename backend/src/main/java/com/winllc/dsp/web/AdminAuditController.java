@@ -103,7 +103,7 @@ public class AdminAuditController {
    * per browser tab) with the searches it makes as filters change, and a newer search of the same
    * tab and person replaces the one before. Without the header nothing replaces anything.
    */
-  private static String searchScope(String scope, SessionUser user) {
+  static String searchScope(String scope, SessionUser user) {
     if (user == null || scope == null || !SEARCH_SCOPE.matcher(scope).matches()) return null;
     return user.key() + "|" + scope;
   }

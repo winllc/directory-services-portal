@@ -303,9 +303,9 @@ class WebhooksTest extends ApiTestSupport {
       }
 
       @Override
-      public java.util.Map<String, Integer> expire(Instant createdBefore, String reason, int limit) {
+      public java.util.Map<String, Integer> expire(Instant createdBefore, String reason, int limit, Duration inFlight) {
         calls.add("expire");
-        return real.expire(createdBefore, reason, limit);
+        return real.expire(createdBefore, reason, limit, inFlight);
       }
 
       @Override
@@ -504,6 +504,44 @@ class WebhooksTest extends ApiTestSupport {
   @Test
   void aLargeBacklogForADeadReceiverIsLeftAlone() throws Exception {
     WebhookRuns.aLargeBacklogForADeadReceiverIsLeftAlone(service, webhooks, 20_000, id -> {});
+  }
+
+  @Test
+  void aCancelledBacklogDoesNotWaitForTheDeliveryThread() throws Exception {
+    WebhookRuns.aCancelledBacklogDoesNotWaitForTheDeliveryThread(service, webhooks);
+  }
+
+  @Test
+  void theHoldCountsFromTheEndOfTheAttempt() throws Exception {
+    WebhookRuns.theHoldCountsFromTheEndOfTheAttempt(service, webhooks);
+  }
+
+  /** Review of Batch P2-E: another address, or a new signing secret, ends the hold the old one earned; another change does not. */
+  @Test
+  void changingTheAddressOrTheSecretEndsTheHold() throws Exception {
+    Client admin = login("admin");
+    service.pauseBackground(true);
+    Hook h = hook(admin, url("/held-a"), List.of("entry.changed"));
+    try {
+      Instant until = Instant.now().plus(Duration.ofMinutes(30));
+      service.deliveries().hold(h.id(), until);
+      MvcResult renamed = admin.put("/api/admin/webhooks/" + h.id(), Map.of("name", "renamed " + System.nanoTime(), "url", url("/held-a"),
+          "events", List.of("entry.changed"), "enabled", true));
+      assertThat(status(renamed)).as(renamed.getResponse().getContentAsString()).isEqualTo(200);
+      assertThat(service.deliveries().heldUntil(h.id())).as("a new name is the same receiver").isNotNull();
+
+      MvcResult moved = admin.put("/api/admin/webhooks/" + h.id(), Map.of("name", "moved " + System.nanoTime(), "url", url("/held-b"),
+          "events", List.of("entry.changed"), "enabled", true));
+      assertThat(status(moved)).as(moved.getResponse().getContentAsString()).isEqualTo(200);
+      assertThat(service.deliveries().heldUntil(h.id())).as("another address is tried at once").isNull();
+
+      service.deliveries().hold(h.id(), until);
+      assertThat(status(admin.post("/api/admin/webhooks/" + h.id() + "/rotate-secret", null))).isEqualTo(200);
+      assertThat(service.deliveries().heldUntil(h.id())).as("a new secret is tried at once").isNull();
+    } finally {
+      assertThat(status(admin.del("/api/admin/webhooks/" + h.id()))).isEqualTo(204);
+      service.pauseBackground(false);
+    }
   }
 
   /** P2-CLU-01 / P2-CLU-02: what waited longer than WEBHOOK_MAX_AGE is failed, and that is audited once per webhook. */

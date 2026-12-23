@@ -127,6 +127,14 @@ public class WebhookService {
   private boolean paused;
   private volatile int endpointTries = ENDPOINT_TRIES;
   private volatile Duration endpointTime = ENDPOINT_TIME;
+  /** The random part of a retry's wait, 0 to 1 (tests fix it). */
+  private volatile java.util.function.DoubleSupplier jitter = () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble();
+  /**
+   * Cancels what is left of a large backlog, on a thread of its own: the delivery thread is busy
+   * for as long as any receiver has deliveries due, and the rest of a cancelled backlog waited for
+   * that to end. No thread while there is nothing to cancel.
+   */
+  private final java.util.concurrent.ExecutorService cancels;
 
   public WebhookService(Webhooks webhooks, IntegrationProperties props, PortalProperties portal, AuditLog audit, JsonMapper mapper,
       Cluster cluster) {
@@ -160,6 +168,13 @@ public class WebhookService {
       t.setDaemon(true);
       return t;
     });
+    java.util.concurrent.ThreadPoolExecutor cancelling = new java.util.concurrent.ThreadPoolExecutor(0, 1, 30, TimeUnit.SECONDS,
+        new java.util.concurrent.LinkedBlockingQueue<>(), r -> {
+          Thread t = new Thread(r, "dsp-webhooks-cancel");
+          t.setDaemon(true);
+          return t;
+        });
+    this.cancels = cancelling;
     this.senders = Executors.newFixedThreadPool(PARALLEL_WEBHOOKS - 1, new java.util.concurrent.ThreadFactory() {
       private final java.util.concurrent.atomic.AtomicInteger n = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -177,6 +192,7 @@ public class WebhookService {
   void stop() {
     worker.shutdownNow();
     senders.shutdownNow();
+    cancels.shutdownNow();
     deliveries.flush();
   }
 
@@ -199,9 +215,10 @@ public class WebhookService {
 
   /**
    * A webhook was disabled or deleted: its waiting deliveries are marked failed and its hold ends.
-   * The first batch at once; what is left of a large backlog is cancelled by the delivery thread,
-   * not by the request (P2-CLU-01), and only what waited when this was called: a webhook enabled
-   * again meanwhile keeps what was queued for it since.
+   * The first batch at once; what is left of a large backlog is cancelled in the background, not
+   * by the request (P2-CLU-01), whether or not deliveries to other receivers are going out
+   * meanwhile, and only what waited when this was called: a webhook enabled again meanwhile keeps
+   * what was queued for it since.
    */
   public void cancel(String webhookId, String reason) {
     Instant until = Instant.now();
@@ -210,7 +227,7 @@ public class WebhookService {
       return;
     }
     try {
-      worker.execute(() -> {
+      cancels.execute(() -> {
         try {
           while (!Thread.currentThread().isInterrupted() && deliveries.cancel(webhookId, reason, until, Deliveries.BATCH) >= Deliveries.BATCH) {
             // the next batch
@@ -257,6 +274,11 @@ public class WebhookService {
     synchronized (running) {
       this.paused = pause;
     }
+  }
+
+  /** For tests: the random part of a retry's wait (0 to 1) instead of a random one. */
+  public void jitter(java.util.function.DoubleSupplier fixed) {
+    this.jitter = fixed != null ? fixed : () -> java.util.concurrent.ThreadLocalRandom.current().nextDouble();
   }
 
   /** For tests: the per-webhook limits of a run (attempts, and the time they may take in all). */
@@ -485,8 +507,9 @@ public class WebhookService {
     if (deliveries.enqueue(List.of(d)) == 0) throw new com.winllc.dsp.web.ApiException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
         "The webhook outbox is full; try again when deliveries have caught up");
     // "Try it now": a receiver that gave no answer is not waited for any longer. Its deliveries go
-    // out oldest first, so the test event follows those already waiting.
-    deliveries.release(w.id());
+    // out oldest first, so the test event follows those already waiting. (The test event is queued
+    // by now: failing to end the hold is logged, not an error of the request.)
+    release(w.id());
     deliveries.flush();
     return d.id();
   }
@@ -687,11 +710,13 @@ public class WebhookService {
     expireMore = false;
     if (maxAge == null || maxAge.isZero() || maxAge.isNegative()) return;
     String reason = "Not delivered within " + maxAge.toHours() + " hours (WEBHOOK_MAX_AGE)";
+    // Twice a lease: what another replica may be sending this moment, with room for its clock and settings.
+    Duration inFlight = sender.deadline().plus(LEASE).multipliedBy(2);
     Map<String, Integer> expired = new HashMap<>();
     int total = 0;
     try {
       while (total < EXPIRE_PER_RUN) {
-        Map<String, Integer> batch = deliveries.expire(now.minus(maxAge), reason, Deliveries.BATCH);
+        Map<String, Integer> batch = deliveries.expire(now.minus(maxAge), reason, Deliveries.BATCH, inFlight);
         int n = batch.values().stream().mapToInt(Integer::intValue).sum();
         batch.forEach((id, count) -> expired.merge(id, count, Integer::sum));
         total += n;
@@ -906,11 +931,14 @@ public class WebhookService {
     // long as this delivery would, rather than each of its deliveries taking an attempt of its own.
     progress.noAnswer = true;
     error = error.length() > 900 ? error.substring(0, 900) : error;
-    Instant next = retryAt(at, d.attempts(), java.util.concurrent.ThreadLocalRandom.current().nextDouble());
+    Instant next = retryAt(at, d.attempts(), jitter.getAsDouble());
     boolean held = true;
     try {
-      // The hold first: should storing the delivery's outcome fail, its receiver is still not tried at every run.
-      deliveries.hold(w.id(), next);
+      // The hold first: should storing the delivery's outcome fail, its receiver is still not tried
+      // at every run. It lasts the whole step from now, the end of the attempt, as a retry's wait
+      // does: counted from the attempt's start, a receiver that timed out was tried again that
+      // much sooner, and at every run with a send timeout longer than the step.
+      deliveries.hold(w.id(), Instant.now().plus(Duration.between(at, next)));
     } catch (RuntimeException e) {
       held = false;
       log.warn("Webhook {} ({}) gave no answer, and its back-off could not be stored: {}", LogSafe.of(w.name()), w.id(), LogSafe.of(e.getMessage()));
@@ -938,7 +966,7 @@ public class WebhookService {
     if (d.attempts() >= Math.max(1, props.getWebhooks().getMaxAttempts())) {
       giveUp(d, w, at, status, error, progress);
     } else {
-      Instant next = retryAt(at, d.attempts(), java.util.concurrent.ThreadLocalRandom.current().nextDouble());
+      Instant next = retryAt(at, d.attempts(), jitter.getAsDouble());
       deliveries.record(d.attempted(at, status, error, Deliveries.PENDING, next));
       progress.recorded = true;
     }

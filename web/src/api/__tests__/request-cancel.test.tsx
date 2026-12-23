@@ -3,6 +3,7 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Job, MetricWidget } from '@dsp/shared';
 import { auditBusyDelay, useAudit, useEntries, useEvaluate, useOptionSearch } from '../hooks';
+import { jobTabs } from '../../lib/jobWatch';
 
 /*
  * Requests and computations nobody waits for any more are ended (P2-FEC-07, P2-FEP-04): each change
@@ -230,6 +231,97 @@ describe('a chart computation the user has changed', () => {
     expect(await screen.findByText('job j-department')).toBeInTheDocument();
     await settle();
     expect(posted(calls, '/api/jobs/j-title/cancel')).toHaveLength(0);
+  });
+});
+
+/** The browser's channel between tabs, in memory: what one end posts, the other ends of the same name get. */
+class Tabs {
+  static open = new Set<Tabs>();
+  private listeners = new Set<(e: { data: unknown }) => void>();
+  constructor(readonly name: string) {
+    Tabs.open.add(this);
+  }
+  addEventListener(_type: string, listener: (e: { data: unknown }) => void) {
+    this.listeners.add(listener);
+  }
+  postMessage(data: unknown) {
+    for (const other of Tabs.open) {
+      if (other !== this && other.name === this.name) queueMicrotask(() => other.listeners.forEach((l) => l({ data })));
+    }
+  }
+  close() {
+    Tabs.open.delete(this);
+  }
+}
+
+describe('a chart computation another tab is waiting for', () => {
+  // Another tab of the same person: `wants` are the jobs it shows; `heard` what it was asked.
+  function otherTab(wants: string[]) {
+    vi.stubGlobal('BroadcastChannel', Tabs);
+    jobTabs.waitMs = 150;
+    const heard: unknown[] = [];
+    const tab = new Tabs('dsp-jobs');
+    tab.addEventListener('message', (e) => {
+      heard.push(e.data);
+      const m = e.data as { type: string; id: string };
+      if (m.type === 'wanted?' && wants.includes(m.id)) tab.postMessage({ type: 'wanted', id: m.id });
+    });
+    return { heard, tab };
+  }
+  const answers = (c: Call) => {
+    if (c.path === '/api/metrics/evaluate') return json({ pending: true, job: job('j-' + (c.body as { widgets: MetricWidget[] }).widgets[0].attribute) }, 202);
+    if (c.path.startsWith('/api/jobs/j-')) return json(job(c.path.split('/')[3]));
+    return json({});
+  };
+  // Runs before the cleanup above: what the test leaves running is then cancelled at once, not a wait later in the next test.
+  afterEach(() => {
+    jobTabs.waitMs = 0;
+    Tabs.open.clear();
+  });
+
+  it('is left running: the server gave both tabs the same job', async () => {
+    const { heard } = otherTab(['j-title']);
+    const calls = server(answers);
+    const qc = client();
+    const view = render(<QueryClientProvider client={qc}><Chart attribute="title" /></QueryClientProvider>);
+    expect(await screen.findByText('job j-title')).toBeInTheDocument();
+    view.rerender(<QueryClientProvider client={qc}><Chart attribute="department" /></QueryClientProvider>);
+    expect(await screen.findByText('job j-department')).toBeInTheDocument();
+
+    await waitFor(() => expect(heard).toContainEqual({ type: 'wanted?', id: 'j-title' }));
+    // Past the wait for an answer: neither cancelled nor marked seen, which is the other tab's to do.
+    await act(() => new Promise<void>((r) => setTimeout(r, 300)));
+    expect(calls.filter((c) => c.path.endsWith('/cancel'))).toHaveLength(0);
+    expect(posted(calls, '/api/jobs/seen')).toHaveLength(0);
+  });
+
+  it('is cancelled when no other tab says it wants it', async () => {
+    const { heard } = otherTab(['j-something-else']);
+    const calls = server(answers);
+    const qc = client();
+    const view = render(<QueryClientProvider client={qc}><Chart attribute="title" /></QueryClientProvider>);
+    expect(await screen.findByText('job j-title')).toBeInTheDocument();
+    view.rerender(<QueryClientProvider client={qc}><Chart attribute="department" /></QueryClientProvider>);
+    expect(await screen.findByText('job j-department')).toBeInTheDocument();
+
+    await waitFor(() => expect(posted(calls, '/api/jobs/j-title/cancel')).toHaveLength(1));
+    expect(heard).toContainEqual({ type: 'wanted?', id: 'j-title' });
+    await waitFor(() => expect(posted(calls, '/api/jobs/seen')).toHaveLength(1));
+  });
+
+  it('this tab says so for the job it shows, and for no other', async () => {
+    const { heard, tab } = otherTab([]);
+    server(answers);
+    render(<QueryClientProvider client={client()}><Chart attribute="title" /></QueryClientProvider>);
+    expect(await screen.findByText('job j-title')).toBeInTheDocument();
+
+    tab.postMessage({ type: 'wanted?', id: 'j-title' });
+    tab.postMessage({ type: 'wanted?', id: 'j-unknown' });
+    tab.postMessage({ type: 'wanted?' });
+    tab.postMessage('not a message');
+    await waitFor(() => expect(heard).toContainEqual({ type: 'wanted', id: 'j-title' }));
+    await settle();
+    expect(heard).toEqual([{ type: 'wanted', id: 'j-title' }]);
   });
 });
 

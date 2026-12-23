@@ -343,6 +343,23 @@ function EventsTab() {
   };
   const audit = useAudit({ ...filters, page, pageSize: PAGE_SIZE, beforeSeq: before });
   const data = audit.data;
+  // "Try again" on the notice that the search places are taken. The notice stays while the search
+  // it started runs: a search with no earlier results has no error while it runs, which took the
+  // notice and the button the person had just pressed away, and brought them back seconds later
+  // when the places were still taken, with the keyboard focus gone.
+  const [retrying, setRetrying] = useState(false);
+  const retry = (button: HTMLButtonElement) => {
+    if (retrying) return;
+    setRetrying(true);
+    void audit.refetch().then((r) => {
+      setRetrying(false);
+      if (r.error) return;
+      // The search ran and the notice goes: the focus it held goes to the page's content, not to the top of the document.
+      setTimeout(() => {
+        if (!button.isConnected && (!document.activeElement || document.activeElement === document.body)) document.getElementById('main')?.focus();
+      }, 0);
+    });
+  };
   const pages = data ? Math.max(Math.ceil(data.total / data.pageSize), 1) : 1;
   // The server stopped counting a few pages ahead: there are at least this many.
   const more = data?.totalExact === false ? '+' : '';
@@ -448,10 +465,17 @@ function EventsTab() {
         </div>
       </div>
 
-      {auditBusy(audit.error) ? (
+      {auditBusy(audit.error) || retrying ? (
         <Alert tone="warning" title="Other audit searches are running">
           This search was not run: an export or another administrator's searches are using the places for searching the history.{' '}
-          <Button size="sm" loading={audit.isFetching} onClick={() => audit.refetch()}>
+          {/* Busy, not disabled: a disabled button gives the keyboard focus up. */}
+          <Button
+            size="sm"
+            aria-busy={retrying}
+            aria-disabled={retrying}
+            icon={retrying ? <span className="spinner spinner-sm" /> : undefined}
+            onClick={(e) => retry(e.currentTarget)}
+          >
             Try again
           </Button>
         </Alert>

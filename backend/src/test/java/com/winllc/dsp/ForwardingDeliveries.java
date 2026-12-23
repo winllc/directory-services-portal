@@ -66,8 +66,8 @@ public class ForwardingDeliveries implements Deliveries {
   }
 
   @Override
-  public Map<String, Integer> expire(Instant createdBefore, String reason, int limit) {
-    return real.expire(createdBefore, reason, limit);
+  public Map<String, Integer> expire(Instant createdBefore, String reason, int limit, java.time.Duration inFlight) {
+    return real.expire(createdBefore, reason, limit, inFlight);
   }
 
   @Override

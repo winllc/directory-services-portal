@@ -196,6 +196,63 @@ class AuditSearchTest {
   }
 
   /**
+   * Review of Batch P2-E: searches that nothing can replace (no scope: exports, an entry's
+   * history, API clients) wait for a place in the order they came. Replaceable ones wait in short
+   * steps to notice a newer search, and each step puts the search at the end of the line again:
+   * done for every search, a busy audit page let later arrivals pass an export that had waited.
+   */
+  @Test
+  void searchesWithoutAScopeAreServedInTheOrderTheyCame() throws Exception {
+    AuditStore.Stored one = AuditChainTest.newLog(dir).event("test.event").system().success();
+    CountDownLatch holding = new CountDownLatch(2);
+    CountDownLatch releaseOne = new CountDownLatch(1);
+    CountDownLatch releaseOther = new CountDownLatch(1);
+    java.util.concurrent.atomic.AtomicInteger scans = new java.util.concurrent.atomic.AtomicInteger();
+    java.util.List<String> served = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+    AuditStore store = org.mockito.Mockito.mock(AuditStore.class);
+    org.mockito.Mockito.doAnswer(call -> {
+      int n = scans.incrementAndGet();
+      if (n <= 2) {
+        // The two searches that hold both places.
+        holding.countDown();
+        (n == 1 ? releaseOne : releaseOther).await(30, TimeUnit.SECONDS);
+      } else {
+        served.add(Thread.currentThread().getName());
+      }
+      ((AuditStore.Visitor) call.getArgument(2)).visit(one);
+      return null;
+    }).when(store).scanNewestFirst(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any());
+    AuditLog log = org.mockito.Mockito.mock(AuditLog.class);
+    org.mockito.Mockito.when(log.store()).thenReturn(store);
+    AuditSearch search = new AuditSearch(log, new AuditProperties(), MAPPER);
+    search.busyWaitMillis = 20_000;
+    ExecutorService holders = Executors.newFixedThreadPool(2);
+    java.util.List<Thread> waiters = new java.util.ArrayList<>();
+    try {
+      holders.submit(() -> search.page(AuditSearch.Query.none(), 1, 50, false));
+      holders.submit(() -> search.page(AuditSearch.Query.none(), 1, 50, false));
+      assertThat(holding.await(10, TimeUnit.SECONDS)).isTrue();
+      for (int i = 1; i <= 5; i++) {
+        Thread t = new Thread(() -> search.page(AuditSearch.Query.none(), 1, 50, false), "waiter-" + i);
+        t.setDaemon(true);
+        t.start();
+        waiters.add(t);
+        Thread.sleep(130);
+      }
+      // Long enough for several steps of a stepped wait.
+      Thread.sleep(450);
+      // One place comes free: the five go through it one after the other.
+      releaseOne.countDown();
+      for (Thread t : waiters) t.join(10_000);
+      assertThat(served).containsExactly("waiter-1", "waiter-2", "waiter-3", "waiter-4", "waiter-5");
+    } finally {
+      releaseOne.countDown();
+      releaseOther.countDown();
+      holders.shutdownNow();
+    }
+  }
+
+  /**
    * P2-FEP-04: a page that searches as its filters change sends each search with its own scope. A
    * newer search of the scope replaces the older, which stops reading and gives its place up: the
    * older ones used to run to their end (up to 20 s each), two of them took both places, and the

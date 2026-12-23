@@ -357,6 +357,106 @@ class SharedStoreTest extends ApiTestSupport {
   }
 
   @Test
+  void aCancelledBacklogDoesNotWaitForTheDeliveryThreadWithTheSharedOutbox() throws Exception {
+    try {
+      WebhookRuns.aCancelledBacklogDoesNotWaitForTheDeliveryThread(webhookService, webhooks);
+    } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  @Test
+  void theHoldCountsFromTheEndOfTheAttemptWithTheSharedOutbox() throws Exception {
+    try {
+      WebhookRuns.theHoldCountsFromTheEndOfTheAttempt(webhookService, webhooks);
+    } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  /**
+   * Review of Batch P2-E: a delivery one replica is claiming this moment is passed over by
+   * another at once (SKIP LOCKED), not waited for, and is not claimed a second time once the
+   * first claim is stored.
+   */
+  @Test
+  void aDeliveryBeingClaimedIsPassedOverByAnotherReplicaAtOnce() throws Exception {
+    webhookService.pauseBackground(true);
+    var replicaA = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    var replicaB = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    String hook = java.util.UUID.randomUUID().toString();
+    List<com.winllc.dsp.webhooks.Deliveries.Delivery> five = WebhookRuns.due(hook, 5, Duration.ofMinutes(1));
+    List<String> ids = five.stream().map(com.winllc.dsp.webhooks.Deliveries.Delivery::id).toList();
+    assertThat(replicaA.enqueue(five)).isEqualTo(5);
+    var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      TransactionTemplate tx = context.getBean(TransactionTemplate.class);
+      List<com.winllc.dsp.webhooks.Deliveries.Delivery> other = tx.execute(status -> {
+        assertThat(replicaA.claim(java.time.Instant.now(), 50, Duration.ofMinutes(2))).extracting(d -> d.id()).containsAll(ids);
+        // Not stored yet: the rows are locked. The other replica's claim (its own connection) answers at once, without them.
+        try {
+          return pool.submit(() -> replicaB.claim(java.time.Instant.now(), 50, Duration.ofMinutes(2))).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+          throw new IllegalStateException("the other replica's claim waited for the one in progress", e);
+        }
+      });
+      assertThat(other).extracting(d -> d.id()).doesNotContainAnyElementsOf(ids);
+      // Stored: leased, and still claimed by nobody else.
+      assertThat(replicaB.claim(java.time.Instant.now(), 50, Duration.ofMinutes(2))).extracting(d -> d.id()).doesNotContainAnyElementsOf(ids);
+      assertThat(jdbc.queryForObject("SELECT max(attempts) FROM dsp_webhook_delivery WHERE webhook_id = ?", Integer.class, hook)).isEqualTo(1);
+    } finally {
+      pool.shutdownNow();
+      replicaA.cancel(hook, "test over");
+      webhookService.pauseBackground(false);
+    }
+  }
+
+  /**
+   * Review of Batch P2-E: the pass that fails deliveries for their age leaves one alone that
+   * another replica has claimed and is sending (a lease is no row lock). It was failed and audited
+   * as not delivered, and the receiver's 2xx was dropped when it came. One that failed and waits
+   * for a retry hours ahead is nobody's at the moment: it is expired like the rest.
+   */
+  @Test
+  void expiryPassesOverADeliveryAnotherReplicaIsSending() {
+    webhookService.pauseBackground(true);
+    var replicaA = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    var replicaB = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    String hook = java.util.UUID.randomUUID().toString();
+    Duration lease = Duration.ofSeconds(70);
+    java.time.Instant tooOld = java.time.Instant.now().minus(Duration.ofHours(72));
+    try {
+      assertThat(replicaA.enqueue(WebhookRuns.due(hook, 3, Duration.ofHours(90)))).isEqualTo(3);
+      var sending = replicaA.claim(java.time.Instant.now(), 1, lease).get(0);
+      assertThat(sending.webhookId()).isEqualTo(hook);
+      assertThat(replicaB.expire(tooOld, "too old (test)", 100, lease.multipliedBy(2)).get(hook)).as("the two nobody is sending").isEqualTo(2);
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_webhook_delivery WHERE id = ?", String.class, sending.id())).isEqualTo("pending");
+      // The receiver answers 204: stored as delivered, not dropped.
+      replicaA.record(outcome(sending, java.time.Instant.now(), 204, null, com.winllc.dsp.webhooks.Deliveries.DELIVERED, sending.nextAttemptAt()));
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_webhook_delivery WHERE id = ?", String.class, sending.id())).isEqualTo("delivered");
+
+      // Answered with an error, next tried in six hours: not in flight, expired by the pass.
+      assertThat(replicaA.enqueue(WebhookRuns.due(hook, 1, Duration.ofHours(90)))).isEqualTo(1);
+      var failing = replicaA.claim(java.time.Instant.now(), 1, lease).get(0);
+      assertThat(failing.webhookId()).isEqualTo(hook);
+      java.time.Instant at = java.time.Instant.now();
+      replicaA.record(outcome(failing, at, 500, "HTTP 500", com.winllc.dsp.webhooks.Deliveries.PENDING, at.plus(Duration.ofHours(6))));
+      assertThat(replicaB.expire(tooOld, "too old (test)", 100, lease.multipliedBy(2)).get(hook)).isEqualTo(1);
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_webhook_delivery WHERE id = ?", String.class, failing.id())).isEqualTo("failed");
+    } finally {
+      replicaA.cancel(hook, "test over");
+      webhookService.pauseBackground(false);
+    }
+  }
+
+  /** A claimed delivery with the outcome of its attempt, as the delivery run records it. */
+  private static com.winllc.dsp.webhooks.Deliveries.Delivery outcome(com.winllc.dsp.webhooks.Deliveries.Delivery d, java.time.Instant at, Integer code,
+      String error, String status, java.time.Instant next) {
+    return new com.winllc.dsp.webhooks.Deliveries.Delivery(d.id(), d.webhookId(), d.eventId(), d.eventType(), d.payload(), status, d.attempts(), next,
+        d.createdAt(), at, code, error, com.winllc.dsp.webhooks.Deliveries.DELIVERED.equals(status) ? at : null);
+  }
+
+  @Test
   void aDeadReceiverIsBackedOffAsAWholeWithTheSharedOutbox() throws Exception {
     try {
       WebhookRuns.aDeadReceiverIsBackedOffAsAWhole(webhookService, webhooks, integration);

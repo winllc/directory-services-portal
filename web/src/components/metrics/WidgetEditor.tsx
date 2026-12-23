@@ -84,7 +84,13 @@ function NumberInput({
   onChange: (n: number | undefined) => void;
 }) {
   const [text, setText] = useState<string | null>(null);
+  // While it is typed, only a whole number is taken. When the box is left, any number is brought
+  // into range: a number box also takes "-5", "3.5", "1e3" and "12.0", which emptied the setting.
   const parse = (t: string) => (/^\d+$/.test(t.trim()) ? Number(t.trim()) : undefined);
+  const settle = (t: string) => {
+    const n = t.trim() === '' ? NaN : Number(t.trim());
+    return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.round(n))) : undefined;
+  };
   return (
     <input
       id={id}
@@ -101,9 +107,8 @@ function NumberInput({
       }}
       onBlur={() => {
         if (text === null) return;
-        const n = parse(text);
         setText(null);
-        onChange(n === undefined ? undefined : Math.min(max, Math.max(min, n)));
+        onChange(settle(text));
       }}
     />
   );

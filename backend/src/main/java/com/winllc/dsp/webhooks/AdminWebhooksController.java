@@ -151,6 +151,8 @@ public class AdminWebhooksController {
     Webhooks.Webhook w = find(id);
     Webhooks.Created created = webhooks.rotate(id);
     if (created == null) throw ApiException.notFound("No such webhook");
+    // A secret that could not be read held the webhook back like a receiver that gives no answer: the new one is tried at once.
+    service.release(id);
     audit.event("webhook.secret-rotated").target("webhook", id, w.name()).success();
     return created;
   }
@@ -164,7 +166,12 @@ public class AdminWebhooksController {
     return ResponseEntity.noContent().build();
   }
 
-  /** Queues a {@code ping} event for this webhook (sent within seconds; see the delivery log). */
+  /**
+   * Queues a {@code ping} event for this webhook and ends its hold, if any (see the delivery log).
+   * Sent within seconds when nothing else waits for the webhook; behind what does otherwise, oldest
+   * first, so with a receiver that still gives no answer the oldest waiting delivery is what is
+   * tried (one more of its attempts) and the hold starts again.
+   */
   @PostMapping("/{id}/test")
   public Map<String, String> test(@AuthenticationPrincipal SessionUser user, @PathVariable String id) {
     Webhooks.Webhook w = find(id);

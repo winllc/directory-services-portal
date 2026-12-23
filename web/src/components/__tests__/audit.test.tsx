@@ -454,6 +454,61 @@ describe('audit log page', () => {
     }
   });
 
+  // The notice and its button stay while the search it started runs (they went, and came back seconds later without the focus).
+  it('keeps the notice and the pressed button while trying again', async () => {
+    auditBusyDelay.ms = 10;
+    let answer: 'busy' | 'held' | 'ok' = 'ok';
+    let release: (r: Response) => void = () => undefined;
+    const busyAnswer = () => new Response(JSON.stringify({ error: 'Other audit searches are running; try again in a moment', code: 'busy' }), { status: 429 });
+    const fetchMock = mockApi(admin, {
+      '/api/admin/audit': ((url: URL) =>
+        answer === 'busy'
+          ? busyAnswer()
+          : answer === 'held'
+            ? new Promise<Response>((r) => (release = r))
+            : new Response(JSON.stringify(page([event(url.searchParams.get('category') ? 9 : 1)])))) as unknown as Handler,
+    });
+    const searches = () => auditCalls(fetchMock).filter((u) => u.searchParams.get('category') === 'authentication').length;
+    const user = userEvent.setup();
+    try {
+      renderAt('/admin/audit');
+      expect(await within(await screen.findByRole('table')).findByText('Signed in')).toBeInTheDocument();
+      answer = 'busy';
+      await user.selectOptions(screen.getByLabelText('Category'), 'authentication');
+      expect(await screen.findByText('Other audit searches are running')).toBeInTheDocument();
+      const before = searches();
+
+      // The retry is on its way: the notice is still there, the button says it is busy and keeps the focus.
+      answer = 'held';
+      const button = screen.getByRole('button', { name: 'Try again' });
+      await user.click(button);
+      await waitFor(() => expect(searches()).toBe(before + 1));
+      expect(screen.getByText('Other audit searches are running')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Try again' })).toBe(button);
+      expect(button).toHaveAttribute('aria-busy', 'true');
+      expect(button).toHaveFocus();
+      // Pressed again meanwhile: no second search.
+      await user.click(button);
+      expect(searches()).toBe(before + 1);
+
+      // Still taken (asked three times in all again): the same notice and button, ready, focus kept.
+      answer = 'busy';
+      release(busyAnswer());
+      await waitFor(() => expect(button).toHaveAttribute('aria-busy', 'false'));
+      expect(searches()).toBe(before + 3);
+      expect(screen.getByRole('button', { name: 'Try again' })).toBe(button);
+      expect(button).toHaveFocus();
+
+      // A place is free: the search runs, the notice goes, and the focus goes to the page's content.
+      answer = 'ok';
+      await user.click(button);
+      await waitFor(() => expect(screen.queryByText('Other audit searches are running')).not.toBeInTheDocument());
+      await waitFor(() => expect(document.getElementById('main')).toHaveFocus());
+    } finally {
+      auditBusyDelay.ms = 1_500;
+    }
+  });
+
   it('is for administrators only', async () => {
     mockApi(alice, { '/api/admin/audit': page([event(1)]) });
     renderAt('/admin/audit');

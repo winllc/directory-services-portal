@@ -156,7 +156,10 @@ export function AnalysisEditorPage() {
   const [shown, setShown] = useState({ editor: 0, id });
   let editor = shown.editor;
   if (shown.id !== id) {
-    if (!(shown.id === 'new' && id === createdId)) editor++;
+    // That step is taken once: from a later "new" to the same analysis (a notification's link,
+    // Back) is a change of address like any other.
+    if (shown.id === 'new' && id === createdId) setCreatedId(undefined);
+    else editor++;
     setShown({ editor, id });
   }
 

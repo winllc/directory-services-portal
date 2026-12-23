@@ -68,7 +68,7 @@ import type {
 } from '@dsp/shared';
 import { isPending, jobActive } from '@dsp/shared';
 import { ApiError, api, dnParam, qs, responseError } from './client';
-import { watchJob } from '../lib/jobWatch';
+import { wantedInAnotherTab, watchJob } from '../lib/jobWatch';
 import { saveBlob } from '../lib/csv';
 
 /**
@@ -725,13 +725,21 @@ export function useJobMutations() {
  * for requests no notification can lead back to. Not for dashboards and saved analyses: their jobs
  * are meant to go on while the user is elsewhere.
  */
-/** Cancels a job nobody waits for any more and marks it seen, so it isn't announced either (P2-FEC-07). */
+/**
+ * Cancels a job nobody waits for any more and marks it seen, so it isn't announced either
+ * (P2-FEC-07). Nobody includes the browser's other tabs: the server gives equal requests of one
+ * person the same job, so a tab that shows the same chart is asked first and keeps it running.
+ */
 function abandonJob(qc: QueryClient, id: string) {
-  api
-    .post(`/api/jobs/${encodeURIComponent(id)}/cancel`, {}, { background: true })
-    .catch(() => undefined)
-    .then(() => api.post('/api/jobs/seen', { ids: [id] }, { background: true }))
-    .then(() => qc.invalidateQueries({ queryKey: keys.jobs }))
+  wantedInAnotherTab(id)
+    .then((wanted) => {
+      if (wanted) return undefined;
+      return api
+        .post(`/api/jobs/${encodeURIComponent(id)}/cancel`, {}, { background: true })
+        .catch(() => undefined)
+        .then(() => api.post('/api/jobs/seen', { ids: [id] }, { background: true }))
+        .then(() => qc.invalidateQueries({ queryKey: keys.jobs }));
+    })
     .catch(() => undefined);
 }
 

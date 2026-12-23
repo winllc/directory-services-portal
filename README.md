@@ -71,19 +71,25 @@ installers verify. Building from source, the demo compose stack in this reposito
 
 One optional setting is new: `WEBHOOK_MAX_AGE` (Helm `integrations.webhooks.maxAge`, default
 `72h`). With the shared database there is one migration (V18): a small table for webhook holds
-and an index on the delivery table. Building the index blocks writes to that table while it
-runs, which is noticeable only with a very large backlog waiting. What behaves differently:
+and an index on the delivery table. Building the index reads the whole delivery table (the
+delivery log of the retention too, not only what waits), and writes to the table wait while it
+does: instances of the previous release queue new deliveries when it is over. Measured on a
+test database: 1.2 s for 2 million deliveries (1.6 GB) read from disk, 0.3 s from memory;
+slower storage takes longer in proportion. What behaves differently:
 
 - **A receiver that is down is held as a whole.** After a failed connection the webhook waits
-  until the retry time of the delivery just tried; the deliveries behind it are not rewritten.
-  Before, every waiting delivery of that webhook was given a new time at each failure, which on
-  a large backlog took seconds and filled the database log. The delivery log shows the hold as
-  the next attempt time, as before. "Send test event" and a change of the URL end the hold.
+  one retry step, counted from the end of the failed attempt (in file mode it was counted from
+  its start); the deliveries behind it are not rewritten. Before, every waiting delivery of that
+  webhook was given a new time at each failure, which on a large backlog took seconds and filled
+  the database log. The delivery log shows the hold as the next attempt time, as before. "Send
+  test event", a change of the URL and a new signing secret end the hold.
 - **Deliveries expire.** One that has waited longer than `WEBHOOK_MAX_AGE` is failed with that
   reason, and `webhook.delivery-expired` is audited once per webhook and hourly pass. Set `0` to
-  keep the old behaviour (no limit). The webhook stays enabled.
+  keep the old behaviour (no limit). The webhook stays enabled. A delivery an instance is
+  sending at that moment is left for the next pass, so an answer on its way is not lost.
 - **Disabling or deleting a webhook** with a large backlog answers after the first 5,000
-  deliveries are failed; the rest follow right after. In file mode the outbox limits are shared
+  deliveries are failed; the rest follow right after, also while deliveries to other receivers
+  are going out. In file mode the outbox limits are shared
   among the enabled webhooks, so one dead receiver cannot fill the outbox for the others.
 - **Governance console**: reading an answer has a deadline (a console that sends headers and
   then stalls fails after 4 s instead of holding a request); lookups for a group list wait their
@@ -96,7 +102,8 @@ runs, which is noticeable only with a very large backlog waiting. What behaves d
   **Try again**. API clients that send no such header are unaffected.
 - **Charts being tried out**: when a chart in the explorer or the chart dialog is changed while
   its computation runs in the background, the replaced computation is cancelled and not
-  announced. Leaving the explorer still lets it finish and notifies, as before. Dashboards and
+  announced (unless another tab of the browser is waiting for the same one). Leaving the
+  explorer still lets it finish and notifies, as before. Dashboards and
   saved analyses are never cancelled this way.
 - **Permissions and Data analysis without the form builder**: these pages now name the
   directories with a license that does not include `form-builder` (they read
@@ -112,9 +119,11 @@ runs, which is noticeable only with a very large backlog waiting. What behaves d
   checked in the browser (before, only when the entry was saved). When adding a grant with
   several LDAP directories, only people found in the directory now chosen are offered.
 - During a rolling upgrade, instances of the previous release do not know holds: they try a
-  held webhook's deliveries at their own retry times, so a dead receiver gets more attempts than
-  afterwards, never fewer deliveries. After a rollback the new table and index are unused and
-  harmless. A hold is kept in memory in file mode and ends with a restart.
+  held webhook's first delivery again at their next run. While both releases run, a receiver
+  that is down is tried more often, and its oldest waiting deliveries use up their attempts
+  (`WEBHOOK_MAX_ATTEMPTS`) up to twice as fast; one that runs out is failed for good. Keep
+  that window short. After a rollback the new table and index are unused and harmless. A hold
+  is kept in memory in file mode and ends with a restart.
 
 ### Upgrade notes: unanswered writes, incomplete results, audit outputs and background tasks
 
@@ -1305,8 +1314,11 @@ Analyses, and metrics that take a while, run on the server independently of the 
   not announced, so quick changes leave one computation running, not one per change. Leaving
   the page with a computation running lets it finish and announce itself as before; only the
   chart dialog, which nothing leads back to, cancels its computation when it is closed. A second
-  tab showing the very same chart shares the computation and sees it cancelled too ("The
-  computation was cancelled"); changing or refreshing the chart there computes it again.
+  tab of the same browser showing the very same chart shares the computation: the tab that moves
+  on asks the others first and leaves it running when one of them is waiting for it. A tab that
+  asks for the chart in that same moment, or the same person in another browser, can still see
+  it cancelled ("The computation was cancelled"); changing or refreshing the chart there
+  computes it again.
   Dashboards and saved analyses are never cancelled this way.
 - Tasks belong to the user who started them. Each user can have `JOBS_MAX_ACTIVE_PER_USER` tasks
   running or queued. At most 500 analysis and import tasks wait for a thread (as many as the
@@ -1426,14 +1438,14 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   together).
   A receiver that gives **no answer at all** (connection refused or timed out, TLS failure, no
   answer within the deadline, or its address refused by the guard below) is backed off as a whole:
-  the webhook is held until the retry time of the delivery just tried, and none of its deliveries
+  the webhook is held for one backoff step from the end of that attempt, and none of its deliveries
   is sent before then, so a dead receiver costs one attempt per backoff step however many
   deliveries wait for it, and doesn't hold up the others. The hold is one fact about the webhook:
   the deliveries behind the one tried are not changed, however many there are. The delivery that
   was tried stays the first in line, so its attempts count on from step to step; when it runs out
   of attempts it fails (audited) and the next one starts at the first step. The delivery log shows
-  the hold as the next attempt time of what waits. "Send test event" and a change of the webhook's
-  URL end the hold (the test event goes out after the deliveries already waiting). A receiver that
+  the hold as the next attempt time of what waits. "Send test event", a change of the webhook's
+  URL and a new signing secret end the hold (the test event goes out after the deliveries already waiting). A receiver that
   answers with an error status is retried per delivery, as above.
   **Deliveries don't wait for ever**: one that has waited longer than `WEBHOOK_MAX_AGE` (default
   `72h`; `0` for no limit) fails with that reason. An hourly pass does this (at most 50,000

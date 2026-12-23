@@ -160,7 +160,7 @@ describe('the analysis editor', () => {
   it('goes on in the same editor when a new analysis is saved', async () => {
     const user = userEvent.setup();
     const sent = server();
-    open('/admin/analysis/new', ['/admin/analysis/an-b', '/admin/analysis/new']);
+    open('/admin/analysis/new', ['/admin/analysis/an-b', '/admin/analysis/new', '/admin/analysis/an-new']);
     await user.type(await screen.findByLabelText(/^Name/), 'Fresh');
     // A run of the unsaved draft, which fails: the page says so.
     await user.click(screen.getByRole('button', { name: /^Run/ }));
@@ -181,6 +181,13 @@ describe('the analysis editor', () => {
     await user.click(screen.getByRole('button', { name: 'go /admin/analysis/new' }));
     await waitFor(() => expect(screen.getByLabelText(/^Name/)).toHaveValue(''));
     expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('New quality check');
+
+    // From this second draft to the analysis created before (a notification's link): that
+    // analysis in its own editor. Only the step right after saving goes on in the draft's.
+    await user.type(screen.getByLabelText(/^Name/), 'Scratch');
+    await user.click(screen.getByRole('button', { name: 'go /admin/analysis/an-new' }));
+    await waitFor(() => expect(screen.getByLabelText(/^Name/)).toHaveValue('Fresh'));
+    expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Fresh');
   });
 });
 

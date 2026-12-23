@@ -172,14 +172,18 @@ public class JdbcDeliveries implements Deliveries {
   }
 
   @Override
-  public Map<String, Integer> expire(Instant createdBefore, String reason, int limit) {
-    // A delivery being claimed this moment is passed over: the next pass finds it.
+  public Map<String, Integer> expire(Instant createdBefore, String reason, int limit, Duration inFlight) {
+    // A delivery being claimed this moment is passed over (SKIP LOCKED), and so is one a replica
+    // has claimed and is sending: a lease is no row lock, only a next attempt a little ahead. Failed
+    // here, the receiver's answer was dropped when it came, and a delivery the receiver got was
+    // shown and audited as not delivered. A later pass finds what is passed over.
     Map<String, Integer> perWebhook = new HashMap<>();
     jdbc.query("UPDATE dsp_webhook_delivery SET status = 'failed', last_error = ?, last_attempt_at = now() WHERE id IN ("
-        + "SELECT id FROM dsp_webhook_delivery WHERE status = 'pending' AND created_at < ? LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING webhook_id",
+        + "SELECT id FROM dsp_webhook_delivery WHERE status = 'pending' AND created_at < ?"
+        + " AND (next_attempt_at <= now() OR next_attempt_at > " + NOW_PLUS + ") LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING webhook_id",
         rs -> {
           perWebhook.merge(rs.getString(1), 1, Integer::sum);
-        }, reason, ts(createdBefore), limit);
+        }, reason, ts(createdBefore), inFlight == null ? 0L : Math.max(0, inFlight.toMillis()), limit);
     return perWebhook;
   }
 

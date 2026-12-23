@@ -379,11 +379,15 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
   // What the server warned about on the last save (P2-FEP-06). It checks what this page cannot:
   // the directory definitions that use the form, e.g. that a field made self-editable is the one
   // a definition finds a user's own entry by, which turns self service off there. A new form's
-  // warnings come with the navigation to its own page.
+  // warnings come with the navigation to its own page, for the form as that save left it: the
+  // history entry keeps them through a reload and Back, when the form may have been saved again
+  // since (here or by someone else) and they would be about a form that no longer is.
   const location = useLocation();
   const [savedWarnings, setSavedWarnings] = useState<string[]>(() => {
-    const w = (location.state as { savedWarnings?: unknown } | null)?.savedWarnings;
-    return Array.isArray(w) ? w.filter((x): x is string => typeof x === 'string') : [];
+    const carried = location.state as { savedWarnings?: unknown; savedAt?: unknown } | null;
+    const w = carried?.savedWarnings;
+    if (!Array.isArray(w) || !existing || carried?.savedAt !== existing.updatedAt) return [];
+    return w.filter((x): x is string => typeof x === 'string');
   });
 
   const set = <K extends keyof FormInput>(k: K, v: FormInput[K]) => setForm((s) => ({ ...s, [k]: v }));
@@ -428,7 +432,7 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
       if (fromServer.length) toast.info(`Form “${r.form.name}” saved, with ${fromServer.length === 1 ? 'a warning' : `${fromServer.length} warnings`}: see the top of the page`);
       else toast.success(`Form “${r.form.name}” saved`);
       setSavedWarnings(warnings);
-      if (!existing) navigate(`/admin/forms/${r.form.id}`, { replace: true, state: { savedWarnings: warnings } });
+      if (!existing) navigate(`/admin/forms/${r.form.id}`, { replace: true, state: { savedWarnings: warnings, savedAt: r.form.updatedAt } });
     };
     if (existing) update.mutate({ id: existing.id, form: payload }, { onSuccess });
     else create.mutate(payload, { onSuccess });

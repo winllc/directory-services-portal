@@ -394,6 +394,8 @@ public class GovernanceClient {
   private CompletableFuture<Lookup> start(String system, String dn, String key, long deadlineNanos) {
     CompletableFuture<Lookup> running = pending.get(key);
     if (running != null) return running;
+    // Before a permit is taken: nothing between taking it and the request that gives it back can fail.
+    String path = lookupPath(system, dn);
     if (!permit(deadlineNanos)) return null;
     CompletableFuture<Lookup> f = new CompletableFuture<>();
     CompletableFuture<Lookup> prior = pending.putIfAbsent(key, f);
@@ -410,7 +412,7 @@ public class GovernanceClient {
       f.completeExceptionally(refused());
       return null;
     }
-    get(lookupPath(system, dn), LOOKUP_TIMEOUT).whenComplete((json, err) -> {
+    get(path, LOOKUP_TIMEOUT).whenComplete((json, err) -> {
       pending.remove(key, f);
       try {
         if (err instanceof ApiException e) throw e;
@@ -479,12 +481,13 @@ public class GovernanceClient {
     Map<String, CompletableFuture<Remote>> waiting = new LinkedHashMap<>();
     for (String id : ids) {
       if (waiting.containsKey(id)) continue;
+      String path = statePath(id);
       if (!permit(deadline)) break;
       if (!admitted()) {
         inFlight.release();
         break;
       }
-      waiting.put(id, get(statePath(id), LOOKUP_TIMEOUT).thenApply(j -> remote(id, j)));
+      waiting.put(id, get(path, LOOKUP_TIMEOUT).thenApply(j -> remote(id, j)));
     }
     Map<String, Remote> out = new LinkedHashMap<>();
     if (waiting.isEmpty()) return out;

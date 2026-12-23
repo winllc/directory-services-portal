@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { describe, expect, it } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import type { MetricSource, MetricWidget } from '@dsp/shared';
 import { WidgetEditor } from '../metrics/WidgetEditor';
@@ -76,6 +76,22 @@ describe('the chart editor', () => {
     await user.tab();
     expect(bins).toHaveValue(null);
     expect(state()).not.toHaveProperty('bins');
+  });
+
+  // A number box takes more than digits: each of these emptied the setting when the box was left.
+  it.each([
+    ['-5', 2],
+    ['3.5', 4],
+    ['1e3', 50],
+    ['12.0', 12],
+    ['0', 2],
+  ])('brings %s into range when the box is left', (typed, becomes) => {
+    render(<Harness start={{ ...breakdown, kind: 'numeric', attribute: 'employeeNumber', chart: 'column', bins: 20 }} />);
+    const bins = screen.getByLabelText('Histogram bins');
+    fireEvent.change(bins, { target: { value: typed } });
+    fireEvent.blur(bins);
+    expect(bins).toHaveValue(becomes);
+    expect(state().bins).toBe(becomes);
   });
 
   it('lets a box that shows a default be emptied and filled again', async () => {

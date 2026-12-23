@@ -92,9 +92,11 @@ public interface Deliveries {
 
   /**
    * Marks up to {@code limit} pending deliveries created before {@code createdBefore} failed: they
-   * waited too long. Returns how many, per webhook.
+   * waited too long. Returns how many, per webhook. Where several replicas send, one whose next
+   * attempt is within {@code inFlight} from now is passed over: it may be leased by a replica that
+   * is sending it this moment, whose result would be lost (a later pass finds it).
    */
-  Map<String, Integer> expire(Instant createdBefore, String reason, int limit);
+  Map<String, Integer> expire(Instant createdBefore, String reason, int limit, Duration inFlight);
 
   /** Forgets finished deliveries created before {@code before}, and holds that are over. */
   void purge(Instant before);

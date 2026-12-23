@@ -32,7 +32,7 @@ const person = {
     },
   ],
   createdAt: '',
-  updatedAt: '',
+  updatedAt: '2026-12-01T09:00:00Z',
 };
 
 // A class to start a new form from (?class=device): one required attribute, which names the entry.
@@ -61,7 +61,7 @@ function server(saveWarnings: string[] = []) {
       if (path === '/api/admin/forms' && method === 'POST') {
         const body = JSON.parse(String(init!.body)) as FormInput;
         saves.push({ method, path, body });
-        const created = { ...body, id: 'form-new', createdAt: '', updatedAt: '' };
+        const created = { ...body, id: 'form-new', createdAt: '2026-12-01T10:00:00Z', updatedAt: '2026-12-01T10:00:00Z' };
         list.push(created);
         return json({ form: created, warnings: saveWarnings }, 201);
       }
@@ -81,10 +81,10 @@ function Where() {
   return <div data-testid="path">{useLocation().pathname}</div>;
 }
 
-const open = (path: string) =>
+const open = (path: string, state?: unknown) =>
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
-      <MemoryRouter initialEntries={[path]}>
+      <MemoryRouter initialEntries={[state === undefined ? path : { pathname: path, state }]}>
         <ToastProvider>
           <AuthProvider>
             <App />
@@ -152,6 +152,21 @@ describe('the form editor', () => {
     await waitFor(() => expect(screen.getByTestId('path')).toHaveTextContent('/admin/forms/form-new'));
     await waitFor(() => expect(screen.getByText('The server noticed something')).toBeInTheDocument());
     expect(screen.getByText('Edit form: Device')).toBeInTheDocument();
+  });
+
+  // The history entry keeps its state through a reload and Back: the page is opened with what a save left there.
+  it('shows carried warnings only for the form as that save left it', async () => {
+    server();
+    const first = open('/admin/forms/form-person', { savedWarnings: ['About the form as saved'], savedAt: person.updatedAt });
+    expect(await screen.findByText('About the form as saved')).toBeInTheDocument();
+    expect(screen.getByText('Warnings from the last save')).toBeInTheDocument();
+    first.unmount();
+
+    // Saved again since (the form's time moved on): the old warnings are about a form that no longer is.
+    open('/admin/forms/form-person', { savedWarnings: ['About an earlier version'], savedAt: '2026-11-30T08:00:00Z' });
+    expect(await screen.findByLabelText(/Form name/)).toHaveValue('Person');
+    expect(screen.queryByText('About an earlier version')).not.toBeInTheDocument();
+    expect(screen.queryByText('Warnings from the last save')).not.toBeInTheDocument();
   });
 
   it('says nothing more when the server has no warnings', async () => {

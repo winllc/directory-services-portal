@@ -407,6 +407,86 @@ public final class WebhookRuns {
   }
 
   /**
+   * Review of Batch P2-E: what is left of a cancelled backlog (more than one batch) is cancelled
+   * while deliveries to another receiver are going out. It was queued behind the delivery thread,
+   * which is at work for as long as anything is due: the rest stayed pending, and the hold in
+   * place, until the outbox had nothing left to send.
+   */
+  public static void aCancelledBacklogDoesNotWaitForTheDeliveryThread(WebhookService service, Webhooks webhooks) throws Exception {
+    Tls tls = localhostTls();
+    service.pauseBackground(true);
+    try (Blackhole dead = new Blackhole(); Receiver slow = new Receiver(tls.server(), Duration.ofMillis(300))) {
+      sendLocally(service, tls, Duration.ofSeconds(1));
+      String deadHook = hook(webhooks, dead.url());
+      String slowHook = hook(webhooks, slow.url("/slow"));
+      try {
+        int backlog = 2 * Deliveries.BATCH + 1000;
+        List<Deliveries.Delivery> waiting = due(deadHook, backlog, Duration.ofMinutes(5));
+        for (int i = 0; i < backlog; i += 5000) {
+          List<Deliveries.Delivery> part = waiting.subList(i, Math.min(backlog, i + 5000));
+          assertThat(service.deliveries().enqueue(part)).isEqualTo(part.size());
+        }
+        // About a minute's work for the delivery thread: 200 answers of 300 ms each.
+        assertThat(service.deliveries().enqueue(due(slowHook, 200, Duration.ZERO))).isEqualTo(200);
+        service.dispatch();
+        assertThat(service.deliveries().heldUntil(deadHook)).as("the dead receiver was tried once and is held").isNotNull();
+        int before = slow.hits("/slow");
+        service.pauseBackground(false);
+        for (int i = 0; i < 100 && slow.hits("/slow") <= before; i++) Thread.sleep(100);
+        assertThat(slow.hits("/slow")).as("the delivery thread is at work").isGreaterThan(before);
+
+        long began = System.nanoTime();
+        service.cancel(deadHook, "The webhook is disabled");
+        for (int i = 0; i < 100 && service.deliveries().heldUntil(deadHook) != null; i++) Thread.sleep(100);
+        System.out.println("Cancelling " + backlog + " waiting deliveries while others go out took " + (System.nanoTime() - began) / 1_000_000 + " ms");
+        assertThat(service.deliveries().heldUntil(deadHook)).as("everything is cancelled and the hold over, while deliveries still go out").isNull();
+        assertThat(service.deliveries().cancel(deadHook, "left over (test)", null, 10)).as("none of the backlog is left waiting").isZero();
+        assertThat(service.deliveries().recent(slowHook, 200)).as("the other receiver's deliveries were still going out")
+            .anyMatch(d -> Deliveries.PENDING.equals(d.status()));
+      } finally {
+        service.pauseBackground(true);
+        remove(service, webhooks, deadHook, slowHook);
+      }
+    } finally {
+      service.pauseBackground(false);
+    }
+  }
+
+  /**
+   * Review of Batch P2-E: a receiver that gave no answer is held for the whole step from the END
+   * of the attempt, as a retry's wait is. With the database the hold was counted from the
+   * attempt's start, so a receiver that timed out was tried again that much sooner (and at every
+   * run with a send timeout longer than the step).
+   */
+  public static void theHoldCountsFromTheEndOfTheAttempt(WebhookService service, Webhooks webhooks) throws Exception {
+    Tls tls = localhostTls();
+    Duration deadline = Duration.ofSeconds(2);
+    service.pauseBackground(true);
+    // No random part: the first step is 30 s exactly.
+    service.jitter(() -> 0);
+    try (Blackhole dead = new Blackhole()) {
+      sendLocally(service, tls, deadline);
+      String hook = hook(webhooks, dead.url());
+      try {
+        service.deliveries().enqueue(due(hook, 1, Duration.ofMinutes(1)));
+        Instant started = Instant.now();
+        service.dispatch();
+        Instant ended = Instant.now();
+        assertThat(Duration.between(started, ended)).as("the attempt took its deadline").isGreaterThanOrEqualTo(deadline.minusMillis(200));
+        Instant until = service.deliveries().heldUntil(hook);
+        assertThat(until).isNotNull();
+        // 30 s from the end of the attempt (give or take the moments between the hold and this line), not from its start, 2 s earlier.
+        assertThat(Duration.between(ended, until)).isBetween(Duration.ofMillis(29_000), Duration.ofMillis(30_500));
+      } finally {
+        remove(service, webhooks, hook);
+      }
+    } finally {
+      service.jitter(null);
+      service.pauseBackground(false);
+    }
+  }
+
+  /**
    * P2-CLU-01, P2-CLU-02: deliveries that waited longer than WEBHOOK_MAX_AGE are failed by the
    * hourly pass instead of waiting for ever (and being sent days late); newer ones are delivered.
    * Returns the webhook's id (still there: the caller looks at its audit trail, then removes it).
@@ -504,13 +584,13 @@ public final class WebhookRuns {
       Deliveries.Delivery old2 = due(b, 1, Duration.ofHours(75)).get(0);
       Deliveries.Delivery old3 = due(b, 1, Duration.ofHours(74)).get(0);
       store.enqueue(List.of(old1, old2, old3));
-      Map<String, Integer> first = store.expire(now.minus(Duration.ofHours(72)), "too old (test)", 2);
+      Map<String, Integer> first = store.expire(now.minus(Duration.ofHours(72)), "too old (test)", 2, lease);
       assertThat(first.values().stream().mapToInt(Integer::intValue).sum()).isEqualTo(2);
-      Map<String, Integer> rest = store.expire(now.minus(Duration.ofHours(72)), "too old (test)", 2);
+      Map<String, Integer> rest = store.expire(now.minus(Duration.ofHours(72)), "too old (test)", 2, lease);
       assertThat(rest.values().stream().mapToInt(Integer::intValue).sum()).isEqualTo(1);
       assertThat(first.getOrDefault(a, 0) + rest.getOrDefault(a, 0)).isEqualTo(1);
       assertThat(first.getOrDefault(b, 0) + rest.getOrDefault(b, 0)).isEqualTo(2);
-      assertThat(store.expire(now.minus(Duration.ofHours(72)), "too old (test)", 2)).isEmpty();
+      assertThat(store.expire(now.minus(Duration.ofHours(72)), "too old (test)", 2, lease)).isEmpty();
       assertThat(store.recent(b, 10)).filteredOn(d -> d.id().equals(old2.id()) || d.id().equals(old3.id())).hasSize(2)
           .allMatch(d -> Deliveries.FAILED.equals(d.status()) && "too old (test)".equals(d.lastError()));
       assertThat(store.recent(a, 10)).filteredOn(d -> Deliveries.PENDING.equals(d.status())).extracting(Deliveries.Delivery::id)

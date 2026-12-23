@@ -812,7 +812,7 @@
         "a z",
         "m"
       ],
-      "why": "a hyphen after a class shorthand is a hyphen (P2-FEC-04): the browser's translation must not turn it into a range"
+      "why": "a hyphen after a class shorthand is a hyphen (P2-FEC-04): the browser's translation must not turn it into a range. The server agrees because it compiles its own rewritten form of the pattern, where \\v is the vertical-whitespace class and the hyphen is literal; java.util.regex given the pattern as written reads \\v-z as a range from U+000B, which the portal never does"
     },
     {
       "pattern": "[\\d-x]+",

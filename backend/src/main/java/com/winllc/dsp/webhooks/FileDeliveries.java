@@ -287,7 +287,8 @@ public class FileDeliveries implements Deliveries {
   }
 
   @Override
-  public synchronized Map<String, Integer> expire(Instant createdBefore, String reason, int limit) {
+  public synchronized Map<String, Integer> expire(Instant createdBefore, String reason, int limit, Duration inFlight) {
+    // One process, whose runs and expiry passes take turns: nothing is being sent while this runs.
     return fail(d -> d.createdAt().isBefore(createdBefore), reason, limit);
   }
 
