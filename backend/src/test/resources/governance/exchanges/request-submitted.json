@@ -1,0 +1,45 @@
+{
+  "about": "A request for a group, on the user's behalf. The portal's own id for the request goes as Idempotency-Key.",
+  "recorded": null,
+  "call": {
+    "method": "submit",
+    "login": "alice",
+    "entitlement": "e-sales",
+    "reason": "Quarter close",
+    "until": null,
+    "key": "req-0001"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/governance/requests",
+    "query": {},
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Idempotency-Key": "req-0001"
+    },
+    "body": {
+      "on_behalf_of": "alice",
+      "source": "dsp",
+      "reason": "Quarter close",
+      "items": [
+        {
+          "entitlement_id": "e-sales"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "g-1",
+      "state": "pending_approval"
+    }
+  },
+  "portal": {
+    "id": "g-1",
+    "state": "pending_approval",
+    "detail": ""
+  }
+}

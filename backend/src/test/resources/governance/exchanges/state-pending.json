@@ -1,0 +1,30 @@
+{
+  "about": "A request nobody has decided yet. Any state the portal does not know by name is shown as it is and leaves the request open.",
+  "recorded": null,
+  "call": {
+    "method": "state",
+    "id": "g-1"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/governance/requests/g-1/state",
+    "query": {},
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "g-1",
+      "state": "pending_approval",
+      "detail": ""
+    }
+  },
+  "portal": {
+    "id": "g-1",
+    "state": "pending_approval",
+    "detail": ""
+  }
+}

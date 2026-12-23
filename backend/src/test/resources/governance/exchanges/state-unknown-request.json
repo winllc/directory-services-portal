@@ -1,0 +1,28 @@
+{
+  "about": "A request the console does not have (any more).",
+  "recorded": null,
+  "call": {
+    "method": "state",
+    "id": "g-404"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/governance/requests/g-404/state",
+    "query": {},
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json"
+    }
+  },
+  "response": {
+    "status": 404,
+    "body": {
+      "error": "not_found",
+      "message": "no such request"
+    }
+  },
+  "portal": {
+    "error": 404,
+    "message": "The governance console doesn't know this group or request"
+  }
+}

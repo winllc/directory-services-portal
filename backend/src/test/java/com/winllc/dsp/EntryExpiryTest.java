@@ -26,6 +26,7 @@ import com.winllc.dsp.ldap.EmbeddedDirectory;
 import com.winllc.dsp.model.FormDefinition;
 import com.winllc.dsp.model.FormField;
 import com.winllc.dsp.service.Mailer;
+import com.winllc.dsp.service.RecordingMailSender;
 import java.net.URI;
 import java.nio.file.Files;
 import java.time.Clock;
@@ -39,6 +40,7 @@ import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.mail.MailSendException;
 import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
 
@@ -194,7 +196,8 @@ class EntryExpiryTest extends ApiTestSupport {
   void aNoticeThatFailsDoesNotStopTheOthers() throws Exception {
     staffEndOnADate();
     contractors(5, TODAY.plusDays(2));
-    // The mail server drops the connection while one of the notices is sent.
+    // Something unexpected goes wrong while one of the notices is sent. (A mail server that fails is
+    // not this case: the real Mailer answers false for it, see the next test.)
     Mailer failing = Mockito.mock(Mailer.class);
     Mockito.when(failing.send(Mockito.anyList(), Mockito.anyString(), Mockito.anyString())).thenAnswer(call -> {
       if (call.<String>getArgument(1).startsWith("Temp 3 ")) throw new IllegalStateException("Connection reset");
@@ -210,6 +213,50 @@ class EntryExpiryTest extends ApiTestSupport {
     assertThat(run.failed()).isEqualTo(1);
     assertThat(run.notified()).isEqualTo(4);
     assertThat(run.mailed()).isEqualTo(4);
+  }
+
+  /**
+   * P2-TEST-11: the mail server drops the connection while one of the notices is sent, with the
+   * real Mailer and mail switched on. That is not a failed notice: its event and its audit record
+   * still go out and say the sponsor was not mailed, the others are mailed, and the next day's
+   * run mails her again (the entry is still within its warning days).
+   */
+  @Test
+  void aMailServerThatFailsForOneNoticeLeavesThatOneUnmailed() throws Exception {
+    staffEndOnADate();
+    contractors(5, TODAY.plusDays(2));
+    RecordingMailSender server = new RecordingMailSender();
+    server.failWith(m -> {
+      try {
+        return m.getSubject().startsWith("Temp 3 ") ? new MailSendException("Connection reset") : null;
+      } catch (jakarta.mail.MessagingException e) {
+        throw new IllegalStateException(e);
+      }
+    });
+    EntryExpiryService withMail = new EntryExpiryService(store, entries, directories, server.mailer("portal@example.test"), webhooks, audit, cluster);
+    withMail.useClock(Clock.fixed(Instant.parse("2026-11-25T08:00:00Z"), ZoneOffset.UTC));
+
+    EntryExpiryService.Run run = withMail.run();
+
+    assertThat(run.notified()).isEqualTo(5);
+    assertThat(run.mailed()).isEqualTo(4);
+    assertThat(run.failed()).isZero();
+    assertThat(server.sent).hasSize(4);
+    for (jakarta.mail.internet.MimeMessage m : server.sent) {
+      assertThat(m.getAllRecipients()).extracting(Object::toString).containsExactly("carol@example.com");
+      assertThat(m.getSubject()).doesNotStartWith("Temp 3 ").endsWith(" ends in 2 days");
+    }
+    List<String> notices = auditOutputOfThisTest().lines().filter(l -> l.contains("\"action\":\"entry.expiring\"")).toList();
+    assertThat(notices).hasSize(5);
+    assertThat(notices).filteredOn(l -> l.contains("uid=temp3,")).singleElement().asString().contains("\"mailed\":false");
+    assertThat(notices).filteredOn(l -> !l.contains("uid=temp3,")).hasSize(4).allMatch(l -> l.contains("\"mailed\":true"));
+
+    // The server is back the next day: the run mails the sponsor of every entry again, Temp 3's too.
+    server.failWith(m -> null);
+    server.sent.clear();
+    withMail.useClock(Clock.fixed(Instant.parse("2026-11-26T08:00:00Z"), ZoneOffset.UTC));
+    assertThat(withMail.run().mailed()).isEqualTo(5);
+    assertThat(server.sent).extracting(m -> m.getSubject()).contains("Temp 3 ends in 1 day");
   }
 
   @Test

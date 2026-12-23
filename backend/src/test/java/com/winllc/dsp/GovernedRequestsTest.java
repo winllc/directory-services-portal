@@ -7,6 +7,7 @@ import com.unboundid.ldap.sdk.Modification;
 import com.unboundid.ldap.sdk.ModificationType;
 import com.winllc.dsp.groups.AccessRequests;
 import com.winllc.dsp.groups.GovernanceClient;
+import com.winllc.dsp.groups.GovernanceContract;
 import com.winllc.dsp.groups.GroupAccessJobs;
 import com.winllc.dsp.groups.MembershipExpiries;
 import com.winllc.dsp.ldap.LdapDirectory;
@@ -106,8 +107,8 @@ class GovernedRequestsTest extends ApiTestSupport {
         status = 404;
         answer = "{\"error\":\"not_found\",\"message\":\"no such path\"}";
       } else if (path.endsWith("/entitlements/lookup")) {
-        answer = query.contains("cn=sales") ? "{\"id\":\"e-sales\",\"known\":true,\"requestable\":true,\"managed_by\":\"grant\"}"
-            : "{\"id\":null,\"known\":false,\"requestable\":false,\"managed_by\":\"\"}";
+        // The answers of the written contract (src/test/resources/governance).
+        answer = query.contains("cn=sales") ? GovernanceContract.answer("lookup-requestable") : GovernanceContract.answer("lookup-unknown");
       } else if (path.equals("/api/v1/governance/requests") && "POST".equals(ex.getRequestMethod())) {
         posted.add(new String(ex.getRequestBody().readAllBytes(), StandardCharsets.UTF_8));
         keys.add(String.valueOf(ex.getRequestHeaders().getFirst("Idempotency-Key")));
@@ -116,7 +117,7 @@ class GovernedRequestsTest extends ApiTestSupport {
           return;
         }
         status = submitStatus.get();
-        answer = status == 200 ? "{\"id\":\"g-1\",\"state\":\"pending_approval\"}" : "{\"error\":\"invalid\",\"message\":\"Not now\"}";
+        answer = status == 200 ? GovernanceContract.answer("request-submitted") : "{\"error\":\"invalid\",\"message\":\"Not now\"}";
       } else if (path.equals("/api/v1/governance/requests/g-1/state") && !forgot.get()) {
         try {
           Thread.sleep(stateDelay.get());

@@ -33,7 +33,8 @@ import tools.jackson.databind.json.JsonMapper;
  * breaker), and a group list waits a bounded time for it.
  */
 class GovernanceClientTest {
-  static final String OK = "{\"id\":\"e-1\",\"known\":true,\"requestable\":true,\"managed_by\":\"grant\"}";
+  /** A lookup's answer, from the written contract (src/test/resources/governance). */
+  static final String OK = GovernanceContract.answer("lookup-requestable");
 
   HttpServer console;
   ExecutorService handlers;

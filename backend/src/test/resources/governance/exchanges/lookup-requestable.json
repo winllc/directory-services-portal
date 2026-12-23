@@ -1,0 +1,36 @@
+{
+  "about": "A group people may ask for: the console knows it as an entitlement that is granted on request.",
+  "recorded": null,
+  "call": {
+    "method": "lookup",
+    "system": "sys-1",
+    "dn": "cn=Sales Team,ou=groups,dc=example,dc=com"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/governance/entitlements/lookup",
+    "query": {
+      "system": "sys-1",
+      "native_id": "cn=Sales Team,ou=groups,dc=example,dc=com"
+    },
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "e-sales",
+      "known": true,
+      "requestable": true,
+      "managed_by": "grant"
+    }
+  },
+  "portal": {
+    "id": "e-sales",
+    "known": true,
+    "requestable": true,
+    "managedBy": "grant"
+  }
+}

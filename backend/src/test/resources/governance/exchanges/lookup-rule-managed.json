@@ -1,0 +1,36 @@
+{
+  "about": "A group whose members a rule decides: known, and not for people to ask for.",
+  "recorded": null,
+  "call": {
+    "method": "lookup",
+    "system": "sys-1",
+    "dn": "cn=All Staff,ou=groups,dc=example,dc=com"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/governance/entitlements/lookup",
+    "query": {
+      "system": "sys-1",
+      "native_id": "cn=All Staff,ou=groups,dc=example,dc=com"
+    },
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "e-x",
+      "known": true,
+      "requestable": false,
+      "managed_by": "rule"
+    }
+  },
+  "portal": {
+    "id": "e-x",
+    "known": true,
+    "requestable": false,
+    "managedBy": "rule"
+  }
+}
