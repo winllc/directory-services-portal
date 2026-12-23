@@ -692,7 +692,15 @@ function isAuthority(a: string): boolean {
   }
 }
 
-const daysIn = (y: number, mo: number) => new Date(Date.UTC(y, mo, 0)).getUTCDate();
+/**
+ * The days of month `mo` of the year `y`. Not by Date.UTC, which reads the years 0 to 99 as 1900 to
+ * 1999: 29 February of the year 0000, which the server takes, was refused here (P2-FEC-15).
+ */
+const daysIn = (y: number, mo: number) => {
+  const d = new Date(0);
+  d.setUTCFullYear(y, mo, 0);
+  return d.getUTCDate();
+};
 const validDate = (y: number, mo: number, d: number) => mo >= 1 && mo <= 12 && d >= 1 && d <= daysIn(y, mo);
 
 /** Whether the server reads `v` as a date (Dates.parse): yyyy-mm-dd, yyyymmdd[hh[mm[ss]]], or a generalized time. */
@@ -704,6 +712,8 @@ export function isDateValue(v: string): boolean {
   m = /^(\d{4})(\d{2})(\d{2})(\d{2})(?:(\d{2})(\d{2})?)?(?:\.\d+)?(?:Z|[+-](\d{2})(\d{2})?)$/.exec(s);
   if (!m) return false;
   const [, y, mo, d, h, mi = '0', sec = '0', oh = '0', om = '0'] = m;
+  // An offset of nothing is written "Z", "+0000" or "-0000": the server refuses "+00" and "-00" (P2-FEC-15).
+  if (m[7] === '00' && m[8] === undefined) return false;
   return +y >= 1 && validDate(+y, +mo, +d) && +h <= 23 && +mi <= 59 && +sec <= 59 && +oh <= 23 && +om <= 59;
 }
 
