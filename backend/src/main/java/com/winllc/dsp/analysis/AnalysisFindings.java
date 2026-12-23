@@ -69,7 +69,9 @@ public final class AnalysisFindings {
 
   private static <T> Page<T> page(List<T> all, Predicate<T> filter, Query query) {
     int total = 0;
-    int from = (query.page() - 1) * query.pageSize();
+    // In long: a page number large enough to overflow gave a negative start, and the first page
+    // came back labelled as that page (P2-JOB-11).
+    long from = (query.page() - 1L) * query.pageSize();
     List<T> items = new ArrayList<>();
     for (T t : all == null ? List.<T>of() : all) {
       if (!filter.test(t)) continue;

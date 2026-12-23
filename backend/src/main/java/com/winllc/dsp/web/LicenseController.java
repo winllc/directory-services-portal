@@ -101,7 +101,14 @@ public class LicenseController {
     }
     if (bytes.length > MAX_LICENSE_BYTES) return tooLarge();
     audit.requireWritable();
-    String previousMode = licensing.current().mode().name();
+    String previousMode;
+    try {
+      previousMode = licensing.current().mode().name();
+    } catch (RuntimeException e) {
+      // The store can't be read now. The upload goes on: it is audited either way, and a new
+      // license is how an administrator gets out of some of these states.
+      previousMode = "UNKNOWN";
+    }
     LicenseCheck check;
     try {
       check = licensing.manager().install(new String(bytes, StandardCharsets.UTF_8));
@@ -112,6 +119,17 @@ public class LicenseController {
     } catch (IOException e) {
       String why = "The license could not be saved to " + licensing.manager().licenseLocation() + ": " + e.getMessage();
       audit.event("license.installed").target("license", Licensing.PRODUCT, "License").failed(why);
+      return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", why));
+    } catch (RuntimeException e) {
+      // The library stores the license and then evaluates it, which reads and raises the highest
+      // revision seen; when that second step fails (a full disk, the database dropping) it throws
+      // unchecked. The license in force may already be the new one, so the failure is audited and
+      // answered as such, where it used to be an unexplained 500 with no event (P2-CLU-06).
+      String why = "The license was received, but installing it failed part-way (" + e.getMessage() + "). The license stored in "
+          + licensing.manager().licenseLocation() + " may already be the new one: check the license shown here and upload it again if it isn't.";
+      audit.event("license.installed").target("license", Licensing.PRODUCT, "License").detail("mode.old", previousMode).failed(why);
+      // What this replica answers with from now on is what the store holds.
+      refreshLicense();
       return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of("error", why));
     }
     switch (check.state()) {

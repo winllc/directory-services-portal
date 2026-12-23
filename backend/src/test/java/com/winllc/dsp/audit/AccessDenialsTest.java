@@ -4,6 +4,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.winllc.dsp.model.SessionUser;
 import java.nio.file.Path;
+import java.time.Clock;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
 import org.junit.jupiter.api.AfterEach;
@@ -12,6 +16,8 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.web.context.request.RequestContextHolder;
+import org.springframework.web.context.request.ServletRequestAttributes;
 import tools.jackson.databind.JsonNode;
 
 /**
@@ -53,6 +59,61 @@ class AccessDenialsTest {
     List<JsonNode> out = new ArrayList<>();
     for (AuditStore.Stored s : log.store().readAfter(0, 1000)) out.add(AuditChainTest.MAPPER.readTree(s.line()));
     return out;
+  }
+
+  /**
+   * The summary of a closed window is written by whichever request next finds it closed. It is
+   * about the earlier requests: that later request's id and session stay off it (P2-AUD-12; they
+   * were stamped on it, so a search by request id showed denials the request never made).
+   */
+  @Test
+  void theSummaryOfEarlierDenialsDoesNotCarryTheRequestThatWroteIt() {
+    AuditLog log = AuditChainTest.newLog(dir);
+    AccessDenials denials = new AccessDenials(log);
+    Instant[] now = {Instant.parse("2026-12-01T10:00:00Z")};
+    denials.clock = new Clock() {
+      @Override public ZoneId getZone() {
+        return ZoneOffset.UTC;
+      }
+
+      @Override public Clock withZone(ZoneId zone) {
+        return this;
+      }
+
+      @Override public Instant instant() {
+        return now[0];
+      }
+    };
+    signedIn("alice");
+    try {
+      for (int i = 0; i < 3; i++) {
+        MockHttpServletRequest earlier = request("/api/a");
+        RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(earlier));
+        denials.denied(earlier, "forbidden", "Access denied");
+      }
+      now[0] = now[0].plus(AccessDenials.WINDOW).plusSeconds(1);
+      MockHttpServletRequest later = request("/api/a");
+      later.setSession(new org.springframework.mock.web.MockHttpSession());
+      RequestContextHolder.setRequestAttributes(new ServletRequestAttributes(later));
+      denials.denied(later, "forbidden", "Access denied");
+
+      List<JsonNode> recorded = events(log);
+      assertThat(recorded).hasSize(3);
+      JsonNode summary = recorded.get(1);
+      assertThat(summary.get("details").get("collapsed").asBoolean()).isTrue();
+      assertThat(summary.get("details").get("count").asInt()).isEqualTo(2);
+      assertThat(summary.get("actor").get("id").asString()).isEqualTo("alice");
+      assertThat(summary.get("source").get("ip").asString()).isEqualTo("10.1.2.3");
+      assertThat(summary.get("requestId").isNull()).as("the summary's request id: %s", summary.get("requestId")).isTrue();
+      assertThat(summary.get("session").isNull()).as("the summary's session: %s", summary.get("session")).isTrue();
+      // The later request's own denial is its own event, with its id.
+      JsonNode own = recorded.get(2);
+      assertThat(own.get("details").get("count").asInt()).isEqualTo(1);
+      assertThat(own.get("requestId").asString()).isEqualTo(AuditLog.requestId(later));
+      assertThat(own.get("session").isNull()).isFalse();
+    } finally {
+      RequestContextHolder.resetRequestAttributes();
+    }
   }
 
   @Test

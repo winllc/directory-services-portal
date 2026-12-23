@@ -668,7 +668,27 @@ public class EntryService {
 
   public DirectoryEntry get(SessionUser user, DirectoryDefinition def, String dn) {
     require(user, def, AccessLevel.READ);
-    return versioned(loadEntry(def, form(def), dn));
+    FormDefinition form = form(def);
+    return shown(form, versioned(loadEntry(def, form, dn)));
+  }
+
+  /**
+   * The entry as a form shows it: a field finds its values under its own attribute name, also
+   * when the directory returned them under the other spelling of a binary attribute
+   * ({@code userCertificate;binary} for {@code userCertificate} or the reverse, see
+   * {@link DirectoryEntry#keyOf}). The version stays that of the entry as read (P2-ENT-12).
+   */
+  static DirectoryEntry shown(FormDefinition form, DirectoryEntry e) {
+    if (e == null || form == null) return e;
+    Map<String, List<String>> added = null;
+    for (FormField f : form.fields()) {
+      String key = f.attribute().toLowerCase(Locale.ROOT);
+      String held = e.keyOf(key);
+      if (held == null || held.equals(key)) continue;
+      if (added == null) added = new LinkedHashMap<>(e.attributes());
+      added.put(key, e.attributes().get(held));
+    }
+    return added == null ? e : new DirectoryEntry(e.dn(), added, e.version());
   }
 
   /**
@@ -987,7 +1007,7 @@ public class EntryService {
     List<AuditEvent.Change> created = attributes.entrySet().stream().map(e -> change(e.getKey(), List.of(), e.getValue())).toList();
     event.alongside(changed(user, EntryChanged.CREATE, def, form, dn, null, titles.isEmpty() ? rdnValues.get(0) : titles.get(0), created, false))
         .success();
-    return versioned(loadWritten(def, form, dn));
+    return shown(form, versioned(loadWritten(def, form, dn)));
   }
 
   private static boolean sameSet(List<String> a, List<String> b) {
@@ -1152,14 +1172,26 @@ public class EntryService {
         if (!removed.isEmpty()) changes.add(new Modification(ModificationType.DELETE, attr, removed.toArray(String[]::new)));
         continue;
       }
+      if (current.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range="))) {
+        // Any other attribute the directory returned in ranges (Active Directory, more values than
+        // its range limit): its values were not read, so it looks empty here, and a REPLACE would
+        // put what the form sends in place of them all (P2-ENT-11). Sent back as empty, as the
+        // form showed it, it is not a change.
+        if (next.isEmpty()) continue;
+        throw new ApiException(HttpStatus.CONFLICT, field.label() + " has too many values to edit as a list (the directory returns them in "
+            + "parts)", "ranged_values");
+      }
       if (sameSet(prev, next)) continue;
       recorded.add(change(attr, prev, next));
       asRead.add(asRead(index, attr, prev));
+      // Under the name the directory returned it with (userCertificate;binary where it requires
+      // the binary transfer): it refuses the other spelling (P2-ENT-12).
+      String writeAs = current.nameAsRead(attr);
       if (next.isEmpty()) {
-        if (!prev.isEmpty()) changes.add(new Modification(ModificationType.DELETE, attr));
+        if (!prev.isEmpty()) changes.add(new Modification(ModificationType.DELETE, writeAs));
       } else {
         // A binary attribute's base64 values are written as the bytes they encode.
-        changes.add(LdapDirectory.modification(ModificationType.REPLACE, attr, next));
+        changes.add(LdapDirectory.modification(ModificationType.REPLACE, writeAs, next));
       }
     }
     if (!recorded.isEmpty() || newRdn != null) requireStillInDefinition(def, form, index, written, "The entry would no longer belong to this directory");
@@ -1218,7 +1250,7 @@ public class EntryService {
       }
     }
     recordUpdate(event, user, def, form, current, values, targetDn, all, self);
-    return versioned(loadWritten(def, form, targetDn));
+    return shown(form, versioned(loadWritten(def, form, targetDn)));
   }
 
   /** Most values of one attribute asserted by value; beyond that, or longer values, only presence is. */
@@ -1328,6 +1360,21 @@ public class EntryService {
    */
   public ValueChange changeValues(SessionUser user, DirectoryDefinition def, String dn, FormField field, List<String> add, List<String> remove,
       boolean dnValued, String reason, boolean keepOne) {
+    return changeValues(user, def, dn, field, add, remove, dnValued, reason, keepOne, false);
+  }
+
+  /**
+   * Makes {@code values} the field's values, on condition that the attribute still has the values
+   * read here when the directory makes the change (409 otherwise): for a value that is swapped for
+   * another, such as an end date a sponsor extends. As value-level changes, two swaps from the same
+   * value both took effect and left two values (P2-ENT-10).
+   */
+  public ValueChange replaceValues(SessionUser user, DirectoryDefinition def, String dn, FormField field, List<String> values, String reason) {
+    return changeValues(user, def, dn, field, values, List.of(), false, reason, false, true);
+  }
+
+  private ValueChange changeValues(SessionUser user, DirectoryDefinition def, String dn, FormField field, List<String> add, List<String> remove,
+      boolean dnValued, String reason, boolean keepOne, boolean swap) {
     AuditLog.Draft event = audit.event("entry.update").by(user).definition(def.id()).directory(directoryId(def)).target("entry", dn, null);
     if (reason != null) event.detail("via", reason);
     // Without a user the portal itself makes the change (a scheduled job).
@@ -1346,6 +1393,9 @@ public class EntryService {
       List<String> adding = binaryValues(field, add);
       List<String> removing = binaryValues(field, remove);
       boolean partial = current.attributes().keySet().stream().anyMatch(k -> k.startsWith(key + ";range="));
+      if (swap && partial) {
+        throw new ApiException(HttpStatus.CONFLICT, field.label() + " has more values than the directory returns at once; it can't be replaced here");
+      }
       List<String> present = current.values(attr);
       // Each present value's key, worked out once: a DN is parsed for it, and a group's members
       // were parsed three times on every change (GRP-11).
@@ -1357,6 +1407,11 @@ public class EntryService {
       List<String> toRemove;
       if (partial) {
         toRemove = removing.stream().filter(v -> !addKeys.contains(valueKey(v, dnValued))).toList();
+      } else if (swap) {
+        // Everything but the values given goes.
+        Set<String> wanted = valueKeys(adding, dnValued);
+        toRemove = new ArrayList<>();
+        for (int i = 0; i < present.size(); i++) if (!wanted.contains(presentKeyList.get(i))) toRemove.add(present.get(i));
       } else {
         toRemove = new ArrayList<>();
         for (int i = 0; i < present.size(); i++) {
@@ -1388,12 +1443,20 @@ public class EntryService {
       // Removing values only: one of those kept must still be there when the directory removes them.
       Filter keeping = (keepOne || field.required()) && toAdd.isEmpty() && !toRemove.isEmpty() && !partial ? oneOf(index, attr, kept) : null;
       List<Modification> changes = new ArrayList<>();
-      if (!toAdd.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.ADD, attr, toAdd));
-      if (!toRemove.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.DELETE, attr, toRemove));
+      if (swap) {
+        List<String> after = new ArrayList<>(kept);
+        after.addAll(toAdd);
+        changes.add(LdapDirectory.modification(ModificationType.REPLACE, attr, after));
+      } else {
+        // Additions first: a list that must keep a value (a group's members) is never empty on the way.
+        if (!toAdd.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.ADD, attr, toAdd));
+        if (!toRemove.isEmpty()) changes.add(LdapDirectory.modification(ModificationType.DELETE, attr, toRemove));
+      }
       AuditEvent.Change recorded = change(attr, toRemove, toAdd);
       event.changes(List.of(recorded)).detail("change", "values");
       audit.requireWritable();
-      writeKeeping(def, form, current.dn(), attr, dnValued, changes, keeping, toRemove, field);
+      if (swap) writeAsRead(def, form, current, changes, List.of(asRead(index, attr, present)));
+      else writeKeeping(def, form, current.dn(), attr, dnValued, changes, keeping, toRemove, field);
       event.alongside(changed(user, EntryChanged.UPDATE, def, form, current.dn(), null, name, List.of(recorded), false)).success();
       return new ValueChange(current.dn(), attr, toAdd, toRemove, partial);
     });
@@ -1665,7 +1728,7 @@ public class EntryService {
           : form.fields().stream().filter(f -> f.selfEditable() && !f.readOnly()).map(FormField::attribute).toList();
       DefinitionSummary summary = summarize(user, def);
       try {
-        results.add(new SelfEntryResult(summary, form, findSelf(user, def, form, own).stream().map(EntryService::versioned).toList(), editable, null));
+        results.add(new SelfEntryResult(summary, form, findSelf(user, def, form, own).stream().map(e -> shown(form, versioned(e))).toList(), editable, null));
       } catch (RuntimeException e) {
         results.add(new SelfEntryResult(summary, form, List.of(), editable, e.getMessage()));
       }

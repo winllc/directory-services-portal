@@ -6,6 +6,7 @@ import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.util.AddressBlocks;
 import jakarta.annotation.PreDestroy;
 import jakarta.servlet.http.HttpServletRequest;
+import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -78,6 +79,8 @@ public class AccessDenials {
   private static final int[] WIDER_LIMITS = {BLOCKS_PER_48, WINDOWS_PER_32};
   private static final int[] USER_LIMIT = {USER_PATHS};
   int maxWindows = MAX_WINDOWS;
+  /** The time windows are counted by: a test moves it. */
+  Clock clock = Clock.systemUTC();
 
   private final AuditLog audit;
   private final Map<String, Window> windows = new ConcurrentHashMap<>();
@@ -204,7 +207,7 @@ public class AccessDenials {
    */
   public void denied(HttpServletRequest request, String reason, String message) {
     SessionUser user = currentUser();
-    Window fresh = new Window("access.denied", Instant.now(), user, request.getMethod(), ApiPaths.asSent(request), reason, message,
+    Window fresh = new Window("access.denied", clock.instant(), user, request.getMethod(), ApiPaths.asSent(request), reason, message,
         RequestClient.address(request), request.getHeader("User-Agent"));
     if (user != null) {
       // Users are a bounded population, paths are not: a window per path for a user's first few.
@@ -226,7 +229,7 @@ public class AccessDenials {
    * block. The token itself is never recorded.
    */
   public void tokenRefused(HttpServletRequest request) {
-    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), ApiPaths.asSent(request),
+    Window fresh = new Window("auth.login", clock.instant(), null, request.getMethod(), ApiPaths.asSent(request),
         "invalid or revoked token", null, RequestClient.address(request), request.getHeader("User-Agent"));
     fresh.loginMethod = "api-token";
     byNetwork("token", fresh);
@@ -237,7 +240,7 @@ public class AccessDenials {
    * limit: a failed {@code auth.login} with {@code reason}, collapsed per network block and method.
    */
   public void signInRefused(HttpServletRequest request, String method, String reason) {
-    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), ApiPaths.asSent(request), reason, null,
+    Window fresh = new Window("auth.login", clock.instant(), null, request.getMethod(), ApiPaths.asSent(request), reason, null,
         RequestClient.address(request), request.getHeader("User-Agent"));
     fresh.loginMethod = method;
     byNetwork("sign-in|" + method, fresh);
@@ -253,7 +256,7 @@ public class AccessDenials {
    * @return whether this one was recorded at once (the first of its window)
    */
   public boolean ssoRefused(HttpServletRequest request, String method, String code, String reason, boolean denied) {
-    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), ApiPaths.asSent(request), reason, null,
+    Window fresh = new Window("auth.login", clock.instant(), null, request.getMethod(), ApiPaths.asSent(request), reason, null,
         RequestClient.address(request), request.getHeader("User-Agent"));
     fresh.loginMethod = method;
     fresh.reasonCode = code;
@@ -376,7 +379,7 @@ public class AccessDenials {
   /** Records the repeats of windows that have closed. */
   @Scheduled(fixedDelay = 10_000)
   public void flush() {
-    Instant now = Instant.now();
+    Instant now = clock.instant();
     close(w -> Duration.between(w.start, now).compareTo(WINDOW) >= 0);
   }
 
@@ -402,13 +405,16 @@ public class AccessDenials {
   }
 
   private void recordRepeats(Window w) {
+    // About earlier requests, whichever thread writes it: the request that happens to find the
+    // window closed is not one of them, and its request id, session and API client stay off the
+    // event (P2-AUD-12).
     AuditLog.Draft d;
     if (w.action.equals("auth.login")) {
-      d = audit.event("auth.login").source(w.ip, w.userAgent).anonymous(null).detail("method", w.loginMethod);
+      d = audit.event("auth.login").apartFromTheRequest().source(w.ip, w.userAgent).anonymous(null).detail("method", w.loginMethod);
       if (w.reasonCode != null) d.detail("reasonCode", w.reasonCode);
       d.detail("path", w.path);
     } else {
-      d = audit.event("access.denied").source(w.ip, w.userAgent).detail("method", w.method).detail("path", w.path)
+      d = audit.event("access.denied").apartFromTheRequest().source(w.ip, w.userAgent).detail("method", w.method).detail("path", w.path)
           .detail("reasonCode", w.reason);
     }
     d.detail("count", w.repeats).detail("collapsed", true)

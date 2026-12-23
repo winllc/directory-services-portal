@@ -26,6 +26,40 @@ class LicenseModesTest extends ApiTestSupport {
     return c.send(post("/api/admin/license").header("X-DSP-Request", "1").contentType(MediaType.TEXT_PLAIN).content(text));
   }
 
+  /**
+   * P2-CLU-06: the library stores an uploaded license and then records its revision; when that
+   * second step failed, the upload ended in the generic 500 and no audit event, with the license
+   * in force already replaced.
+   */
+  @Nested
+  class UploadFailsPartWay extends ApiTestSupport {
+    @Test
+    void theFailureIsAnsweredAndAudited() throws Exception {
+      Client admin = login("admin");
+      java.nio.file.Path revisions = TestLicensing.STATE.resolve("revisions.properties");
+      java.nio.file.Path aside = TestLicensing.STATE.resolve("revisions.aside");
+      boolean had = java.nio.file.Files.exists(revisions);
+      if (had) java.nio.file.Files.move(revisions, aside, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      // A directory where the file belongs: it can be neither read nor replaced.
+      java.nio.file.Files.createDirectories(revisions.resolve("in-the-way"));
+      try {
+        MvcResult r = upload(admin, TestLicenses.license().revision(41).sign());
+        assertThat(status(r)).as(r.getResponse().getContentAsString()).isEqualTo(500);
+        assertThat(body(r).get("error").asString()).contains("installing it failed part-way").contains("may already be the new one");
+        String audit = auditOutputOfThisTest();
+        assertThat(audit).contains("\"action\":\"license.installed\"").contains("\"outcome\":\"failure\"").contains("installing it failed part-way");
+      } finally {
+        java.nio.file.Files.deleteIfExists(revisions.resolve("in-the-way"));
+        java.nio.file.Files.deleteIfExists(revisions);
+        if (had) java.nio.file.Files.move(aside, revisions);
+        TestLicensing.use(TestLicenses.full());
+      }
+      // Usable again once the store is.
+      MvcResult again = upload(admin, TestLicenses.full());
+      assertThat(status(again)).as(again.getResponse().getContentAsString()).isEqualTo(200);
+    }
+  }
+
   List<String> definitionIds(Client c) throws Exception {
     List<String> ids = new ArrayList<>();
     body(c.get("/api/definitions")).forEach(d -> ids.add(d.get("id").asString()));

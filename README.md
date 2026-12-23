@@ -67,6 +67,53 @@ Each package has its own README (`deploy/package/docker/README.md`,
 installers verify. Building from source, the demo compose stack in this repository and
 `docker build` are for development only (see [Development](#development)).
 
+### Upgrade notes: governed requests, imports, end dates and the shared database
+
+No new required setting and no database migration. What an installation notices:
+
+- **Governed group requests** (`GOVERNANCE_URL` set):
+  - A request the console gave no answer for is **kept and sent again** under the same
+    `Idempotency-Key` (before: removed, so a second click could make a second request in the
+    console). The user is told so (502). See *Group access*, governed mode.
+  - A request the console answers "not found" for is cancelled at the **second** 15-minute run
+    that gets that answer, not the first.
+  - An open governed request is **closed in the portal after 180 days** (new setting
+    `GOVERNANCE_REQUEST_OPEN_DAYS`, `0` = never). Before, a request the console ended in a state
+    the portal does not know stayed open here for ever and counted against the user's limit.
+  - A `GOVERNANCE_TOKEN_FILE` that can't be read for a while no longer makes group pages fail:
+    the last token read is used, and with none the directory's groups show as closed to requests.
+- **Membership end dates**: a removal the directory did not answer for is tried again at the next
+  hourly run. Before, it waited a day like a removal the directory refused.
+- **Import**: an LDIF record with two values for a single-valued field is refused with a message
+  (before: the first value was taken silently). An import that is cancelled, times out or fails
+  is still audited as `data.imported`, with `stopped` and how many rows were tried. After 5 rows
+  in a row the directory did not answer for, the import stops and the remaining rows are
+  reported as not tried.
+- **Sponsor renewals**: of two renewals of one entry at the same time, the second is answered
+  409 (*changed*); before, the entry could end up with two end dates.
+- **Attributes Active Directory returns in parts** (`;range=`, more than 1,500 values): saving a
+  form that would replace such an attribute is answered 409 (`ranged_values`). Before, only
+  member lists were protected, and any other such attribute was replaced by the part read.
+- **Certificates**: a field named `userCertificate` finds and writes the value a directory holds
+  as `userCertificate;binary`, and the other way round.
+- **Sorted entry lists**: a directory that answers a sorted page with a general error (result
+  codes 1, 2 or 80) is treated like one that refuses the sort: the portal sorts for a minute.
+- **Shared database**:
+  - `DSP_DATABASE_URL` must be a direct connection or a pooler in **session** mode. The instance
+    that runs the single-instance work now checks that its session still holds the lock; behind
+    a pooler in transaction mode it steps down, with an `ERROR` in the log that says so.
+  - A schema migration that can't get its lock within 30 s **fails the start** (the instance is
+    restarted and tries again) instead of waiting without limit, and so does one the database
+    stops answering for 15 minutes.
+  - A job marked seen through one instance no longer shows as new again on another.
+- **Webhooks**: a webhook whose host no longer resolves can be switched off or deleted; the host
+  is checked when a webhook is created, enabled or given another address.
+- **License upload**: a failure part-way through the installation is audited and answered with a
+  message that says the stored license may already be the new one. Before, a bare server error.
+- **Audit**: the summary of repeated denials no longer carries the request id and session of the
+  request that happened to write it. A search (file store) no longer shows an event whose write
+  to disk has not finished.
+
 ### Upgrade notes: deployment defaults, packages and releases
 
 No new required setting and no database migration. What an installation notices:
@@ -735,7 +782,7 @@ requests check the license. Spring properties (`ens.license-menu-visible`,
 | Variable | Default | Meaning |
 |---|---|---|
 | `ENS_LICENSE_MENU_VISIBLE` | `true` | `false` hides *Administration > License* from the navigation menu (the web client reads it from `GET /api/license`, field `menuVisible`). The page stays at `/admin/license` for administrators, and so do the ways to it: the license screen and its link in the reduced header while no license is in effect, and the links in the read-only and renewal notices. The license line at the bottom of the menu stays too. A value that is not a boolean stops the API at startup |
-| `ENS_LICENSE_RECHECK` | `2s` | requests use the license as checked at most this long ago: one check at a time runs in the background (it reads the license file, or the shared database) while requests go on with the last answer. A license uploaded on this instance is in force at once; one uploaded on another instance, or a file replaced by hand, within this time. `0s`: every request checks (as before) |
+| `ENS_LICENSE_RECHECK` | `2s` | requests use the license as checked at most this long ago: one check at a time runs in the background (it reads the license file, or the shared database) while requests go on with the last answer. A license uploaded on this instance is in force at once; a file replaced by hand within this time; one uploaded on another instance (shared database) within this time plus up to 5 s, the interval at which the license store itself looks for another instance's changes. `0s`: every request checks (as before) |
 
 The state directory, and the license file's directory, must be writable by the API (the upload
 writes the file) and persistent: losing it gives the installation a new id, and bound licenses
@@ -1202,6 +1249,7 @@ groups' owners.
 | `GOVERNANCE_TOKEN` (or `GOVERNANCE_TOKEN_FILE`) | A console API token with the scope `governance:delegate`, made by a governance administrator |
 | `GOVERNANCE_SYSTEMS` | Which directory's groups belong to which governance system: `dir-a=<system id>;dir-b=<system id>`, or `*=<system id>` for every directory. A directory not listed stays ungoverned |
 | `GOVERNANCE_PORTAL_URL` | Where people follow their requests in the console (its *My requests* page); by default `GOVERNANCE_URL` |
+| `GOVERNANCE_REQUEST_OPEN_DAYS` | An open governed request is closed in the portal after this many days, with the note *The governance console did not decide it in N days.* Default `180`; `0`: never. Set it above the longest the console's workflows can take |
 
 In the Helm chart: `integrations.governance.url`, `.portalUrl`, `.systems` (a map) and
 `.token` (`value`, or `existingSecret` and `existingSecretKey`).
@@ -1216,9 +1264,14 @@ What changes for a governed directory:
   `governed: true` and `governanceRequest`. The record is made first, so a second click or a
   request over the limit of open requests is refused (409) before the console hears of it, and
   one the console refuses is removed again. The record's id goes with it as the
-  `Idempotency-Key` header, for a console that makes one request of a submission sent twice. A
-  request still not confirmed by the console 10 minutes after it was made (the portal stopped
-  in between) is cancelled so the user can ask again.
+  `Idempotency-Key` header, for a console that makes one request of a submission sent twice.
+  When the console gives no answer (a timeout, an error of its own), the record is kept and the
+  user is told (502) that the request is kept and will be sent again. The portal then sends it
+  again under the same key: when the user asks again 30 s or more later, and from the job
+  below. A request still not confirmed by the console 10 minutes after it was made is cancelled
+  with the note *It could not be sent to the governance console.*, so the user can ask again.
+  A console that ignores the key may then hold a request the portal does not: it is decided
+  there all the same.
 - **Owners don't decide**: approve and reject answer 409 with a link to the governance portal,
   and such requests don't appear under *To review*. The console's workflow decides.
 - **Groups governance closes** (not requestable there, or computed by a syncd rule) show as
@@ -1240,9 +1293,12 @@ What changes for a governed directory:
   Every 15 minutes a job (one instance runs it; it pauses with the license like other scheduled
   work) does the same for up to 200 open governed requests, taking turns, so decisions are
   followed even when nobody opens the page. A request the console answers "not found" for is
-  cancelled with the note *The governance console no longer has this request.*, but only once
-  the console has answered for another request in that run or knows the request's group: a
-  wrong `GOVERNANCE_URL` doesn't close them all.
+  cancelled with the note *The governance console no longer has this request.*, but only when
+  it answered so in an earlier run too (a token that can't read requests for a while answers so
+  for all of them), and only once the console has answered for another request in that run or
+  knows the request's group: a wrong `GOVERNANCE_URL` doesn't close them all. The earlier answer
+  is remembered per instance, in memory. The job also closes requests open longer than
+  `GOVERNANCE_REQUEST_OPEN_DAYS`.
 - **End dates**: a request's *until* goes to the console as the item's end (`ends_at`, the
   start of the day after); the console's workflow, not the portal, sets the membership's end.
   The portal's `requestExpiryDays` doesn't expire governed requests: the console's timeouts
@@ -1268,7 +1324,9 @@ the longest extension (default 180 days from today).
 - **Sponsors** see their entries under **Sponsored entries** (shown once they sponsor
   something) and move the end date out, never in, and at most the longest extension from
   today, without write access to the definition. The change is an `entry.update` with
-  `details.via = "sponsor-renewal"`. Every signed-in page asks which entries the person
+  `details.via = "sponsor-renewal"`. A renewal replaces the end date it read: when the date
+  was changed in between (another sponsor, the form), it is answered 409 and the page shows the
+  entry as it now is. Every signed-in page asks which entries the person
   sponsors, in one search with the ordinary time limit (`LDAP_TIMEOUT_MS`): index the sponsor
   attribute for equality in the directory, or that search is slow on every page and fails
   when it takes longer than the limit.
@@ -1655,7 +1713,10 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   the import came from (address, user agent, request id and session), as the form's does, also when
   the import runs as a background task. An import with rows that failed is recorded with severity
   `warning` and the reason *N of M rows failed*; its outcome stays `success`, since the other rows
-  were written. Limits: `IMPORT_MAX_BYTES` (5 MiB;
+  were written. An import that is cancelled, times out or fails part-way is recorded too, with
+  `details.stopped`, `details.tried` and the reason *Stopped (why) after N of M rows*. After 5
+  rows in a row the directory gave no answer for, the import gives up: the rows left are
+  reported as *Not tried*. In LDIF, two values for a field that takes one are refused. Limits: `IMPORT_MAX_BYTES` (5 MiB;
   raise the web tier's `MAX_BODY_SIZE` with it) and `IMPORT_MAX_ROWS` (5,000). A long import runs
   as a background task.
 - **Bulk membership**: on an entry with a member field, *Change members in bulk* adds and removes
@@ -2167,7 +2228,22 @@ Every database connection is opened with those limits and with TCP keepalives (i
 also notices an instance that vanished: its locks, such as the one held by the instance that runs
 the audit forwarders, are freed within about a minute and another instance takes over. Settings in
 `DSP_DATABASE_URL` win (`socketTimeout`, `options=-c statement_timeout=...`). A connection held
-by a request for more than 60 s is logged as a possible leak. Use `sslmode=verify-full` (with
+by a request for more than 60 s is logged as a possible leak.
+
+`DSP_DATABASE_URL` must reach PostgreSQL directly or through a pooler in **session** mode. The
+session settings above and the locks an instance holds for as long as it is the one that runs
+single-instance work belong to a database session; a pooler in transaction mode (PgBouncer's
+`pool_mode = transaction`) hands each transaction to another session and drops both. The
+instance holding that lock checks every few seconds that its session still does. When it does
+not, it logs an `ERROR` (*no longer holds the cluster leadership lock*; it names the pooler
+when the session behind the connection changed), stops the work and tries to take the lock
+again, so behind such a pooler the work stops and starts with an `ERROR` each time.
+
+Schema migrations run at start-up, by one instance at a time. A migration waits at most 30 s
+for a lock another session holds (a long query on the table it changes, for example) and at
+most 15 minutes for an answer from the database (`socketTimeout` in `DSP_DATABASE_URL`
+overrides this); past either, the start fails with the reason and the instance is started
+again by its supervisor. Use `sslmode=verify-full` (with
 `sslrootcert`) for a database that is not on the same host: the API logs a warning at startup
 otherwise.
 

@@ -80,8 +80,13 @@ public class SharedDocuments {
    * nothing changes). Returns the document as it now is.
    */
   public Doc createIfAbsent(String name, String content) {
-    jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", name, content);
-    return get(name);
+    return tx.execute(status -> {
+      // Under the lock update() creates a document under: without it this insert could land
+      // between an update's read and its insert, which then failed on the duplicate (P2-CLU-09).
+      Cluster.advisoryXactLock(jdbc, "dsp_document:" + name);
+      jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", name, content);
+      return get(name);
+    });
   }
 
   /**

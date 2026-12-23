@@ -275,6 +275,66 @@ class MembershipEndDatesTest extends ApiTestSupport {
   }
 
   /**
+   * P2-GRP-08: a removal that failed because the directory did not answer said nothing about the
+   * membership, yet it was held against the record like a refusal: the member stayed for another
+   * 24 hours although the job runs every hour. And the group's other due members each waited for
+   * the same time-out in turn. Now the run leaves the group, and the next run removes them all.
+   */
+  @Test
+  void aRemovalTheDirectoryDidNotAnswerIsTriedAgainAtTheNextRun() throws Exception {
+    addUntil(GEORGE, TODAY.plusDays(1));
+    addUntil(DAVE, TODAY.plusDays(1));
+    List<String> asked = new ArrayList<>();
+    embedded.intercept(new InMemoryOperationInterceptor() {
+      @Override
+      public void processModifyRequest(InMemoryInterceptedModifyRequest request) throws LDAPException {
+        for (Modification m : request.getRequest().getModifications()) asked.addAll(List.of(m.getValues()));
+        throw new LDAPException(ResultCode.UNAVAILABLE, "shutting down");
+      }
+    });
+    try {
+      assertThat(jobs.expireMemberships(at(TODAY.plusDays(2), 0))).isZero();
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(asked.stream().map(String::toLowerCase).distinct()).as("the run left the group at the first member it could not remove").hasSize(1);
+    assertThat(expiries.find("def-groups", ENGINEERING, GEORGE).lastAttempt()).isNull();
+    assertThat(expiries.find("def-groups", ENGINEERING, DAVE).lastAttempt()).isNull();
+
+    // An hour later the directory answers: both are removed. Before, both waited a day.
+    assertThat(jobs.expireMemberships(at(TODAY.plusDays(2), 1))).isEqualTo(2);
+    assertThat(member(ENGINEERING, GEORGE)).isFalse();
+    assertThat(member(ENGINEERING, DAVE)).isFalse();
+  }
+
+  /** P2-GRP-08, the other half: what the directory refuses would be refused again an hour later, and still waits a day. */
+  @Test
+  void aRemovalTheDirectoryRefusesIsNotTriedEveryHour() throws Exception {
+    addUntil(GEORGE, TODAY.plusDays(1));
+    AtomicBoolean refuse = new AtomicBoolean(true);
+    List<String> asked = new ArrayList<>();
+    embedded.intercept(new InMemoryOperationInterceptor() {
+      @Override
+      public void processModifyRequest(InMemoryInterceptedModifyRequest request) throws LDAPException {
+        asked.add(request.getRequest().getDN());
+        if (refuse.get()) throw new LDAPException(ResultCode.CONSTRAINT_VIOLATION, "refused");
+      }
+    });
+    try {
+      assertThat(jobs.expireMemberships(at(TODAY.plusDays(2), 0))).isZero();
+      assertThat(expiries.find("def-groups", ENGINEERING, GEORGE).lastAttempt()).isNotNull();
+      int before = asked.size();
+      refuse.set(false);
+      assertThat(jobs.expireMemberships(at(TODAY.plusDays(2), 1))).isZero();
+      assertThat(asked).hasSize(before);
+      assertThat(jobs.expireMemberships(at(TODAY.plusDays(3), 1))).isEqualTo(1);
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(member(ENGINEERING, GEORGE)).isFalse();
+  }
+
+  /**
    * P2-GRP-05: an organizational unit renamed in the portal takes its groups' end dates and open
    * requests along. Before, only a renamed group's own records moved: these stayed under DNs that
    * no longer exist, the end dates were dropped as "group deleted" and the requests waited for good.

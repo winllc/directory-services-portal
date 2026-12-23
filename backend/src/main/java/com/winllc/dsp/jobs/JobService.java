@@ -647,6 +647,10 @@ public class JobService implements DisposableBean {
     try {
       for (Job j : mirror.backgroundOf(user.key())) {
         Job local = jobs.get(j.id);
+        // Marked seen through another replica: the table says so and this replica's own copy, which
+        // it answers with, did not, so the job showed as new again on every poll it answered
+        // (P2-JOB-10). Seen in either copy is seen.
+        if (local != null && j.seen() && !local.seen()) local.markSeen();
         Job.View v = (local != null ? local : j).view();
         if (type != null && (v.target() == null || !v.target().type().equals(type) || !Objects.equals(v.target().id(), id))) continue;
         out.add(v);

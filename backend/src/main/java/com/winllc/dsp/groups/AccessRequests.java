@@ -764,27 +764,56 @@ public class AccessRequests {
       retireFile();
     }
 
-    /** Imports the file of an installation that ran alone before, once (recorded in a shared document). */
+    /**
+     * Imports the file of an installation that ran alone before, once (recorded in a shared document).
+     *
+     * <p>A replica without the file has nothing to import and records nothing: another replica may
+     * hold the file. Releases that did record "0 requests imported" in that case (P2-GRP-07) made
+     * the replica with the file skip it and set it aside; that marker is therefore not final, and
+     * the file, also where it was set aside, is imported after all.
+     */
     private void importFile() {
-      if (documents.get(IMPORTED).exists()) {
-        retireFile();
-        return;
+      SharedDocuments.Doc marker = documents.get(IMPORTED);
+      Path source = file;
+      if (marker.exists()) {
+        if (!nothingImported(marker.content())) {
+          retireFile();
+          return;
+        }
+        source = Files.exists(file) ? file : retired();
       }
+      if (!Files.exists(source)) return;
+      Path from = source;
       try {
-        List<Request> stored = Files.exists(file)
-            ? mapper.readValue(Files.readString(file, StandardCharsets.UTF_8), new TypeReference<List<Request>>() {})
-            : List.of();
+        List<Request> stored = mapper.readValue(Files.readString(from, StandardCharsets.UTF_8), new TypeReference<List<Request>>() {});
         tx.executeWithoutResult(status -> {
           cluster.lockForTransaction("dsp_access_request:import");
-          if (documents.get(IMPORTED).exists()) return;
+          SharedDocuments.Doc now = documents.get(IMPORTED);
+          if (now.exists() && !nothingImported(now.content())) return;
           int n = insertAll(stored);
-          documents.createIfAbsent(IMPORTED, "{\"from\":\"" + FILE + "\",\"requests\":" + n + "}");
-          if (n > 0) log.info("Imported {} group access request(s) from {} into dsp_access_request", n, file);
+          String record = "{\"from\":\"" + FILE + "\",\"requests\":" + n + "}";
+          if (!now.exists()) documents.createIfAbsent(IMPORTED, record);
+          else if (n > 0) documents.put(IMPORTED, record);
+          if (n > 0) log.info("Imported {} group access request(s) from {} into dsp_access_request", n, from);
         });
         retireFile();
       } catch (IOException | RuntimeException e) {
-        log.error("Could not import {}: {}", file, LogSafe.of(e.getMessage()));
+        log.error("Could not import {}: {}", from, LogSafe.of(e.getMessage()));
       }
+    }
+
+    /** Whether the marker records an import of the file that brought nothing (see {@link #importFile}). */
+    private boolean nothingImported(String marker) {
+      try {
+        var node = mapper.readTree(marker);
+        return FILE.equals(node.path("from").asString("")) && node.path("requests").asInt(-1) == 0;
+      } catch (RuntimeException e) {
+        return false;
+      }
+    }
+
+    private Path retired() {
+      return file.resolveSibling(file.getFileName() + ".imported");
     }
 
     /**
@@ -794,7 +823,7 @@ public class AccessRequests {
     private void retireFile() {
       if (!Files.exists(file)) return;
       try {
-        Files.move(file, file.resolveSibling(file.getFileName() + ".imported"), StandardCopyOption.REPLACE_EXISTING);
+        Files.move(file, retired(), StandardCopyOption.REPLACE_EXISTING);
       } catch (IOException e) {
         log.warn("Could not rename {} after importing it: {}", file, LogSafe.of(e.getMessage()));
       }

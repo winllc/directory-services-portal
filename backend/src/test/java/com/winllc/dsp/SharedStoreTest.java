@@ -602,6 +602,12 @@ class SharedStoreTest extends ApiTestSupport {
       assertThat(seen.result()).isNull();
       Job withResult = other.getWithResult(alice, done.id());
       assertThat(((JsonNode) withResult.result()).get("total").asInt()).isEqualTo(8);
+      // Marked seen through the other replica: the replica that ran it shows it as seen too
+      // (P2-JOB-10: its own copy went on saying "new").
+      assertThat(jobs.list(alice)).filteredOn(v -> v.id().equals(done.id())).extracting(Job.View::seen).containsExactly(false);
+      other.markSeen(alice, List.of(done.id()));
+      assertThat(other.list(alice)).filteredOn(v -> v.id().equals(done.id())).extracting(Job.View::seen).containsExactly(true);
+      assertThat(jobs.list(alice)).filteredOn(v -> v.id().equals(done.id())).extracting(Job.View::seen).containsExactly(true);
       other.dismiss(alice, done.id());
       assertThat(jobs.list(alice)).extracting(Job.View::id).doesNotContain(done.id());
     } finally {

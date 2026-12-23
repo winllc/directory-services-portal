@@ -843,11 +843,19 @@ public class LdapDirectory implements AutoCloseable {
           try {
             // An RDN's value can also be held by a sibling (a second cn): room for some of those.
             Result r = search(parent.toString(), SearchScope.ONE, f, chunk.size() * 2 + 10, attributes);
+            int claimed = 0;
             for (DirectoryEntry e : r.entries()) {
               String key = normalDn(e.dn());
-              if (key != null && left.remove(key)) out.put(key, e);
+              if (key != null && left.remove(key)) {
+                out.put(key, e);
+                claimed++;
+              }
             }
-            if (!r.truncated()) left.clear();
+            // Every entry found was asked for: the rest don't exist. An entry no asked DN claimed
+            // may be one of them under another spelling of its RDN (2.5.4.3=Ann for cn=Ann): the
+            // directory matches them, the text comparison here doesn't, so those still unmatched
+            // are read one by one below, as before the batching (P2-ENT-14).
+            if (!r.truncated() && claimed == r.entries().size()) left.clear();
           } catch (DirectoryException e) {
             if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) continue;
             if (e.code() == DirectoryException.Code.UNAVAILABLE) throw e;
@@ -1153,6 +1161,14 @@ public class LdapDirectory implements AutoCloseable {
           if (attempt == 1 && !keep && rc != ResultCode.TIMEOUT) {
             log.debug("Sorted page of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
             continue;
+          }
+          if (rc == ResultCode.OPERATIONS_ERROR || rc == ResultCode.PROTOCOL_ERROR || rc == ResultCode.OTHER) {
+            // Refused twice, on a new connection too, with a code that says nothing of why: some
+            // directories answer a sort or a window they can't serve this way. The portal sorts this
+            // search for a minute; before, every page view failed and gave up two connections
+            // (P2-ENT-13). A directory that is really failing fails the plain search as well.
+            refuseSort(refusal, rc + ": " + e.getMessage(), BUSY_REFUSAL_NANOS);
+            return null;
           }
           if (!refusedView(rc)) throw wrap(e);
           // The attribute has no ordering rule (OpenLDAP's core schema gives none to cn, sn, uid,

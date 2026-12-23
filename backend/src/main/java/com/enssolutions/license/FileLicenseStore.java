@@ -1,4 +1,7 @@
-// Copied unchanged from products-page licensing/java 1.2.0 (the ENS license verifier library).
+// Copied from products-page licensing/java 1.2.0 (the ENS license verifier library) and changed
+// in this repository since: see this file's history. One change is the portal's own and is not in
+// that release: replace(), which forces each file to disk before it is moved into place (LIC-04).
+// Carry it over when this file is next updated from the library.
 package com.enssolutions.license;
 
 import java.io.IOException;

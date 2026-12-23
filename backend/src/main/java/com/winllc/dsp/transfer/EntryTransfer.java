@@ -47,6 +47,7 @@ import org.springframework.stereotype.Service;
  */
 @Service
 public class EntryTransfer {
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(EntryTransfer.class);
   public enum Format { CSV, LDIF;
 
     public static Format parse(String value) {
@@ -321,7 +322,10 @@ public class EntryTransfer {
           List<String> vals = LdapDirectory.isBinary(f.attribute())
               ? java.util.Arrays.stream(a.getValueByteArrays()).map(b -> Base64.getEncoder().encodeToString(b)).toList()
               : List.of(a.getValues());
-          values.put(f.attribute(), f.multiValued() ? vals : vals.isEmpty() ? "" : vals.get(0));
+          // Several values for a field that takes one: all of them, so the row is refused like any
+          // other change that gives two. The first alone was imported before, and the others dropped
+          // without a word (P2-ENT-07).
+          values.put(f.attribute(), f.multiValued() || vals.size() > 1 ? vals : vals.isEmpty() ? "" : vals.get(0));
         }
         rows.add(new Row(n, entry.getDN(), values, ignored, null));
       }
@@ -336,7 +340,10 @@ public class EntryTransfer {
    * Runs (or with {@code dryRun}, checks) parsed rows one by one: an entry that exists in the
    * directory (by its DN, or by the DN its naming attribute gives in the first create container)
    * is updated with the values given; otherwise it is created. Empty cells leave an attribute as
-   * it is. Each written entry is audited as usual, the import as a whole as {@code data.imported}.
+   * it is. Each written entry is audited as usual, the import as a whole as {@code data.imported},
+   * also when it ends early (cancelled, out of time, or failed): the event then says so, with the
+   * counts so far (P2-ENT-07). After {@link #GIVE_UP_AFTER} rows in a row that the directory did
+   * not answer for, the remaining rows are not tried.
    */
   public ImportResult run(SessionUser user, DirectoryDefinition def, List<Row> rows, Format format, Mode mode, boolean dryRun, String ip,
       String userAgent) {
@@ -345,34 +352,77 @@ public class EntryTransfer {
     int created = 0, updated = 0, unchanged = 0, failed = 0;
     String defaultParent = def.createContainers().isEmpty() ? def.baseDn() : def.createContainers().get(0);
     JobContext.current().phase(dryRun ? "Checking " + def.name() : "Importing into " + def.name(), (long) rows.size());
-    for (Row row : rows) {
-      JobContext.current().checkCancelled();
-      JobContext.current().entryRead();
-      RowResult r = runRow(user, def, form, row, mode, dryRun, defaultParent);
-      results.add(r);
-      switch (r.operation()) {
-        case "create" -> created++;
-        case "update" -> updated++;
-        case "unchanged" -> unchanged++;
-        default -> failed++;
+    // Why the import ended before its last row; null once it has run through.
+    String stopped = "failed";
+    int unanswered = 0;
+    boolean[] noAnswer = new boolean[1];
+    try {
+      for (Row row : rows) {
+        RowResult r;
+        if (unanswered >= GIVE_UP_AFTER) {
+          // Each further row would wait for the directory's time-outs in turn, up to the import's
+          // limit of rows.
+          r = new RowResult(row.number(), row.dn(), "error", List.of(), NOT_TRIED, null, row.ignored());
+        } else {
+          JobContext.current().checkCancelled();
+          JobContext.current().entryRead();
+          noAnswer[0] = false;
+          r = runRow(user, def, form, row, mode, dryRun, defaultParent, noAnswer);
+          unanswered = noAnswer[0] ? unanswered + 1 : 0;
+        }
+        results.add(r);
+        switch (r.operation()) {
+          case "create" -> created++;
+          case "update" -> updated++;
+          case "unchanged" -> unchanged++;
+          default -> failed++;
+        }
       }
-    }
-    if (!dryRun) {
-      AuditLog.Draft imported = audit.event("data.imported").by(user).definition(def.id()).target("directory", def.id(), def.name()).source(ip, userAgent)
-          .detail("format", format.name().toLowerCase(Locale.ROOT)).detail("mode", mode.name().toLowerCase(Locale.ROOT))
-          .detail("rows", rows.size()).detail("created", created).detail("updated", updated).detail("unchanged", unchanged)
-          .detail("failed", failed);
-      // Rows that failed don't make the import a failure (the rest were written), but they are not
-      // a plain success either: a warning, with the count as its reason (INF-08). The outcome stays
-      // one of the schema's three.
-      if (failed > 0) imported.severity(AuditEvent.WARNING).reason(failed + " of " + rows.size() + (rows.size() == 1 ? " row" : " rows") + " failed");
-      imported.success();
+      stopped = null;
+    } catch (com.winllc.dsp.jobs.JobCancelledException e) {
+      stopped = "cancelled";
+      throw e;
+    } catch (com.winllc.dsp.jobs.JobTimedOutException e) {
+      stopped = "timed out";
+      throw e;
+    } finally {
+      if (!dryRun) {
+        try {
+          AuditLog.Draft imported = audit.event("data.imported").by(user).definition(def.id()).target("directory", def.id(), def.name())
+              .source(ip, userAgent).detail("format", format.name().toLowerCase(Locale.ROOT)).detail("mode", mode.name().toLowerCase(Locale.ROOT))
+              .detail("rows", rows.size()).detail("created", created).detail("updated", updated).detail("unchanged", unchanged)
+              .detail("failed", failed);
+          if (stopped != null) {
+            // The rows written so far stay written, each with its own event; before, nothing said
+            // that they came from an import.
+            imported.detail("stopped", stopped).detail("tried", results.size()).severity(AuditEvent.WARNING)
+                .reason("Stopped (" + stopped + ") after " + results.size() + " of " + rows.size() + (rows.size() == 1 ? " row" : " rows"));
+          } else if (failed > 0) {
+            // Rows that failed don't make the import a failure (the rest were written), but they are
+            // not a plain success either: a warning, with the count as its reason (INF-08). The
+            // outcome stays one of the schema's three.
+            imported.severity(AuditEvent.WARNING).reason(failed + " of " + rows.size() + (rows.size() == 1 ? " row" : " rows") + " failed");
+          }
+          imported.success();
+        } catch (RuntimeException e) {
+          // The import's own outcome (or what stopped it) is what the caller gets.
+          if (stopped == null) throw e;
+          log.error("Could not record the import that stopped ({}) after {} of {} rows: {}", stopped, results.size(), rows.size(),
+              com.winllc.dsp.util.LogSafe.of(e.getMessage()));
+        }
+      }
     }
     return new ImportResult(format.name().toLowerCase(Locale.ROOT), mode.name().toLowerCase(Locale.ROOT), dryRun, rows.size(), created, updated,
         unchanged, failed, results);
   }
 
-  private RowResult runRow(SessionUser user, DirectoryDefinition def, FormDefinition form, Row row, Mode mode, boolean dryRun, String defaultParent) {
+  /** After this many rows in a row that the directory did not answer for, the rest are not tried. */
+  static final int GIVE_UP_AFTER = 5;
+  static final String NOT_TRIED = "Not tried: the directory did not answer for the " + GIVE_UP_AFTER + " rows before this one";
+
+  /** {@code noAnswer[0]} is set when the row failed because the directory did not answer. */
+  private RowResult runRow(SessionUser user, DirectoryDefinition def, FormDefinition form, Row row, Mode mode, boolean dryRun, String defaultParent,
+      boolean[] noAnswer) {
     if (row.error() != null) return new RowResult(row.number(), row.dn(), "error", List.of(), row.error(), null, row.ignored());
     String dn = row.dn();
     Map<String, Object> values = new LinkedHashMap<>(row.values());
@@ -420,8 +470,10 @@ public class EntryTransfer {
       DirectoryEntry after = entries.create(user, def, parent, values);
       return new RowResult(row.number(), after.dn(), "create", p.attributes(), null, null, row.ignored());
     } catch (ApiException e) {
+      noAnswer[0] = e.status() == org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE;
       return new RowResult(row.number(), dn, "error", List.of(), e.getMessage(), e.details(), row.ignored());
     } catch (DirectoryException e) {
+      noAnswer[0] = e.code() == DirectoryException.Code.UNAVAILABLE;
       return new RowResult(row.number(), dn, "error", List.of(), e.getMessage(), null, row.ignored());
     } catch (LDAPException e) {
       return new RowResult(row.number(), dn, "error", List.of(), "Invalid DN", null, row.ignored());

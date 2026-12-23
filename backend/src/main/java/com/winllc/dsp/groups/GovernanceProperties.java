@@ -1,7 +1,6 @@
 package com.winllc.dsp.groups;
 
 import java.io.IOException;
-import java.io.UncheckedIOException;
 import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -14,6 +13,8 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 
 /**
@@ -42,8 +43,11 @@ public class GovernanceProperties {
   private String systems;
   /** Whether an http GOVERNANCE_URL to a host other than loopback is accepted (GRP-20). */
   private boolean allowHttp;
+  /** An open governed request is closed here after this many days; 0: never (P2-GRP-13). */
+  private int requestOpenDays = 180;
 
   /** The token read from {@code tokenFile}, and the file's state when it was read. */
+  private static final Logger log = LoggerFactory.getLogger(GovernanceProperties.class);
   private record FileToken(String path, FileTime modified, long size, Object fileKey, String token) {}
 
   private volatile FileToken fileToken;
@@ -58,32 +62,64 @@ public class GovernanceProperties {
   public void setPortalUrl(String portalUrl) { this.portalUrl = portalUrl; }
   public String getSystems() { return systems; }
   public void setSystems(String systems) { this.systems = systems; }
+  public int getRequestOpenDays() { return requestOpenDays; }
+  public void setRequestOpenDays(int requestOpenDays) { this.requestOpenDays = Math.max(0, requestOpenDays); }
   public boolean isAllowHttp() { return allowHttp; }
   public void setAllowHttp(boolean allowHttp) { this.allowHttp = allowHttp; }
 
+  /** A token, or why there is none: {@code unreadable} when a file is named and can't be read. */
+  private record Token(String value, boolean unreadable) {}
+
+  private static final Token NO_TOKEN = new Token(null, false);
+  private volatile long unreadableLogged;
+
   /**
-   * The token: GOVERNANCE_TOKEN, else the file's first line; null when neither is set. The file is
-   * read again only when its modification time, size or identity changed (a rotated Secret is a new
-   * file), not on every call: groups ask for the token on every page (GRP-20).
+   * The token: GOVERNANCE_TOKEN, else the file's first line; null when neither is set, or when the
+   * file can't be read ({@link #configured()} tells the two apart). The file is read again only when
+   * its modification time, size or identity changed (a rotated Secret is a new file), not on every
+   * call: groups ask for the token on every page (GRP-20). While the file can't be read, the token
+   * last read from it stays in use: a Secret is briefly absent while it is replaced (P2-GRP-14).
    */
   public String token() {
-    if (token != null && !token.isBlank()) return token.trim();
+    return read().value();
+  }
+
+  /**
+   * Whether a token is configured: one is set, or a file is named that holds one or can't be read.
+   * An unreadable file is not "no governance": the governed directories stay governed, and the
+   * console can't be asked until the file is back ({@link GovernanceClient} answers 502).
+   */
+  public boolean configured() {
+    Token t = read();
+    return t.value() != null || t.unreadable();
+  }
+
+  private Token read() {
+    if (token != null && !token.isBlank()) return new Token(token.trim(), false);
     String file = tokenFile;
-    if (file == null || file.isBlank()) return null;
+    if (file == null || file.isBlank()) return NO_TOKEN;
+    FileToken known = fileToken;
     try {
       Path path = Path.of(file);
       BasicFileAttributes a = Files.readAttributes(path, BasicFileAttributes.class);
-      FileToken known = fileToken;
       if (known != null && known.path().equals(file) && known.modified().equals(a.lastModifiedTime()) && known.size() == a.size()
           && Objects.equals(known.fileKey(), a.fileKey())) {
-        return known.token();
+        return new Token(known.token(), false);
       }
       String t = Files.readString(path).trim();
       String value = t.isEmpty() ? null : t.lines().findFirst().orElse(null);
       fileToken = new FileToken(file, a.lastModifiedTime(), a.size(), a.fileKey(), value);
-      return value;
-    } catch (IOException e) {
-      throw new UncheckedIOException("GOVERNANCE_TOKEN_FILE can't be read", e);
+      return new Token(value, false);
+    } catch (IOException | RuntimeException e) {
+      boolean kept = known != null && known.path().equals(file) && known.token() != null;
+      long now = System.nanoTime();
+      if (unreadableLogged == 0 || now - unreadableLogged > 60_000_000_000L) {
+        unreadableLogged = now;
+        log.error("GOVERNANCE_TOKEN_FILE can't be read ({}): {}", e.getClass().getSimpleName(), kept
+            ? "the token read from it before stays in use"
+            : "the governance console can't be asked until it can, and governed groups can't be requested");
+      }
+      return kept ? new Token(known.token(), false) : new Token(null, true);
     }
   }
 
@@ -146,7 +182,7 @@ public class GovernanceProperties {
   }
 
   public boolean enabled() {
-    return url != null && !url.isBlank() && token() != null && !systemMap().isEmpty();
+    return url != null && !url.isBlank() && !systemMap().isEmpty() && configured();
   }
 
   /** The console's address without a trailing slash. */
@@ -190,9 +226,11 @@ public class GovernanceProperties {
 
   /** The governance system of a directory, or null when it is not governed. */
   public String systemFor(String directoryId) {
-    if (url == null || url.isBlank() || token() == null) return null;
+    if (url == null || url.isBlank()) return null;
+    // The directory first: one that is not governed never needs the token (P2-GRP-14).
     Map<String, String> map = systemMap();
     String key = directoryId == null ? "" : directoryId.toLowerCase(Locale.ROOT);
-    return map.containsKey(key) ? map.get(key) : map.get("*");
+    String system = map.containsKey(key) ? map.get(key) : map.get("*");
+    return system != null && configured() ? system : null;
   }
 }

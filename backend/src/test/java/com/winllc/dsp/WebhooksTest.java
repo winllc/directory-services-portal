@@ -496,6 +496,46 @@ class WebhooksTest extends ApiTestSupport {
     assertThat(service.deliveries().recent(h.id(), 10)).allMatch(d -> !Deliveries.PENDING.equals(d.status()));
   }
 
+  /**
+   * P2-CLU-05: every save looked the URL's host up, changed or not, enabled or not. A webhook
+   * whose receiver's name was gone could be deleted (losing its log and secret) but not disabled.
+   */
+  @Test
+  void aWebhookWhoseHostNoLongerResolvesCanStillBeSwitchedOff() throws Exception {
+    Client admin = login("admin");
+    String gone = "https://hooks.example/gone";
+    Hook h = hook(admin, gone, List.of("entry.changed"));
+    // The receiver's name is removed.
+    UrlGuard guard = new UrlGuard(props.getWebhooks().allowedHostList(), host -> {
+      if (host.equals("localhost")) return new InetAddress[] {InetAddress.getLoopbackAddress()};
+      throw new UnknownHostException(host);
+    });
+    service.use(guard, new WebhookSender(clientTls, Duration.ofSeconds(2), Duration.ofSeconds(5)));
+    Map<String, Object> same = Map.of("name", "gone", "url", gone, "events", List.of("entry.changed"));
+    // Staying enabled, it has to resolve, as before.
+    MvcResult enabled = admin.put("/api/admin/webhooks/" + h.id(), same);
+    assertThat(status(enabled)).isEqualTo(400);
+    assertThat(body(enabled).get("details").has("url")).isTrue();
+    // Switched off with the address it has: saved.
+    Map<String, Object> off = new java.util.HashMap<>(same);
+    off.put("enabled", false);
+    MvcResult disabled = admin.put("/api/admin/webhooks/" + h.id(), off);
+    assertThat(status(disabled)).as(disabled.getResponse().getContentAsString()).isEqualTo(200);
+    assertThat(body(disabled).get("enabled").asBoolean()).isFalse();
+    // Edited while off, still with that address: saved as well.
+    off.put("name", "retired");
+    assertThat(status(admin.put("/api/admin/webhooks/" + h.id(), off))).isEqualTo(200);
+    // Another address is looked up even while off, and a malformed one is refused as ever.
+    off.put("url", "https://other-gone.example/x");
+    assertThat(status(admin.put("/api/admin/webhooks/" + h.id(), off))).isEqualTo(400);
+    off.put("url", "not a url");
+    assertThat(status(admin.put("/api/admin/webhooks/" + h.id(), off))).isEqualTo(400);
+    // Switching it back on needs the name again.
+    off.put("url", gone);
+    off.put("enabled", true);
+    assertThat(status(admin.put("/api/admin/webhooks/" + h.id(), off))).isEqualTo(400);
+  }
+
   @Test
   void aDeadReceiverIsBackedOffAsAWholeAndLiveOnesStillGetTheirDeliveries() throws Exception {
     WebhookRuns.aDeadReceiverIsBackedOffAsAWhole(service, webhooks, props);

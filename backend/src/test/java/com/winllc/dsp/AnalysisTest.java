@@ -232,6 +232,13 @@ class AnalysisTest extends ApiTestSupport {
     assertThat(latest.get("result").get("quality").get("summary")).isEqualTo(q.get("summary"));
     assertThat(latest.get("result").get("quality").has("issues")).isFalse();
     // The stored findings filter by rule, severity and source, and export as CSV.
+    // A page past the end has no items, also one whose start overflows an int (P2-JOB-11: it
+    // came back as the first page).
+    for (String far : List.of("99999", "2147483647")) {
+      JsonNode past = body(admin.get("/api/admin/analysis/an-people-quality/findings?page=" + far + "&pageSize=200"));
+      assertThat(past.get("items")).as("page " + far).isEmpty();
+      assertThat(past.get("total").asInt()).isEqualTo(issues.get("total").asInt());
+    }
     JsonNode uid = body(admin.get("/api/admin/analysis/an-people-quality/findings?rule=r-uid"));
     assertThat(uid.get("total").asInt()).isEqualTo(2);
     uid.get("items").forEach(i -> assertThat(i.get("ruleId").asString()).isEqualTo("r-uid"));

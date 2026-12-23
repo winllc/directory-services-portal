@@ -270,4 +270,48 @@ class EntryExpiryTest extends ApiTestSupport {
     mailer.clear();
     assertThat(expiry.run().notified()).isZero();
   }
+
+  /**
+   * P2-ENT-10: a renewal added its date and removed the one it had read, as two value-level
+   * changes; the removal of a value that is no longer there does nothing, so of two renewals from
+   * the same date both took effect and the entry had two end dates (carLicense takes several).
+   */
+  @Test
+  void ofTwoRenewalsAtOnceTheSecondIsRefused() throws Exception {
+    staffEndOnADate();
+    setAlice(TODAY.plusDays(3).toString());
+    Client carol = login("carol");
+    // Another renewal lands between this one's read of the entry and its write.
+    java.util.concurrent.atomic.AtomicBoolean once = new java.util.concurrent.atomic.AtomicBoolean();
+    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+      @Override
+      public void processModifyRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedModifyRequest request) throws LDAPException {
+        if (!com.winllc.dsp.ldap.Dns.equal(request.getRequest().getDN(), ALICE) || !once.compareAndSet(false, true)) return;
+        try (LDAPConnection c = connection()) {
+          c.modify(ALICE, new Modification(ModificationType.REPLACE, "carLicense", TODAY.plusDays(20).toString()));
+        }
+      }
+    });
+    MvcResult second;
+    try {
+      second = carol.post("/api/sponsored/renew", Map.of("definitionId", "def-staff", "dn", ALICE, "date", TODAY.plusDays(25).toString()));
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(once).isTrue();
+    assertThat(status(second)).as(second.getResponse().getContentAsString()).isEqualTo(409);
+    try (LDAPConnection c = connection()) {
+      assertThat(c.getEntry(ALICE, "carLicense").getAttributeValues("carLicense")).containsExactly(TODAY.plusDays(20).toString());
+    }
+    // Asked again, from what is there now, it is extended; an entry left with two dates by the
+    // earlier releases gets the one.
+    try (LDAPConnection c = connection()) {
+      c.modify(ALICE, new Modification(ModificationType.ADD, "carLicense", TODAY.plusDays(21).toString()));
+    }
+    MvcResult again = carol.post("/api/sponsored/renew", Map.of("definitionId", "def-staff", "dn", ALICE, "date", TODAY.plusDays(25).toString()));
+    assertThat(status(again)).as(again.getResponse().getContentAsString()).isEqualTo(200);
+    try (LDAPConnection c = connection()) {
+      assertThat(c.getEntry(ALICE, "carLicense").getAttributeValues("carLicense")).containsExactly(TODAY.plusDays(25).toString());
+    }
+  }
 }

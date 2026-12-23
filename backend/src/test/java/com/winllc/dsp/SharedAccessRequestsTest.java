@@ -306,6 +306,56 @@ class SharedAccessRequestsTest extends ApiTestSupport {
   }
 
   /**
+   * P2-GRP-07: of the replicas of an installation that ran alone before, only one has the file. A
+   * replica without it that starts first has nothing to say about the import; it used to record
+   * "0 requests imported", and the replica with the file then skipped it and set it aside.
+   */
+  @Test
+  void aReplicaWithoutTheFileDoesNotKeepTheReplicaWithItFromImporting() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    new AccessRequests(dataIn(dir.resolve("no-file")), mapper, otherReplica());
+    assertThat(documents.get(IMPORTED).exists()).as("nothing was imported, so nothing is recorded").isFalse();
+
+    Path data = dir.resolve("with-file");
+    Files.createDirectories(data);
+    Path file = data.resolve("group-access-requests.json");
+    Files.writeString(file, mapper.writeValueAsString(List.of(stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now, null),
+        stored("req-2", "erin", SALES, AccessRequests.REJECTED, now.minusSeconds(60), now))));
+    AccessRequests started = new AccessRequests(dataIn(data), mapper, otherReplica());
+    assertThat(started.list()).extracting(Request::id).containsExactly("req-2", "req-1");
+    assertThat(file).doesNotExist();
+  }
+
+  /** P2-GRP-07, where it already happened: the marker of the earlier releases says 0, and the file was set aside unread. */
+  @Test
+  void aFileSetAsideBecauseOfAnEmptyImportIsImportedAfterAll() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    documents.put(IMPORTED, "{\"from\":\"group-access-requests.json\",\"requests\":0}");
+    Path data = dir.resolve("set-aside");
+    Files.createDirectories(data);
+    Path aside = data.resolve("group-access-requests.json.imported");
+    Files.writeString(aside, mapper.writeValueAsString(List.of(stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now, null))));
+
+    AccessRequests started = new AccessRequests(dataIn(data), mapper, otherReplica());
+    assertThat(started.list()).extracting(Request::id).containsExactly("req-1");
+    assertThat(documents.get(IMPORTED).content()).contains("\"requests\":1");
+
+    // Once: the request is withdrawn and pruned by hand; the next start does not bring it back.
+    jdbc.update("DELETE FROM dsp_access_request WHERE id = 'req-1'");
+    new AccessRequests(dataIn(data), mapper, otherReplica());
+    assertThat(requests.find("req-1")).isNull();
+
+    // A marker that says requests were imported, or one of the shared document's import, stays final.
+    documents.put(IMPORTED, "{\"from\":\"group-access-requests\"}");
+    Path other = dir.resolve("other-aside");
+    Files.createDirectories(other);
+    Files.writeString(other.resolve("group-access-requests.json.imported"),
+        mapper.writeValueAsString(List.of(stored("req-9", "frank", SALES, AccessRequests.PENDING, now, null))));
+    new AccessRequests(dataIn(other), mapper, otherReplica());
+    assertThat(requests.find("req-9")).isNull();
+  }
+
+  /**
    * P2-GRP-11: asking and withdrawing needs nobody's decision, so withdrawn requests have a count
    * of their own (a few for each requester, and a total) and never push decisions out of the kept
    * history. Decisions keep their limit. Both stores alike; the limits lowered, the rule the same.

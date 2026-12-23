@@ -26,6 +26,10 @@ import java.util.UUID;
  * may keep the rename and lose the data, leaving a zero-length file after a crash.
  */
 public final class DurableFiles {
+  private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(DurableFiles.class);
+  private static final long FORCE_WARNING_EVERY_NANOS = 60_000_000_000L;
+  private static volatile long lastForceWarning;
+
   private DurableFiles() {}
 
   /** Writes the new content of a file. It may close the stream; that only flushes it. */
@@ -108,10 +112,24 @@ public final class DurableFiles {
    * platform can't open a directory (Windows), the move is left to the file system.
    */
   public static void forceDirectory(Path dir) {
-    try (FileChannel ch = FileChannel.open(dir, StandardOpenOption.READ)) {
+    FileChannel opened;
+    try {
+      opened = FileChannel.open(dir, StandardOpenOption.READ);
+    } catch (IOException | UnsupportedOperationException e) {
+      return; // Not supported here.
+    }
+    try (FileChannel ch = opened) {
       ch.force(true);
     } catch (IOException | UnsupportedOperationException e) {
-      // Not supported here.
+      // The directory opened, so this is the sync itself failing: the write stays as it is (some
+      // file systems refuse to sync a directory), but it is no longer silent (P2-CLU-09).
+      long now = System.nanoTime();
+      long last = lastForceWarning;
+      if (last == 0 || now - last > FORCE_WARNING_EVERY_NANOS) {
+        lastForceWarning = now == 0 ? 1 : now;
+        LOG.warn("Could not sync directory {} ({}): a file just created, moved or removed in it may not survive a power loss",
+            dir, e.getMessage());
+      }
     }
   }
 }

@@ -285,6 +285,9 @@ portal:
     # GOVERNANCE_URL must be https (the token is sent to it); http is accepted for a loopback
     # address, or with GOVERNANCE_ALLOW_HTTP=true where something else encrypts the traffic.
     allow-http: ${GOVERNANCE_ALLOW_HTTP:false}
+    # An open governed request is closed in the portal after this many days (0: never): the
+    # console may have ended it in a state the portal does not know as final.
+    request-open-days: ${GOVERNANCE_REQUEST_OPEN_DAYS:180}
   # The integration API (/api/v1, API tokens), outbound webhooks, and entry import and export
   # (see README, Integration API).
   integration:

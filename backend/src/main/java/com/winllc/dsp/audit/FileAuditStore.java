@@ -350,7 +350,11 @@ public class FileAuditStore extends AuditStore {
     removeUncut();
     try {
       Files.createDirectories(dir);
+      boolean created = !Files.exists(file);
       channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
+      // A new month's file: its name is in the directory, which the sync of the file itself does
+      // not cover everywhere (P2-AUD-12).
+      if (created) com.winllc.dsp.util.DurableFiles.forceDirectory(dir);
       channelFile = file;
       writtenFile = file;
       channelKey = Files.readAttributes(file, BasicFileAttributes.class).fileKey();
@@ -709,6 +713,9 @@ public class FileAuditStore extends AuditStore {
     try {
       List<Path> files = storeFiles();
       boolean bounded = beforeSeq != Long.MAX_VALUE;
+      // As readAfter: a line written and not yet synced is no event yet. Its sync can still fail
+      // and the line be cut from the file, and a search had shown it (P2-AUD-12).
+      long synced = headSeq();
       for (int i = files.size() - 1; i >= 0; i--) {
         Path f = files.get(i);
         if (monthFilter != null && !monthFilter.test(monthOf(f))) continue;
@@ -724,7 +731,7 @@ public class FileAuditStore extends AuditStore {
             String l;
             while ((l = lines.previous()) != null) {
               Stored s = parse(l);
-              if (s == null || s.seq() >= beforeSeq) continue;
+              if (s == null || s.seq() >= beforeSeq || s.seq() > synced) continue;
               if (!visitor.visit(s)) return;
             }
           }
@@ -1159,6 +1166,8 @@ public class FileAuditStore extends AuditStore {
             Files.move(w.copy(), w.file(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
           }
         }
+        // The renames and removals above, as a whole (P2-AUD-12).
+        com.winllc.dsp.util.DurableFiles.forceDirectory(dir);
         tail.removeIf(s -> s.seq() <= upTo);
       }
     } finally {
@@ -1209,6 +1218,7 @@ public class FileAuditStore extends AuditStore {
       ch.force(true);
     }
     Files.move(tmp, f, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+    com.winllc.dsp.util.DurableFiles.forceDirectory(dir);
   }
 
   /** Every legacy (pre ens-audit/1) file in the store directory. */

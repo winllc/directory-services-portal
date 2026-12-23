@@ -112,11 +112,18 @@ class AuditGroupCommitTest {
     // Written, not yet synced: not the head, not readable, not sent to the outputs.
     assertThat(store.headSeq()).isEqualTo(1);
     assertThat(store.readAfter(0, 10)).extracting(AuditStore.Stored::seq).containsExactly(1L);
+    // Nor found by a search, which reads the file from its end (P2-AUD-12: it was).
+    List<Long> found = new ArrayList<>();
+    store.scanNewestFirst(null, s -> found.add(s.seq()));
+    assertThat(found).containsExactly(1L);
     assertThat(emitted).isEmpty();
     release.countDown();
     assertThat(second.get(10, TimeUnit.SECONDS).seq()).isEqualTo(2);
     assertThat(store.headSeq()).isEqualTo(2);
     assertThat(emitted).containsExactly(2L);
+    found.clear();
+    store.scanNewestFirst(null, s -> found.add(s.seq()));
+    assertThat(found).containsExactly(2L, 1L);
     pool.shutdown();
   }
 

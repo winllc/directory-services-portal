@@ -247,6 +247,10 @@ public final class Job {
     seen = true;
   }
 
+  synchronized boolean seen() {
+    return seen;
+  }
+
   synchronized Throwable failure() {
     return failure;
   }

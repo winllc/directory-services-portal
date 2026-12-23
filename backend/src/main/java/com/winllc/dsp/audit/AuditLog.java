@@ -288,9 +288,19 @@ public class AuditLog {
     private AuditStore.Stored finished;
     private boolean done;
     private Runnable alongside;
+    private boolean apart;
 
     private Draft(String action) {
       this.action = action;
+    }
+
+    /**
+     * An event that is not about the request its thread is serving (a summary of earlier
+     * requests): it takes no request id, session, API client, source or user from that request.
+     */
+    public Draft apartFromTheRequest() {
+      this.apart = true;
+      return this;
     }
 
     /** The acting user. Defaults to the user signed in on the current request. */
@@ -404,13 +414,13 @@ public class AuditLog {
     AuditEvent build(String outcome, String reason) {
       String cat = category != null ? category : AuditCatalog.category(action);
       String sev = severity != null ? severity : AuditCatalog.severity(cat, action, outcome);
-      HttpServletRequest request = currentRequest();
+      HttpServletRequest request = apart ? null : currentRequest();
       // On a thread working for a request (a job), that request's origin.
-      Origin carried = request == null ? ORIGIN.get() : null;
+      Origin carried = request == null && !apart ? ORIGIN.get() : null;
       AuditEvent.Actor who = actor;
       Map<String, Object> d = new LinkedHashMap<>();
       if (who == null) {
-        SessionUser u = user != null ? user : currentUser();
+        SessionUser u = user != null ? user : apart ? null : currentUser();
         if (u != null) {
           who = new AuditEvent.Actor("user", u.username(), u.displayName(), u.isAdmin() ? List.of("ADMIN", "USER") : List.of("USER"));
           d.put("actorDn", AuditDetails.truncate(u.dn()));

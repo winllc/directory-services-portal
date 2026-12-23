@@ -262,7 +262,9 @@ public class EntryExpiryService {
     // In the form the attribute holds: a generalized time where the schema says so, even without a
     // current value (yyyy-mm-dd would be refused there, ENT-22).
     String value = Dates.format(want, old, entries.isGeneralizedTime(def, x.dateAttribute()));
-    entries.changeValues(user, def, e.dn(), field, List.of(value), old == null ? List.of() : List.of(old), false, VIA_SPONSOR);
+    // The new date in place of what is there, while it is still what was read above: of two
+    // renewals at once the second is refused (409), where both used to leave their date (P2-ENT-10).
+    entries.replaceValues(user, def, e.dn(), field, List.of(value), VIA_SPONSOR);
     return new Sponsored(def.id(), def.name(), e.dn(), title(def, e), want.toString(), ChronoUnit.DAYS.between(today, want), latest.toString());
   }
 }

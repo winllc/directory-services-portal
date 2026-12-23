@@ -178,8 +178,11 @@ public class GovernanceClient {
       log.error("Not calling the governance console: GOVERNANCE_URL is not https (see GOVERNANCE_ALLOW_HTTP)");
       throw new ApiException(HttpStatus.BAD_GATEWAY, UNREACHABLE);
     }
+    String token = props.token();
+    // A token file that can't be read (logged where it is read): the console can't be asked.
+    if (token == null) throw new ApiException(HttpStatus.BAD_GATEWAY, UNREACHABLE);
     HttpRequest.Builder b = HttpRequest.newBuilder(URI.create(props.base() + path)).timeout(timeout)
-        .header("Authorization", "Bearer " + props.token()).header("Accept", "application/json");
+        .header("Authorization", "Bearer " + token).header("Accept", "application/json");
     if (idempotencyKey != null) b.header("Idempotency-Key", idempotencyKey);
     if (body == null) {
       b.method(method, HttpRequest.BodyPublishers.noBody());

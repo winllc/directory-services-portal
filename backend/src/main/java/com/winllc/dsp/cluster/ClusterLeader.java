@@ -37,6 +37,8 @@ public class ClusterLeader implements SmartLifecycle {
   private volatile Connection connection;
   private volatile boolean leader;
   private volatile boolean running;
+  /** The database session (backend) that took the lock. */
+  private int lockedBy;
 
   public ClusterLeader(ObjectProvider<DatabaseConnections> connections, Cluster cluster) {
     this.connections = connections.getIfAvailable();
@@ -111,8 +113,13 @@ public class ClusterLeader implements SmartLifecycle {
   synchronized void check() {
     try {
       if (leader) {
-        if (connection == null || !connection.isValid(3)) {
-          log.warn("Lost the connection holding cluster leadership; {} steps down", replicaId);
+        // Not "is my connection alive" but "does the session I am talking to hold the lock"
+        // (P2-CLU-04): behind a pooler that hands each statement to any server session, the
+        // connection stays valid while the lock is on a session that was closed, or that another
+        // replica's statement also ran on, and two replicas led.
+        String lost = connection == null ? "the connection is gone" : lostLock();
+        if (lost != null) {
+          log.error("{} no longer holds the cluster leadership lock ({}) and steps down", replicaId, lost);
           closeConnection();
           changed(false);
         }
@@ -123,10 +130,11 @@ public class ClusterLeader implements SmartLifecycle {
         connection = connections.open();
         connection.setAutoCommit(true);
       }
-      try (PreparedStatement ps = connection.prepareStatement("SELECT pg_try_advisory_lock(hashtextextended(?, 0))")) {
+      try (PreparedStatement ps = connection.prepareStatement("SELECT pg_try_advisory_lock(hashtextextended(?, 0)), pg_backend_pid()")) {
         ps.setString(1, LOCK_KEY);
         try (ResultSet rs = ps.executeQuery()) {
           if (rs.next() && rs.getBoolean(1)) {
+            lockedBy = rs.getInt(2);
             log.info("{} is now the cluster leader (runs the audit forwarders)", replicaId);
             changed(true);
           }
@@ -136,6 +144,32 @@ public class ClusterLeader implements SmartLifecycle {
       log.warn("Cluster leadership check failed: {}", e.getMessage());
       closeConnection();
       if (leader) changed(false);
+    }
+  }
+
+  /** Seconds a leader's check of its lock may take: the old validity check's limit. */
+  private static final int CHECK_TIMEOUT_SECONDS = 3;
+
+  /**
+   * Why the session this connection reaches no longer holds the lock, or null while it does. One
+   * statement asks for both the session and its lock, so the answer is about one session.
+   */
+  private String lostLock() throws SQLException {
+    // A 64-bit advisory key is listed as its two halves, with objsubid 1.
+    String sql = "SELECT pg_backend_pid(), EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND granted AND pid = pg_backend_pid() "
+        + "AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) = hashtextextended(?, 0))";
+    try (PreparedStatement ps = connection.prepareStatement(sql)) {
+      ps.setQueryTimeout(CHECK_TIMEOUT_SECONDS);
+      ps.setString(1, LOCK_KEY);
+      try (ResultSet rs = ps.executeQuery()) {
+        if (!rs.next()) return "the database did not answer the check";
+        if (rs.getBoolean(2)) return null;
+        int now = rs.getInt(1);
+        return now == lockedBy ? "its database session lost the lock"
+            : "the lock was taken by database session " + lockedBy + " and this statement ran on session " + now
+                + ": the connection changes sessions between statements, as behind a pooler in transaction mode. DSP_DATABASE_URL must be a "
+                + "direct connection or a pooler in session mode";
+      }
     }
   }
 

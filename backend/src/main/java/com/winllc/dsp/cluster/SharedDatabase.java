@@ -82,10 +82,7 @@ public class SharedDatabase {
     config.setLeakDetectionThreshold(DatabaseConnections.LEAK_THRESHOLD.toMillis());
     HikariDataSource ds = new HikariDataSource(config);
     try {
-      // Migrations connect on their own, without the pool's timeouts: a migration may rightly take
-      // longer than a request's statement (an index on a large table).
-      var result = Flyway.configure().dataSource(connections.url(), connections.username().isBlank() ? null : connections.username(),
-          password == null || password.isEmpty() ? null : password).locations("classpath:db/migration").load().migrate();
+      var result = migrate(connections, MIGRATION_LOCK_TIMEOUT);
       log.info("Shared database ready ({} migration(s) applied, schema version {})", result.migrationsExecuted,
           result.targetSchemaVersion == null ? "unchanged" : result.targetSchemaVersion);
     } catch (RuntimeException e) {
@@ -93,6 +90,40 @@ public class SharedDatabase {
       throw e;
     }
     return ds;
+  }
+
+  /**
+   * How long a migration waits for a lock on a table before the start fails: as long as a
+   * statement of the application may run by default, so a replica's own work never stops it, and
+   * a transaction someone left open doesn't make every other statement on the table queue behind
+   * the waiting migration without end (P2-CLU-08).
+   */
+  static final Duration MIGRATION_LOCK_TIMEOUT = Duration.ofSeconds(30);
+  /**
+   * How long a migration waits for an answer before its connection counts as dead. Far above what
+   * a statement of today's migrations takes (well under a second on their tables); the URL's own
+   * {@code socketTimeout} overrides it, as it does the pool's.
+   */
+  static final Duration MIGRATION_SOCKET_TIMEOUT = Duration.ofMinutes(15);
+
+  /**
+   * Brings the schema up to date. Migrations connect on their own, without the pool's statement
+   * timeout: a migration may rightly take longer than a request's statement (an index on a large
+   * table). But not without any limit: a wait for a lock ends after {@code lockTimeout}, and a
+   * database that stops answering ends the start instead of blocking it with no log line.
+   */
+  static org.flywaydb.core.api.output.MigrateResult migrate(DatabaseConnections connections, Duration lockTimeout) {
+    java.util.Properties driver = new java.util.Properties();
+    // The driver reads the URL's own parameters over these.
+    driver.setProperty("socketTimeout", Long.toString(MIGRATION_SOCKET_TIMEOUT.toSeconds()));
+    driver.setProperty("tcpKeepAlive", "true");
+    org.springframework.jdbc.datasource.DriverManagerDataSource source =
+        new org.springframework.jdbc.datasource.DriverManagerDataSource(connections.url(), driver);
+    if (!connections.username().isBlank()) source.setUsername(connections.username());
+    String password = connections.password();
+    if (password != null && !password.isEmpty()) source.setPassword(password);
+    return Flyway.configure().dataSource(source).initSql("SET lock_timeout = '" + lockTimeout.toMillis() + "ms'")
+        .locations("classpath:db/migration").load().migrate();
   }
 
   @Bean

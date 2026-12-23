@@ -144,6 +144,9 @@ public class GroupService {
   static final String GROUP_GONE = "The group no longer exists.";
   static final String GOVERNANCE_GONE = "The governance console no longer has this request.";
   static final String NOT_SUBMITTED = "It could not be sent to the governance console.";
+  /** What the requester is told when the console gave no answer to a submission (P2-GRP-09). */
+  static final String KEPT = "The governance console didn't confirm your request. It is kept and sent again within a few minutes; you don't need to ask again";
+  static final String NO_DECISION = "The governance console did not decide it in %d days.";
   /** A governed request still not in the console this long after it was made never will be. */
   static final Duration SUBMIT_TIMEOUT = Duration.ofMinutes(10);
   /** Governed requests whose state is read from the console per refresh, the longest-waiting first. */
@@ -237,6 +240,13 @@ public class GroupService {
   private final Set<String> deleting = java.util.concurrent.ConcurrentHashMap.newKeySet();
   /** Where the next {@link #refreshRequests} starts, so every governed request has its turn. */
   private final java.util.concurrent.atomic.AtomicInteger refreshFrom = new java.util.concurrent.atomic.AtomicInteger();
+  /**
+   * How long after a governed request was recorded its submission may be sent again: past the
+   * console client's own time-out for it, so a second click still isn't a second submission.
+   */
+  private volatile Duration resendAfter = Duration.ofSeconds(30);
+  /** Open governed requests the console answered "not found" for, and the run that first saw it (P2-GRP-13). */
+  private final Map<String, Instant> notFound = new java.util.concurrent.ConcurrentHashMap<>();
   private final AuditLog audit;
   private final GovernanceClient governance;
 
@@ -535,6 +545,8 @@ public class GroupService {
   /**
    * Brings the portal's record of a governed request in step with its state in the console:
    * completed is approved, rejected, failed and cancelled close it; anything else is mirrored.
+   * Which other states the console ends a request in is not known here, so a request left in one
+   * stays open until {@link #refreshRequests} closes it for its age (P2-GRP-13).
    */
   private AccessRequests.Request mirror(AccessRequests.Request r, GovernanceClient.Remote remote) {
     String note = remote.detail() == null || remote.detail().isBlank() ? null : withoutControls(remote.detail());
@@ -1678,21 +1690,104 @@ public class GroupService {
     // a second click, a retry or one request too many is refused before the console has it (GRP-04).
     GovernanceClient.Lookup found = governance.lookup(system, d.group().dn());
     if (found.id() == null || !found.requestable()) throw ApiException.forbidden("This group doesn't take requests");
-    AccessRequests.Request reserved = requests.add(def.id(), d.group().dn(), d.group().name(), user.key(), user.dn(), displayName(user),
-        memberValue(user, member), why, asked, MAX_PENDING_PER_USER, "", AccessRequests.SUBMITTING);
+    AccessRequests.Request reserved;
+    try {
+      reserved = requests.add(def.id(), d.group().dn(), d.group().name(), user.key(), user.dn(), displayName(user),
+          memberValue(user, member), why, asked, MAX_PENDING_PER_USER, "", AccessRequests.SUBMITTING);
+    } catch (ApiException e) {
+      // The user's own request for this group, whose submission got no answer: sent again as that
+      // request, under its key, not as a new one (P2-GRP-09). One just recorded is a second click.
+      AccessRequests.Request kept = e.status() == HttpStatus.CONFLICT ? unanswered(user.key(), def.id(), d.group().dn(), Instant.now()) : null;
+      if (kept == null) throw e;
+      reserved = kept;
+    }
     GovernanceClient.Remote remote;
     try {
-      remote = governance.submit(user.username(), found.id(), why != null ? why : "Asked in the Directory Services Portal to join " + d.group().name(),
-          asked, reserved.id());
+      remote = governance.submit(user.username(), found.id(), reasonFor(reserved), reserved.until(), reserved.id());
+    } catch (ApiException e) {
+      if (e.status() != HttpStatus.BAD_GATEWAY) {
+        // Refused: it never was a request.
+        requests.discard(reserved.id());
+        throw e;
+      }
+      // No answer, or none the portal can use: the console may have the request all the same.
+      // Forgetting it here, as before, made the user's next try a second request under a new key,
+      // and left the first unknown to the portal. It stays, and is sent again under its key.
+      event.detail("request", reserved.id()).detail("reason", reserved.reason()).detail("until", reserved.until()).detail("governed", true)
+          .failed("No answer from the governance console; kept, to be sent again");
+      throw new ApiException(HttpStatus.BAD_GATEWAY, KEPT);
     } catch (RuntimeException e) {
       requests.discard(reserved.id());
       throw e;
     }
     AccessRequests.Request r = requests.attach(reserved.id(), remote.id(), remote.state());
     if (r == null) r = reserved;
-    event.detail("request", r.id()).detail("reason", why).detail("until", asked).detail("governed", true)
+    event.detail("request", r.id()).detail("reason", r.reason()).detail("until", r.until()).detail("governed", true)
         .detail("governanceRequest", remote.id()).success();
     return r;
+  }
+
+  /** The reason a governed request goes to the console with: the requester's, or a fixed one (the console wants one). */
+  private static String reasonFor(AccessRequests.Request r) {
+    return r.reason() != null ? r.reason() : "Asked in the Directory Services Portal to join " + r.groupName();
+  }
+
+  /**
+   * The requester's open request for the group that is recorded but not confirmed by the console,
+   * and old enough for its submission to have ended; null when there is none.
+   */
+  private AccessRequests.Request unanswered(String requester, String definitionId, String groupDn, Instant now) {
+    Instant before = now.minus(resendAfter);
+    return requests.pendingOf(requester).stream()
+        .filter(r -> r.submitting() && r.definitionId().equals(definitionId) && Dns.equal(r.groupDn(), groupDn))
+        .filter(r -> !Instant.parse(r.createdAt()).isAfter(before)).findFirst().orElse(null);
+  }
+
+  /** For tests: how long after a request was recorded its submission may be sent again. */
+  public void resendAfter(Duration d) {
+    resendAfter = d;
+  }
+
+  /** As after a restart: what the job remembers between its runs is forgotten (for tests). */
+  public void forgetRefreshState() {
+    notFound.clear();
+  }
+
+  /**
+   * Sends a request that is recorded but not confirmed by the console again, under the same key
+   * (P2-GRP-09): TRUE when the console now has it, FALSE when it refused it (the request is closed
+   * with the refusal as its note), null when there was no answer again.
+   */
+  private Boolean sendAgain(AccessRequests.Request r) {
+    DirectoryDefinition def = store.snapshot().definitions.stream().filter(d -> d.id().equals(r.definitionId())).findFirst().orElse(null);
+    String system = def == null ? null : governedSystem(def);
+    if (system == null) return null;
+    try {
+      GovernanceClient.Lookup found = governance.lookup(system, r.groupDn());
+      if (found.id() == null || !found.requestable()) throw ApiException.forbidden("This group doesn't take requests");
+      // The requester's key is their login, after the directory's id where there are several (SessionUser.key).
+      String dir = entries.directoryId(def);
+      String login = dir != null && r.requester().startsWith(dir + ":") ? r.requester().substring(dir.length() + 1) : r.requester();
+      GovernanceClient.Remote remote = governance.submit(login, found.id(), reasonFor(r), r.until(), r.id());
+      if (requests.attach(r.id(), remote.id(), remote.state()) != null) {
+        audit.event("group.access-requested").system().definition(def.id()).directory(dir).target("group", r.groupDn(), r.groupName())
+            .detail("request", r.id()).detail("requester", r.requesterDn() != null ? r.requesterDn() : r.requester())
+            .detail("reason", r.reason()).detail("until", r.until()).detail("governed", true).detail("governanceRequest", remote.id())
+            .detail("sentAgain", true).success();
+      }
+      return Boolean.TRUE;
+    } catch (ApiException e) {
+      if (e.status() == HttpStatus.BAD_GATEWAY) return null;
+      try {
+        requests.closeByPortal(r.id(), AccessRequests.CANCELLED, e.getMessage() + ".");
+      } catch (ApiException decided) {
+        // Recorded or closed meanwhile.
+      }
+      return Boolean.FALSE;
+    } catch (RuntimeException e) {
+      log.warn("Could not send group access request {} to the governance console again: {}", r.id(), LogSafe.of(e.getMessage()));
+      return null;
+    }
   }
 
   /**
@@ -2186,7 +2281,11 @@ public class GroupService {
           if (x == null) continue;
         }
         if (!due || (x.lastAttempt() != null && Instant.parse(x.lastAttempt()).isAfter(now.minus(EXPIRY_RETRY)))) continue;
-        if (expire(def, field, x, now)) removed++;
+        Expired outcome = expire(def, field, x, now);
+        if (outcome == Expired.REMOVED) removed++;
+        // The directory or the audit store did not answer: the group's other members would each wait
+        // for the same time-out. They are all tried again at the next run (P2-GRP-08).
+        if (outcome == Expired.LATER) break;
       } catch (CannotTell e) {
         log.warn("Kept the end date of {} in {} as it is, to look again at the next run: the group no longer holds that member, and {}",
             LogSafe.of(recorded.member()), LogSafe.of(recorded.groupDn()), LogSafe.of(e.getMessage()));
@@ -2408,42 +2507,71 @@ public class GroupService {
   }
 
   /** Removes one member whose end date has passed; false when they were not removed. */
-  private boolean expire(DirectoryDefinition def, FormField field, MembershipExpiries.Expiry x, Instant now) {
+  /** What became of one due membership: {@code LATER} when the try said nothing about the membership itself. */
+  private enum Expired { REMOVED, KEPT, LATER }
+
+  /**
+   * Whether a failed removal says nothing about the membership: the directory was not reached or
+   * did not answer, or the audit store or the database was not available. Such a failure is not
+   * held against the record ({@link #EXPIRY_RETRY} is for removals the directory refuses, which
+   * would be refused again an hour later): the next run tries it again (P2-GRP-08).
+   */
+  static boolean passing(RuntimeException e) {
+    if (e instanceof DirectoryException d) return d.code() == DirectoryException.Code.UNAVAILABLE;
+    return e instanceof com.winllc.dsp.audit.AuditUnavailableException || e instanceof org.springframework.dao.DataAccessException;
+  }
+
+  private Expired expire(DirectoryDefinition def, FormField field, MembershipExpiries.Expiry x, Instant now) {
     // Changed meanwhile (an owner extended it): not this record's to act on any more.
     MembershipExpiries.Expiry current = expiries.find(x.definitionId(), x.groupDn(), x.member());
-    if (current == null || !current.until().equals(x.until())) return false;
+    if (current == null || !current.until().equals(x.until())) return Expired.KEPT;
     AuditLog.Draft event = audit.event("group.membership-expired").system().definition(def.id()).directory(entries.directoryId(def))
         .target("group", x.groupDn(), x.groupName()).detail("member", x.member()).detail("until", x.until());
     try {
       Memberships.Change change = memberships.change(null, def, x.groupDn(), field.attribute(), List.of(), List.of(x.member()), VIA_EXPIRED);
       expiries.remove(x);
-      if (change.removed().isEmpty() && !change.partial()) return false;
+      if (change.removed().isEmpty() && !change.partial()) return Expired.KEPT;
       event.success();
-      return true;
+      return Expired.REMOVED;
     } catch (RuntimeException e) {
-      expiries.attempted(x, now);
+      boolean later = passing(e);
+      if (!later) expiries.attempted(x, now);
+      log.warn("Could not remove {} from {} after its end date {}{}: {}", LogSafe.of(x.member()), LogSafe.of(x.groupDn()), x.until(),
+          later ? "; it is tried again at the next run" : "", LogSafe.of(e.getMessage()));
       event.failed(e.getMessage());
-      log.warn("Could not remove {} from {} after its end date {}: {}", LogSafe.of(x.member()), LogSafe.of(x.groupDn()), x.until(),
-          LogSafe.of(e.getMessage()));
-      return false;
+      return later ? Expired.LATER : Expired.KEPT;
     }
   }
 
   /**
    * Brings open governed requests in step with the governance console without waiting for their
-   * requesters to look (GRP-05); returns how many were closed. A request still not sent to the
-   * console {@link #SUBMIT_TIMEOUT} after it was made (the portal stopped meanwhile) is cancelled,
-   * so the requester can ask again. The others' states are read, at most {@link #REFRESH_BATCH} per
-   * run, taking turns. One the console answers "not found" for is cancelled only once the console
-   * is known to be the right one: it answered another request's state in this run, or knows the
-   * group; so a wrong console address can't close them all. The run stops when the console can't
-   * be reached.
+   * requesters to look (GRP-05); returns how many were closed. A request recorded here but not
+   * confirmed by the console (its submission got no answer, or the portal stopped meanwhile) is
+   * sent again under the same key (P2-GRP-09); one still not confirmed {@link #SUBMIT_TIMEOUT}
+   * after it was made is cancelled, so the requester can ask again. The others' states are read,
+   * at most {@link #REFRESH_BATCH} per run, taking turns. One the console answers "not found" for
+   * is cancelled only when it answered so in an earlier run of this instance too (P2-GRP-13), and
+   * once the console is known to be the right one: it answered another request's state in this
+   * run, or knows the group; so neither a wrong console address nor a token that briefly can't
+   * read the requests closes them all. A request open longer than GOVERNANCE_REQUEST_OPEN_DAYS
+   * is closed: the console may have ended it in a state the portal doesn't know as final. The run
+   * stops when the console can't be reached.
    */
   public int refreshRequests(Instant now) {
     int closed = 0;
     List<AccessRequests.Request> governed = requests.pendingGoverned();
+    boolean console = governance.properties().enabled();
     for (AccessRequests.Request r : governed) {
-      if (!r.submitting() || Instant.parse(r.createdAt()).isAfter(now.minus(SUBMIT_TIMEOUT))) continue;
+      if (!r.submitting()) continue;
+      Instant made = Instant.parse(r.createdAt());
+      // Just recorded: its submission may still be on its way.
+      if (made.isAfter(now.minus(resendAfter))) continue;
+      Boolean again = console ? sendAgain(r) : null;
+      if (again != null) {
+        if (!again) closed++;
+        continue;
+      }
+      if (made.isAfter(now.minus(SUBMIT_TIMEOUT))) continue;
       try {
         requests.closeByPortal(r.id(), AccessRequests.CANCELLED, NOT_SUBMITTED);
         closed++;
@@ -2453,8 +2581,27 @@ public class GroupService {
         // Sent and recorded meanwhile.
       }
     }
-    List<AccessRequests.Request> sent = governed.stream().filter(r -> !r.submitting()).toList();
-    if (sent.isEmpty() || !governance.properties().enabled()) return closed;
+    List<AccessRequests.Request> sent = new ArrayList<>(governed.stream().filter(r -> !r.submitting()).toList());
+    notFound.keySet().retainAll(sent.stream().map(AccessRequests.Request::id).collect(java.util.stream.Collectors.toSet()));
+    // Open longer than the console can take to decide: it may have ended in a state the portal
+    // does not know as final, and would stay open here for ever (P2-GRP-13).
+    int days = governance.properties().getRequestOpenDays();
+    if (days > 0) {
+      for (java.util.Iterator<AccessRequests.Request> i = sent.iterator(); i.hasNext();) {
+        AccessRequests.Request r = i.next();
+        if (Instant.parse(r.createdAt()).plus(days, ChronoUnit.DAYS).isAfter(now)) continue;
+        i.remove();
+        try {
+          requests.closeByPortal(r.id(), AccessRequests.CANCELLED, String.format(Locale.ROOT, NO_DECISION, days));
+          closed++;
+          log.warn("Closed governed group access request {} ({}): open for {} days, last state in the console \"{}\"", r.id(),
+              LogSafe.of(r.governanceId()), days, LogSafe.of(r.governanceState()));
+        } catch (ApiException decided) {
+          // Closed meanwhile.
+        }
+      }
+    }
+    if (sent.isEmpty() || !console) return closed;
     int from = Math.floorMod(refreshFrom.getAndAdd(REFRESH_BATCH), sent.size());
     List<AccessRequests.Request> batch = new ArrayList<>();
     for (int i = 0; i < Math.min(REFRESH_BATCH, sent.size()); i++) batch.add(sent.get((from + i) % sent.size()));
@@ -2476,9 +2623,19 @@ public class GroupService {
         continue;
       }
       answered = true;
+      notFound.remove(r.id());
       if (!mirror(r, remote).pending()) closed++;
     }
+    int first = 0;
+    int gone = 0;
     for (AccessRequests.Request r : missing) {
+      // Not on one answer: a token that can't read the requests for a while (rotated with another
+      // scope), or a console restored from a backup, answers so for all of them (P2-GRP-13).
+      Instant since = notFound.putIfAbsent(r.id(), now);
+      if (since == null || !since.isBefore(now)) {
+        first++;
+        continue;
+      }
       if (!answered && !consoleKnowsGroup(r)) {
         log.warn("The governance console answered \"not found\" for request {} ({}); kept open, as the console's address may be wrong",
             LogSafe.of(r.governanceId()), r.id());
@@ -2487,10 +2644,16 @@ public class GroupService {
       try {
         requests.close(r.id(), AccessRequests.CANCELLED, "governance", "Governance", GOVERNANCE_GONE);
         closed++;
+        gone++;
       } catch (ApiException decided) {
         // Closed meanwhile.
       }
+      notFound.remove(r.id());
     }
+    if (first > 0) {
+      log.warn("The governance console answered \"not found\" for {} open request(s); they are cancelled at the next run if it still does", first);
+    }
+    if (gone > 0) log.warn("Cancelled {} group access request(s) the governance console no longer has", gone);
     return closed;
   }
 
