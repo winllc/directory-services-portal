@@ -328,8 +328,9 @@ export function PermissionsPage() {
   const grants = useGrants();
   const [params, setParams] = useSearchParams();
   const [tab, setTab] = useState<'definition' | 'matrix'>('definition');
-  const selectedId = params.get('definition') ?? defs.data?.[0]?.id;
-  const selected = defs.data?.find((d) => d.id === selectedId);
+  // The definition in the address, or the first: also when the address names one that is gone
+  // (deleted since the link was made), which left the right half of the page empty (P2-FEP-18).
+  const selected = defs.data?.find((d) => d.id === params.get('definition')) ?? defs.data?.[0];
 
   if (defs.isLoading || grants.isLoading) return <Spinner />;
 

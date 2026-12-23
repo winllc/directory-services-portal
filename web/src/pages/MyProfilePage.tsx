@@ -5,6 +5,7 @@ import type { DirectoryEntry, SelfEntryResult } from '@dsp/shared';
 import { firstAttr, rdnValue } from '@dsp/shared';
 import { useMyEntries, useSelfUpdate } from '../api/hooks';
 import { useUser } from '../lib/auth';
+import { useFeature } from '../lib/license';
 import { EntryDetails } from '../components/EntryDetails';
 import { EntryForm } from '../components/EntryForm';
 import { DefinitionIcon } from '../components/Layout';
@@ -16,6 +17,8 @@ function SelfEntry({ result, entry }: { result: SelfEntryResult; entry: Director
   const update = useSelfUpdate();
   const toast = useToast();
   const { definition, form, editableFields } = result;
+  // The entry's page belongs to the directory pages: without their license "Open" led to "not licensed" (P2-FEP-18).
+  const directoryPages = useFeature('directory-editor').enabled;
   const title = firstAttr(entry.attributes, definition.titleAttribute) ?? rdnValue(entry.dn);
 
   return (
@@ -26,7 +29,7 @@ function SelfEntry({ result, entry }: { result: SelfEntryResult; entry: Director
           <code className="muted small">{entry.dn}</code>
         </div>
         <div className="self-entry-actions">
-          {definition.access !== 'none' && (
+          {directoryPages && definition.access !== 'none' && (
             <Link className="btn btn-ghost btn-sm" to={`/d/${definition.slug}/entry?dn=${encodeURIComponent(entry.dn)}`}>
               <ExternalLink size={14} /> Open
             </Link>
@@ -112,6 +115,11 @@ export function MyProfilePage() {
                   <>
                     Certificate <code title="Certificate subject">{user.certificateSubject}</code>
                   </>
+                ) : user.authMethod === 'oidc' ? (
+                  // Everything but a certificate read "Password", also for someone who never typed one here (P2-FEP-18).
+                  'Single sign-on (OpenID Connect)'
+                ) : user.authMethod === 'saml' ? (
+                  'Single sign-on (SAML)'
                 ) : (
                   'Password'
                 )}

@@ -1,4 +1,5 @@
-import { Route, Routes } from 'react-router-dom';
+import { Fragment } from 'react';
+import { Route, Routes, useLocation, useSearchParams } from 'react-router-dom';
 import { Layout, UnlicensedLayout } from './components/Layout';
 import { RequireAdmin, RequireAuth } from './lib/auth';
 import { AUDIT_PATH, LicenseGate, RequireAnyLicense, RequireLicense } from './lib/license';
@@ -50,6 +51,20 @@ const analysis = (el: React.ReactNode) => admin(licensed('data-analysis')(el));
 const groups = (el: React.ReactNode) => <RequireAnyLicense features={['directory-editor', 'self-service-profile']}>{el}</RequireAnyLicense>;
 
 /**
+ * A page that shows one item (an entry, a group, a dashboard, a directory's overview) starts anew
+ * when the address names another one. Going from one to the other by Back, Forward or a link
+ * stays on the same route, and what was open on the first went along to the second: a "Delete?"
+ * question, a page or a filter of the members, the error of a refresh (P2-FEP-18). `param`: the
+ * part of the query string that names the item, for the pages that keep it there.
+ */
+function PerItem({ param, children }: { param?: string; children: React.ReactNode }) {
+  const { pathname } = useLocation();
+  const [params] = useSearchParams();
+  return <Fragment key={`${pathname}?${param ? (params.get(param) ?? '') : ''}`}>{children}</Fragment>;
+}
+const perItem = (el: React.ReactNode, param?: string) => <PerItem param={param}>{el}</PerItem>;
+
+/**
  * Signed in, before the license: the full app, or (no license in effect) only the license screen
  * and the audit log (administrators) or the "not licensed" page (everyone else).
  */
@@ -77,14 +92,14 @@ export function App() {
           <Route path="groups" element={groups(<GroupsPage />)} />
           <Route path="sponsored" element={<SponsoredPage />} />
           <Route path="groups/new" element={directories(<NewGroupPage />)} />
-          <Route path="groups/:definitionId/group" element={groups(<GroupPage />)} />
+          <Route path="groups/:definitionId/group" element={groups(perItem(<GroupPage />, 'dn'))} />
           <Route path="d/:slug" element={directories(<DirectoryPage />)} />
           <Route path="d/:slug/new" element={directories(<CreateEntryPage />)} />
-          <Route path="d/:slug/entry" element={directories(<EntryPage />)} />
+          <Route path="d/:slug/entry" element={directories(perItem(<EntryPage />, 'dn'))} />
           <Route path="metrics" element={metrics(<MetricsHomePage />)} />
           <Route path="metrics/explore" element={metrics(<ExplorerPage />)} />
-          <Route path="metrics/directories/:slug" element={metrics(<OverviewPage />)} />
-          <Route path="metrics/dashboards/:id" element={metrics(<DashboardPage />)} />
+          <Route path="metrics/directories/:slug" element={metrics(perItem(<OverviewPage />))} />
+          <Route path="metrics/dashboards/:id" element={metrics(perItem(<DashboardPage />))} />
           <Route path="metrics/dashboards/:id/edit" element={admin(metrics(<DashboardEditorPage />))} />
           <Route path="admin/schema" element={admin(<SchemaPage />)} />
           <Route path="admin/forms" element={forms(<FormsPage />)} />

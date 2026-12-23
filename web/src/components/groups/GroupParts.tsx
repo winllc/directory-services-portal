@@ -260,7 +260,7 @@ export const MAX_DECISIONS = 50;
  * Approves or rejects several requests with one note. Each is decided on its own: afterwards the
  * dialog says how many were decided and lists those that were not, with the reason.
  */
-export function BulkDecisionDialog({ requests, approve, onClose }: { requests: AccessRequest[]; approve: boolean; onClose: () => void }) {
+export function BulkDecisionDialog({ requests, approve, onClose: close }: { requests: AccessRequest[]; approve: boolean; onClose: (decided: boolean) => void }) {
   const id = useId();
   const { decideMany } = useGroupMutations();
   const [note, setNote] = useState('');
@@ -268,6 +268,9 @@ export function BulkDecisionDialog({ requests, approve, onClose }: { requests: A
   const n = requests.length;
   const label = (r: AccessRequest) => `${r.requesterName ?? r.requester} · ${r.groupName}`;
   const failures = result?.results.filter((x) => !x.ok) ?? [];
+  // Whether the requests were decided or the question was only put away (P2-FEP-18: the page
+  // cleared what was ticked in both cases, so a Cancel meant ticking everything again).
+  const onClose = () => close(result !== null);
   return (
     <Modal
       open

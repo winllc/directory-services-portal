@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, LogOut, Plus, Search, UserPlus, Users, X } from 'lucide-react';
 import type { AccessRequest, GroupDirectory, GroupSummary } from '@dsp/shared';
@@ -28,7 +28,10 @@ export function GroupsPage() {
   const containers = useGroupContainers(editor.enabled);
   const navigate = useNavigate();
   const tab = (TABS.includes(params.get('tab') as Tab) ? params.get('tab') : 'find') as Tab;
-  const setTab = (t: Tab) => setParams(t === 'find' ? {} : { tab: t }, { replace: true });
+  // The tab that is open stays as it is: writing the address again would take the search out of it.
+  const setTab = (t: Tab) => {
+    if (t !== tab) setParams(t === 'find' ? {} : { tab: t }, { replace: true });
+  };
 
   if (dirs.isLoading) return <Spinner label="Loading…" />;
   // P2-FEP-09: a list that could not be read is not an empty list. Here and below, a failed request
@@ -160,9 +163,24 @@ function GroupTable({ groups, directories, showDirectory, action }: { groups: Gr
 }
 
 function FindGroups({ directories }: { directories: GroupDirectory[] }) {
-  const [search, setSearch] = useState('');
+  // The search is kept in the address (?q=), so that Back from a group's page returns to what was
+  // found and not to an empty search (P2-FEP-18). Written once the typed text has settled, in
+  // place of the page's entry in the history; the latest address is read through a ref, so that
+  // writing it does not run the effect again.
+  const [params, setParams] = useSearchParams();
+  const [search, setSearch] = useState(() => params.get('q') ?? '');
   const [definition, setDefinition] = useState('');
   const q = useDebounced(search.trim(), 300);
+  const address = useRef({ params, setParams });
+  address.current = { params, setParams };
+  useEffect(() => {
+    const { params: now, setParams: write } = address.current;
+    if ((now.get('q') ?? '') === q) return;
+    const next = new URLSearchParams(now);
+    if (q) next.set('q', q);
+    else next.delete('q');
+    write(next, { replace: true });
+  }, [q]);
   const found = useGroupSearch(q, definition);
   const groups = found.data?.groups ?? [];
   return (
@@ -476,9 +494,9 @@ export function RequestQueue({
         <BulkDecisionDialog
           requests={bulk.requests}
           approve={bulk.approve}
-          onClose={() => {
+          onClose={(decided) => {
             setBulk(null);
-            setSelected(new Set());
+            if (decided) setSelected(new Set());
           }}
         />
       )}

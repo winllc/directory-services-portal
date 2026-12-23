@@ -122,6 +122,45 @@ describe('licensed features', () => {
   });
 });
 
+/*
+ * P2-FEP-18, the profile page: whoever had not signed in with a certificate read "Signed in with
+ * Password", also after single sign-on; and "Open" was offered for one's entry without the license
+ * for the directory pages, where it led to "not licensed".
+ */
+describe('my profile', () => {
+  const mine = [
+    {
+      definition: { id: 'def-staff', slug: 'staff', name: 'Staff', access: 'read', titleAttribute: 'cn', mode: 'readwrite' },
+      form: { id: 'form-person', name: 'Person', objectClasses: ['inetOrgPerson'], rdnAttribute: 'uid', fields: [] },
+      entries: [{ dn: 'uid=alice,dc=x', attributes: { cn: ['Alice Anderson'] } }],
+      editableFields: [],
+    },
+  ];
+
+  it.each([
+    ['oidc', 'Single sign-on (OpenID Connect)'],
+    ['saml', 'Single sign-on (SAML)'],
+    ['password', 'Password'],
+  ])('says how one signed in (%s)', async (authMethod, shown) => {
+    mockApi({ ...alice, authMethod }, { '/api/license': license() });
+    renderAt('/me');
+    const label = await screen.findByText('Signed in with');
+    expect(label.nextElementSibling).toHaveTextContent(new RegExp(`^${shown.replace(/[()]/g, '\\$&')}$`));
+  });
+
+  it("offers to open one's entry only with the license for the directory pages", async () => {
+    mockApi(alice, { '/api/license': license(['self-service-profile']), '/api/me/entries': mine });
+    const first = renderAt('/me');
+    expect(await screen.findByText('uid=alice,dc=x', { selector: '.self-entry code' })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Open' })).not.toBeInTheDocument();
+    first.unmount();
+
+    mockApi(alice, { '/api/license': license(['self-service-profile', 'directory-editor']), '/api/me/entries': mine });
+    renderAt('/me');
+    expect(await screen.findByRole('link', { name: 'Open' })).toHaveAttribute('href', '/d/staff/entry?dn=uid%3Dalice%2Cdc%3Dx');
+  });
+});
+
 describe('without a license', () => {
   it('sends administrators to the license screen, with the installation id and an upload', async () => {
     mockApi(admin, { '/api/license': unlicensed() });

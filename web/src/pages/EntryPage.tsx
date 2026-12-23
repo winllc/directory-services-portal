@@ -15,7 +15,7 @@ export function EntryPage() {
   const { slug = '' } = useParams();
   const [params, setParams] = useSearchParams();
   const dn = params.get('dn');
-  const editing = params.get('edit') === '1';
+  const wantsToEdit = params.get('edit') === '1';
   const navigate = useNavigate();
   const toast = useToast();
   const def = useDefinition(slug);
@@ -44,6 +44,9 @@ export function EntryPage() {
   const e = entry.data;
   const title = firstAttr(e.attributes, definition.titleAttribute) ?? rdnValue(e.dn);
   const canWrite = definition.access === 'write';
+  // "?edit=1" on an entry one may only read is the read view, whole: it used to take the header's
+  // actions (History, for an administrator) and the members away with it (P2-FEP-18).
+  const editing = wantsToEdit && canWrite;
   const setEditing = (v: boolean) => {
     const next = new URLSearchParams(params);
     if (v) next.set('edit', '1');
@@ -107,7 +110,7 @@ export function EntryPage() {
         }
       />
 
-      {editing && canWrite ? (
+      {editing ? (
         <Card title={`Edit ${form.name.toLowerCase()}`}>
           <EntryForm
             key={e.dn}

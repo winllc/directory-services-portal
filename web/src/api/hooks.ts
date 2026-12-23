@@ -418,6 +418,17 @@ export function useSchemaMutations() {
   };
 }
 
+/**
+ * Downloads the custom schema. Asked for here, as the other downloads are: as a plain link, a
+ * session that had ended or a license without schema transfer made the browser save or show the
+ * server's refusal as if it were the file (P2-FEP-18).
+ */
+export async function downloadCustomSchema() {
+  const res = await fetch('/api/admin/schema/export', { headers: { 'X-DSP-Request': '1' }, credentials: 'same-origin' });
+  if (!res.ok) throw await responseError(res, 'Export failed');
+  saveBlob(await res.blob(), 'custom.schema');
+}
+
 export const useForms = () => useQuery({ queryKey: keys.forms, queryFn: () => api.get<FormDefinition[]>('/api/admin/forms') });
 
 export type FormInput = Omit<FormDefinition, 'id' | 'createdAt' | 'updatedAt'>;
@@ -1057,6 +1068,9 @@ export function useAnalysisMutations() {
       onSuccess: (a) => {
         invalidate();
         qc.setQueryData(keys.analysis(a.id), a);
+        // The stored result now belongs to an older version of the analysis: asked for again, so
+        // that the page says so at once and not only after a reload (P2-FEP-18).
+        qc.invalidateQueries({ queryKey: keys.analysisResult(a.id) });
       },
     }),
     remove: useMutation({ mutationFn: (id: string) => api.del(`/api/admin/analysis/${encodeURIComponent(id)}`), onSuccess: invalidate }),

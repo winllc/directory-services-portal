@@ -1,8 +1,10 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, cleanup, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import type { Job } from '@dsp/shared';
+import { App } from '../../App';
+import { AuthProvider } from '../../lib/auth';
 import { OverviewPage } from '../../pages/metrics/OverviewPage';
 import { ToastProvider } from '../ui';
 
@@ -80,5 +82,50 @@ describe("a directory's metrics overview", () => {
     open('nowhere');
     expect(await screen.findByText('Directory not found')).toBeInTheDocument();
     await act(async () => {});
+  });
+});
+
+/*
+ * P2-FEP-18: from one directory's overview to another's (the page's own drop down, Back, Forward)
+ * the page stayed the same one, and the error of a refresh that had failed for the first directory
+ * stood above the second one's charts.
+ */
+describe('the overview of one directory and then of another', () => {
+  it('does not show the first one\'s failed refresh over the second', async () => {
+    const admin = { username: 'admin', dn: 'uid=admin,dc=x', displayName: 'Ada Admin', groups: [], isAdmin: true, authMethod: 'password' };
+    const partners = { id: 'def-partners', name: 'Partners', slug: 'partners', count: 3, truncated: false };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string) => {
+        const url = new URL(input, 'http://localhost');
+        const path = url.pathname;
+        if (path === '/api/auth/me') return json({ user: admin, consentRequired: false });
+        if (path === '/api/info') return json({ mode: 'memory', connected: true, version: '1' });
+        if (path === '/api/license') return json({ mode: 'FULL', state: 'VALID', message: '', evaluation: false, features: [{ id: 'metrics', enabled: true }] });
+        if (path === '/api/metrics/summary') return json([staff, partners]);
+        const overview = /^\/api\/metrics\/overview\/(def-\w+)$/.exec(path);
+        if (overview && url.searchParams.get('refresh')) return json({ error: 'The directory did not answer' }, 502);
+        if (overview) return json({ definition: { id: overview[1], name: overview[1] === 'def-staff' ? 'Staff' : 'Partners' }, widgets: [], results: {} });
+        return json([]);
+      }),
+    );
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={['/metrics/directories/staff']}>
+          <ToastProvider>
+            <AuthProvider>
+              <App />
+            </AuthProvider>
+          </ToastProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByRole('heading', { name: 'Staff overview' })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
+    expect(await screen.findByText('The directory did not answer')).toBeInTheDocument();
+
+    fireEvent.change(screen.getByLabelText('Directory'), { target: { value: 'partners' } });
+    expect(await screen.findByRole('heading', { name: 'Partners overview' })).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByText('The directory did not answer')).not.toBeInTheDocument());
   });
 });

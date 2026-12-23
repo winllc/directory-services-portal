@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { Database, Download, FilePlus2, RefreshCw, Search, Upload, Wand2 } from 'lucide-react';
 import type { AttributeTypeDef, ObjectClassDef, ObjectClassKind } from '@dsp/shared';
 import { SchemaIndex } from '@dsp/shared';
-import { useAdminSchema, useSchemaMutations } from '../../api/hooks';
+import { downloadCustomSchema, useAdminSchema, useSchemaMutations } from '../../api/hooks';
 import { useFeature } from '../../lib/license';
 import { TagSelect } from '../../components/TagSelect';
 import { Alert, Badge, Button, ConfirmDialog, ErrorAlert, FormRow, Modal, PageHeader, Spinner, Tabs, Toggle, useToast } from '../../components/ui';
@@ -68,11 +68,16 @@ function AttributeEditor({ initial, originalOid, onClose, attributeNames }: { in
     <Modal
       open
       wide
+      // Not closed under a save that is on its way: its outcome, an error above all, is shown in
+      // this dialog only, and was lost with it (P2-FEP-18).
+      dismissible={!saveAttribute.isPending}
       onClose={onClose}
       title={originalOid ? `Customize attribute ${initial.names[0] ?? ''}` : 'New attribute type'}
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={onClose} disabled={saveAttribute.isPending}>
+            Cancel
+          </Button>
           <Button variant="primary" onClick={save} loading={saveAttribute.isPending} disabled={!d.oid || !d.names.length}>
             Save
           </Button>
@@ -146,11 +151,15 @@ function ClassEditor({ initial, originalOid, onClose, attributeNames, classNames
     <Modal
       open
       wide
+      // As the attribute's dialog: kept while its save is on its way.
+      dismissible={!saveClass.isPending}
       onClose={onClose}
       title={originalOid ? `Customize object class ${initial.names[0] ?? ''}` : 'New object class'}
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={onClose} disabled={saveClass.isPending}>
+            Cancel
+          </Button>
           <Button variant="primary" onClick={save} loading={saveClass.isPending} disabled={!d.oid || !d.names.length}>
             Save
           </Button>
@@ -203,11 +212,15 @@ function ImportModal({ onClose }: { onClose: () => void }) {
     <Modal
       open
       wide
+      // Kept while the import is on its way: what it could not read is listed here.
+      dismissible={!importText.isPending}
       onClose={onClose}
       title="Import schema"
       footer={
         <>
-          <Button onClick={onClose}>Cancel</Button>
+          <Button onClick={onClose} disabled={importText.isPending}>
+            Cancel
+          </Button>
           <Button
             variant="primary"
             icon={<Upload size={16} />}
@@ -321,6 +334,7 @@ export function SchemaPage() {
   const [editAttr, setEditAttr] = useState<{ def: Omit<AttributeTypeDef, 'source'>; originalOid?: string } | null>(null);
   const [editClass, setEditClass] = useState<{ def: Omit<ObjectClassDef, 'source'>; originalOid?: string } | null>(null);
   const [importing, setImporting] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const transfer = useFeature('schema-transfer');
   const formBuilder = useFeature('form-builder');
   const [deleting, setDeleting] = useState<{ kind: Tab; oid: string; name: string } | null>(null);
@@ -394,9 +408,18 @@ export function SchemaPage() {
                 <Button icon={<Upload size={16} />} onClick={() => setImporting(true)}>
                   Import
                 </Button>
-                <a className="btn btn-secondary" href="/api/admin/schema/export" download="custom.schema">
-                  <Download size={16} /> Export custom
-                </a>
+                <Button
+                  icon={<Download size={16} />}
+                  loading={exporting}
+                  onClick={() => {
+                    setExporting(true);
+                    downloadCustomSchema()
+                      .catch((e) => toast.error(e))
+                      .finally(() => setExporting(false));
+                  }}
+                >
+                  Export custom
+                </Button>
               </>
             )}
           </>

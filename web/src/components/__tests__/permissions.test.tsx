@@ -202,6 +202,18 @@ describe('permissions page', () => {
     expect(screen.queryByText(/not included in this portal's license/)).toBeNull();
   });
 
+  /*
+   * P2-FEP-18: an address that names a definition that is gone (a link from before it was deleted)
+   * showed the list of definitions and nothing beside it.
+   */
+  it('shows the first directory when the address names one that is gone', async () => {
+    server();
+    renderAt('/admin/permissions?definition=def-deleted');
+    // The grants of the first definition, as without the parameter.
+    expect(await screen.findByText('Bob Baker (bob)')).toBeInTheDocument();
+    expect(screen.getByText(B)).toBeInTheDocument();
+  });
+
   it('says that the directories could not be read, not that there are none', async () => {
     server({ namesFail: 500 });
     renderAt('/admin/permissions');
