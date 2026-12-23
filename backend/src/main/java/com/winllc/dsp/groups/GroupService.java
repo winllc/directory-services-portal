@@ -138,7 +138,7 @@ public class GroupService {
   /** The note on a request closed because its group was deleted. */
   static final String GROUP_DELETED = "The group was deleted.";
   /** Who closed a request the portal closed by itself. */
-  static final String PORTAL = "Directory Services Portal";
+  static final String PORTAL = AccessRequests.PORTAL_NAME;
   /** How a request closed because its group went elsewhere in the portal was closed. */
   static final String VIA_GROUP_CHANGE = "group-change";
   static final String GROUP_GONE = "The group no longer exists.";
@@ -1223,7 +1223,8 @@ public class GroupService {
     Map<String, DirectoryEntry> out = new HashMap<>();
     // The entries' attributes the sign-in filter tests, so it can be applied to them here.
     Set<String> read = new java.util.LinkedHashSet<>(attributes);
-    filterAttributes(People.userFilter(dir.config(), "x"), read);
+    read.addAll(com.winllc.dsp.ldap.Filters.attributes(People.userFilter(dir.config(), "x")));
+    read.remove(com.winllc.dsp.ldap.Filters.EVERY_ATTRIBUTE);
     List<String> requested = List.copyOf(read);
     for (int from = 0; from < values.size(); from += LdapDirectory.DN_BATCH) {
       List<String> chunk = values.subList(from, Math.min(values.size(), from + LdapDirectory.DN_BATCH));
@@ -1267,18 +1268,6 @@ public class GroupService {
       }
     }
     return out;
-  }
-
-  private static void filterAttributes(Filter f, Set<String> out) {
-    switch (f.getFilterType()) {
-      case Filter.FILTER_TYPE_AND, Filter.FILTER_TYPE_OR -> {
-        for (Filter c : f.getComponents()) filterAttributes(c, out);
-      }
-      case Filter.FILTER_TYPE_NOT -> filterAttributes(f.getNOTComponent(), out);
-      default -> {
-        if (f.getAttributeName() != null) out.add(f.getAttributeName());
-      }
-    }
   }
 
   private static com.unboundid.ldap.sdk.Entry sdkEntry(DirectoryEntry e) {
@@ -1601,7 +1590,8 @@ public class GroupService {
     int closed = 0;
     for (AccessRequests.Request r : requests.pendingIn(def.id(), groupDn)) {
       try {
-        requests.close(r.id(), AccessRequests.REJECTED, user != null ? user.key() : "system", user != null ? displayName(user) : PORTAL, note);
+        if (user != null) requests.close(r.id(), AccessRequests.REJECTED, user.key(), displayName(user), note);
+        else requests.closeByPortal(r.id(), AccessRequests.REJECTED, note);
       } catch (ApiException decided) {
         // Decided or withdrawn meanwhile: nothing left to close.
         continue;
@@ -1846,7 +1836,8 @@ public class GroupService {
       }
       case "decided" -> {
         // A governed request is decided in the console, recorded as decided by "governance": never
-        // by a local user, even one whose login name is "governance" (GRP-18).
+        // by a local user, even one whose login name is "governance" (GRP-18). Nor is one the
+        // portal closed a decision of a user whose login is "system" (P2-GRP-12).
         for (AccessRequests.Request r : requests.decided(user.isAdmin() ? null : user.key())) {
           out.add(view(r, reviewer.name(r.definitionId()), false));
         }
@@ -2454,7 +2445,7 @@ public class GroupService {
     for (AccessRequests.Request r : governed) {
       if (!r.submitting() || Instant.parse(r.createdAt()).isAfter(now.minus(SUBMIT_TIMEOUT))) continue;
       try {
-        requests.close(r.id(), AccessRequests.CANCELLED, "system", PORTAL, NOT_SUBMITTED);
+        requests.closeByPortal(r.id(), AccessRequests.CANCELLED, NOT_SUBMITTED);
         closed++;
         log.warn("Cancelled group access request {} by {}: it was never confirmed by the governance console (if the console has it, it is "
             + "decided there all the same)", r.id(), LogSafe.of(r.requester()));

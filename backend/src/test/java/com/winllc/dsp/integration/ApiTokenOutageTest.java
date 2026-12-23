@@ -71,7 +71,7 @@ class ApiTokenOutageTest {
     await(() -> ApiTokens.UNAVAILABLE.equals(here.check(secret).problem()));
 
     // Neither the owners nor the limiter nor the audit trail are reached.
-    ApiTokenFilter filter = new ApiTokenFilter(here, null, null, null, null);
+    ApiTokenFilter filter = new ApiTokenFilter(here, null, null, null, null, null);
     org.springframework.mock.web.MockHttpServletRequest request = new org.springframework.mock.web.MockHttpServletRequest("GET", "/api/v1/entries");
     request.addHeader("Authorization", "Bearer " + secret);
     org.springframework.mock.web.MockHttpServletResponse response = new org.springframework.mock.web.MockHttpServletResponse();

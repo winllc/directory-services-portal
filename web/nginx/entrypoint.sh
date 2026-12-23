@@ -101,7 +101,7 @@ if [ "$sign_in_limit" -eq 0 ]; then
     DSP_SIGN_IN_ZONE="# WEB_SIGN_IN_LIMIT_PER_MINUTE=0: no sign-in limit in the web tier"
     DSP_SIGN_IN_LIMIT="# no sign-in limit (WEB_SIGN_IN_LIMIT_PER_MINUTE=0)"
 else
-    DSP_SIGN_IN_ZONE="limit_req_zone \$binary_remote_addr zone=dsp_sign_in:10m rate=${sign_in_limit}r/m;"
+    DSP_SIGN_IN_ZONE="limit_req_zone \$dsp_client_network zone=dsp_sign_in:10m rate=${sign_in_limit}r/m;"
     DSP_SIGN_IN_LIMIT="limit_req zone=dsp_sign_in burst=${sign_in_limit} nodelay;${nl12}limit_req_status 429;"
 fi
 export DSP_SIGN_IN_ZONE DSP_SIGN_IN_LIMIT
@@ -123,7 +123,7 @@ if [ "$sso_limit" -eq 0 ]; then
     DSP_SSO_ZONE="# WEB_SSO_LIMIT_PER_MINUTE=0: no single sign-on limit in the web tier"
     DSP_SSO_LIMIT="# no single sign-on limit (WEB_SSO_LIMIT_PER_MINUTE=0)"
 else
-    DSP_SSO_ZONE="limit_req_zone \$binary_remote_addr zone=dsp_sso:10m rate=${sso_limit}r/m;"
+    DSP_SSO_ZONE="limit_req_zone \$dsp_client_network zone=dsp_sso:10m rate=${sso_limit}r/m;"
     DSP_SSO_LIMIT="limit_req zone=dsp_sso burst=${sso_limit} nodelay;${nl12}limit_req_status 429;"
 fi
 export DSP_SSO_ZONE DSP_SSO_LIMIT

@@ -2,6 +2,7 @@ package com.winllc.dsp.audit;
 
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.config.PortalProperties;
+import com.winllc.dsp.config.RequestClient;
 import com.winllc.dsp.license.Licensing;
 import com.winllc.dsp.model.SessionUser;
 import io.micrometer.core.instrument.Counter;
@@ -82,7 +83,7 @@ public class AuditLog {
   public static Origin origin() {
     HttpServletRequest request = currentRequest();
     if (request == null) return ORIGIN.get();
-    return new Origin(new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent"))), requestId(request),
+    return new Origin(new AuditEvent.Source(RequestClient.address(request), AuditDetails.truncate(request.getHeader("User-Agent"))), requestId(request),
         sessionHash(request), request.getAttribute(API_CLIENT) instanceof ApiClient c ? c : null);
   }
 
@@ -428,7 +429,7 @@ public class AuditLog {
       }
       d.putAll(details);
       AuditEvent.Source src = sourceSet ? source
-          : request != null ? new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent")))
+          : request != null ? new AuditEvent.Source(RequestClient.address(request), AuditDetails.truncate(request.getHeader("User-Agent")))
           : carried != null ? carried.source() : null;
       String requestId = request != null ? requestId(request) : carried != null ? carried.requestId() : null;
       String session = request != null ? sessionHash(request) : carried != null ? carried.session() : null;

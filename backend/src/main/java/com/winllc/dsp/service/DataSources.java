@@ -91,7 +91,7 @@ public class DataSources {
       } catch (LDAPException e) {
         throw ApiException.badRequest("Invalid LDAP filter", Map.of(field, "Invalid LDAP filter: " + e.getMessage()));
       }
-      for (String attr : filterAttributes(extra)) {
+      for (String attr : com.winllc.dsp.ldap.Filters.attributes(extra)) {
         String problem = attributeProblem(user, def, form, attr);
         if (problem != null) throw ApiException.badRequest("The filter uses an attribute you can't query", Map.of(field, problem));
       }
@@ -125,26 +125,6 @@ public class DataSources {
       if (a.equalsIgnoreCase(attribute) || index.primaryAttributeName(a).equalsIgnoreCase(primary)) return null;
     }
     return "\"" + attribute + "\" is not shown in \"" + def.name() + "\"";
-  }
-
-  private static Set<String> filterAttributes(Filter f) {
-    Set<String> out = new LinkedHashSet<>();
-    collect(f, out);
-    return out;
-  }
-
-  private static void collect(Filter f, Set<String> out) {
-    switch (f.getFilterType()) {
-      case Filter.FILTER_TYPE_AND, Filter.FILTER_TYPE_OR -> {
-        for (Filter c : f.getComponents()) collect(c, out);
-      }
-      case Filter.FILTER_TYPE_NOT -> collect(f.getNOTComponent(), out);
-      default -> {
-        String name = f.getAttributeName();
-        // An extensible match without an attribute matches against every attribute (incl. hidden ones).
-        out.add(name == null ? "*" : name);
-      }
-    }
   }
 
   /**

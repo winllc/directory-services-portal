@@ -2,7 +2,12 @@ package com.winllc.dsp.web;
 
 import com.winllc.dsp.audit.AccessDenials;
 import com.winllc.dsp.audit.AuditUnavailableException;
+import com.winllc.dsp.config.ApiPaths;
 import com.winllc.dsp.ldap.DirectoryException;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.core.Authentication;
+import com.winllc.dsp.util.LogSafe;
+import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.license.LicenseRequiredException;
 import com.winllc.dsp.x509.CertificateRejectedException;
 import jakarta.servlet.http.HttpServletRequest;
@@ -67,9 +72,25 @@ public class ApiErrorHandler {
   @ExceptionHandler(DirectoryException.class)
   ResponseEntity<Map<String, Object>> directory(DirectoryException e, HttpServletRequest request) {
     if (e.status() == HttpStatus.FORBIDDEN) denials.denied(request, "directory_insufficient_access", e.getMessage());
-    ResponseEntity<Map<String, Object>> r = body(e.status(), e.getMessage(), null);
+    String message = e.getMessage();
+    if (!signedIn()) {
+      // No one is signed in (sign-in by password, certificate or single sign-on): what the
+      // directory said can name its host and port, the LDAP library and the state of an account
+      // (P2-SEC-04). It goes to the log; whoever asked gets a fixed sentence and the same status.
+      log.warn("Directory error on a request without a signed-in user ({}): {}", e.code(), LogSafe.of(e.getMessage()));
+      message = e.code() == DirectoryException.Code.UNAVAILABLE ? DIRECTORY_UNAVAILABLE : DIRECTORY_FAILED;
+    }
+    ResponseEntity<Map<String, Object>> r = body(e.status(), message, null);
     r.getBody().put("code", e.code().name());
     return r;
+  }
+
+  static final String DIRECTORY_UNAVAILABLE = "The directory is unavailable at the moment. Try again shortly.";
+  static final String DIRECTORY_FAILED = "The directory could not process the request.";
+
+  private static boolean signedIn() {
+    Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+    return auth != null && auth.getPrincipal() instanceof SessionUser;
   }
 
   /** {"error": message, "code": "license_required" | "license_read_only" | "feature_not_licensed", "state", "feature"?}. */
@@ -118,7 +139,7 @@ public class ApiErrorHandler {
 
   @ExceptionHandler(NoResourceFoundException.class)
   ResponseEntity<Map<String, Object>> notFound(NoResourceFoundException e, HttpServletRequest request) {
-    if (request.getRequestURI().startsWith("/api/")) return body(HttpStatus.NOT_FOUND, "Unknown API endpoint", null);
+    if (ApiPaths.api(request)) return body(HttpStatus.NOT_FOUND, "Unknown API endpoint", null);
     // This service only serves the API; the web client is deployed separately (web/ image or Vite dev server).
     return body(HttpStatus.NOT_FOUND, "This is the portal API (under /api). Open the web client instead: "
         + "http://localhost:5173 with npm run dev, or the web service in docker compose.", null);

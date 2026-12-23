@@ -311,6 +311,45 @@ class GovernedRequestsTest extends ApiTestSupport {
     assertThat(directory.get(SALES, List.of("member")).values("member")).anyMatch(DAVE::equalsIgnoreCase);
   }
 
+  /**
+   * P2-GRP-12: a request the portal itself closed is nobody's decision. A user whose login is the
+   * word the portal is recorded under does not find it among the requests they decided, and still
+   * finds the ones they did decide.
+   */
+  @Test
+  void aUserNamedSystemDoesNotSeeTheRequestsThePortalClosed() throws Exception {
+    String people = "ou=people," + B;
+    directory.add("uid=system," + people, Map.of("objectClass", List.of("top", "person", "organizationalPerson", "inetOrgPerson"),
+        "uid", List.of("system"), "cn", List.of("Sy Stem"), "sn", List.of("Stem"), "userPassword", List.of("password")));
+    try {
+      String forSales = asked(login("dave"), SALES);
+      String forHr = asked(login("dave"), HR);
+      // The user named "system" owns HR and rejects the request for it.
+      directory.modify(HR, List.of(new Modification(ModificationType.REPLACE, "owner", "uid=system," + people)));
+      Client system = login("system");
+      MvcResult rejected = system.post("/api/groups/requests/" + forHr + "/reject", Map.of("note", "Not now"));
+      assertThat(status(rejected)).as(rejected.getResponse().getContentAsString()).isEqualTo(200);
+      // Sales is deleted in the editor: the portal closes its request.
+      assertThat(status(login("admin").del("/api/directories/groups/entry" + q(SALES)))).isEqualTo(204);
+      AccessRequests.Request closed = requests.find(forSales);
+      assertThat(closed.status()).isEqualTo(AccessRequests.REJECTED);
+      assertThat(closed.byPortal()).isTrue();
+      assertThat(closed.decidedByName()).isEqualTo("Directory Services Portal");
+
+      List<String> decided = new ArrayList<>();
+      body(system.get("/api/groups/requests?scope=decided")).forEach(v -> decided.add(v.get("request").get("id").asString()));
+      assertThat(decided).containsExactly(forHr);
+      // One recorded by an earlier release, or by a replica still on it, is the portal's all the same.
+      assertThat(requests.decided("system")).extracting(AccessRequests.Request::id).containsExactly(forHr);
+      // An administrator sees every decision, the portal's among them.
+      List<String> all = new ArrayList<>();
+      body(login("admin").get("/api/groups/requests?scope=decided")).forEach(v -> all.add(v.get("request").get("id").asString()));
+      assertThat(all).contains(forHr, forSales);
+    } finally {
+      directory.delete("uid=system," + people);
+    }
+  }
+
   @Test
   void aGroupDeletedInTheEditorClosesItsRequestsAndOneRenamedKeepsThem() throws Exception {
     String forSales = asked(login("dave"), SALES);

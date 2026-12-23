@@ -104,6 +104,13 @@ public class EmbeddedDirectory implements AutoCloseable {
     }
 
     @Override
+    public void processSimpleBindRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSimpleBindRequest request)
+        throws LDAPException {
+      var i = interceptor;
+      if (i != null) i.processSimpleBindRequest(request);
+    }
+
+    @Override
     public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request) throws LDAPException {
       var i = interceptor;
       if (i != null) i.processSearchRequest(request);

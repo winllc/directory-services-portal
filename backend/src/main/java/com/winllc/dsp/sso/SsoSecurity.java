@@ -1,6 +1,5 @@
 package com.winllc.dsp.sso;
 
-import com.winllc.dsp.integration.ApiRateLimiter;
 import com.winllc.dsp.service.ConsentService;
 import com.winllc.dsp.service.SignInLimiter;
 import jakarta.servlet.FilterChain;
@@ -88,18 +87,18 @@ public class SsoSecurity {
   private final SsoSignIn signIn;
   private final SsoStateStore state;
   private final ConsentService consent;
-  private final ApiRateLimiter limiter;
+  private final SignInLimiter clients;
   private final ClientRegistrationRepository oidcClients;
   private final SsoRegistrations.Saml samlParties;
 
   public SsoSecurity(SsoProperties props, SsoRequests requests, SsoSignIn signIn, SsoStateStore state, ConsentService consent,
-      ApiRateLimiter limiter) {
+      SignInLimiter clients) {
     this.props = props;
     this.requests = requests;
     this.signIn = signIn;
     this.state = state;
     this.consent = consent;
-    this.limiter = limiter;
+    this.clients = clients;
     this.oidcClients = new SsoRegistrations.Oidc(props);
     this.samlParties = new SsoRegistrations.Saml(props);
   }
@@ -473,10 +472,9 @@ public class SsoSecurity {
         throws ServletException, IOException {
       boolean start = OIDC.matches(request) || SAML.matches(request);
       String method = SAML.matches(request) || SAML_RETURN.matches(request) ? "saml" : "oidc";
-      long wait = limiter.acquireShared((start ? "sso-start:" : "sso-return:") + SignInLimiter.clientKey(request.getRemoteAddr()),
-          props.getStartLimitPerMinute());
+      long wait = clients.admit(request, start ? "sso-start" : "sso-return", props.getStartLimitPerMinute(),
+          r -> signIn.refused(r, method, "busy", "Too many single sign-on requests from this address", false));
       if (wait > 0) {
-        signIn.refused(request, method, "busy", "Too many single sign-on requests from this address", false);
         response.setHeader("Retry-After", Long.toString(wait));
         SsoSignIn.redirect(request, response, "/login?sso_error=busy");
         return;

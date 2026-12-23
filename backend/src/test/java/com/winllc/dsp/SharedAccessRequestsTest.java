@@ -305,6 +305,83 @@ class SharedAccessRequestsTest extends ApiTestSupport {
     assertThat(file).doesNotExist();
   }
 
+  /**
+   * P2-GRP-11: asking and withdrawing needs nobody's decision, so withdrawn requests have a count
+   * of their own (a few for each requester, and a total) and never push decisions out of the kept
+   * history. Decisions keep their limit. Both stores alike; the limits lowered, the rule the same.
+   */
+  @Test
+  void withdrawnRequestsDoNotPushDecisionsOutOfTheKeptHistory() throws Exception {
+    for (AccessRequests store : List.of(requests, alone())) {
+      store.limits(30, 3, 8);
+      try {
+        Request approved = ask(store, "erin", SALES, 5);
+        store.close(approved.id(), AccessRequests.APPROVED, "default:carol", "Carol Chen", null);
+        // Dave asks and withdraws more often than the whole history has room for.
+        List<String> daves = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+          Request r = ask(store, "dave", ENGINEERING, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:dave", "dave", null);
+          daves.add(r.id());
+        }
+        // Before: the approved request was the oldest of 41 closed ones and was dropped.
+        assertThat(store.history("def-groups", SALES, 0, 10).items()).extracting(Request::id).containsExactly(approved.id());
+        // His newest few are kept, so his own list and the group's history still show what he did.
+        assertThat(store.list(Request::withdrawn)).extracting(Request::id).containsExactly(daves.get(39), daves.get(38), daves.get(37));
+
+        // Many requesters: the withdrawn ones have a total of their own.
+        for (int i = 0; i < 10; i++) {
+          Request r = ask(store, "user" + i, SALES_EMEA, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:user" + i, "user" + i, null);
+        }
+        assertThat(store.list(Request::withdrawn)).hasSize(8).allMatch(r -> r.requester().startsWith("default:user"));
+        assertThat(store.find(approved.id())).isNotNull();
+
+        // A request someone else cancelled (the governance console) is a decision, not a withdrawal.
+        Request governed = ask(store, "dave", SALES, 5);
+        store.close(governed.id(), AccessRequests.CANCELLED, "governance", "Governance", null);
+        assertThat(store.find(governed.id()).withdrawn()).isFalse();
+
+        // Decisions keep their own limit: the oldest go first.
+        for (int i = 0; i < 33; i++) {
+          Request r = ask(store, "asker" + i, SALES, 5);
+          store.close(r.id(), AccessRequests.REJECTED, "default:carol", "Carol Chen", "No");
+        }
+        assertThat(store.list(r -> !r.pending() && !r.withdrawn())).hasSize(30);
+        assertThat(store.find(approved.id())).isNull();
+        assertThat(store.list(Request::withdrawn)).hasSize(8);
+      } finally {
+        store.defaultLimits();
+      }
+    }
+  }
+
+  /**
+   * P2-GRP-12: what the portal closed is nobody's decision, whatever a user's login is, in either
+   * store; so is a row an earlier release wrote, which has the same key and name.
+   */
+  @Test
+  void whatThePortalClosedIsNoUsersDecisionInEitherStore() throws Exception {
+    for (AccessRequests store : List.of(requests, alone())) {
+      Request byPortal = ask(store, "dave", SALES, 5);
+      store.closeByPortal(byPortal.id(), AccessRequests.REJECTED, "The group was deleted.");
+      Request earlierRelease = ask(store, "erin", SALES, 5);
+      store.close(earlierRelease.id(), AccessRequests.REJECTED, "system", "Directory Services Portal", "The group was deleted.");
+      // A user whose login is "system" decided this one, under their own name.
+      Request own = ask(store, "dave", ENGINEERING, 5);
+      store.close(own.id(), AccessRequests.APPROVED, "system", "Sy Stem", null);
+      // And one whose name was not recorded.
+      Request unnamed = ask(store, "erin", ENGINEERING, 5);
+      store.close(unnamed.id(), AccessRequests.REJECTED, "system", null, null);
+
+      assertThat(store.decided("system")).extracting(Request::id).containsExactlyInAnyOrder(own.id(), unnamed.id());
+      assertThat(store.decided(null)).extracting(Request::id)
+          .containsExactlyInAnyOrder(byPortal.id(), earlierRelease.id(), own.id(), unnamed.id());
+      assertThat(store.find(byPortal.id()).byPortal()).isTrue();
+      assertThat(store.find(own.id()).byPortal()).isFalse();
+    }
+  }
+
   @Test
   void aRequesterHasOneOpenRequestPerGroupWhicheverReplicaTheyAsk() throws Exception {
     AccessRequests other = onOtherReplica();

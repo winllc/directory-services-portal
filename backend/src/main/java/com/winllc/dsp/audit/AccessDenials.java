@@ -1,5 +1,7 @@
 package com.winllc.dsp.audit;
 
+import com.winllc.dsp.config.ApiPaths;
+import com.winllc.dsp.config.RequestClient;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.util.AddressBlocks;
 import jakarta.annotation.PreDestroy;
@@ -202,8 +204,8 @@ public class AccessDenials {
    */
   public void denied(HttpServletRequest request, String reason, String message) {
     SessionUser user = currentUser();
-    Window fresh = new Window("access.denied", Instant.now(), user, request.getMethod(), request.getRequestURI(), reason, message,
-        request.getRemoteAddr(), request.getHeader("User-Agent"));
+    Window fresh = new Window("access.denied", Instant.now(), user, request.getMethod(), ApiPaths.asSent(request), reason, message,
+        RequestClient.address(request), request.getHeader("User-Agent"));
     if (user != null) {
       // Users are a bounded population, paths are not: a window per path for a user's first few.
       String actor = "user:" + user.key() + "|" + reason;
@@ -224,8 +226,8 @@ public class AccessDenials {
    * block. The token itself is never recorded.
    */
   public void tokenRefused(HttpServletRequest request) {
-    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), request.getRequestURI(),
-        "invalid or revoked token", null, request.getRemoteAddr(), request.getHeader("User-Agent"));
+    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), ApiPaths.asSent(request),
+        "invalid or revoked token", null, RequestClient.address(request), request.getHeader("User-Agent"));
     fresh.loginMethod = "api-token";
     byNetwork("token", fresh);
   }
@@ -235,8 +237,8 @@ public class AccessDenials {
    * limit: a failed {@code auth.login} with {@code reason}, collapsed per network block and method.
    */
   public void signInRefused(HttpServletRequest request, String method, String reason) {
-    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), request.getRequestURI(), reason, null,
-        request.getRemoteAddr(), request.getHeader("User-Agent"));
+    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), ApiPaths.asSent(request), reason, null,
+        RequestClient.address(request), request.getHeader("User-Agent"));
     fresh.loginMethod = method;
     byNetwork("sign-in|" + method, fresh);
   }
@@ -251,8 +253,8 @@ public class AccessDenials {
    * @return whether this one was recorded at once (the first of its window)
    */
   public boolean ssoRefused(HttpServletRequest request, String method, String code, String reason, boolean denied) {
-    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), request.getRequestURI(), reason, null,
-        request.getRemoteAddr(), request.getHeader("User-Agent"));
+    Window fresh = new Window("auth.login", Instant.now(), null, request.getMethod(), ApiPaths.asSent(request), reason, null,
+        RequestClient.address(request), request.getHeader("User-Agent"));
     fresh.loginMethod = method;
     fresh.reasonCode = code;
     fresh.deniedOutcome = denied;

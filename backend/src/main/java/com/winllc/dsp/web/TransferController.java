@@ -1,5 +1,6 @@
 package com.winllc.dsp.web;
 
+import com.winllc.dsp.config.RequestClient;
 import com.winllc.dsp.integration.IntegrationProperties;
 import com.winllc.dsp.jobs.Job;
 import com.winllc.dsp.jobs.JobService;
@@ -131,7 +132,7 @@ public class TransferController {
     DirectoryDefinition def = entries.definition(id);
     String text = readLimited(request.getInputStream(), props.getTransfer().getImportMaxBytes());
     List<EntryTransfer.Row> parsed = transfer.parse(user, def, text, f);
-    String ip = request.getRemoteAddr();
+    String ip = RequestClient.address(request);
     String agent = request.getHeader("User-Agent");
     JobService.Spec spec = new JobService.Spec("import", (dryRun ? "Check import into " : "Import into ") + def.name(),
         new Job.Target("directory", def.id()), "/d/" + def.slug(), null, JobService.Pool.ANALYSIS, null).withoutTimeLimit();

@@ -40,6 +40,12 @@ public final class FormLinter {
         errors.add(name + ": \"" + a + "\" is a password attribute and can't be listed or searched");
       }
     }
+    // Nor may the drop-down's filter test one: which options it offers would answer questions about the values (P2-ENT-09).
+    String tested = com.winllc.dsp.service.EntryService.hiddenIn(l.filter(), index);
+    if (tested != null) {
+      errors.add(name + ": the filter tests " + (com.winllc.dsp.ldap.Filters.EVERY_ATTRIBUTE.equals(tested) ? "every attribute" : "\"" + tested + "\"")
+          + "; password attributes can't be used in a filter");
+    }
     if ("exact".equals(l.match()) && l.minCharsOrDefault() > 0 && l.searchMode()) {
       // Fine, but worth knowing: exact matching needs the whole value typed.
       warnings.add(name + " matches exactly: users must type a whole value");

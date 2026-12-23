@@ -27,6 +27,14 @@ public final class ApiPaths {
     return API.matches(request);
   }
 
+  /**
+   * The path as the client sent it, percent-escapes and all, for the audit record of a refusal
+   * (which should show what was sent). Never to decide anything by: use a {@link #matcher}.
+   */
+  public static String asSent(HttpServletRequest request) {
+    return request.getRequestURI();
+  }
+
   /** A request of the sign-in endpoints, {@code /api/auth/**}. */
   public static boolean auth(HttpServletRequest request) {
     return AUTH.matches(request);

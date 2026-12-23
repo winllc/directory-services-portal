@@ -9,8 +9,11 @@ import java.util.List;
  * <ul>
  *   <li>Formula injection: a cell that starts with {@code = + - @}, a tab or a carriage return (and
  *       is not a plain number) is written with a leading apostrophe, so spreadsheets show it as text
- *       instead of running it. On import, an apostrophe before one of those characters is removed
- *       again, so an exported file imports unchanged.
+ *       instead of running it. So is the text after a semicolon, a tab or a line break inside a
+ *       value: a spreadsheet whose list separator is the semicolon (most of continental Europe), or
+ *       one that reads the file as tab-separated, starts a cell there although this writer did not,
+ *       and does not honour the quotes around the value (P2-ENT-06). On import the apostrophes are
+ *       removed again, so an exported file imports unchanged.
  *   <li>Several values of a multi-valued attribute share a cell, separated by {@code |}; a
  *       {@code |} or {@code \} inside a value is written {@code \|} or {@code \\}.
  * </ul>
@@ -36,10 +39,47 @@ public final class Csv {
     return (c == '=' || c == '+' || c == '-' || c == '@') && !s.trim().matches("-?\\d+(\\.\\d+)?");
   }
 
+  /** Where a spreadsheet may start a cell this writer did not: its list separator may be the semicolon, or the tab. */
+  private static boolean boundary(char c) {
+    return c == ';' || c == '\t' || c == '\n' || c == '\r';
+  }
+
+  /** The end of the stretch that starts at {@code from}: the next boundary, or the end of the text. */
+  private static int stretchEnd(String s, int from) {
+    int i = from;
+    while (i < s.length() && !boundary(s.charAt(i))) i++;
+    return i;
+  }
+
+  /**
+   * Whether text gets a guard: it is {@link #risky}, or it is apostrophes followed by risky text.
+   * The second half is what makes {@link #unguard} exact: text that already starts the way a guarded
+   * value does gets one more apostrophe, and loses exactly that one on import.
+   */
+  private static boolean guarded(String s) {
+    int i = 0;
+    while (i < s.length() && s.charAt(i) == '\'') i++;
+    return risky(i == 0 ? s : s.substring(i));
+  }
+
+  /** The value with an apostrophe wherever a spreadsheet might otherwise find a formula ({@link #unguard} is its reverse). */
+  static String guard(String s) {
+    if (s.isEmpty()) return s;
+    StringBuilder out = new StringBuilder(s.length() + 4);
+    if (guarded(s)) out.append('\'');
+    int start = 0;
+    for (int i = 0; i < s.length(); i++) {
+      if (!boundary(s.charAt(i))) continue;
+      out.append(s, start, i + 1);
+      start = i + 1;
+      if (guarded(s.substring(start, stretchEnd(s, start)))) out.append('\'');
+    }
+    return out.append(s, start, s.length()).toString();
+  }
+
   /** One cell, guarded and quoted as needed. */
   public static String cell(String value) {
-    String s = value == null ? "" : value;
-    if (risky(s)) s = "'" + s;
+    String s = guard(value == null ? "" : value);
     if (s.indexOf(',') >= 0 || s.indexOf('"') >= 0 || s.indexOf('\n') >= 0 || s.indexOf('\r') >= 0) s = "\"" + s.replace("\"", "\"\"") + "\"";
     return s;
   }
@@ -82,13 +122,34 @@ public final class Csv {
   }
 
   /**
-   * Removes the formula guard an export added: a {@code '} followed by text the guard protects
-   * ({@link #risky}). Only then: an apostrophe before anything else is part of the value. Ambiguous
-   * by nature: a value that itself starts with {@code '} followed by such text (e.g. {@code '=x})
-   * is read back without its apostrophe.
+   * Removes the formula guards an export added ({@link #guard}): a {@code '} at the start of the
+   * cell, or after a semicolon, tab or line break in it, when the text it stands before is what the
+   * guard protects. Only then: an apostrophe before anything else is part of the value. What this
+   * writer exported is read back exactly. A file from elsewhere is ambiguous by nature: a value that
+   * starts with {@code '} followed by such text (e.g. {@code '=x}) is read without that apostrophe.
    */
   public static String unguard(String cell) {
-    return cell.length() > 1 && cell.charAt(0) == '\'' && risky(cell.substring(1)) ? cell.substring(1) : cell;
+    if (cell.length() > 1 && cell.charAt(0) == '\'') {
+      // The guards inside come off first: one after a leading tab would hide what the first stood before.
+      String rest = withoutInnerGuards(cell.substring(1));
+      if (guarded(rest)) return rest;
+    }
+    return withoutInnerGuards(cell);
+  }
+
+  private static String withoutInnerGuards(String s) {
+    StringBuilder out = null;
+    int start = 0;
+    for (int i = 0; i < s.length(); i++) {
+      if (!boundary(s.charAt(i))) continue;
+      int next = i + 1;
+      if (next < s.length() && s.charAt(next) == '\'' && guarded(s.substring(next + 1, stretchEnd(s, next + 1)))) {
+        if (out == null) out = new StringBuilder(s.length());
+        out.append(s, start, next);
+        start = next + 1;
+      }
+    }
+    return out == null ? s : out.append(s, start, s.length()).toString();
   }
 
   /** A parsed record and the line it starts on. */

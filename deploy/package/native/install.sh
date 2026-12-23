@@ -157,7 +157,7 @@ if command -v nginx >/dev/null; then
     value="$((10#$value))"
     [ "$value" != "$3" ] || return 0
     if [ "$value" = 0 ]; then
-      sed -i -e "s|^limit_req_zone \$binary_remote_addr zone=$2:10m rate=${3}r/m;|# $1=0: no such limit in nginx|" \
+      sed -i -e "s|^limit_req_zone \$dsp_client_network zone=$2:10m rate=${3}r/m;|# $1=0: no such limit in nginx|" \
              -e "s|limit_req zone=$2 burst=$3 nodelay; limit_req_status 429;|# no limit here ($1=0)|" "$site"
       ! grep -q "zone=$2" "$site" || die "The packaged nginx site's $2 limit could not be removed"
     else

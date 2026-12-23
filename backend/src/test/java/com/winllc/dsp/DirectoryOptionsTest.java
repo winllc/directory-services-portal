@@ -196,6 +196,49 @@ class DirectoryOptionsTest extends ApiTestSupport {
     assertThat(body(refused).get("details").get("searchAttributes").asString()).contains("password");
   }
 
+  /**
+   * P2-ENT-09: nor may a stored filter test a password attribute, by its name, an alias, an OID, an
+   * attribute option, inside a NOT, or through a match on every attribute. The list a filter
+   * produces answers questions about the values even though they are never shown.
+   */
+  @Test
+  void passwordAttributesCantBeTestedByAStoredFilter() throws Exception {
+    Client admin = login("admin");
+    FormDefinition person = store.snapshot().forms.stream().filter(f -> f.id().equals("form-person")).findFirst().orElseThrow();
+
+    // A drop-down's filter.
+    for (String filter : List.of("(userPassword=x)", "(2.5.4.35=x)", "(&(objectClass=person)(!(userPassword;x>=a)))", "(:caseExactMatch:=secret)")) {
+      FormDefinition f = withManagerSource(person,
+          new DropdownSource.Ldap(PEOPLE, "one", filter, "dn", "cn", "list", null, null, null, null, null, null, null, null));
+      Map<String, Object> input = Map.of("name", f.name(), "objectClasses", f.objectClasses(), "rdnAttribute", f.rdnAttribute(), "fields", f.fields());
+      assertThat(body(admin.post("/api/admin/forms/lint", input)).get("errors").toString()).as(filter).contains("can't be used in a filter");
+      MvcResult saved = admin.put("/api/admin/forms/form-person", input);
+      assertThat(status(saved)).as(filter + ": " + saved.getResponse().getContentAsString()).isEqualTo(400);
+    }
+    // A filter on other attributes is saved as before.
+    FormDefinition fine = withManagerSource(person,
+        new DropdownSource.Ldap(PEOPLE, "one", "(&(objectClass=inetOrgPerson)(!(title=x)))", "dn", "cn", "list", null, null, null, null, null, null, null, null));
+    assertThat(body(admin.post("/api/admin/forms/lint", Map.of("name", fine.name(), "objectClasses", fine.objectClasses(), "rdnAttribute",
+        fine.rdnAttribute(), "fields", fine.fields()))).get("errors").toString()).doesNotContain("filter");
+
+    // A directory's filter, and the two filters of its group access.
+    Map<String, Object> def = new HashMap<>(Map.of("name", "Leaky", "slug", "leaky-filter", "formId", "form-person", "baseDn", PEOPLE, "scope", "one",
+        "mode", "readonly", "listAttributes", List.of("cn"), "searchAttributes", List.of("cn"), "titleAttribute", "cn",
+        "createContainers", List.of()));
+    def.put("selfMatch", Map.of("type", "none"));
+    def.put("everyoneCanRead", false);
+    for (String filter : List.of("(userPassword=x)", "(2.5.4.35=x)", "(|(cn=a)(userPassword;binary=*))", "(:dn:caseIgnoreMatch:=people)")) {
+      def.put("filter", filter);
+      MvcResult refused = admin.post("/api/admin/definitions", def);
+      assertThat(status(refused)).as(filter + ": " + refused.getResponse().getContentAsString()).isEqualTo(400);
+      assertThat(body(refused).get("details").get("filter").asString()).contains("Password attributes");
+    }
+    def.put("filter", "(objectClass=inetOrgPerson)");
+    MvcResult saved = admin.post("/api/admin/definitions", def);
+    assertThat(status(saved)).as(saved.getResponse().getContentAsString()).isEqualTo(201);
+    admin.del("/api/admin/definitions/" + body(saved).get("id").asString());
+  }
+
   static String DirectoryOptions_searchFilter(String q) {
     return com.winllc.dsp.service.DirectoryOptions.searchFilter(
         new DropdownSource.Ldap(PEOPLE, "one", null, "dn", "cn", "search", List.of("userPassword", "unicodePwd;x"), null, null, null, null, null,

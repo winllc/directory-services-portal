@@ -53,7 +53,10 @@ import tools.jackson.databind.json.JsonMapper;
  * Requests to join groups: in {@code group-access-requests.json} in the data directory, or with the
  * shared database one row each in {@code dsp_access_request} (Flyway V15). Open requests are kept
  * until decided or cancelled; closed ones for {@link #KEEP_FOR}, at most {@link #KEEP_CLOSED} of
- * them (the oldest go first). The audit trail keeps every request and decision for good.
+ * them (the oldest go first). Requests their requester withdrew are counted apart, a few for each
+ * requester ({@link #KEEP_WITHDRAWN_EACH}, {@link #KEEP_WITHDRAWN} in all): asking and withdrawing
+ * needs nobody's decision, so one user could otherwise push everyone's decided requests out of the
+ * kept history (P2-GRP-11). The audit trail keeps every request and decision for good.
  *
  * <p>Before the table, the shared database kept every request in one document
  * ({@value #DOCUMENT}), read whole by every replica and written whole on every change, a few
@@ -73,6 +76,33 @@ public class AccessRequests {
   static final String NOT_IMPORTED = "group-access-requests-not-imported";
   static final Duration KEEP_FOR = Duration.ofDays(365);
   static final int KEEP_CLOSED = 5_000;
+  /** The withdrawn requests kept for one requester, and for everyone together. */
+  static final int KEEP_WITHDRAWN_EACH = 20;
+  static final int KEEP_WITHDRAWN = 1_000;
+  /** The limits in use: the constants, lower in tests. */
+  private volatile int keepClosed = KEEP_CLOSED;
+  private volatile int keepWithdrawnEach = KEEP_WITHDRAWN_EACH;
+  private volatile int keepWithdrawn = KEEP_WITHDRAWN;
+
+  /** Other limits than the constants, for tests of what is kept; {@link #defaultLimits} puts the constants back. */
+  public void limits(int closed, int withdrawnEach, int withdrawn) {
+    keepClosed = closed;
+    keepWithdrawnEach = withdrawnEach;
+    keepWithdrawn = withdrawn;
+  }
+
+  public void defaultLimits() {
+    limits(KEEP_CLOSED, KEEP_WITHDRAWN_EACH, KEEP_WITHDRAWN);
+  }
+
+  /**
+   * Who closed a request that no user decided: the portal itself (the group is gone, or the
+   * governance console never confirmed the request). The key is a word a login may also be, so
+   * what tells the two apart is the pair with the name, written only by {@link #closeByPortal}
+   * and never listed as a user's own decision ({@link #decided}; P2-GRP-12).
+   */
+  static final String PORTAL_KEY = "system";
+  static final String PORTAL_NAME = "Directory Services Portal";
 
   public static final String PENDING = "pending";
   public static final String APPROVED = "approved";
@@ -113,6 +143,16 @@ public class AccessRequests {
      * stored texts must not be compared as text: an instant on a whole second is written without
      * a fraction ("...:10Z") and so sorts after every other instant of that second ("...:10.250Z").
      */
+    /** Withdrawn by the one who asked: closed without anyone's decision. */
+    public boolean withdrawn() {
+      return CANCELLED.equals(status) && requester != null && requester.equals(decidedBy);
+    }
+
+    /** Closed by the portal itself, not by a user ({@link AccessRequests#closeByPortal}). */
+    public boolean byPortal() {
+      return PORTAL_KEY.equals(decidedBy) && PORTAL_NAME.equals(decidedByName);
+    }
+
     public Instant closedAt() {
       return Instant.parse(decidedAt != null ? decidedAt : createdAt);
     }
@@ -282,13 +322,15 @@ public class AccessRequests {
 
   /**
    * Approved and rejected requests, newest first: all of them ({@code decidedBy} null), or those a
-   * user decided here (never a governed one, decided in the console).
+   * user decided here: never a governed one, decided in the console, nor one the portal closed,
+   * whatever the user's login is.
    */
   public List<Request> decided(String decidedBy) {
     Predicate<Request> decided = r -> APPROVED.equals(r.status()) || REJECTED.equals(r.status());
     if (decidedBy == null) return store.where(decided, "status IN ('approved', 'rejected')");
-    return store.where(decided.and(r -> !r.governed() && decidedBy.equals(r.decidedBy())),
-        "status IN ('approved', 'rejected') AND governance_id IS NULL AND decided_by = ?", decidedBy);
+    return store.where(decided.and(r -> !r.governed() && !r.byPortal() && decidedBy.equals(r.decidedBy())),
+        "status IN ('approved', 'rejected') AND governance_id IS NULL AND decided_by = ? "
+            + "AND NOT (decided_by = ? AND decided_by_name IS NOT DISTINCT FROM ?)", decidedBy, PORTAL_KEY, PORTAL_NAME);
   }
 
   /** A page of a group's closed requests, the most recently closed first. */
@@ -339,6 +381,11 @@ public class AccessRequests {
   /** Closes a pending request (409 when it was decided or cancelled meanwhile); returns it closed. */
   public Request close(String id, String status, String by, String byName, String note) {
     return close(id, status, by, byName, note, null);
+  }
+
+  /** Closes a pending request as the portal itself: no user decided it ({@link #PORTAL_KEY}). */
+  public Request closeByPortal(String id, String status, String note) {
+    return close(id, status, PORTAL_KEY, PORTAL_NAME, note, null);
   }
 
   /** As above; {@code grantedUntil}: the end date an approval gives the membership (null: none). */
@@ -580,12 +627,26 @@ public class AccessRequests {
       if (refused[0] != null) throw refused[0];
     }
 
-    /** Drops closed requests past {@link #KEEP_FOR}, then the oldest closed ones beyond {@link #KEEP_CLOSED}. */
+    /**
+     * Drops closed requests past {@link #KEEP_FOR}; then the withdrawn ones beyond the newest few of
+     * their requester and of everyone; then the oldest other closed ones beyond {@link #KEEP_CLOSED}.
+     */
     private void prune(List<Request> list) {
       Instant cutoff = clock.instant().minus(KEEP_FOR);
       list.removeIf(r -> tooOld(r, cutoff));
-      List<Request> closed = list.stream().filter(r -> !r.pending()).sorted(Comparator.comparing(Request::closedAt)).toList();
-      for (int i = 0; i < closed.size() - KEEP_CLOSED; i++) list.remove(closed.get(i));
+      Set<String> drop = new HashSet<>();
+      java.util.Map<String, Integer> ofRequester = new java.util.HashMap<>();
+      int kept = 0;
+      // Newest first; of two closed in the same millisecond, the one stored later (the list is kept oldest first).
+      List<Request> withdrawn = new ArrayList<>(list.stream().filter(Request::withdrawn).toList());
+      java.util.Collections.reverse(withdrawn);
+      withdrawn.sort(Comparator.comparing(Request::closedAt).reversed());
+      for (Request r : withdrawn) {
+        if (ofRequester.merge(r.requester(), 1, Integer::sum) > keepWithdrawnEach || ++kept > keepWithdrawn) drop.add(r.id());
+      }
+      List<Request> closed = list.stream().filter(r -> !r.pending() && !r.withdrawn()).sorted(Comparator.comparing(Request::closedAt)).toList();
+      for (int i = 0; i < closed.size() - keepClosed; i++) drop.add(closed.get(i).id());
+      if (!drop.isEmpty()) list.removeIf(r -> drop.contains(r.id()));
     }
   }
 
@@ -973,11 +1034,21 @@ public class AccessRequests {
       jdbc.update("DELETE FROM dsp_access_request");
     }
 
-    /** Drops closed requests past {@link #KEEP_FOR}, then the oldest closed ones beyond {@link #KEEP_CLOSED}. */
+    /** A request its requester withdrew ({@link Request#withdrawn}). */
+    private static final String WITHDRAWN = "status = 'cancelled' AND decided_by IS NOT DISTINCT FROM requester";
+
+    /**
+     * Drops closed requests past {@link #KEEP_FOR}; then the withdrawn ones beyond the newest few of
+     * their requester and of everyone; then the oldest other closed ones beyond {@link #KEEP_CLOSED}.
+     */
     private void prune() {
       jdbc.update("DELETE FROM dsp_access_request WHERE status <> 'pending' AND decided_at < ?", Timestamp.from(clock.instant().minus(KEEP_FOR)));
+      jdbc.update("DELETE FROM dsp_access_request WHERE id IN (SELECT id FROM (SELECT id, "
+          + "row_number() OVER (PARTITION BY requester ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC) AS own, "
+          + "row_number() OVER (ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC) AS every "
+          + "FROM dsp_access_request WHERE " + WITHDRAWN + ") w WHERE own > ? OR every > ?)", keepWithdrawnEach, keepWithdrawn);
       jdbc.update("DELETE FROM dsp_access_request WHERE id IN (SELECT id FROM dsp_access_request WHERE status <> 'pending' "
-          + "ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC OFFSET ?)", KEEP_CLOSED);
+          + "AND NOT (" + WITHDRAWN + ") ORDER BY COALESCE(decided_at, created_at) DESC, seq DESC OFFSET ?)", keepClosed);
     }
   }
 }

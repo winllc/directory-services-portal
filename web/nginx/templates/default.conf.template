@@ -17,6 +17,35 @@ map $http_x_forwarded_proto $dsp_forwarded_proto {
     default $scheme;
 }
 
+# What the limits below count requests by: the client's address, and for an IPv6 address its /64
+# network. One subscriber commonly has a whole /64 (or more) to choose addresses from, so a limit
+# for each address would be no limit for them; the API counts the same way (P2-SEC-06). An IPv4
+# address, and anything not recognized here, counts as itself. The address is the one nginx
+# writes ($remote_addr: lower case, the longest run of zero groups as "::"); the cases below
+# cover every place the "::" can be, so two addresses share a key only in the same /64.
+map $remote_addr $dsp_client_network {
+    default $remote_addr;
+    # An IPv4 client written as an IPv6 address (::ffff:192.0.2.1) is one client, not a network.
+    "~^::ffff:([0-9a-f]{1,4}:[0-9a-f]{1,4}|[0-9.]+)$"  $remote_addr;
+    # nginx writes an address of ::/96 with its last 32 bits dotted (::0.1.0.0).
+    "~^::[0-9]+\.[0-9.]+$"                             "0:0:0:0::/64";
+    # Four groups written out: they are the network.
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}):"                                    "$dsp_net::/64";
+    # "::" after three groups: the fourth is 0.
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4})::"                                                 "$dsp_net:0::/64";
+    # "::" after two groups, after one, and at the start: it stands for every group the address
+    # does not write out, so what follows it says how many of the first four it covers.
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4})::(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                 "$dsp_net:0:$dsp_net4::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4})::([0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3})?$"                         "$dsp_net:0:0::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4})::(?<dsp_net3>[0-9a-f]{1,4}):(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"    "$dsp_net:0:$dsp_net3:$dsp_net4::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4})::(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                               "$dsp_net:0:0:$dsp_net4::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4})::([0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3})?$"                                       "$dsp_net:0:0:0::/64";
+    "~^::(?<dsp_net2>[0-9a-f]{1,4}):(?<dsp_net3>[0-9a-f]{1,4}):(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"  "0:$dsp_net2:$dsp_net3:$dsp_net4::/64";
+    "~^::(?<dsp_net3>[0-9a-f]{1,4}):(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                             "0:0:$dsp_net3:$dsp_net4::/64";
+    "~^::(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                                                        "0:0:0:$dsp_net4::/64";
+    "~^::([0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3})?$"                                                                "0:0:0:0::/64";
+}
+
 # Sign-in requests per client address (WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh): a flood
 # is refused here, before the API's own per-address limit (LOGIN_RATE_LIMIT_PER_MINUTE).
 ${DSP_SIGN_IN_ZONE}

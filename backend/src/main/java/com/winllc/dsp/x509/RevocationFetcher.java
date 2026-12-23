@@ -22,6 +22,15 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 import javax.net.ssl.SNIHostName;
 import javax.net.ssl.SSLParameters;
 import javax.net.ssl.SSLSocket;
@@ -59,6 +68,29 @@ class RevocationFetcher {
 
   private final Resolver resolver;
 
+  /**
+   * Closes a connection at its fetch's deadline, whatever it is doing then. The socket timeouts
+   * bound one connect and one read each; a peer that sends a byte of its TLS handshake every few
+   * seconds never trips them, and the handshake reads the socket itself, below any wrapper
+   * (P2-SEC-05). One thread serves every fetch; a cancelled watch is dropped from its queue.
+   */
+  private static final ScheduledThreadPoolExecutor WATCHDOG = watchdog();
+  /** Name lookups cannot be interrupted, so they run here and are waited for no longer than the deadline. */
+  private static final ExecutorService LOOKUPS = Executors.newFixedThreadPool(4, r -> daemon(r, "revocation-lookup"));
+  static final String OUT_OF_TIME = "The revocation check ran out of time";
+
+  private static ScheduledThreadPoolExecutor watchdog() {
+    ScheduledThreadPoolExecutor e = new ScheduledThreadPoolExecutor(1, r -> daemon(r, "revocation-deadline"));
+    e.setRemoveOnCancelPolicy(true);
+    return e;
+  }
+
+  private static Thread daemon(Runnable r, String name) {
+    Thread t = new Thread(r, name);
+    t.setDaemon(true);
+    return t;
+  }
+
   RevocationFetcher() {
     this(InetAddress::getAllByName);
   }
@@ -81,7 +113,7 @@ class RevocationFetcher {
   byte[] fetch(URI uri, byte[] body, String contentType, long maxBytes, Instant deadline, boolean loopbackAllowed) throws IOException {
     URI current = uri;
     for (int hop = 0; ; hop++) {
-      InetAddress address = checkTarget(current, loopbackAllowed);
+      InetAddress address = checkTarget(current, loopbackAllowed, deadline);
       Response r = exchange(current, address, body, contentType, maxBytes, deadline);
       if (r.status() >= 300 && r.status() < 400 && r.location() != null) {
         if (hop >= MAX_REDIRECTS) throw new IOException("Too many redirects from " + uri);
@@ -109,13 +141,18 @@ class RevocationFetcher {
    * to otherwise (the first of the host's, all of which were checked).
    */
   InetAddress checkTarget(URI uri, boolean loopbackAllowed) throws IOException {
+    return checkTarget(uri, loopbackAllowed, null);
+  }
+
+  /** As {@link #checkTarget(URI, boolean)}, waiting for the name lookup no longer than {@code deadline} (null: as long as it takes). */
+  InetAddress checkTarget(URI uri, boolean loopbackAllowed, Instant deadline) throws IOException {
     String scheme = uri.getScheme() == null ? "" : uri.getScheme().toLowerCase(Locale.ROOT);
     if (!scheme.equals("http") && !scheme.equals("https")) throw new IOException("Not fetched (only http and https): " + uri);
     String host = uri.getHost();
     if (host == null || host.isBlank()) throw new IOException("No host in " + uri);
     InetAddress[] addresses;
     try {
-      addresses = resolver.resolve(bare(host));
+      addresses = resolve(bare(host), deadline);
     } catch (UnknownHostException e) {
       throw new IOException("Unknown host " + host, e);
     }
@@ -128,6 +165,27 @@ class RevocationFetcher {
       }
     }
     return addresses[0];
+  }
+
+  /** The host's addresses; a name is looked up on another thread, which is waited for until {@code deadline} only. */
+  private InetAddress[] resolve(String host, Instant deadline) throws IOException {
+    // An address literal is parsed, not looked up.
+    if (deadline == null || host.indexOf(':') >= 0 || host.matches("[0-9.]+")) return resolver.resolve(host);
+    long left = Duration.between(Instant.now(), deadline).toMillis();
+    if (left <= 0) throw new SocketTimeoutException(OUT_OF_TIME);
+    Future<InetAddress[]> lookup = LOOKUPS.submit(() -> resolver.resolve(host));
+    try {
+      return lookup.get(left, TimeUnit.MILLISECONDS);
+    } catch (TimeoutException e) {
+      lookup.cancel(true);
+      throw new SocketTimeoutException(OUT_OF_TIME + " while the name " + host + " was looked up");
+    } catch (ExecutionException e) {
+      if (e.getCause() instanceof UnknownHostException unknown) throw unknown;
+      throw new IOException("Could not look up " + host, e.getCause());
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("interrupted");
+    }
   }
 
   static boolean blocked(InetAddress a) {
@@ -147,7 +205,20 @@ class RevocationFetcher {
     String host = bare(uri.getHost());
     int port = uri.getPort() > 0 ? uri.getPort() : https ? 443 : 80;
     Proxy proxy = proxyFor(uri);
+    long left = Duration.between(Instant.now(), deadline).toMillis();
+    if (left <= 0) throw new SocketTimeoutException(OUT_OF_TIME);
     Socket socket = new Socket();
+    // Connect, tunnel, handshake, request and answer together end at the deadline: the socket is
+    // closed under whichever of them is running then.
+    AtomicBoolean expired = new AtomicBoolean();
+    ScheduledFuture<?> watch = WATCHDOG.schedule(() -> {
+      expired.set(true);
+      try {
+        socket.close();
+      } catch (IOException ignored) {
+        // Closed.
+      }
+    }, left, TimeUnit.MILLISECONDS);
     try {
       InetSocketAddress target = proxy == null ? new InetSocketAddress(address, port) : (InetSocketAddress) proxy.address();
       if (target.isUnresolved()) target = new InetSocketAddress(target.getHostString(), target.getPort());
@@ -181,7 +252,14 @@ class RevocationFetcher {
       out.flush();
       InputStream in = new BufferedInputStream(new Deadlined(channel.getInputStream(), channel, deadline));
       return read(in, uri, maxBytes);
+    } catch (IOException e) {
+      if (!expired.get() || e instanceof SocketTimeoutException) throw e;
+      // "Socket closed" from the watch above: say what happened.
+      SocketTimeoutException late = new SocketTimeoutException(OUT_OF_TIME);
+      late.initCause(e);
+      throw late;
     } finally {
+      watch.cancel(false);
       try {
         socket.close();
       } catch (IOException ignored) {
@@ -326,7 +404,7 @@ class RevocationFetcher {
   /** {@code max} milliseconds, or what is left until {@code deadline} when less; refused once it has passed. */
   private static int timeout(int max, Instant deadline) throws SocketTimeoutException {
     long left = Duration.between(Instant.now(), deadline).toMillis();
-    if (left <= 0) throw new SocketTimeoutException("The revocation check ran out of time");
+    if (left <= 0) throw new SocketTimeoutException(OUT_OF_TIME);
     return (int) Math.min(max, left);
   }
 

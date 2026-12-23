@@ -229,10 +229,10 @@ package_native() {
       -e '/^    client_max_body_size 5m;$/a\    # Request headers up to 32 KB, as the API accepts (MAX_HTTP_REQUEST_HEADER_SIZE) and the\n    # container'"'"'s nginx does: a stock nginx refuses a longer Cookie header than 8 KB with 400.\n    # At server level, where it cannot collide with a line in the host'"'"'s nginx.conf.\n    large_client_header_buffers 4 32k;' \
       -e 's|\${DSP_REAL_IP}|# WEB_TRUSTED_PROXIES in portal.env: none (install.sh writes them here)|' \
       -e 's|(WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh)|(60 a minute, or WEB_SIGN_IN_LIMIT_PER_MINUTE in portal.env: install.sh writes it here)|' \
-      -e 's|^\${DSP_SIGN_IN_ZONE}$|limit_req_zone $binary_remote_addr zone=dsp_sign_in:10m rate=60r/m;|' \
+      -e 's|^\${DSP_SIGN_IN_ZONE}$|limit_req_zone $dsp_client_network zone=dsp_sign_in:10m rate=60r/m;|' \
       -e 's|\${DSP_SIGN_IN_LIMIT}|limit_req zone=dsp_sign_in burst=60 nodelay; limit_req_status 429;|' \
       -e 's|(WEB_SSO_LIMIT_PER_MINUTE, see entrypoint.sh)|(1200 a minute, or WEB_SSO_LIMIT_PER_MINUTE in portal.env: install.sh writes it here)|' \
-      -e 's|^\${DSP_SSO_ZONE}$|limit_req_zone $binary_remote_addr zone=dsp_sso:10m rate=1200r/m;|' \
+      -e 's|^\${DSP_SSO_ZONE}$|limit_req_zone $dsp_client_network zone=dsp_sso:10m rate=1200r/m;|' \
       -e 's|\${DSP_SSO_LIMIT}|limit_req zone=dsp_sso burst=1200 nodelay; limit_req_status 429;|' \
       -e 's|CSP is only reported with ENS_CSP_REPORT_ONLY=true (see entrypoint.sh)|CSP is only reported with ENS_CSP_REPORT_ONLY=true in portal.env (install.sh then writes the Report-Only header name)|' \
       -e '/X509_EDGE_TERMINATION, see entrypoint.sh/d' \
@@ -240,8 +240,8 @@ package_native() {
   if grep -q '\${' "$dir/nginx/directory-services-portal.conf"; then die "Unreplaced template variable in the nginx site"; fi
   # install.sh rewrites these lines from portal.env: they must be there, spelt as it expects.
   for line in '    client_max_body_size 5m;' '    large_client_header_buffers 4 32k;' \
-      'limit_req_zone $binary_remote_addr zone=dsp_sign_in:10m rate=60r/m;' \
-      'limit_req_zone $binary_remote_addr zone=dsp_sso:10m rate=1200r/m;'; do
+      'limit_req_zone $dsp_client_network zone=dsp_sign_in:10m rate=60r/m;' \
+      'limit_req_zone $dsp_client_network zone=dsp_sso:10m rate=1200r/m;'; do
     grep -qxF -- "$line" "$dir/nginx/directory-services-portal.conf" || die "The nginx site lacks the line: $line"
   done
   grep -q 'limit_req zone=dsp_sign_in burst=60 nodelay; limit_req_status 429;' "$dir/nginx/directory-services-portal.conf" \

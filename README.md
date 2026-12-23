@@ -930,8 +930,11 @@ seconds after its check ends, so a hung directory never holds the probe past its
     editable for them, in the directory or on their own profile); others get just the labels of
     the values they are shown.
   - A password attribute (`userPassword`, `unicodePwd`, … by any name, option or OID) can't be a
-    value, label, sort, search or second-line attribute, nor in a template; the same goes for a
-    directory's list, search and title attributes.
+    value, label, sort, search or second-line attribute, nor in a template or the drop-down's
+    filter; the same goes for a directory's list, search and title attributes and its filters
+    (the directory's own, and the two of its group access). A filter that matches on every
+    attribute (`(:caseExactMatch:=x)`) is refused for the same reason: which entries it finds
+    would answer questions about the values.
 - Each field can also be required, read-only or self-service. You can add a format
   (email/phone/url/number/DN), a regex pattern, a max length, a placeholder, help text and a
   section. A live preview shows the result. The browser checks a pattern as values are typed
@@ -1174,7 +1177,9 @@ seconds after its check ends, so a hung directory never holds the probe past its
   with a deleted group are `group.access-rejected` with the same `via`.
 - Requests are kept in `group-access-requests.json` in the data directory, or in the shared
   database's `dsp_access_request` table (Flyway V15; one row per request) when one is configured.
-  Closed requests are kept for a year (at most 5,000); the audit trail keeps them for good. End
+  Closed requests are kept for a year (at most 5,000; requests their requester withdrew are
+  counted apart, the newest 20 of each requester and 1,000 in all, so withdrawing cannot push
+  decisions out of the history); the audit trail keeps them for good. End
   dates are kept in `group-membership-expiries.json`, or in the shared database's
   `dsp_group_membership_expiry` table (Flyway V13). A file found at the first start with the
   database is imported once and renamed `*.json.imported`.
@@ -1493,7 +1498,8 @@ curl -H "Authorization: Bearer $DSP_TOKEN" "https://portal.example.com/api/v1/di
   own; over it, 429 with `Retry-After`. The count is kept in each API replica's memory, so with
   several replicas a token can make up to the limit on each. An address that presents more than
   `API_FAILED_TOKEN_LIMIT_PER_MINUTE` (30) unknown, expired or revoked tokens a minute gets 429
-  instead of 401 for further bad ones. Only failures count, and a request with a valid token is
+  instead of 401 for further bad ones (an IPv6 client counts by its /64 network; the refusals
+  are recorded as `access.denied` with the reason `rate_limited`, folded per network and minute). Only failures count, and a request with a valid token is
   never refused by it; the address is the client's as the web tier forwards it (the same one
   sign-in throttling uses), so integrations behind one proxy don't lock each other out. That needs
   `SERVER_FORWARD_HEADERS_STRATEGY=framework` behind a proxy that overwrites `X-Forwarded-For`
@@ -1622,8 +1628,11 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   directory's form, never passwords. CSV: a `dn` column, then one column per field; several
   values in one cell separated by `|` (`\|` and `\\` inside a value). Cells a spreadsheet would
   run as a formula (`=`, `+`, `-` or `@` first, also after leading spaces, tabs or line breaks, or a
-  tab or CR first) get a leading `'`, which an import removes again. An apostrophe is removed only
-  before such text, so a value that really starts with `'=` comes back without its apostrophe. Audited as
+  tab or CR first) get a leading `'`, which an import removes again. So does such text after a
+  `;`, a tab or a line break inside a value: a spreadsheet whose list separator is the semicolon,
+  or one that takes the file for tab-separated, starts a cell there. An apostrophe is removed only
+  before such text, and what the portal exported imports unchanged; in a file from elsewhere, a
+  value that really starts with `'=` is read without its apostrophe. Audited as
   `data.exported`. A group's page exports its members (CSV or LDIF). Both downloads are `POST`
   requests with the `X-DSP-Request` header (`/api/directories/{id}/export` and
   `/api/directories/{id}/members/export`, parameters in the query string), so a link, image or
@@ -2403,8 +2412,8 @@ responses for anyone who reaches it directly:
 | `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works. With `framework`, the API believes `Forwarded` and `X-Forwarded-*` (the client's address, scheme and host) only from a request that carries the proxy secret (`X-DSP-Proxy-Secret`, the value of `X509_PROXY_SECRET_FILE` or `X509_PROXY_SECRET`, which the web tier sends with every request) or comes from an address in `API_TRUSTED_PROXIES`. From anyone else they are removed, the request counts as coming from the address it came from, and the API log says so (once in 10 minutes per address). With neither a secret nor a list set, they are believed from anyone who reaches the API port, as in earlier releases; the API warns when it starts. A secret file that is named but empty or unreadable is not "no secret": until it can be read the headers are believed only from `API_TRUSTED_PROXIES`. A range in that list matches addresses of its own family only (an IPv6 range never an IPv4 peer) |
 | `API_TRUSTED_PROXIES` | | addresses or CIDR ranges, separated by `;`, of proxies of your own in front of the API, other than the portal's web tier, whose `X-Forwarded-*` the API believes: for a proxy that cannot send the proxy secret. Normally empty. The API does not start with an entry that is not an address or a range. Helm: `api.trustedProxies` |
 | `WEB_TRUSTED_PROXIES` | | web tier (and the API, which only warns without it): addresses or CIDRs, comma-separated, of proxies in front of the web tier (an ingress controller's pod CIDR, a load balancer, a TLS proxy on the Docker host as the web container sees it) whose `X-Forwarded-For` names the client. nginx then takes the client's address from it (`set_real_ip_from`, `real_ip_recursive`) and forwards that to the API. Unset, everyone behind such a proxy has its address, for the per-address limits and the audit trail alike. List only proxies; `0.0.0.0/0` is refused. Helm: `web.trustedProxies`; native package: in `portal.env`, then run `install.sh` again |
-| `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |
-| `WEB_SSO_LIMIT_PER_MINUTE` | `1200` | web tier: single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it the browser is sent back to the login page (`sso_error=busy`) without reaching the API. `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` (a sign-on is a start and a return, which the API counts apart), so the API, which audits refusals, normally answers first. Helm: `web.ssoLimitPerMinute`; the native package's nginx site has 1200 written in |
+| `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. An IPv6 client counts by its /64 network, as in the API, so one subscriber's choice of addresses is one client. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |
+| `WEB_SSO_LIMIT_PER_MINUTE` | `1200` | web tier: single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`; an IPv6 client by its /64 network); over it the browser is sent back to the login page (`sso_error=busy`) without reaching the API. `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` (a sign-on is a start and a return, which the API counts apart), so the API, which audits refusals, normally answers first. Helm: `web.ssoLimitPerMinute`; the native package's nginx site has 1200 written in |
 
 The session cookie is `HttpOnly` and `SameSite=Strict` (stricter than the baseline's `Lax`; the
 browser only ever reaches the API through the same origin).
@@ -2472,7 +2481,13 @@ either signature or both:
   and every state-changing request must carry the `X-DSP-Request` header (CSRF defence).
   `/api/admin/**` requires `ROLE_ADMIN`, read again from the directory every
   `GROUP_REFRESH_INTERVAL`. Failed logins are throttled (`LOGIN_MAX_FAILURES`), and sessions time
-  out (see [Sessions](#sessions)).
+  out (see [Sessions](#sessions)). A sign-in the directory refuses for any reason (a wrong
+  password, a locked or inactivated account, a password that must be changed) gets the same 401
+  and counts as a failure; the directory's answer is in the `auth.login` event
+  (`details.directoryAnswer`), not in the response. When the directory can't be asked at all, the
+  answer is 503 (`directory_unavailable`), nothing is counted, and no host name or other detail
+  of the directory is in it; an error of the directory for someone not signed in is likewise
+  answered with a fixed sentence and logged in full.
 - Sessions are held in server memory, or with `DSP_DATABASE_URL` in the shared database (Spring
   Session JDBC; see [High availability](#high-availability-several-api-instances)). Run a single
   instance without the database.

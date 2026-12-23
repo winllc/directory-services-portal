@@ -53,7 +53,7 @@ public class AdminDirectoryController {
     Directories.Directory dir = directories.require(body.directory());
     // Password attributes are never returned or searched on, here either (by name, alias or OID).
     SchemaIndex index = schema.mergedIndex(dir.id());
-    if (filterAttributes(filter).stream().anyMatch(a -> a == null || EntryService.isHidden(a, index))) {
+    if (EntryService.hiddenIn(body.filter(), index) != null) {
       throw ApiException.badRequest("The filter uses an attribute that can't be searched on", Map.of("filter", "Password attributes can't be used here"));
     }
     List<String> wanted = body.attributes() == null ? List.of() : body.attributes().stream().filter(a -> !EntryService.isHidden(a, index)).toList();
@@ -62,19 +62,6 @@ public class AdminDirectoryController {
     LdapDirectory.Result r = dir.ldap().search(body.baseDn(), scope, filter, 25, requested);
     List<DirectoryEntry> entries = r.entries().stream().map(e -> EntryService.withoutHidden(e, index)).toList();
     return new LdapDirectory.Result(entries, r.truncated());
-  }
-
-  /** Attribute names a filter tests; null for an extensible match without one (it tests every attribute). */
-  private static List<String> filterAttributes(Filter f) {
-    List<String> out = new java.util.ArrayList<>();
-    switch (f.getFilterType()) {
-      case Filter.FILTER_TYPE_AND, Filter.FILTER_TYPE_OR -> {
-        for (Filter c : f.getComponents()) out.addAll(filterAttributes(c));
-      }
-      case Filter.FILTER_TYPE_NOT -> out.addAll(filterAttributes(f.getNOTComponent()));
-      default -> out.add(f.getAttributeName());
-    }
-    return out;
   }
 
   public record Child(String dn, String name, List<String> objectClasses) {}

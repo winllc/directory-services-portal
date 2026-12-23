@@ -21,9 +21,11 @@ import org.springframework.stereotype.Component;
  * <ul>
  *   <li>{@link #acquire}: per API token, in each API replica's memory: with several replicas behind
  *       a load balancer, a token can make up to its limit on each of them.
- *   <li>{@link #acquireShared}: per client address, for failed token attempts ({@code bad-token:}
- *       keys), single sign-on starts ({@code sso-start:} keys) and returns from the provider
- *       ({@code sso-return:} keys). With the shared database the
+ *   <li>{@link #acquireShared}: per client, for sign-in attempts, failed token attempts
+ *       ({@code bad-token:} keys), single sign-on starts ({@code sso-start:} keys) and returns from
+ *       the provider ({@code sso-return:} keys). Called from one place,
+ *       {@link com.winllc.dsp.service.SignInLimiter#admit(jakarta.servlet.http.HttpServletRequest, String, int,
+ *       java.util.function.Consumer)}, which builds the key and audits the refusal. With the shared database the
  *       buckets are in {@code dsp_rate_limit}, so the limit holds across replicas; alone (or while
  *       the database can't be reached) in memory. A key the database refuses is then refused in
  *       this replica's memory until its bucket has a token again, without asking the database:
@@ -38,6 +40,15 @@ public class ApiRateLimiter {
   static final int MAX_KEY = 200;
   /** Most keys refused in memory at once; past it, refusals are asked of the database again. */
   static final int MAX_REFUSED = 100_000;
+  /**
+   * Most buckets kept in memory at once. Keys come from clients (an address, or the /64 of one), so
+   * their number is the sender's choice; past this, new keys share one bucket per limit until the
+   * sweep has dropped idle ones, instead of the map growing with every new address (P2-SEC-06).
+   */
+  static final int MAX_BUCKETS = 100_000;
+  private static final String OVERFLOW = "(others):";
+  /** {@link #MAX_BUCKETS}; lower in tests. */
+  int maxBuckets = MAX_BUCKETS;
 
   /**
    * Takes one from a key's bucket in one statement: the refill since the last use (by the
@@ -94,10 +105,20 @@ public class ApiRateLimiter {
    * before the next request will be.
    */
   public long acquire(String tokenId, int limit) {
+    return take(tokenId, limit, false);
+  }
+
+  /**
+   * {@code ofClient}: the key was chosen by whoever sent the request, so it is subject to
+   * {@link #MAX_BUCKETS}. Tokens are not: there are as many as administrators created, and one must
+   * never share a bucket with strangers.
+   */
+  private long take(String id, int limit, boolean ofClient) {
     int perMinute = Math.max(1, limit);
     long now = nanos.getAsLong();
     long[] wait = {0};
-    buckets.compute(tokenId, (k, b) -> {
+    String key = ofClient && buckets.size() >= maxBuckets && !buckets.containsKey(id) ? OVERFLOW + perMinute : id;
+    buckets.compute(key, (k, b) -> {
       if (b == null || b.limit != perMinute) b = new Bucket(perMinute, now);
       b.tokens = Math.min(perMinute, b.tokens + (now - b.at) * (double) perMinute / MINUTE_NANOS);
       b.at = now;
@@ -119,7 +140,7 @@ public class ApiRateLimiter {
    * minute.
    */
   public long acquireShared(String key, int limit) {
-    if (jdbc == null) return acquire(key, limit);
+    if (jdbc == null) return take(key, limit, true);
     int perMinute = Math.max(1, limit);
     String bucket = key.length() > MAX_KEY ? key.substring(0, MAX_KEY) : key;
     long now = nanos.getAsLong();
@@ -141,12 +162,22 @@ public class ApiRateLimiter {
         log.warn("Could not count {} in the shared database ({}): counting in this replica's memory meanwhile",
             LogSafe.of(bucket.substring(0, Math.max(0, bucket.indexOf(':')))), LogSafe.of(e.getMessage()));
       }
-      return acquire(key, limit);
+      return take(key, limit, true);
     }
   }
 
   public void forget(String tokenId) {
     buckets.remove(tokenId);
+  }
+
+  /** Buckets in memory (tests). */
+  int bucketCount() {
+    return buckets.size();
+  }
+
+  /** Whether a key has a bucket in memory (tests). */
+  boolean hasBucket(String key) {
+    return buckets.containsKey(key);
   }
 
   /** Drops buckets that have been full (idle) for a while, here and in the shared database. */

@@ -497,7 +497,7 @@ jobs:
           shellcheck --version
           shellcheck -x --source-path=SCRIPTDIR deploy/package/docker/*.sh
           shellcheck -S warning scripts/package.sh deploy/package/native/install.sh \
-            scripts/test-native-install.sh scripts/test-package-backup.sh
+            scripts/test-native-install.sh scripts/test-package-backup.sh scripts/test-nginx-client-network.sh
 
       - name: Install podman-compose
         run: |
@@ -687,6 +687,12 @@ jobs:
           echo '<!doctype html><title>stand-in</title>' > web/dist/index.html
           scripts/package.sh --target native --skip-build --version 0.0.0-ci --output "$RUNNER_TEMP/native" --keep
           sudo env "PATH=$PATH" scripts/test-native-install.sh "$RUNNER_TEMP/native/directory-services-portal-0.0.0-ci-native"
+
+      - name: The web tier's limits count an IPv6 client by its /64 network
+        # A real nginx (installed by the step above) with the map of each template: the key of
+        # some 20,000 client addresses compared with their networks, and a limit keyed that way
+        # shared by a /64 and by nothing else (P2-SEC-07).
+        run: scripts/test-nginx-client-network.sh
 
   demo-directory:
     # The demo OpenLDAP image (docker compose up --build, and package.sh --with-openldap). No

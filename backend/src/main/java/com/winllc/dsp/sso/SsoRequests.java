@@ -1,8 +1,8 @@
 package com.winllc.dsp.sso;
 
 import com.winllc.dsp.config.EnsProperties;
+import com.winllc.dsp.config.RequestClient;
 import com.winllc.dsp.service.ConsentService;
-import com.winllc.dsp.service.SignInLimiter;
 import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
@@ -107,7 +107,7 @@ public class SsoRequests {
     byte[] bytes = new byte[32];
     RANDOM.nextBytes(bytes);
     String handle = Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
-    store.put(handle, SignInLimiter.clientKey(request.getRemoteAddr()), new Pending(value, !consent.required(request)), LIFETIME);
+    store.put(handle, RequestClient.limitKey(request), new Pending(value, !consent.required(request)), LIFETIME);
     boolean secure = request.isSecure() || ens.getCookie().isSecure();
     // SameSite=None is only accepted on a Secure cookie; without TLS, fall back to Lax (SAML then needs HTTPS).
     String site = "None".equals(sameSite) && !secure ? "Lax" : sameSite;

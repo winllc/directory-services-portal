@@ -132,6 +132,20 @@ public class EntryService {
     return isHidden(index.primaryAttributeName(semi > 0 ? attribute.substring(0, semi) : attribute));
   }
 
+  /**
+   * The first thing in a filter that would test password values: a hidden attribute (by name, alias
+   * or OID with {@code index}; by name alone without one), or {@link com.winllc.dsp.ldap.Filters#EVERY_ATTRIBUTE}
+   * for a match on every attribute. Null when there is none. A search with such a filter is an
+   * oracle on the values even when they are never returned (ENT-14), so every filter that is stored
+   * or run for a user is asked this (P2-ENT-09).
+   */
+  public static String hiddenIn(String filter, SchemaIndex index) {
+    for (String a : com.winllc.dsp.ldap.Filters.attributes(filter)) {
+      if (com.winllc.dsp.ldap.Filters.EVERY_ATTRIBUTE.equals(a) || (index != null ? isHidden(a, index) : isHidden(a))) return a;
+    }
+    return null;
+  }
+
   /** The entry without its hidden attributes (see {@link #isHidden(String, SchemaIndex)}). */
   public static DirectoryEntry withoutHidden(DirectoryEntry e, SchemaIndex index) {
     if (e.attributes().keySet().stream().noneMatch(k -> isHidden(k, index))) return e;
