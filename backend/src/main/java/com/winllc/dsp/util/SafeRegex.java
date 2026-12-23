@@ -76,12 +76,6 @@ public final class SafeRegex {
     }
   }
 
-  /**
-   * A lookbehind as Java reads one, also with the comments flag, where white space and comments may
-   * stand before the {@code ?} and after the {@code <}.
-   */
-  private static final Pattern LOOKBEHIND = Pattern.compile("\\?<(?:\\s|#[^\\n\\r\\u0085\\u2028\\u2029]*)*[=!]");
-
   private final Pattern pattern;
 
   private SafeRegex(Pattern pattern) {
@@ -162,8 +156,44 @@ public final class SafeRegex {
 
   private static String notRun(String regex, IllegalArgumentException refused) {
     if (refused instanceof RegexCheck.Unstoppable) return refused.getMessage();
-    if (LOOKBEHIND.matcher(regex).find()) return "it has a lookbehind and can't be checked (" + refused.getMessage() + ")";
+    if (hasLookbehind(regex)) return "it has a lookbehind and can't be checked (" + refused.getMessage() + ")";
     return null;
+  }
+
+  /**
+   * Whether the pattern has a lookbehind as Java may read one: {@code ?<} and then {@code =} or
+   * {@code !}, with the comments flag also after white space and comments. A comment ends at any
+   * line terminator, or with the UNIX_LINES flag only at a line feed; which of the two holds at a
+   * place can't be told without reading the pattern as Java does, so both readings count, and so
+   * does white space without the comments flag (more is taken for a lookbehind, never less).
+   *
+   * <p>One pass from the end, in a time that grows with the length. The regular expression that
+   * was here took minutes on a stored pattern with a long run of {@code #} after {@code ?<}, ended
+   * in a StackOverflowError on a long run of short comments, and overlooked a lookbehind behind a
+   * comment that only UNIX_LINES carries past a line separator (P2-SEC-08).
+   */
+  static boolean hasLookbehind(String regex) {
+    return hasLookbehind(regex, false) || hasLookbehind(regex, true);
+  }
+
+  private static boolean hasLookbehind(String s, boolean unixLines) {
+    // For a place: read from it past white space and comments, the next character is = or !.
+    boolean next = false; // the place after this one
+    boolean next2 = false; // the place after that
+    boolean lineEnd = false; // the next line terminator, where a comment that starts here ends
+    for (int i = s.length() - 1; i >= 0; i--) {
+      char c = s.charAt(i);
+      if (c == '?' && next2 && s.charAt(i + 1) == '<') return true;
+      boolean here;
+      if (c == '=' || c == '!') here = true;
+      else if (c == '#') here = lineEnd;
+      else if (c == ' ' || (c >= '\t' && c <= '\r')) here = next;
+      else here = false;
+      if (c == '\n' || (!unixLines && (c == '\r' || c == '\u0085' || c == '\u2028' || c == '\u2029'))) lineEnd = here;
+      next2 = next;
+      next = here;
+    }
+    return false;
   }
 
   private static SafeRegex build(String source, boolean anchored, boolean ignoreCase) {

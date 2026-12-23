@@ -251,6 +251,76 @@ class SafeRegexTest {
   }
 
   /**
+   * P2-SEC-08: the test for "a stored pattern the checks can't read has a lookbehind" overlooked
+   * one behind a comment that the UNIX_LINES flag carries past a line separator, so that pattern
+   * was run as written. Whatever stands between {@code ?<} and the {@code =}: when Java reads a
+   * lookbehind, the pattern is not run.
+   */
+  @Test
+  void aLookbehindBehindWhiteSpaceAndCommentsIsFoundAsJavaReadsIt() {
+    for (String p : List.of("(?xd)(?<#c\u2028\n=a)b", "(?xd)(?<#c\r\n=a)b", "(?xd)(?<#\u0085#\u2029\n \t!a)b", "(?x)(?<#c\r=a)b",
+        "(?x)(?<#c\r\n#\n=a)b", "(?x)(?< # c\n =a)b", "(?x)(?<\u000B\f#\n#\n=a)b")) {
+      assertThat(Pattern.compile(p).matcher("ab").find()).as(p).isEqualTo(p.contains("=a"));
+      assertThat(SafeRegex.storedProblem(p)).as(p).contains("has a lookbehind and can't be checked");
+      assertThatThrownBy(() -> SafeRegex.compileStored(p, false, false)).as(p).isInstanceOf(SafeRegex.NotRunException.class);
+    }
+    // Every filling of up to five characters, in both line modes: Java's own reading decides.
+    char[] fill = {' ', '\t', '\n', '\r', '\u000B', '\u0085', '\u2028', '#', 'c', '='};
+    int lookbehinds = 0;
+    for (String flags : List.of("(?x)", "(?xd)", "(?dx)")) {
+      for (int length = 0; length <= 5; length++) {
+        int[] at = new int[length];
+        do {
+          StringBuilder between = new StringBuilder();
+          for (int i : at) between.append(fill[i]);
+          String p = flags + "(?<" + between + "=a)b";
+          boolean lookbehind;
+          try {
+            Pattern java = Pattern.compile(p);
+            lookbehind = java.matcher("ab").find() && !java.matcher("b").find();
+          } catch (java.util.regex.PatternSyntaxException invalid) {
+            lookbehind = false;
+          }
+          if (lookbehind) {
+            lookbehinds++;
+            if (SafeRegex.storedProblem(p) == null) throw new AssertionError("Overlooked: " + p.replace("\n", "\\n").replace("\r", "\\r"));
+          }
+        } while (nextFilling(at, fill.length));
+      }
+    }
+    assertThat(lookbehinds).isGreaterThan(1_000);
+    // Without a lookbehind, as before: used as written.
+    for (String p : List.of("(?x) a?<b # =c", "(?x)(?<n> # =\n a)", "a?<b")) {
+      assertThat(SafeRegex.storedProblem(p)).as(p).isNull();
+    }
+    // More is taken for a lookbehind, never less: the text of a comment counts too.
+    assertThat(SafeRegex.storedProblem("(?x)a # ?<=\n")).contains("can't be checked");
+  }
+
+  private static boolean nextFilling(int[] at, int base) {
+    for (int i = at.length - 1; i >= 0; i--) {
+      if (++at[i] < base) return true;
+      at[i] = 0;
+    }
+    return false;
+  }
+
+  /**
+   * P2-SEC-08: on a long stored pattern the same test took minutes (a run of {@code #} after
+   * {@code ?<}: 133 s for 100,000 of them) or ended in a StackOverflowError (2,000 short comments).
+   */
+  @Test
+  void aLongStoredPatternIsReadForALookbehindInLinearTime() {
+    List<String> long_ = List.of("a?<" + "#".repeat(100_000), "(?x)a?<" + "#\n".repeat(50_000), "a" + "?<#".repeat(40_000),
+        "(?x)a?<" + " #\r".repeat(40_000) + "b");
+    assertTimeoutPreemptively(Duration.ofSeconds(5), () -> {
+      for (String p : long_) assertThat(SafeRegex.storedProblem(p)).isNull();
+      assertThat(SafeRegex.hasLookbehind("(?<" + " #\n".repeat(40_000) + "=a)b")).isTrue();
+      assertThat(SafeRegex.hasLookbehind("(?<" + " #\n".repeat(40_000) + "a)b")).isFalse();
+    });
+  }
+
+  /**
    * P2-SEC-01: a stored pattern the checks refuse was run as written. One whose lookbehind no budget
    * stops is not run at all, and neither is one the checks can't read that has a lookbehind.
    */
