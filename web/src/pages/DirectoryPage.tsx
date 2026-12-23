@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Download, Plus, Search, SearchX, Upload } from 'lucide-react';
 import type { DirectoryEntry, FormDefinition, FormField, OptionItem } from '@dsp/shared';
@@ -71,12 +71,21 @@ function DirectoryView({ slug }: { slug: string }) {
   const form = def.data?.form;
 
   const pushed = useRef(debounced);
+  // The router gives a new setParams whenever the URL changes. The effect below reads the latest
+  // one from here and runs only when the debounced text changes (P2-FEP-07). It used to run on
+  // every change of the URL as well; within 300 ms of a navigation that changed the search, the
+  // debounced text was still the old one and was written back: a "Next" clicked right after a
+  // sidebar link was lost, and a quick Back and Forward ended on the wrong one.
+  const latestSetParams = useRef(setParams);
+  useLayoutEffect(() => {
+    latestSetParams.current = setParams;
+  });
   useEffect(() => {
     // Push the debounced search box value into the URL (only when the user typed): opening the
     // page navigates nowhere, so the page keeps its navigation state (e.g. that signing in led here).
     if (pushed.current === debounced) return;
     pushed.current = debounced;
-    setParams(
+    latestSetParams.current(
       (prev) => {
         if ((prev.get('q') ?? '') === debounced) return prev;
         const next = new URLSearchParams(prev);
@@ -87,7 +96,7 @@ function DirectoryView({ slug }: { slug: string }) {
       },
       { replace: true },
     );
-  }, [debounced, setParams]);
+  }, [debounced]);
 
   useEffect(() => {
     // The URL's search changed by navigation (a sidebar link, Back), not by typing: the box follows
