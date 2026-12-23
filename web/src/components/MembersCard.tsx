@@ -74,10 +74,16 @@ export function MembersCard({
       <Modal
         open={open}
         onClose={close}
+        // P2-FEC-09: not closed while the change is applied. Closing let go of the running change,
+        // so neither "added, removed" nor the server's refusal was shown, and the lines stayed in
+        // the boxes as if nothing had been sent.
+        dismissible={!change.isPending}
         title={`Change ${field.label.toLowerCase()}`}
         footer={
           <>
-            <Button onClick={close}>Cancel</Button>
+            <Button onClick={close} disabled={change.isPending}>
+              Cancel
+            </Button>
             <Button
               variant="primary"
               loading={change.isPending}

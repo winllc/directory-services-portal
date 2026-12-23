@@ -129,10 +129,15 @@ export function RequestAccessDialog({
     <Modal
       open={open}
       onClose={close}
+      // P2-FEC-09: not closed while the request is sent. Closing let go of the running request, so
+      // neither its confirmation nor the server's refusal was shown.
+      dismissible={!request.isPending}
       title={`Ask to join ${group.name}`}
       footer={
         <>
-          <Button onClick={close}>Cancel</Button>
+          <Button onClick={close} disabled={request.isPending}>
+            Cancel
+          </Button>
           <Button variant="primary" loading={request.isPending} disabled={requireReason && !reason.trim()} onClick={submit}>
             Send request
           </Button>
@@ -189,10 +194,14 @@ export function DecisionDialog({ request, approve, onClose }: { request: AccessR
     <Modal
       open
       onClose={close}
+      // Not closed while the decision is sent: its outcome would not be shown (P2-FEC-09).
+      dismissible={!decide.isPending}
       title={approve ? `Add ${who} to ${request.groupName}?` : `Reject ${who}'s request?`}
       footer={
         <>
-          <Button onClick={close}>Cancel</Button>
+          <Button onClick={close} disabled={decide.isPending}>
+            Cancel
+          </Button>
           <Button
             variant={approve ? 'primary' : 'danger'}
             loading={decide.isPending}
@@ -263,6 +272,8 @@ export function BulkDecisionDialog({ requests, approve, onClose }: { requests: A
     <Modal
       open
       onClose={onClose}
+      // Not closed while the decisions are made: the list of what was and was not decided would be lost (P2-FEC-09).
+      dismissible={!decideMany.isPending}
       title={result ? (approve ? 'Requests approved' : 'Requests rejected') : approve ? `Approve ${n} requests?` : `Reject ${n} requests?`}
       footer={
         result ? (
@@ -271,7 +282,9 @@ export function BulkDecisionDialog({ requests, approve, onClose }: { requests: A
           </Button>
         ) : (
           <>
-            <Button onClick={onClose}>Cancel</Button>
+            <Button onClick={onClose} disabled={decideMany.isPending}>
+              Cancel
+            </Button>
             <Button
               variant={approve ? 'primary' : 'danger'}
               loading={decideMany.isPending}
