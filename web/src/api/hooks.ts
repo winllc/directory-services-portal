@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef } from 'react';
-import { useMutation, useQueries, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
+import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type {
   AnalysisDefinition,
   AnalysisInput,
@@ -184,8 +184,9 @@ export interface EntryQuery {
 export const useEntries = (id: string | undefined, params: EntryQuery) =>
   useQuery({
     queryKey: keys.entries(id ?? '', params),
-    queryFn: () =>
-      api.get<EntryListResponse>(`/api/directories/${encodeURIComponent(id!)}/entries${qs({ ...params })}`),
+    // The signal ends a list request the page has moved on from (another sort, page or search).
+    queryFn: ({ signal }) =>
+      api.get<EntryListResponse>(`/api/directories/${encodeURIComponent(id!)}/entries${qs({ ...params })}`, { signal }),
     placeholderData: (prev) => prev,
     enabled: !!id,
   });
@@ -229,7 +230,8 @@ export const useOptionSearch = (definitionId: string, fieldId: string, q: string
   const source = useContext(OptionsSourceContext);
   return useQuery({
     queryKey: [...optionsKey(source, definitionId, fieldId), 'q', q],
-    queryFn: () => api.get<OptionPage>(`${optionsUrl(source, definitionId, fieldId)}${qs({ q })}`),
+    // Each keystroke group is a request: the ones typed past are ended (P2-FEC-07).
+    queryFn: ({ signal }) => api.get<OptionPage>(`${optionsUrl(source, definitionId, fieldId)}${qs({ q })}`, { signal }),
     enabled,
     staleTime: 30_000,
     placeholderData: (prev) => prev,
@@ -531,13 +533,42 @@ export interface AuditQuery extends AuditFilters {
   beforeSeq?: number;
 }
 
+/**
+ * This tab's id for the audit page's searches (P2-FEP-04): the server lets a newer search with the
+ * same id replace the one before, which then stops reading and frees its place. Two tabs have two
+ * ids, so they don't replace each other's searches.
+ */
+const AUDIT_SEARCH_SCOPE = (() => {
+  try {
+    return crypto.randomUUID().replace(/-/g, '');
+  } catch {
+    return `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  }
+})();
+
+const AUDIT_BUSY_RETRIES = 2;
+/** The wait before the first retry of a busy audit search (the second waits twice as long); tests shorten it. */
+export const auditBusyDelay = { ms: 1_500 };
+
+/** "Other audit searches are running": worth asking again shortly, unlike other 4xx answers. */
+export const auditBusy = (err: unknown) => err instanceof ApiError && err.status === 429 && err.code === 'busy';
+
 export const useAudit = (params: AuditQuery) =>
   useQuery({
     queryKey: keys.audit(params),
     // The page needs only to know there are more pages, so the server may stop counting a few
     // pages ahead instead of reading the whole history for an exact total (AUD-02).
-    queryFn: () => api.get<AuditPage>(`/api/admin/audit${qs({ ...params, exactTotal: 'false' })}`),
+    // A search the page has moved on from is ended here (signal) and on the server (the scope).
+    queryFn: ({ signal }) =>
+      api.get<AuditPage>(`/api/admin/audit${qs({ ...params, exactTotal: 'false' })}`, {
+        signal,
+        headers: { 'X-DSP-Search-Scope': AUDIT_SEARCH_SCOPE },
+      }),
     placeholderData: (prev) => prev,
+    // Both search places taken (another administrator, an export): asked again twice, 1.5 s and
+    // 3 s later, before the page shows the refusal (4xx answers are otherwise never retried).
+    retry: (count, err) => (auditBusy(err) ? count < AUDIT_BUSY_RETRIES : !(err instanceof ApiError && err.status >= 400 && err.status < 500) && count < 2),
+    retryDelay: (count, err) => (auditBusy(err) ? auditBusyDelay.ms * (count + 1) : Math.min(1_000 * 2 ** count, 30_000)),
   });
 
 export const useAuditActions = () =>
@@ -667,16 +698,55 @@ export function useJobMutations() {
  * once more. For the pages with a Refresh button and a bounded number of keys (not the explorer's
  * ad-hoc requests). A pending answer is never kept: the page asks again and joins the job, or
  * starts over if the job is gone.
+ *
+ * <p>With {@code cancelAbandoned}, a job the page started and no longer waits for is cancelled
+ * (P2-FEC-07). For ad-hoc requests (the explorer, the chart dialog), where each change is a new job
+ * and the old one would otherwise scan the directory to the end, count against the user's running
+ * computations and then announce a result nobody asked for. {@code 'replaced'}: the user changed
+ * the request while it was computing; a job still running when the user leaves the page goes on,
+ * and its "ready" notification leads back. {@code 'left'}: also when the page (a dialog) is left,
+ * for requests no notification can lead back to. Not for dashboards and saved analyses: their jobs
+ * are meant to go on while the user is elsewhere.
  */
+/** Cancels a job nobody waits for any more and marks it seen, so it isn't announced either (P2-FEC-07). */
+function abandonJob(qc: QueryClient, id: string) {
+  api
+    .post(`/api/jobs/${encodeURIComponent(id)}/cancel`, {}, { background: true })
+    .catch(() => undefined)
+    .then(() => api.post('/api/jobs/seen', { ids: [id] }, { background: true }))
+    .then(() => qc.invalidateQueries({ queryKey: keys.jobs }))
+    .catch(() => undefined);
+}
+
 export function useBackgroundQuery<T>(
   queryKey: QueryKey,
   fetcher: () => Promise<T | PendingResponse>,
-  opts: { enabled?: boolean; staleTime?: number; keep?: boolean } = {},
+  opts: { enabled?: boolean; staleTime?: number; keep?: boolean; cancelAbandoned?: 'replaced' | 'left' } = {},
 ) {
   const qc = useQueryClient();
+  const cancelAbandoned = opts.cancelAbandoned;
+  // Whether the page is still shown: set before the effects below clean up.
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
   const query = useQuery<T | PendingResponse>({
     queryKey,
-    queryFn: fetcher,
+    // Reading the signal lets TanStack end the query when the page moves on; the request itself
+    // is left to answer, so that a job it started can be cancelled by its id.
+    queryFn: cancelAbandoned
+      ? async ({ signal, queryKey: asked }) => {
+          const answer = await fetcher();
+          if (!signal.aborted || !isPending(answer)) return answer;
+          // Asked for again meanwhile (the user came back to it): the new request joins this job.
+          const wanted = (qc.getQueryCache().find({ queryKey: asked, exact: true })?.getObserversCount() ?? 0) > 0;
+          if (!wanted && (cancelAbandoned === 'left' || shown.current)) abandonJob(qc, answer.job.id);
+          return answer;
+        }
+      : fetcher,
     enabled: opts.enabled ?? true,
     staleTime: opts.keep ? (q) => (q.state.data === undefined || isPending(q.state.data) ? 0 : Infinity) : (opts.staleTime ?? 30_000),
     ...(opts.keep ? { gcTime: Infinity } : {}),
@@ -700,6 +770,32 @@ export function useBackgroundQuery<T>(
   }, [pending?.id, job.error, qc]);
 
   useEffect(() => (pending ? watchJob(pending.id) : undefined), [pending]);
+  // The last status seen of each job shown here: a job is abandoned only while it is still computing.
+  const stillActive = useRef(new Map<string, boolean>());
+  if (current) stillActive.current.set(current.id, jobActive(current));
+  useEffect(() => {
+    if (!cancelAbandoned || !pending) return;
+    const id = pending.id;
+    const key = jobKeys.current.get(id) ?? queryKey;
+    const seen = stillActive.current;
+    return () => {
+      // After this render's subscriptions have settled: a job another part of the page still
+      // shows (the same request, twice on screen) is not abandoned.
+      setTimeout(() => {
+        const active = seen.get(id) !== false;
+        seen.delete(id);
+        if (!active) return;
+        const q = qc.getQueryCache().find({ queryKey: key, exact: true });
+        if (q && q.getObserversCount() > 0 && isPending(q.state.data) && q.state.data.job.id === id) return;
+        // The page was left with the job running: it goes on, and says when it is ready.
+        if (!shown.current && cancelAbandoned !== 'left') return;
+        // Coming back to this request asks again instead of showing a cancelled job.
+        if (q && isPending(q.state.data) && q.state.data.job.id === id) qc.removeQueries({ queryKey: key, exact: true });
+        abandonJob(qc, id);
+      }, 0);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending?.id, cancelAbandoned, qc]);
   useEffect(() => {
     if (!current || current.status !== 'succeeded') return;
     let alive = true;
@@ -790,7 +886,9 @@ export const useEvaluate = (widgets: MetricWidget[], enabled = true, returnTo?: 
   useBackgroundQuery<Record<string, MetricOutcome>>(
     keys.evaluate(widgets),
     () => api.post('/api/metrics/evaluate', { widgets, returnTo }),
-    { enabled: enabled && widgets.length > 0 },
+    // Ad-hoc charts (the explorer, the chart dialog): a computation the user changed is cancelled;
+    // one that nothing leads back to (no returnTo) also when its page is left.
+    { enabled: enabled && widgets.length > 0, cancelAbandoned: returnTo ? 'replaced' : 'left' },
   );
 
 export interface DashboardInput {

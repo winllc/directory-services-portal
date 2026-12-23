@@ -759,6 +759,9 @@ integrations:
     # a run ends within this plus one send timeout (20 s). A receiver that gives no answer is backed
     # off as a whole, and one webhook gets at most 10 attempts and 20 s of a run.
     runBudget: 40s
+    # WEBHOOK_MAX_AGE: a delivery that waited longer is failed (audited as webhook.delivery-expired),
+    # so a receiver that stays down leaves a bounded backlog. "0s": no limit.
+    maxAge: 72h
     # DSP_SECRETS_KEY(_FILE): the key webhook signing secrets are stored encrypted with (32 random
     # bytes, base64: openssl rand -base64 32), inline (value) or from a Secret of your own. With
     # neither and generate: true, a new installation that can see the cluster gets a random key

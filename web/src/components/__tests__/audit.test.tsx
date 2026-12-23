@@ -6,6 +6,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { AuditEvent, AuditPage, AuditStatus, LicenseStatus } from '@dsp/shared';
 import { App } from '../../App';
 import { AuthProvider } from '../../lib/auth';
+import { auditBusyDelay } from '../../api/hooks';
 import { ToastProvider } from '../ui';
 
 const admin = { username: 'admin', dn: 'uid=admin,dc=x', displayName: 'Ada Admin', groups: [], isAdmin: true, authMethod: 'password' };
@@ -419,6 +420,38 @@ describe('audit log page', () => {
     await waitFor(() =>
       expect(fetchMock.mock.calls.some((c) => (c[0] as string).endsWith('/api/admin/audit/tokens/t1') && c[1]?.method === 'DELETE')).toBe(true),
     );
+  });
+
+  // P2-FEP-04: the two places for searching the history are taken (an export, another administrator).
+  it('says when the search places are taken and offers to try again', async () => {
+    auditBusyDelay.ms = 10;
+    let busy = false;
+    const fetchMock = mockApi(admin, {
+      '/api/admin/audit': (url: URL) =>
+        busy
+          ? new Response(JSON.stringify({ error: 'Other audit searches are running; try again in a moment', code: 'busy' }), { status: 429 })
+          : new Response(JSON.stringify(page([event(url.searchParams.get('category') ? 9 : 1)]))),
+    });
+    const user = userEvent.setup();
+    try {
+      renderAt('/admin/audit');
+      const table = await screen.findByRole('table');
+      expect(await within(table).findByText('Signed in')).toBeInTheDocument();
+
+      busy = true;
+      await user.selectOptions(screen.getByLabelText('Category'), 'authentication');
+      expect(await screen.findByText('Other audit searches are running')).toBeInTheDocument();
+      // Asked three times in all before saying so.
+      expect(auditCalls(fetchMock).filter((u) => u.searchParams.get('category') === 'authentication')).toHaveLength(3);
+
+      busy = false;
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(screen.queryByText('Other audit searches are running')).not.toBeInTheDocument());
+      expect(auditCalls(fetchMock).filter((u) => u.searchParams.get('category') === 'authentication')).toHaveLength(4);
+      expect(await within(table).findByText('Signed in')).toBeInTheDocument();
+    } finally {
+      auditBusyDelay.ms = 1_500;
+    }
   });
 
   it('is for administrators only', async () => {

@@ -507,21 +507,35 @@ public class GroupService {
   }
 
   /**
-   * Reads a governed request's state from the console and brings the portal's record in step:
-   * completed is approved, rejected, failed and cancelled close it; anything else is mirrored.
+   * The user's own requests with the governed ones that are open brought in step with the console
+   * (P2-GRP-10): asked about together, within the time a list of groups gets. One the console
+   * doesn't answer for in time is shown as stored (the next look or the refresh job catches it
+   * up); it used to be one call after another, up to 10 s each, while the page waited.
    */
-  private AccessRequests.Request mirror(AccessRequests.Request r) {
-    if (!r.governed() || !r.pending() || r.submitting()) return r;
-    GovernanceClient.Remote remote;
+  private List<AccessRequests.Request> mineInStep(SessionUser user) {
+    List<AccessRequests.Request> own = requests.ofRequester(user.key());
+    List<String> open = own.stream().filter(r -> r.governed() && r.pending() && !r.submitting()).map(AccessRequests.Request::governanceId).toList();
+    if (open.isEmpty() || !governance.properties().enabled()) return own;
+    Map<String, GovernanceClient.Remote> states;
     try {
-      remote = governance.state(r.governanceId());
-    } catch (ApiException e) {
-      // Not found included: closed for that by the refresh job only, once the console is confirmed (refreshRequests).
-      return r;
+      states = governance.states(open, GOVERNANCE_BUDGET);
+    } catch (RuntimeException e) {
+      // The console's address is not usable (see the log): shown as stored.
+      return own;
     }
-    return mirror(r, remote);
+    if (states.isEmpty()) return own;
+    List<AccessRequests.Request> out = new ArrayList<>(own.size());
+    for (AccessRequests.Request r : own) {
+      GovernanceClient.Remote remote = r.governed() && r.pending() && !r.submitting() ? states.get(r.governanceId()) : null;
+      out.add(remote == null ? r : mirror(r, remote));
+    }
+    return out;
   }
 
+  /**
+   * Brings the portal's record of a governed request in step with its state in the console:
+   * completed is approved, rejected, failed and cancelled close it; anything else is mirrored.
+   */
   private AccessRequests.Request mirror(AccessRequests.Request r, GovernanceClient.Remote remote) {
     String note = remote.detail() == null || remote.detail().isBlank() ? null : withoutControls(remote.detail());
     try {
@@ -1819,7 +1833,7 @@ public class GroupService {
     List<RequestView> out = new ArrayList<>();
     switch (scope == null ? "mine" : scope) {
       case "mine" -> {
-        for (AccessRequests.Request r : requests.ofRequester(user.key())) out.add(view(mirror(r), reviewer.name(r.definitionId()), false));
+        for (AccessRequests.Request r : mineInStep(user)) out.add(view(r, reviewer.name(r.definitionId()), false));
       }
       case "review" -> {
         // Governed requests are decided in the governance console, not by owners.

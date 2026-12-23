@@ -347,10 +347,10 @@ class SharedStoreTest extends ApiTestSupport {
   }
 
   @Test
-  void theDeliveryTableSkipsWebhooksWhenClaimingAndPostponesAWebhookAsAWhole() {
+  void theDeliveryTableSkipsWebhooksWhenClaimingAndHoldsAWebhookAsAWhole() {
     webhookService.pauseBackground(true);
     try {
-      WebhookRuns.claimSkipsAndPostponeMoves(new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica()));
+      WebhookRuns.claimSkipsAndAHoldKeepsAWebhookBack(new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica()));
     } finally {
       webhookService.pauseBackground(false);
     }
@@ -361,6 +361,72 @@ class SharedStoreTest extends ApiTestSupport {
     try {
       WebhookRuns.aDeadReceiverIsBackedOffAsAWhole(webhookService, webhooks, integration);
     } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  /**
+   * P2-CLU-01: 50,000 deliveries wait for a receiver that gives no answer. An attempt used to
+   * rewrite every one of them (and their index entries) to move them to a later time, and the
+   * claim read them all to find what was due. Now an attempt changes one delivery and one hold,
+   * and the claim reads a handful of rows however many wait.
+   */
+  @Test
+  void aLargeBacklogForADeadReceiverIsLeftAloneWithTheSharedOutbox() throws Exception {
+    try {
+      WebhookRuns.aLargeBacklogForADeadReceiverIsLeftAlone(webhookService, webhooks, 50_000, dead -> {
+        // No delivery was moved, and one was tried.
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_webhook_delivery WHERE webhook_id = ? AND next_attempt_at > now()", Long.class,
+            dead)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_webhook_delivery WHERE webhook_id = ? AND attempts > 0", Long.class, dead))
+            .isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_webhook_hold WHERE webhook_id = ? AND until > now()", Long.class, dead))
+            .isEqualTo(1);
+
+        // The claim's plan, as the next run executes it (rolled back): no node of it handles more
+        // than a few rows, whatever waits, and it finds each webhook's first deliveries by the index.
+        jdbc.execute("ANALYZE dsp_webhook_delivery");
+        List<String> plan = context.getBean(TransactionTemplate.class).execute(tx -> {
+          tx.setRollbackOnly();
+          return jdbc.queryForList("EXPLAIN (ANALYZE) " + com.winllc.dsp.webhooks.JdbcDeliveries.claimSql(0), String.class, 0L, 200, 0L, 60_000L,
+              0L, 200);
+        });
+        String text = String.join("\n", plan);
+        assertThat(text).contains("dsp_webhook_delivery_claim");
+        long most = 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("actual time=[0-9.]+ rows=(\\d+) loops=(\\d+)").matcher(text);
+        while (m.find()) most = Math.max(most, Long.parseLong(m.group(1)) * Long.parseLong(m.group(2)));
+        java.util.regex.Matcher removed = java.util.regex.Pattern.compile("Rows Removed by Filter: (\\d+)").matcher(text);
+        while (removed.find()) most = Math.max(most, Long.parseLong(removed.group(1)));
+        System.out.println("The claim with 50,000 deliveries waiting for a held webhook: the largest node handles " + most + " rows");
+        assertThat(most).as(text).isLessThan(500);
+      });
+    } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  /** P2-CLU-01 / P2-CLU-02: what waited longer than WEBHOOK_MAX_AGE is failed, and that is audited once per webhook. */
+  @Test
+  void deliveriesThatWaitedTooLongAreFailedAndAuditedWithTheSharedOutbox() throws Exception {
+    WebhookRuns.Tls tls = WebhookRuns.localhostTls();
+    webhookService.pauseBackground(true);
+    try (WebhookRuns.Receiver live = new WebhookRuns.Receiver(tls.server(), Duration.ZERO)) {
+      WebhookRuns.sendLocally(webhookService, tls, Duration.ofSeconds(5));
+      String id = WebhookRuns.deliveriesThatWaitedTooLongAreFailed(webhookService, webhooks, live);
+      try {
+        String mine = "%\"action\":\"webhook.delivery-expired\"%" + id + "%";
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_audit_event WHERE line LIKE ?", Long.class, mine)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT line FROM dsp_audit_event WHERE line LIKE ?", String.class, mine)).contains("\"expired\":3");
+        // Nothing left to expire: no second event.
+        webhookService.use(webhookService.deliveries());
+        webhookService.dispatch();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_audit_event WHERE line LIKE ?", Long.class, mine)).isEqualTo(1);
+      } finally {
+        WebhookRuns.remove(webhookService, webhooks, id);
+      }
+    } finally {
+      webhookService.pauseBackground(false);
       restoreWebhookSending();
     }
   }

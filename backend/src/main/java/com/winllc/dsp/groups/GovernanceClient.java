@@ -74,6 +74,9 @@ public class GovernanceClient {
   static final Duration BREAKER_OPEN = Duration.ofSeconds(30);
   /** Lookups {@link #lookupAll} has in flight at once, for every search together. */
   static final int MAX_IN_FLIGHT = 16;
+  /** The least time an answer's body gets once its headers are in, and how far past its deadline a call is given up on regardless. */
+  private static final Duration BODY_GRACE = Duration.ofMillis(250);
+  private static final Duration BACKSTOP = Duration.ofSeconds(2);
   /** The largest answer read: the console's answers are a few hundred bytes. */
   static final int MAX_ANSWER_BYTES = 256 * 1024;
   /** A request id as the portal keeps it and links to: letters, digits and . _ : - (GRP-20). */
@@ -202,7 +205,9 @@ public class GovernanceClient {
   private JsonNode send(String method, String path, Object body, Duration timeout, String idempotencyKey) {
     HttpResponse<String> res;
     try {
-      res = http.send(request(method, path, body, timeout, idempotencyKey), CappedBody.handler(MAX_ANSWER_BYTES));
+      // The request's own timeout ends when the answer's headers arrive (JDK 21); the body has
+      // what is left of it (P2-GRP-02), so an answer that stalls half way fails like any other.
+      res = http.send(request(method, path, body, timeout, idempotencyKey), CappedBody.handler(MAX_ANSWER_BYTES, deadline(timeout)));
     } catch (IOException e) {
       failed();
       throw unreachable(e.getMessage());
@@ -241,6 +246,52 @@ public class GovernanceClient {
       case 409 -> new ApiException(HttpStatus.CONFLICT, "The governance console already has a conflicting request or access");
       default -> new ApiException(HttpStatus.BAD_GATEWAY, "The governance console couldn't handle this; try again later");
     };
+  }
+
+  private static long deadline(Duration timeout) {
+    return System.nanoTime() + timeout.toNanos();
+  }
+
+  /** A permit for a call in flight, waited for until {@code deadlineNanos} at most. */
+  private boolean permit(long deadlineNanos) {
+    try {
+      return inFlight.tryAcquire(Math.max(0, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      return false;
+    }
+  }
+
+  /**
+   * A GET sent without waiting for it, once {@link #permit} gave a permit and {@link #admitted}
+   * said yes: its answer, or the error it stands for (an {@link ApiException}). The permit is
+   * given back when the call ends, whichever way: an answer, an error, a body that doesn't
+   * finish by the timeout, or (as a last resort) nothing at all two seconds after it.
+   */
+  private CompletableFuture<JsonNode> get(String path, Duration timeout) {
+    CompletableFuture<JsonNode> out = new CompletableFuture<>();
+    try {
+      http.sendAsync(request("GET", path, null, timeout, null), CappedBody.handler(MAX_ANSWER_BYTES, deadline(timeout)))
+          .orTimeout(timeout.plus(BACKSTOP).toMillis(), TimeUnit.MILLISECONDS)
+          .whenComplete((res, err) -> {
+            inFlight.release();
+            try {
+              if (err != null) {
+                failed();
+                Throwable cause = err instanceof CompletionException && err.getCause() != null ? err.getCause() : err;
+                throw unreachable(cause instanceof TimeoutException ? "no answer in time" : cause.getMessage());
+              }
+              out.complete(answer(res));
+            } catch (RuntimeException e) {
+              out.completeExceptionally(e);
+            }
+          });
+    } catch (RuntimeException e) {
+      inFlight.release();
+      probing.set(false);
+      out.completeExceptionally(e);
+    }
+    return out;
   }
 
   private static String enc(String s) {
@@ -299,10 +350,12 @@ public class GovernanceClient {
   /**
    * Lookups of the groups {@code dns} of {@code system}, by DN as given, for a list of groups: those
    * cached, and those the console answers within {@code budget}, asked for in parallel (at most
-   * {@value #MAX_IN_FLIGHT} in flight for every list together). Groups left out weren't answered in
-   * time; answers that come later are kept for the next list.
+   * {@value #MAX_IN_FLIGHT} in flight for every list together; a list waits for its turn within
+   * its budget: P2-GRP-04). Groups left out weren't answered in time; answers that come later are
+   * kept for the next list.
    */
   public Map<String, Lookup> lookupAll(String system, Collection<String> dns, Duration budget) {
+    long deadline = deadline(budget);
     Map<String, Lookup> out = new HashMap<>();
     Map<String, CompletableFuture<Lookup>> waiting = new LinkedHashMap<>();
     for (String dn : dns) {
@@ -312,65 +365,64 @@ public class GovernanceClient {
         if (c.lookup() != null) out.put(dn, c.lookup());
         continue;
       }
-      CompletableFuture<Lookup> f = start(system, dn, key);
+      CompletableFuture<Lookup> f = start(system, dn, key, deadline);
       if (f != null) waiting.put(dn, f);
     }
     if (waiting.isEmpty()) return out;
-    try {
-      CompletableFuture.allOf(waiting.values().toArray(CompletableFuture[]::new)).get(budget.toMillis(), TimeUnit.MILLISECONDS);
-    } catch (InterruptedException e) {
-      Thread.currentThread().interrupt();
-    } catch (ExecutionException | TimeoutException e) {
-      // Some failed or are still out: what has answered is used.
-    }
+    await(waiting.values(), deadline);
     waiting.forEach((dn, f) -> {
       if (f.isDone() && !f.isCompletedExceptionally()) out.put(dn, f.join());
     });
     return out;
   }
 
-  /** The lookup in flight for {@code key}, or a new one; null when none can be started now. */
-  private CompletableFuture<Lookup> start(String system, String dn, String key) {
+  /** Waits until all of {@code calls} have ended, or {@code deadlineNanos}. */
+  private static void await(Collection<? extends CompletableFuture<?>> calls, long deadlineNanos) {
+    try {
+      CompletableFuture.allOf(calls.toArray(CompletableFuture[]::new)).get(Math.max(1, deadlineNanos - System.nanoTime()), TimeUnit.NANOSECONDS);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+    } catch (ExecutionException | TimeoutException e) {
+      // Some failed or are still out: what has answered is used.
+    }
+  }
+
+  /**
+   * The lookup in flight for {@code key}, or a new one; null when none can be started by
+   * {@code deadlineNanos} (every permit is out, or the breaker is open).
+   */
+  private CompletableFuture<Lookup> start(String system, String dn, String key, long deadlineNanos) {
     CompletableFuture<Lookup> running = pending.get(key);
     if (running != null) return running;
-    if (!inFlight.tryAcquire()) return null;
+    if (!permit(deadlineNanos)) return null;
     CompletableFuture<Lookup> f = new CompletableFuture<>();
     CompletableFuture<Lookup> prior = pending.putIfAbsent(key, f);
     if (prior != null) {
       inFlight.release();
       return prior;
     }
-    if (!admitted()) {
+    // Answered for another list while this one waited for its turn.
+    Cached c = cached(key);
+    if (c != null || !admitted()) {
       pending.remove(key, f);
       inFlight.release();
+      if (c != null && c.lookup() != null) return CompletableFuture.completedFuture(c.lookup());
       f.completeExceptionally(refused());
       return null;
     }
-    try {
-      http.sendAsync(request("GET", lookupPath(system, dn), null, LOOKUP_TIMEOUT, null), CappedBody.handler(MAX_ANSWER_BYTES))
-          .whenComplete((res, err) -> {
-            pending.remove(key, f);
-            inFlight.release();
-            try {
-              if (err != null) {
-                failed();
-                Throwable cause = err instanceof CompletionException && err.getCause() != null ? err.getCause() : err;
-                throw unreachable(cause.getMessage());
-              }
-              f.complete(remember(key, parse(answer(res))));
-            } catch (ApiException e) {
-              rememberFailure(key, e);
-              f.completeExceptionally(e);
-            } catch (RuntimeException e) {
-              f.completeExceptionally(e);
-            }
-          });
-    } catch (RuntimeException e) {
+    get(lookupPath(system, dn), LOOKUP_TIMEOUT).whenComplete((json, err) -> {
       pending.remove(key, f);
-      inFlight.release();
-      probing.set(false);
-      f.completeExceptionally(e);
-    }
+      try {
+        if (err instanceof ApiException e) throw e;
+        if (err != null) throw new IllegalStateException(err);
+        f.complete(remember(key, parse(json)));
+      } catch (ApiException e) {
+        rememberFailure(key, e);
+        f.completeExceptionally(e);
+      } catch (RuntimeException e) {
+        f.completeExceptionally(e);
+      }
+    });
     return f;
   }
 
@@ -413,7 +465,41 @@ public class GovernanceClient {
 
   /** Where request {@code id} (made through this token) stands. */
   public Remote state(String id) {
-    JsonNode j = call("GET", "/api/v1/governance/requests/" + enc(id) + "/state", null, TIMEOUT);
+    return remote(id, call("GET", statePath(id), null, TIMEOUT));
+  }
+
+  /**
+   * Where the requests {@code ids} stand, for a page that shows several (P2-GRP-10): those the
+   * console answers within {@code budget}, asked in parallel like the lookups of a list. One the
+   * console doesn't answer for in time (or at all, or doesn't know) is left out: the caller shows
+   * what it has stored.
+   */
+  public Map<String, Remote> states(Collection<String> ids, Duration budget) {
+    long deadline = deadline(budget);
+    Map<String, CompletableFuture<Remote>> waiting = new LinkedHashMap<>();
+    for (String id : ids) {
+      if (waiting.containsKey(id)) continue;
+      if (!permit(deadline)) break;
+      if (!admitted()) {
+        inFlight.release();
+        break;
+      }
+      waiting.put(id, get(statePath(id), LOOKUP_TIMEOUT).thenApply(j -> remote(id, j)));
+    }
+    Map<String, Remote> out = new LinkedHashMap<>();
+    if (waiting.isEmpty()) return out;
+    await(waiting.values(), deadline);
+    waiting.forEach((id, f) -> {
+      if (f.isDone() && !f.isCompletedExceptionally()) out.put(id, f.join());
+    });
+    return out;
+  }
+
+  private static String statePath(String id) {
+    return "/api/v1/governance/requests/" + enc(id) + "/state";
+  }
+
+  private static Remote remote(String id, JsonNode j) {
     return new Remote(id, text(j, "state", MAX_STATE_CHARS), text(j, "detail", MAX_DETAIL_CHARS));
   }
 
@@ -426,22 +512,43 @@ public class GovernanceClient {
 
   /**
    * An answer of at most {@code max} bytes, as UTF-8 text. A longer one (as declared, or as it
-   * arrives) fails the call with an IOException and is not read further (GRP-20).
+   * arrives) fails the call with an IOException and is not read further (GRP-20); so does one
+   * that has not arrived whole by the call's deadline (P2-GRP-02: the request's timeout only
+   * covers the time until the headers).
    */
   static final class CappedBody implements HttpResponse.BodySubscriber<String> {
     private final int max;
     private final long declared;
     private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
     private final CompletableFuture<String> body = new CompletableFuture<>();
-    private Flow.Subscription subscription;
+    private volatile Flow.Subscription subscription;
+    /** One thread for the deadlines of every answer being read; a deadline is dropped when its answer is in. */
+    private static final java.util.concurrent.ScheduledThreadPoolExecutor DEADLINES = deadlines();
+
+    private static java.util.concurrent.ScheduledThreadPoolExecutor deadlines() {
+      java.util.concurrent.ScheduledThreadPoolExecutor timer = new java.util.concurrent.ScheduledThreadPoolExecutor(1, r -> {
+        Thread t = new Thread(r, "governance-deadlines");
+        t.setDaemon(true);
+        return t;
+      });
+      timer.setRemoveOnCancelPolicy(true);
+      return timer;
+    }
 
     private CappedBody(int max, long declared) {
       this.max = max;
       this.declared = declared;
     }
 
-    static HttpResponse.BodyHandler<String> handler(int max) {
-      return info -> new CappedBody(max, info.headers().firstValueAsLong("Content-Length").orElse(-1));
+    /** Answers read until {@code deadlineNanos} (of {@link System#nanoTime}) at most, and a moment more when the headers came just before it. */
+    static HttpResponse.BodyHandler<String> handler(int max, long deadlineNanos) {
+      return info -> {
+        CappedBody b = new CappedBody(max, info.headers().firstValueAsLong("Content-Length").orElse(-1));
+        long left = Math.max(BODY_GRACE.toNanos(), deadlineNanos - System.nanoTime());
+        java.util.concurrent.ScheduledFuture<?> timer = DEADLINES.schedule(b::tooSlow, left, TimeUnit.NANOSECONDS);
+        b.body.whenComplete((text, err) -> timer.cancel(false));
+        return b;
+      };
     }
 
     @Override
@@ -452,7 +559,9 @@ public class GovernanceClient {
     @Override
     public void onSubscribe(Flow.Subscription s) {
       subscription = s;
-      if (declared > max) {
+      if (body.isDone()) {
+        s.cancel();
+      } else if (declared > max) {
         s.cancel();
         tooLarge();
       } else {
@@ -487,6 +596,13 @@ public class GovernanceClient {
 
     private void tooLarge() {
       body.completeExceptionally(new IOException("its answer is larger than " + max + " bytes"));
+    }
+
+    /** The deadline passed with the answer still coming in: the call fails and the connection is given up. */
+    private void tooSlow() {
+      if (!body.completeExceptionally(new java.net.http.HttpTimeoutException("its answer did not finish in time"))) return;
+      Flow.Subscription s = subscription;
+      if (s != null) s.cancel();
     }
   }
 }

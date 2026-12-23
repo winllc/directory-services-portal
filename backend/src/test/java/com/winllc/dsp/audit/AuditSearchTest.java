@@ -5,11 +5,13 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 import com.winllc.dsp.web.ApiException;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -189,6 +191,81 @@ class AuditSearchTest {
       assertThat(search.page(AuditSearch.Query.none(), 1, 50, false).total()).as("free again").isEqualTo(1);
     } finally {
       release.countDown();
+      pool.shutdownNow();
+    }
+  }
+
+  /**
+   * P2-FEP-04: a page that searches as its filters change sends each search with its own scope. A
+   * newer search of the scope replaces the older, which stops reading and gives its place up: the
+   * older ones used to run to their end (up to 20 s each), two of them took both places, and the
+   * search the person was waiting for was answered 429.
+   */
+  @Test
+  void aNewerSearchOfTheSamePageReplacesTheOlderOne() throws Exception {
+    AuditStore.Stored one = AuditChainTest.newLog(dir).event("test.event").system().success();
+    java.util.concurrent.atomic.AtomicInteger scans = new java.util.concurrent.atomic.AtomicInteger();
+    java.util.concurrent.atomic.AtomicInteger slow = new java.util.concurrent.atomic.AtomicInteger(2);
+    CountDownLatch reading = new CountDownLatch(1);
+    AuditStore store = org.mockito.Mockito.mock(AuditStore.class);
+    // A long history: the first two scans are given events for as long as they take them (30 s at most), later ones a single event.
+    org.mockito.Mockito.doAnswer(call -> {
+      scans.incrementAndGet();
+      AuditStore.Visitor visitor = call.getArgument(2);
+      if (slow.getAndDecrement() <= 0) {
+        visitor.visit(one);
+        return null;
+      }
+      reading.countDown();
+      long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
+      while (System.nanoTime() < until && visitor.visit(one)) {
+        if ((System.nanoTime() & 1023) == 0) Thread.onSpinWait();
+      }
+      return null;
+    }).when(store).scanNewestFirst(org.mockito.ArgumentMatchers.any(), org.mockito.ArgumentMatchers.anyLong(), org.mockito.ArgumentMatchers.any());
+    AuditLog log = org.mockito.Mockito.mock(AuditLog.class);
+    org.mockito.Mockito.when(log.store()).thenReturn(store);
+    AuditProperties props = new AuditProperties();
+    props.setQueryMaxScan(Integer.MAX_VALUE);
+    AuditSearch search = new AuditSearch(log, props, MAPPER);
+    search.busyWaitMillis = 3_000;
+    // Matches nothing, so the scan goes on.
+    AuditSearch.Query rare = query("entry.delete", null, null, null, null, null, null);
+    ExecutorService pool = Executors.newFixedThreadPool(3);
+    try {
+      // Three changes of a filter, one after the other, from one tab; a second tab searches too.
+      Future<AuditSearch.Page> first = pool.submit(() -> search.page(rare, 1, 50, false, null, "admin|tab-1"));
+      assertThat(reading.await(10, TimeUnit.SECONDS)).isTrue();
+      Future<AuditSearch.Page> other = pool.submit(() -> search.page(rare, 1, 50, false, null, "admin|tab-2"));
+      for (int i = 0; i < 100 && scans.get() < 2; i++) Thread.sleep(20);
+      assertThat(scans.get()).isEqualTo(2);
+      long t0 = System.nanoTime();
+      // Both places are taken: the third waits, and takes the place of the first, which it replaces.
+      AuditSearch.Page wanted = search.page(AuditSearch.Query.none(), 1, 50, false, null, "admin|tab-1");
+      assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofSeconds(2));
+      assertThat(wanted.total()).isEqualTo(1);
+      assertThatThrownBy(() -> first.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(ApiException.class)
+          .satisfies(e -> assertThat(((ApiException) e.getCause()).code()).isEqualTo("superseded"));
+      // The other tab's search was not touched, and no scope replaces nothing.
+      assertThat(other.isDone()).isFalse();
+      assertThat(search.page(AuditSearch.Query.none(), 1, 50, false, null, null).total()).isEqualTo(1);
+      assertThat(other.isDone()).isFalse();
+
+      // A search replaced while it still waits for its turn stops waiting.
+      slow.set(1);
+      Future<AuditSearch.Page> third = pool.submit(() -> search.page(rare, 1, 50, false, null, "admin|tab-1"));
+      for (int i = 0; i < 100 && scans.get() < 5; i++) Thread.sleep(20);
+      Future<AuditSearch.Page> waiting = pool.submit(() -> search.page(rare, 1, 50, false, null, "admin|tab-3"));
+      Thread.sleep(300);
+      assertThat(waiting.isDone()).isFalse();
+      Future<AuditSearch.Page> newer = CompletableFuture.supplyAsync(() -> search.page(rare, 1, 50, false, null, "admin|tab-3"));
+      assertThatThrownBy(() -> waiting.get(2, TimeUnit.SECONDS)).hasCauseInstanceOf(ApiException.class)
+          .satisfies(e -> assertThat(((ApiException) e.getCause()).code()).isEqualTo("superseded"));
+      // The newer one of tab 3 has nobody to replace that holds a place: it is told to try again, as before.
+      assertThatThrownBy(() -> newer.get(10, TimeUnit.SECONDS)).hasCauseInstanceOf(ApiException.class)
+          .satisfies(e -> assertThat(((ApiException) e.getCause()).status()).isEqualTo(HttpStatus.TOO_MANY_REQUESTS));
+      assertThat(third.isDone()).isFalse();
+    } finally {
       pool.shutdownNow();
     }
   }

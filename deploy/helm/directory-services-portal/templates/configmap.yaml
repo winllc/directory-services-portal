@@ -93,6 +93,7 @@ data:
   WEBHOOK_ALLOWED_HOSTS: {{ include "dsp.joinSemi" $v.integrations.webhooks.allowedHosts | quote }}
   WEBHOOK_MAX_ATTEMPTS: {{ include "dsp.str" $v.integrations.webhooks.maxAttempts | quote }}
   WEBHOOK_RUN_BUDGET: {{ $v.integrations.webhooks.runBudget | quote }}
+  WEBHOOK_MAX_AGE: {{ $v.integrations.webhooks.maxAge | default "72h" | quote }}
   GOVERNANCE_URL: {{ $v.integrations.governance.url | quote }}
   GOVERNANCE_ALLOW_HTTP: {{ $v.integrations.governance.allowHttp | default false | toString | quote }}
   GOVERNANCE_PORTAL_URL: {{ $v.integrations.governance.portalUrl | quote }}

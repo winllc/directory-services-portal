@@ -28,6 +28,13 @@ interface RequestOptions {
    * X-DSP-Background, so it doesn't count as activity and an unattended session still times out.
    */
   background?: boolean;
+  /**
+   * Ends the request when the page no longer wants its answer (a query the user moved on from):
+   * TanStack Query's signal, passed on by the queries that search as the user types.
+   */
+  signal?: AbortSignal;
+  /** Extra request headers (e.g. the tab's id for searches a newer one replaces). */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -47,10 +54,12 @@ async function request<T>(method: Method, url: string, body?: unknown, contentTy
   headers['X-DSP-Request'] = '1';
   if (options.background) headers['X-DSP-Background'] = '1';
   if (body !== undefined) headers['Content-Type'] = contentType;
+  if (options.headers) Object.assign(headers, options.headers);
   const res = await fetch(url, {
     method,
     headers,
     credentials: 'same-origin',
+    signal: options.signal,
     body: body === undefined ? undefined : contentType === 'application/json' ? JSON.stringify(body) : (body as string),
   });
   if (res.status === 204) return undefined as T;

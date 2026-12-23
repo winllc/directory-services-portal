@@ -17,6 +17,7 @@ import {
 import type { AuditEvent, AuditOutcome, AuditSeverity, AuditToken, AuditVerification } from '@dsp/shared';
 import {
   downloadAuditExport,
+  auditBusy,
   useAudit,
   useAuditActions,
   useAuditStatus,
@@ -277,7 +278,8 @@ function EventsTab() {
   const [params, setParams] = useSearchParams();
   const toast = useToast();
   const [text, setText] = useState(() => Object.fromEntries(TEXT_FILTERS.map((k) => [k, params.get(k) ?? ''])) as Record<(typeof TEXT_FILTERS)[number], string>);
-  const debounced = useDebounced(text, 300);
+  // Each settled change is a search of the history, so typing waits a little longer than a list filter does (P2-FEP-04).
+  const debounced = useDebounced(text, 500);
   const [open, setOpen] = useState<AuditEvent | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
   const [partialExport, setPartialExport] = useState<AuditExportResult | null>(null);
@@ -446,7 +448,16 @@ function EventsTab() {
         </div>
       </div>
 
-      <ErrorAlert error={audit.error} />
+      {auditBusy(audit.error) ? (
+        <Alert tone="warning" title="Other audit searches are running">
+          This search was not run: an export or another administrator's searches are using the places for searching the history.{' '}
+          <Button size="sm" loading={audit.isFetching} onClick={() => audit.refetch()}>
+            Try again
+          </Button>
+        </Alert>
+      ) : (
+        <ErrorAlert error={audit.error} />
+      )}
       {partialExport && (
         <Alert tone="warning" title="The exported file is not complete">
           {partialExport.truncated

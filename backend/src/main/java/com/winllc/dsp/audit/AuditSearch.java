@@ -62,6 +62,11 @@ public class AuditSearch {
   private final JsonMapper mapper;
   private final java.util.concurrent.Semaphore running = new java.util.concurrent.Semaphore(CONCURRENT, true);
   private final AuditRenames renames = new AuditRenames();
+  /**
+   * The newest page search of each scope (one browser tab's audit page): an older search of the
+   * same scope stops reading and gives its place up (P2-FEP-04). Entries last as long as their search.
+   */
+  private final java.util.concurrent.ConcurrentHashMap<String, Object> newest = new java.util.concurrent.ConcurrentHashMap<>();
   /** {@link #TIME_BUDGET} in nanoseconds; tests shorten it. */
   long budgetNanos = TIME_BUDGET.toNanos();
   /** {@link #BUSY_WAIT} in milliseconds; tests shorten it. */
@@ -94,7 +99,33 @@ public class AuditSearch {
    * next stretch of history, so events however old can be reached.
    */
   public Page page(Query query, int page, int pageSize, boolean exactTotal, Long beforeSeq) {
-    return limited(() -> {
+    return page(query, page, pageSize, exactTotal, beforeSeq, (String) null);
+  }
+
+  /**
+   * As above, for a page that searches as its filters change: a newer search with the same
+   * {@code scope} (not null) replaces this one, which then stops reading, gives up its place among
+   * the {@value #CONCURRENT} and ends with 409 "superseded" (P2-FEP-04). Each change of a filter
+   * used to start a search that ran to its end, up to {@link #TIME_BUDGET}, whether or not anyone
+   * still waited for it: two of them took both places, and the search the person wanted got 429.
+   */
+  public Page page(Query query, int page, int pageSize, boolean exactTotal, Long beforeSeq, String scope) {
+    if (scope == null) return pageUnless(() -> false, query, page, pageSize, exactTotal, beforeSeq);
+    Object mine = new Object();
+    newest.put(scope, mine);
+    try {
+      return pageUnless(() -> newest.get(scope) != mine, query, page, pageSize, exactTotal, beforeSeq);
+    } finally {
+      newest.remove(scope, mine);
+    }
+  }
+
+  private static com.winllc.dsp.web.ApiException superseded() {
+    return new com.winllc.dsp.web.ApiException(org.springframework.http.HttpStatus.CONFLICT, "A newer search replaced this one", "superseded");
+  }
+
+  private Page pageUnless(java.util.function.BooleanSupplier replaced, Query query, int page, int pageSize, boolean exactTotal, Long beforeSeq) {
+    return limited(replaced, () -> {
       boolean[] renamesIncomplete = {false};
       Predicate<JsonNode> match = matcher(query, renamesIncomplete);
       long deadline = System.nanoTime() + budgetNanos;
@@ -108,10 +139,15 @@ public class AuditSearch {
       boolean[] truncated = {false};
       boolean[] counted = {true};
       int max = Math.max(props.getQueryMaxScan(), 1);
+      boolean[] gaveWay = {false};
       audit.store().scanNewestFirst(monthFilter(query), last[0], s -> {
         if (++scanned[0] > max || ((scanned[0] & 255) == 0 && System.nanoTime() > deadline)) {
           truncated[0] = true;
           scanned[0]--;
+          return false;
+        }
+        if ((scanned[0] & 255) == 0 && replaced.getAsBoolean()) {
+          gaveWay[0] = true;
           return false;
         }
         last[0] = s.seq();
@@ -126,6 +162,7 @@ public class AuditSearch {
         }
         return true;
       });
+      if (gaveWay[0]) throw superseded();
       AuditStore.Stored first = audit.store().first();
       return new Page(out, total[0], page, pageSize, scanned[0], truncated[0], audit.store().headSeq(),
           first == null ? null : first.seq(), first == null ? null : first.time(), counted[0] && !truncated[0],
@@ -171,9 +208,23 @@ public class AuditSearch {
    * slowed every other audit read and the retention job.
    */
   private <T> T limited(java.util.function.Supplier<T> search) {
-    boolean got;
+    return limited(() -> false, search);
+  }
+
+  /** As above; a search that is {@code replaced} while it waits for its turn stops waiting. */
+  private <T> T limited(java.util.function.BooleanSupplier replaced, java.util.function.Supplier<T> search) {
+    boolean got = false;
     try {
-      got = running.tryAcquire(busyWaitMillis, java.util.concurrent.TimeUnit.MILLISECONDS);
+      long until = System.nanoTime() + busyWaitMillis * 1_000_000L;
+      long left;
+      while (!got && (left = until - System.nanoTime()) > 0) {
+        got = running.tryAcquire(Math.min(left, 100_000_000L), java.util.concurrent.TimeUnit.NANOSECONDS);
+        if (replaced.getAsBoolean()) {
+          if (got) running.release();
+          throw superseded();
+        }
+      }
+      if (!got) got = running.tryAcquire();
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
       throw new com.winllc.dsp.web.ApiException(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE, "Interrupted", "interrupted");

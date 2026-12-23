@@ -239,6 +239,16 @@ class AuditLogTest extends ApiTestSupport {
     assertThat(status(alice.post("/api/admin/audit/verify", null))).isEqualTo(403);
     assertThat(status(alice.post("/api/admin/audit/tokens", Map.of("name", "mine")))).isEqualTo(403);
     assertThat(status(login("admin").get("/api/admin/audit?from=yesterday"))).isEqualTo(400);
+    // P2-FEP-04: the page names its tab with each search, so that a newer one can replace it; the
+    // answer is the same with the header, without it, and with one that is not an id.
+    Client admin = login("admin");
+    long plain = body(admin.get("/api/admin/audit?pageSize=5&exactTotal=false")).get("events").size();
+    for (String scope : new String[] {"a1b2c3d4e5f60718293a4b5c6d7e8f90", "x", "not an id; drop table"}) {
+      MvcResult r = admin.send(org.springframework.test.web.servlet.request.MockMvcRequestBuilders
+          .get("/api/admin/audit?pageSize=5&exactTotal=false").header("X-DSP-Search-Scope", scope));
+      assertThat(status(r)).as(scope).isEqualTo(200);
+      assertThat((long) body(r).get("events").size()).as(scope).isEqualTo(plain);
+    }
 
     JsonNode denied = events(login("admin"), "&action=access.denied&actor=alice").get(0);
     assertThat(detail(denied, "reasonCode")).isEqualTo("role_required");

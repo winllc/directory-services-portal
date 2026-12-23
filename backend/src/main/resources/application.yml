@@ -308,6 +308,8 @@ portal:
       # How long one delivery run starts attempts for (none starts after it).
       run-budget: ${WEBHOOK_RUN_BUDGET:40s}
       log-retention: ${WEBHOOK_LOG_RETENTION:30d}
+      # A delivery that waited longer is failed, so a receiver that stays down leaves a bounded backlog (0: no limit).
+      max-age: ${WEBHOOK_MAX_AGE:72h}
     transfer:
       export-max-entries: ${EXPORT_MAX_ENTRIES:10000}
       import-max-bytes: ${IMPORT_MAX_BYTES:5242880}

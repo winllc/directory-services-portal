@@ -65,6 +65,8 @@ class GovernedRequestsTest extends ApiTestSupport {
   final AtomicBoolean forgot = new AtomicBoolean();
   /** Not the console at all: every path is "not found" (a wrong address). */
   final AtomicBoolean wrongConsole = new AtomicBoolean();
+  /** How long the console takes to say where a request stands (ms). */
+  final AtomicInteger stateDelay = new AtomicInteger();
 
   @BeforeEach
   void fresh() {
@@ -105,6 +107,11 @@ class GovernedRequestsTest extends ApiTestSupport {
         status = submitStatus.get();
         answer = status == 200 ? "{\"id\":\"g-1\",\"state\":\"pending_approval\"}" : "{\"error\":\"invalid\",\"message\":\"Not now\"}";
       } else if (path.equals("/api/v1/governance/requests/g-1/state") && !forgot.get()) {
+        try {
+          Thread.sleep(stateDelay.get());
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
         answer = "{\"id\":\"g-1\",\"state\":\"" + remoteState.get() + "\",\"detail\":\"" + remoteDetail.get() + "\"}";
       } else {
         status = 404;
@@ -183,6 +190,37 @@ class GovernedRequestsTest extends ApiTestSupport {
     assertThat(jobs.refreshRequests(Instant.now())).isEqualTo(1);
     assertThat(requests.find(id).status()).isEqualTo(AccessRequests.REJECTED);
     assertThat(requests.find(id).note()).isEqualTo("No budget this quarter.\nAsk again\tin May");
+  }
+
+  /**
+   * P2-GRP-10: "My requests" asked the console about each open governed request in turn, up to 10 s
+   * each, while the page waited. Now it waits no longer than a list of groups does, and shows
+   * what is stored for a request the console was too slow for.
+   */
+  @Test
+  void myRequestsDoesNotWaitForASlowConsole() throws Exception {
+    startConsole();
+    Client dave = login("dave");
+    String id = asked(dave, SALES);
+    remoteState.set("in_review");
+    stateDelay.set(3000);
+    long t0 = System.nanoTime();
+    MvcResult slow = dave.get("/api/groups/requests?scope=mine");
+    Duration took = Duration.ofNanos(System.nanoTime() - t0);
+    assertThat(status(slow)).isEqualTo(200);
+    assertThat(took).isLessThan(Duration.ofMillis(2500));
+    assertThat(body(slow).get(0).get("request").get("governanceState").asString()).isEqualTo("pending_approval");
+
+    // The console is quick again: the state is read on view, as before.
+    stateDelay.set(0);
+    Thread.sleep(3200);
+    MvcResult quick = dave.get("/api/groups/requests?scope=mine");
+    assertThat(body(quick).get(0).get("request").get("governanceState").asString()).isEqualTo("in_review");
+    assertThat(requests.find(id).governanceState()).isEqualTo("in_review");
+
+    remoteState.set("completed");
+    MvcResult again = dave.get("/api/groups/requests?scope=mine");
+    assertThat(body(again).get(0).get("request").get("status").asString()).isEqualTo(AccessRequests.APPROVED);
   }
 
   @Test

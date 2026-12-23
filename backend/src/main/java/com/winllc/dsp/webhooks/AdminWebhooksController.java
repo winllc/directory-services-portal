@@ -127,7 +127,9 @@ public class AdminWebhooksController {
     Valid v = validate(body);
     Webhooks.Webhook after = webhooks.update(id, v.name(), v.url(), v.events(), v.definitionIds(), v.enabled());
     if (after == null) throw ApiException.notFound("No such webhook");
-    if (!after.enabled()) service.deliveries().cancel(id, "The webhook is disabled");
+    if (!after.enabled()) service.cancel(id, "The webhook is disabled");
+    // Another address: whatever back-off the old one earned is over.
+    else if (!before.url().equals(after.url())) service.release(id);
     List<AuditEvent.Change> changes = new ArrayList<>();
     if (!before.name().equals(after.name())) changes.add(new AuditEvent.Change("name", List.of(before.name()), List.of(after.name())));
     if (!WebhookService.host(before.url()).equals(WebhookService.host(after.url())) || !before.url().equals(after.url())) {
@@ -157,7 +159,7 @@ public class AdminWebhooksController {
   public ResponseEntity<Void> delete(@PathVariable String id) throws IOException {
     Webhooks.Webhook w = find(id);
     webhooks.delete(id);
-    service.deliveries().cancel(id, "The webhook was deleted");
+    service.cancel(id, "The webhook was deleted");
     audit.event("webhook.deleted").target("webhook", id, w.name()).detail("host", WebhookService.host(w.url())).success();
     return ResponseEntity.noContent().build();
   }
@@ -173,9 +175,12 @@ public class AdminWebhooksController {
   @GetMapping("/{id}/deliveries")
   public List<DeliveryView> deliveries(@PathVariable String id) {
     find(id);
+    // A webhook whose receiver gave no answer is held as a whole: none of its deliveries goes out before then.
+    java.time.Instant held = service.deliveries().heldUntil(id);
     return service.deliveries().recent(id, 100).stream().map(d -> new DeliveryView(d.id(), d.eventId(), d.eventType(), d.status(), d.attempts(),
         str(d.createdAt()), str(d.lastAttemptAt()), d.lastStatus(), d.lastError(), str(d.deliveredAt()),
-        Deliveries.PENDING.equals(d.status()) ? str(d.nextAttemptAt()) : null, d.payload())).toList();
+        Deliveries.PENDING.equals(d.status()) ? str(held != null && held.isAfter(d.nextAttemptAt()) ? held : d.nextAttemptAt()) : null,
+        d.payload())).toList();
   }
 
   private static String str(java.time.Instant i) {

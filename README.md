@@ -1059,12 +1059,18 @@ What changes for a governed directory:
   closed to requests. Lookups are cached for five minutes; when the console can't be reached,
   groups show as closed rather than offering a request that would fail. A group search waits at
   most 1.5 s for the console: groups it hasn't answered for by then show as closed, and are
-  offered on a later search once its answer has arrived. A lookup times out after 4 s and a
-  failure is remembered for a minute; after five failures in a row the portal stops asking for
-  30 s, then tries one lookup.
-- **My requests** reads each open governed request's state from the console and mirrors it:
+  offered on a later search once its answer has arrived. The portal has at most 16 lookups out
+  at once, for every search together; a search waits for its turn within its 1.5 s, so a console
+  that answers in tens of milliseconds is asked about all the groups of a page (up to 100) on
+  the first view. A lookup times out after 4 s, the whole answer included (one that starts and
+  then stalls fails like one that never came), and a failure is remembered for a minute; after
+  five failures in a row the portal stops asking for 30 s, then tries one lookup.
+- **My requests** reads the state of the open governed requests from the console and mirrors it:
   completed becomes approved, rejected and failed become rejected, cancelled becomes cancelled;
   the link opens it in the governance portal. A governed request is withdrawn there, not here.
+  The console is asked about them together and the page waits at most 1.5 s: a request it
+  hasn't answered for by then is shown as last stored, and is brought up to date by the next
+  look or by the job below.
   Every 15 minutes a job (one instance runs it; it pauses with the license like other scheduled
   work) does the same for up to 200 open governed requests, taking turns, so decisions are
   followed even when nobody opens the page. A request the console answers "not found" for is
@@ -1243,6 +1249,14 @@ Analyses, and metrics that take a while, run on the server independently of the 
 - The bell lists the user's recent tasks with their progress, outcome and links. Opening a result
   shortly after it finished (15 minutes, or `METRICS_CACHE_SECONDS` if longer) shows it without
   computing it again; asking for the same thing while it runs joins the running task.
+- A chart being tried out (the explorer, the dashboard editor's preview and chart dialog) is a
+  new computation on every change. One still running when its chart is changed is cancelled and
+  not announced, so quick changes leave one computation running, not one per change. Leaving
+  the page with a computation running lets it finish and announce itself as before; only the
+  chart dialog, which nothing leads back to, cancels its computation when it is closed. A second
+  tab showing the very same chart shares the computation and sees it cancelled too ("The
+  computation was cancelled"); changing or refreshing the chart there computes it again.
+  Dashboards and saved analyses are never cancelled this way.
 - Tasks belong to the user who started them. Each user can have `JOBS_MAX_ACTIVE_PER_USER` tasks
   running or queued. At most 500 analysis and import tasks wait for a thread (as many as the
   server keeps tasks, `portal.jobs.max-jobs`); past that a new one is refused (429) until some
@@ -1361,9 +1375,21 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   together).
   A receiver that gives **no answer at all** (connection refused or timed out, TLS failure, no
   answer within the deadline, or its address refused by the guard below) is backed off as a whole:
-  all of that webhook's due deliveries wait as long as the one just tried, so a dead receiver
-  costs one attempt per backoff step however many deliveries wait for it, and doesn't hold up the
-  others. A receiver that answers with an error status is retried per delivery, as above.
+  the webhook is held until the retry time of the delivery just tried, and none of its deliveries
+  is sent before then, so a dead receiver costs one attempt per backoff step however many
+  deliveries wait for it, and doesn't hold up the others. The hold is one fact about the webhook:
+  the deliveries behind the one tried are not changed, however many there are. The delivery that
+  was tried stays the first in line, so its attempts count on from step to step; when it runs out
+  of attempts it fails (audited) and the next one starts at the first step. The delivery log shows
+  the hold as the next attempt time of what waits. "Send test event" and a change of the webhook's
+  URL end the hold (the test event goes out after the deliveries already waiting). A receiver that
+  answers with an error status is retried per delivery, as above.
+  **Deliveries don't wait for ever**: one that has waited longer than `WEBHOOK_MAX_AGE` (default
+  `72h`; `0` for no limit) fails with that reason. An hourly pass does this (at most 50,000
+  deliveries a run; the following runs finish a larger backlog) and audits
+  `webhook.delivery-expired` once per webhook and pass, with how many expired. The webhook stays enabled: when its receiver is back it gets what is newer than
+  the limit, and the events before that are in the audit trail. Disabling or deleting a webhook
+  fails what waits for it: the first 5,000 before the request is answered, the rest right after.
   Deliveries go out oldest first, in runs of at most 20 attempts: while deliveries are due, one run
   follows another; otherwise a run starts every couple of seconds. Up to 4 webhooks are sent to at
   once, each one request at a time. One webhook gets at most 10 attempts and 20 s of a run (so a
@@ -1391,8 +1417,14 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   survive a restart; the outbox file is written every couple of seconds, not per change, so a
   crash loses at most the deliveries queued in those seconds, and it holds at most 100,000 waiting
   deliveries or 32 Mi (33,554,432) characters of their payloads: beyond that new ones are dropped, logged and audited as
-  `webhook.delivery-dropped`); with the shared database, the `webhooks` document and the
-  `dsp_webhook_delivery` table, where each due delivery is sent by one replica.
+  `webhook.delivery-dropped`, which names the webhook that has the most waiting. With more than
+  one webhook enabled, a webhook's own waiting deliveries may take no more than what is still
+  free, so one dead receiver stops at half of each limit, two at three quarters, and the others'
+  events are still queued; with one webhook the whole limit is its own. Which webhooks are held is
+  kept in memory, so after a restart a dead receiver gets one attempt before it is held again);
+  with the shared database, the `webhooks` document, the `dsp_webhook_delivery` table, where each
+  due delivery is sent by one replica, and `dsp_webhook_hold` (the webhooks that are held, for all
+  replicas). There the number of waiting deliveries is limited by their age only.
 - **No event lost with the database**: an entry change's deliveries are written in the same
   transaction as its audit event, so both are stored or neither is (then the change is answered
   503, unaudited, as any change whose audit event can't be stored); nothing waits in a replica's
@@ -1556,7 +1588,13 @@ nor is a save that changes nothing.
   parsing them. The page counts matches only up to ten pages past the one shown ("550+
   events"); API clients get that with `exactTotal=false` on `GET /api/admin/audit` (the page then
   has `totalExact: false`), and an exact count without it, as before. Two searches or exports
-  run at once per instance; a third waits up to 5 seconds, then gets 429. One integrity check
+  run at once per instance; a third waits up to 5 seconds, then gets 429. The page then asks
+  again by itself twice (1.5 s and 3 s later) before it says so and offers **Try again**. A
+  search the page has moved on from (a filter changed while it ran) is ended: the page sends an
+  id of its browser tab with each search (`X-DSP-Search-Scope`), and a newer search with the same
+  id and user replaces the older one, which stops reading, frees its place and is answered 409
+  `superseded`. API clients that send no such header are never replaced. Typing in a text filter
+  starts a search half a second after the last keystroke. One integrity check
   runs at a time (409 while one runs). Retention pruning no longer holds up audited actions:
   they wait only for the moment the pruned files are swapped in.
   A row opens every field, the JSON, seq and hash. An entry's **History** button opens the page

@@ -8,7 +8,9 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import org.springframework.jdbc.core.JdbcTemplate;
 
@@ -21,6 +23,10 @@ import org.springframework.jdbc.core.JdbcTemplate;
  * were due and lease them for less than an attempt takes, so another replica sent them too. And an
  * outcome is only recorded by the claim it belongs to: one that arrives after the lease ran out
  * and another replica claimed the delivery again (or after it was cancelled) is dropped.
+ *
+ * <p>A receiver's back-off is one row per webhook ({@code dsp_webhook_hold}), and the claim reads
+ * each webhook's line from an index of the waiting deliveries (P2-CLU-01), so neither depends on
+ * how many deliveries wait.
  */
 public class JdbcDeliveries implements Deliveries {
   private static final String COLUMNS = "id, webhook_id, event_id, event_type, payload, status, attempts, next_attempt_at, created_at, "
@@ -68,32 +74,65 @@ public class JdbcDeliveries implements Deliveries {
     return deliveries.size();
   }
 
+  /**
+   * The webhooks that have a delivery waiting, one index probe each ("skip scan": PostgreSQL has
+   * none of its own before 18), whatever the number of deliveries behind them.
+   */
+  private static final String HOOKS = "WITH RECURSIVE hooks(webhook_id) AS ("
+      + "(SELECT webhook_id FROM dsp_webhook_delivery WHERE status = 'pending' ORDER BY webhook_id, next_attempt_at LIMIT 1) "
+      + "UNION ALL SELECT (SELECT d.webhook_id FROM dsp_webhook_delivery d WHERE d.status = 'pending' AND d.webhook_id > hooks.webhook_id "
+      + "ORDER BY d.webhook_id, d.next_attempt_at LIMIT 1) FROM hooks WHERE hooks.webhook_id IS NOT NULL)";
+
   @Override
   public List<Delivery> claim(Instant now, int limit, Duration lease, Set<String> skip) {
-    // Ties (a webhook's deliveries postponed to one time) go to the oldest, so it is the one
-    // retried, and its backoff grows.
+    // Per webhook (P2-CLU-01): the oldest due deliveries of each webhook that is neither passed
+    // over nor held, read from the index in the claim's order (dsp_webhook_delivery_claim), then
+    // the oldest of those. One query over all waiting deliveries read past every delivery of the
+    // webhooks it had to leave alone (200,000 waiting for a dead receiver: 113 ms per claim) and
+    // sorted all that were due at the same time to pick one.
     // The database's clock: {@code now} only says how far ahead of the present the caller looks
     // (nothing, but in tests that let time pass).
     long ahead = Duration.between(Instant.now(), now).toMillis();
-    List<Object> args = new ArrayList<>(List.of(ahead + lease.toMillis(), ahead));
+    List<Object> args = new ArrayList<>(List.of(ahead, limit));
     args.addAll(skip);
-    args.add(limit);
-    String skipped = skip.isEmpty() ? "" : "AND webhook_id NOT IN (" + String.join(", ", Collections.nCopies(skip.size(), "?")) + ") ";
-    return jdbc.query("UPDATE dsp_webhook_delivery SET attempts = attempts + 1, next_attempt_at = " + NOW_PLUS + " WHERE id IN ("
-        + "SELECT id FROM dsp_webhook_delivery WHERE status = 'pending' AND next_attempt_at <= " + NOW_PLUS + " " + skipped
-        + "ORDER BY next_attempt_at, created_at, id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING " + COLUMNS, JdbcDeliveries::row, args.toArray());
+    args.addAll(List.of(ahead, ahead + lease.toMillis(), ahead, limit));
+    return jdbc.query(claimSql(skip.size()), JdbcDeliveries::row, args.toArray());
+  }
+
+  /**
+   * The claim: its parameters are how far ahead the caller looks (ms), the limit, the webhooks
+   * passed over, ahead again, ahead plus the lease, ahead and the limit. (Public for the test
+   * that reads its plan.)
+   */
+  public static String claimSql(int passedOver) {
+    String skipped = passedOver == 0 ? "" : "AND h.webhook_id NOT IN (" + String.join(", ", Collections.nCopies(passedOver, "?")) + ") ";
+    return HOOKS + ", due AS MATERIALIZED (SELECT c.id FROM hooks h CROSS JOIN LATERAL ("
+        + "SELECT d.id FROM dsp_webhook_delivery d WHERE d.webhook_id = h.webhook_id AND d.status = 'pending' AND d.next_attempt_at <= " + NOW_PLUS
+        + " ORDER BY d.next_attempt_at, d.created_at, d.id LIMIT ?) c WHERE h.webhook_id IS NOT NULL " + skipped
+        + "AND NOT EXISTS (SELECT 1 FROM dsp_webhook_hold x WHERE x.webhook_id = h.webhook_id AND x.until > " + NOW_PLUS + ")) "
+        + "UPDATE dsp_webhook_delivery SET attempts = attempts + 1, next_attempt_at = " + NOW_PLUS + " WHERE id IN ("
+        // Locked here, and looked at again once locked: a delivery another replica claimed meanwhile is passed over.
+        + "SELECT d.id FROM dsp_webhook_delivery d WHERE d.id IN (SELECT id FROM due) AND d.status = 'pending' AND d.next_attempt_at <= " + NOW_PLUS
+        + " ORDER BY d.next_attempt_at, d.created_at, d.id LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING " + COLUMNS;
   }
 
   @Override
-  public int postpone(String webhookId, String triedId, Instant until) {
+  public void hold(String webhookId, Instant until) {
     long in = Math.max(0, Duration.between(Instant.now(), until).toMillis());
-    // Exactly the time the tried delivery waits until, as stored: it was recorded by a statement of
-    // its own, a moment earlier, and measured from the attempt's start. A moment earlier than it,
-    // and an untried delivery would be first in line instead, retried at the backoff's first step
-    // each time, so the backoff of a dead receiver would never grow.
-    String target = "COALESCE((SELECT t.next_attempt_at FROM dsp_webhook_delivery t WHERE t.id = ? AND t.status = 'pending'), " + NOW_PLUS + ")";
-    return jdbc.update("UPDATE dsp_webhook_delivery SET next_attempt_at = " + target + " WHERE webhook_id = ? AND id <> ? AND status = 'pending'"
-        + " AND next_attempt_at < " + target, triedId, in, webhookId, triedId, triedId, in);
+    jdbc.update("INSERT INTO dsp_webhook_hold (webhook_id, until) VALUES (?, " + NOW_PLUS + ") ON CONFLICT (webhook_id) DO UPDATE"
+        + " SET until = GREATEST(dsp_webhook_hold.until, EXCLUDED.until)", webhookId, in);
+  }
+
+  @Override
+  public Instant heldUntil(String webhookId) {
+    List<Timestamp> until = jdbc.query("SELECT until FROM dsp_webhook_hold WHERE webhook_id = ? AND until > now()",
+        (rs, i) -> rs.getTimestamp(1), webhookId);
+    return until.isEmpty() ? null : until.get(0).toInstant();
+  }
+
+  @Override
+  public void release(String webhookId) {
+    jdbc.update("DELETE FROM dsp_webhook_hold WHERE webhook_id = ?", webhookId);
   }
 
   @Override
@@ -107,19 +146,46 @@ public class JdbcDeliveries implements Deliveries {
   }
 
   @Override
+  public void recordInPlace(Delivery d) {
+    // Due since it was created: first in its webhook's line, as it was when it was claimed.
+    jdbc.update("UPDATE dsp_webhook_delivery SET next_attempt_at = created_at, last_attempt_at = ?, last_status = ?, last_error = ?"
+        + " WHERE id = ? AND status = 'pending' AND attempts = ?", ts(d.lastAttemptAt()), d.lastStatus(), d.lastError(), d.id(), d.attempts());
+  }
+
+  @Override
   public List<Delivery> recent(String webhookId, int limit) {
     return jdbc.query("SELECT " + COLUMNS + " FROM dsp_webhook_delivery WHERE webhook_id = ? ORDER BY created_at DESC LIMIT ?",
         JdbcDeliveries::row, webhookId, limit);
   }
 
   @Override
-  public void cancel(String webhookId, String reason) {
-    jdbc.update("UPDATE dsp_webhook_delivery SET status = 'failed', last_error = ?, last_attempt_at = now() WHERE webhook_id = ? AND status = 'pending'",
-        reason, webhookId);
+  public int cancel(String webhookId, String reason, Instant createdUntil, int limit) {
+    // In batches (P2-CLU-01): one UPDATE of a whole backlog ran into the statement time limit, on
+    // the thread of the request that disabled or deleted the webhook. In the order of their ids,
+    // so that two cancellations at once don't wait for each other's rows in a circle.
+    List<Object> args = new ArrayList<>(List.of(reason, webhookId));
+    if (createdUntil != null) args.add(ts(createdUntil));
+    args.add(limit);
+    return jdbc.update("UPDATE dsp_webhook_delivery SET status = 'failed', last_error = ?, last_attempt_at = now() WHERE id IN ("
+        + "SELECT id FROM dsp_webhook_delivery WHERE webhook_id = ? AND status = 'pending'" + (createdUntil == null ? "" : " AND created_at <= ?")
+        + " ORDER BY id LIMIT ? FOR UPDATE)", args.toArray());
+  }
+
+  @Override
+  public Map<String, Integer> expire(Instant createdBefore, String reason, int limit) {
+    // A delivery being claimed this moment is passed over: the next pass finds it.
+    Map<String, Integer> perWebhook = new HashMap<>();
+    jdbc.query("UPDATE dsp_webhook_delivery SET status = 'failed', last_error = ?, last_attempt_at = now() WHERE id IN ("
+        + "SELECT id FROM dsp_webhook_delivery WHERE status = 'pending' AND created_at < ? LIMIT ? FOR UPDATE SKIP LOCKED) RETURNING webhook_id",
+        rs -> {
+          perWebhook.merge(rs.getString(1), 1, Integer::sum);
+        }, reason, ts(createdBefore), limit);
+    return perWebhook;
   }
 
   @Override
   public void purge(Instant before) {
     jdbc.update("DELETE FROM dsp_webhook_delivery WHERE status <> 'pending' AND created_at < ?", ts(before));
+    jdbc.update("DELETE FROM dsp_webhook_hold WHERE until < now()");
   }
 }

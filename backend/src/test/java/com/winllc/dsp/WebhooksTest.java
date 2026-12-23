@@ -183,46 +183,11 @@ class WebhooksTest extends ApiTestSupport {
 
   /** The outbox {@code real}, failing to queue (as with the database unreachable) while {@code down}. */
   private static Deliveries failingWhile(Deliveries real, java.util.concurrent.atomic.AtomicBoolean down) {
-    return new Deliveries() {
+    return new ForwardingDeliveries(real) {
       @Override
       public int enqueue(List<Delivery> deliveries) {
         if (down.get()) throw new IllegalStateException("Connection refused (test)");
         return real.enqueue(deliveries);
-      }
-
-      @Override
-      public void flush() {
-        real.flush();
-      }
-
-      @Override
-      public List<Delivery> claim(Instant now, int limit, Duration lease, java.util.Set<String> skip) {
-        return real.claim(now, limit, lease, skip);
-      }
-
-      @Override
-      public int postpone(String webhookId, String triedId, Instant until) {
-        return real.postpone(webhookId, triedId, until);
-      }
-
-      @Override
-      public void record(Delivery delivery) {
-        real.record(delivery);
-      }
-
-      @Override
-      public List<Delivery> recent(String webhookId, int limit) {
-        return real.recent(webhookId, limit);
-      }
-
-      @Override
-      public void cancel(String webhookId, String reason) {
-        real.cancel(webhookId, reason);
-      }
-
-      @Override
-      public void purge(Instant before) {
-        real.purge(before);
       }
     };
   }
@@ -330,7 +295,7 @@ class WebhooksTest extends ApiTestSupport {
     service.pauseBackground(true);
     List<String> calls = new CopyOnWriteArrayList<>();
     Deliveries real = service.deliveries();
-    Deliveries recording = new Deliveries() {
+    Deliveries recording = new ForwardingDeliveries(real) {
       @Override
       public int enqueue(List<Delivery> deliveries) {
         calls.add("enqueue");
@@ -338,28 +303,9 @@ class WebhooksTest extends ApiTestSupport {
       }
 
       @Override
-      public List<Delivery> claim(Instant now, int limit, Duration lease, java.util.Set<String> skip) {
-        return real.claim(now, limit, lease, skip);
-      }
-
-      @Override
-      public int postpone(String webhookId, String triedId, Instant until) {
-        return real.postpone(webhookId, triedId, until);
-      }
-
-      @Override
-      public void record(Delivery delivery) {
-        real.record(delivery);
-      }
-
-      @Override
-      public List<Delivery> recent(String webhookId, int limit) {
-        return real.recent(webhookId, limit);
-      }
-
-      @Override
-      public void cancel(String webhookId, String reason) {
-        real.cancel(webhookId, reason);
+      public java.util.Map<String, Integer> expire(Instant createdBefore, String reason, int limit) {
+        calls.add("expire");
+        return real.expire(createdBefore, reason, limit);
       }
 
       @Override
@@ -553,6 +499,108 @@ class WebhooksTest extends ApiTestSupport {
   @Test
   void aDeadReceiverIsBackedOffAsAWholeAndLiveOnesStillGetTheirDeliveries() throws Exception {
     WebhookRuns.aDeadReceiverIsBackedOffAsAWhole(service, webhooks, props);
+  }
+
+  @Test
+  void aLargeBacklogForADeadReceiverIsLeftAlone() throws Exception {
+    WebhookRuns.aLargeBacklogForADeadReceiverIsLeftAlone(service, webhooks, 20_000, id -> {});
+  }
+
+  /** P2-CLU-01 / P2-CLU-02: what waited longer than WEBHOOK_MAX_AGE is failed, and that is audited once per webhook. */
+  @Test
+  void deliveriesThatWaitedTooLongAreFailedAndAudited() throws Exception {
+    Client admin = login("admin");
+    WebhookRuns.Tls tls = WebhookRuns.localhostTls();
+    service.pauseBackground(true);
+    try (WebhookRuns.Receiver live = new WebhookRuns.Receiver(tls.server(), Duration.ZERO)) {
+      WebhookRuns.sendLocally(service, tls, Duration.ofSeconds(5));
+      String id = WebhookRuns.deliveriesThatWaitedTooLongAreFailed(service, webhooks, live);
+      try {
+        JsonNode events = body(admin.get("/api/admin/audit?action=webhook.delivery-expired")).get("events");
+        List<JsonNode> mine = new java.util.ArrayList<>();
+        events.forEach(e -> {
+          if (id.equals(e.get("target").get("id").asString())) mine.add(e);
+        });
+        assertThat(mine).singleElement().satisfies(e -> {
+          assertThat(e.get("outcome").asString()).isEqualTo("failure");
+          assertThat(e.get("details").get("expired").asInt()).isEqualTo(3);
+          assertThat(e.get("details").get("maxAgeHours").asInt()).isEqualTo(72);
+        });
+        // Nothing left to expire: no second event.
+        service.use(service.deliveries());
+        service.dispatch();
+        assertThat(body(admin.get("/api/admin/audit?action=webhook.delivery-expired")).get("events").size()).isEqualTo(events.size());
+      } finally {
+        WebhookRuns.remove(service, webhooks, id);
+      }
+    } finally {
+      service.pauseBackground(false);
+    }
+  }
+
+  /**
+   * P2-CLU-02: the outbox's room is shared out. One webhook's waiting deliveries (a dead
+   * receiver's) used to fill it, and every other webhook's new events were dropped; now they stop
+   * at half, the other's are queued, and the audited refusal names the webhook that holds the most.
+   */
+  @Test
+  void oneWebhooksBacklogLeavesRoomForAnothers() throws Exception {
+    Client admin = login("admin");
+    service.pauseBackground(true);
+    String dead = webhooks.create("dead " + System.nanoTime(), url("/dead"), List.of("entry.changed"), List.of(), true, "admin").webhook().id();
+    String live = webhooks.create("live " + System.nanoTime(), url("/live2"), List.of("entry.changed"), List.of(), true, "admin").webhook().id();
+    try {
+      int accepted = 0;
+      // Not due for an hour: nothing is sent while this runs.
+      for (int i = 0; i < 20; i++) accepted += service.deliveries().enqueue(WebhookRuns.due(dead, 5000, Duration.ofHours(-1)));
+      assertThat(accepted).isEqualTo(50_000);
+      assertThat(service.deliveries().enqueue(WebhookRuns.due(live, 10, Duration.ofHours(-1)))).isEqualTo(10);
+      // A mixed batch: the full webhook's are refused, the other's taken.
+      List<Deliveries.Delivery> mixed = new java.util.ArrayList<>(WebhookRuns.due(dead, 2, Duration.ofHours(-1)));
+      mixed.addAll(WebhookRuns.due(live, 2, Duration.ofHours(-1)));
+      assertThat(service.deliveries().enqueue(mixed)).isEqualTo(2);
+      assertThat(service.deliveries().recent(live, 100)).hasSize(12);
+
+      // An entry change while it is like this: the live webhook's event is queued, the refusal is audited with the holder's name.
+      MvcResult r = admin.put("/api/directories/staff/entry" + q(BOB), Map.of("values", Map.of("mobile", List.of("+1 555 0477"))));
+      assertThat(status(r)).as(r.getResponse().getContentAsString()).isEqualTo(200);
+      assertThat(service.deliveries().recent(live, 100)).hasSize(13);
+      JsonNode dropped = body(admin.get("/api/admin/audit?action=webhook.delivery-dropped")).get("events").get(0);
+      assertThat(dropped.get("details").get("largestWebhook").asString()).isEqualTo(dead);
+      assertThat(dropped.get("details").get("largestWebhookName").asString()).startsWith("dead ");
+      assertThat(dropped.get("details").get("largestWaiting").asInt()).isEqualTo(50_000);
+    } finally {
+      WebhookRuns.remove(service, webhooks, dead, live);
+      service.pauseBackground(false);
+    }
+  }
+
+  /** P2-CLU-01: the delivery log shows when a held webhook's deliveries are next tried, and a test event ends the hold. */
+  @Test
+  void theDeliveryLogShowsTheHoldAndATestEventEndsIt() throws Exception {
+    Client admin = login("admin");
+    service.pauseBackground(true);
+    Hook h = hook(admin, url("/held"), List.of("entry.changed"));
+    try {
+      service.deliveries().enqueue(WebhookRuns.due(h.id(), 2, Duration.ofMinutes(1)));
+      Instant until = Instant.now().plus(Duration.ofMinutes(30)).truncatedTo(java.time.temporal.ChronoUnit.MILLIS);
+      service.deliveries().hold(h.id(), until);
+      JsonNode log = deliveries(admin, h);
+      assertThat(log.size()).isEqualTo(2);
+      log.forEach(d -> assertThat(Instant.parse(d.get("nextAttemptAt").asString())).isEqualTo(until));
+      assertThat(service.dispatch()).isZero();
+      assertThat(received).isEmpty();
+
+      assertThat(status(admin.post("/api/admin/webhooks/" + h.id() + "/test", null))).isEqualTo(200);
+      assertThat(service.deliveries().heldUntil(h.id())).isNull();
+      service.dispatch();
+      // Oldest first: the two that waited, then the test event.
+      assertThat(received).hasSize(3);
+      assertThat(received.get(2).header("X-DSP-Event")).isEqualTo("ping");
+    } finally {
+      WebhookRuns.remove(service, webhooks, h.id());
+      service.pauseBackground(false);
+    }
   }
 
   @Test

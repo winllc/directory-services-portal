@@ -168,7 +168,8 @@ class WebhookThroughputTest extends ApiTestSupport {
   /**
    * HOOK-07: deliveries that fail together are not all tried again in the same second. Twelve
    * webhooks whose receiver refuses connections fail within milliseconds of each other; their next
-   * attempts spread over the back-off step's random share (up to 6 s of 30 s), never sooner.
+   * attempts spread over the back-off step's random share (up to 6 s of 30 s), never sooner. (A
+   * receiver that gives no answer is held as a whole, so the time is the webhook's hold.)
    */
   @Test
   void retriesOfDeliveriesThatFailedTogetherAreSpreadOut() throws Exception {
@@ -190,7 +191,10 @@ class WebhookThroughputTest extends ApiTestSupport {
       for (String id : ids) {
         Deliveries.Delivery d = service.deliveries().recent(id, 5).get(0);
         assertThat(d.attempts()).isEqualTo(1);
-        next.add(d.nextAttemptAt());
+        assertThat(d.lastError()).isNotBlank();
+        Instant held = service.deliveries().heldUntil(id);
+        assertThat(held).as("the webhook is held").isNotNull();
+        next.add(held);
       }
       Instant first = next.stream().min(Instant::compareTo).orElseThrow();
       Instant last = next.stream().max(Instant::compareTo).orElseThrow();
@@ -207,46 +211,11 @@ class WebhookThroughputTest extends ApiTestSupport {
 
   /** The outbox, except that recording a delivery as delivered fails for the ids given. */
   private static Deliveries failingToRecord(Deliveries real, Set<String> ids) {
-    return new Deliveries() {
-      @Override
-      public int enqueue(List<Delivery> deliveries) {
-        return real.enqueue(deliveries);
-      }
-
-      @Override
-      public void flush() {
-        real.flush();
-      }
-
-      @Override
-      public List<Delivery> claim(Instant now, int limit, Duration lease, Set<String> skip) {
-        return real.claim(now, limit, lease, skip);
-      }
-
-      @Override
-      public int postpone(String webhookId, String triedId, Instant until) {
-        return real.postpone(webhookId, triedId, until);
-      }
-
+    return new ForwardingDeliveries(real) {
       @Override
       public void record(Delivery delivery) {
         if (ids.contains(delivery.id()) && DELIVERED.equals(delivery.status())) throw new IllegalStateException("store failure (test)");
         real.record(delivery);
-      }
-
-      @Override
-      public List<Delivery> recent(String webhookId, int limit) {
-        return real.recent(webhookId, limit);
-      }
-
-      @Override
-      public void cancel(String webhookId, String reason) {
-        real.cancel(webhookId, reason);
-      }
-
-      @Override
-      public void purge(Instant before) {
-        real.purge(before);
       }
     };
   }

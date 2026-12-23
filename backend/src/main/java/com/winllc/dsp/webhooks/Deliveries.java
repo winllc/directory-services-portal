@@ -3,6 +3,7 @@ package com.winllc.dsp.webhooks;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -45,23 +46,64 @@ public interface Deliveries {
   List<Delivery> claim(Instant now, int limit, Duration lease, Set<String> skip);
 
   /**
-   * Moves a webhook's other pending deliveries that are due before {@code until} to {@code until}
-   * (never earlier): its receiver gave no answer to delivery {@code triedId}, so the whole webhook
-   * waits out the backoff, not one delivery at a time. If the tried delivery still waits, they wait
-   * exactly as long as it does, so that it stays first in line and its backoff grows. Returns how
-   * many were moved.
+   * The receiver of a webhook gave no answer: none of the webhook's deliveries is claimed before
+   * {@code until}. A hold is only ever made longer. One small write, however many deliveries wait
+   * (P2-CLU-01): the back-off used to be written onto every waiting delivery, at every attempt.
    */
-  int postpone(String webhookId, String triedId, Instant until);
+  void hold(String webhookId, Instant until);
+
+  /** Until when a webhook is held; null when it is not. */
+  Instant heldUntil(String webhookId);
+
+  /** Ends a webhook's hold: its deliveries are tried again from the next run on. */
+  void release(String webhookId);
 
   /** Records an attempt's outcome. */
   void record(Delivery delivery);
 
+  /**
+   * Records an attempt that got no answer, for a delivery that goes on waiting with its place in
+   * line: it is due at once, so it is the first of its webhook to be tried when the hold on the
+   * webhook ends, its attempts go on counting, and with them the back-off grows. (Were it to wait
+   * for a time of its own, an untried delivery would be first each time, at the first step.)
+   */
+  void recordInPlace(Delivery delivery);
+
   /** The most recent deliveries of a webhook, newest first. */
   List<Delivery> recent(String webhookId, int limit);
 
-  /** Marks a webhook's pending deliveries failed (it was deleted or disabled). */
-  void cancel(String webhookId, String reason);
+  /** Deliveries cancelled or expired per call at most: one bounded statement each. */
+  int BATCH = 5000;
 
-  /** Forgets finished deliveries created before {@code before}. */
+  /**
+   * Marks up to {@code limit} of a webhook's pending deliveries failed (it was deleted or
+   * disabled): those created up to {@code createdUntil}, or all of them when that is null. Returns
+   * how many; fewer than the limit means none is left.
+   */
+  int cancel(String webhookId, String reason, Instant createdUntil, int limit);
+
+  /** Marks all of a webhook's pending deliveries failed and ends its hold. */
+  default void cancel(String webhookId, String reason) {
+    while (cancel(webhookId, reason, null, BATCH) >= BATCH) {
+      // the next batch
+    }
+    release(webhookId);
+  }
+
+  /**
+   * Marks up to {@code limit} pending deliveries created before {@code createdBefore} failed: they
+   * waited too long. Returns how many, per webhook.
+   */
+  Map<String, Integer> expire(Instant createdBefore, String reason, int limit);
+
+  /** Forgets finished deliveries created before {@code before}, and holds that are over. */
   void purge(Instant before);
+
+  /** What waits for one webhook. */
+  record Backlog(String webhookId, long deliveries, long characters) {}
+
+  /** The webhook with the most deliveries waiting, where the outbox keeps count (else null). */
+  default Backlog largest() {
+    return null;
+  }
 }
