@@ -47,6 +47,7 @@ import type {
   WebhookSettings,
   CustomSchema,
   DefinitionSummary,
+  DefinitionName,
   DirectoryDefinition,
   DirectoryEntry,
   EntryListResponse,
@@ -429,6 +430,15 @@ export function useFormMutations() {
 export const useAdminDefinitions = () =>
   useQuery({ queryKey: keys.adminDefinitions, queryFn: () => api.get<DirectoryDefinition[]>('/api/admin/definitions') });
 
+/**
+ * Every definition by name, for the pages that are about definitions without editing them
+ * (permissions, data analysis). The full list above is the form builder's, a licensed feature:
+ * with a license that leaves it out, those pages could not name a single directory (P2-FEP-02).
+ * Its key is under the full list's, so a saved or deleted definition refreshes both.
+ */
+export const useDefinitionNames = () =>
+  useQuery({ queryKey: [...keys.adminDefinitions, 'names'] as const, queryFn: () => api.get<DefinitionName[]>('/api/admin/definition-names') });
+
 export type DefinitionInput = Omit<DirectoryDefinition, 'id' | 'createdAt' | 'updatedAt'>;
 
 export function useDefinitionMutations() {
@@ -472,17 +482,24 @@ export function useGrantMutations() {
 }
 
 /** Users and groups of one LDAP directory (none: the first). */
-export const useSubjects = (q: string, type?: 'user' | 'group', directory?: string) =>
+/**
+ * People or groups of one directory matching typed text. While the text changes the previous list
+ * stays on screen; when the directory or the kind changes it does not (P2-FEP-05): the list shown
+ * under the newly chosen directory was the other directory's, and picking from it stored a grant
+ * for whoever has that login in the chosen one.
+ */
+export const useSubjects = (q: string, type?: 'user' | 'group', directory?: string, enabled = true) =>
   useQuery({
     queryKey: keys.subjects(q, type, directory),
-    queryFn: () => api.get<SubjectSearchResult[]>(`/api/admin/subjects${qs({ q, type, directory })}`),
-    placeholderData: (prev) => prev,
+    enabled,
+    queryFn: ({ signal }) => api.get<SubjectSearchResult[]>(`/api/admin/subjects${qs({ q, type, directory })}`, { signal }),
+    placeholderData: (prev, previous) => {
+      // The key is [..., text, kind, directory]: only another text of the same kind and directory.
+      const was = previous?.queryKey;
+      return was && was[3] === type && was[4] === directory ? prev : undefined;
+    },
   });
 
-/**
- * The configured LDAP directories (administrators). `health`: also check that each answers (slower);
- * without it, for pickers.
- */
 export const useLdapDirectories = (health = false) =>
   useQuery({
     queryKey: keys.ldapDirectories(health),
@@ -979,7 +996,14 @@ export function useAnalysisMutations() {
   const qc = useQueryClient();
   const invalidate = () => qc.invalidateQueries({ queryKey: keys.analyses });
   return {
-    create: useMutation({ mutationFn: (a: AnalysisInput) => api.post<AnalysisDefinition>('/api/admin/analysis', a), onSuccess: invalidate }),
+    create: useMutation({
+      mutationFn: (a: AnalysisInput) => api.post<AnalysisDefinition>('/api/admin/analysis', a),
+      // Its page opens next: what was saved is what it shows, without asking again.
+      onSuccess: (a) => {
+        invalidate();
+        qc.setQueryData(keys.analysis(a.id), a);
+      },
+    }),
     update: useMutation({
       mutationFn: ({ id, ...a }: AnalysisInput & { id: string }) => api.put<AnalysisDefinition>(`/api/admin/analysis/${encodeURIComponent(id)}`, a),
       onSuccess: (a) => {

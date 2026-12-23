@@ -19,6 +19,9 @@ const num = (v: string, min: number, max: number): number | undefined => {
   return Number.isFinite(n) ? Math.min(max, Math.max(min, n)) : undefined;
 };
 
+/** The settings a directory search always has; the others are left out when empty. */
+const REQUIRED = new Set<keyof Ldap>(['baseDn', 'filter', 'valueAttribute', 'labelAttribute']);
+
 /**
  * Settings of a drop down backed by a directory search: where to search, what to store and show,
  * and how searching is tuned, with a live test against the directory.
@@ -27,7 +30,12 @@ export function DirectorySearchConfig({ value, onChange, idPrefix, attributeOpti
   const id = (s: string) => `${idPrefix}-${s}`;
   const set = <K extends keyof Ldap>(k: K, v: Ldap[K]) => {
     const next = { ...value, [k]: v };
-    if (v === undefined || v === '' || (Array.isArray(v) && v.length === 0)) delete next[k];
+    const empty = v === undefined || v === '' || (Array.isArray(v) && v.length === 0);
+    // An emptied optional setting is left out; a required one stays, empty (P2-FEC-01). Emptying
+    // the search base used to remove it, and the form's check, which reads it, then threw: the
+    // editor was replaced by the error page and the unsaved form was lost.
+    if (empty && REQUIRED.has(k)) (next as Record<string, unknown>)[k] = '';
+    else if (empty) delete next[k];
     onChange(next);
   };
   const search = value.mode === 'search';
@@ -43,7 +51,7 @@ export function DirectorySearchConfig({ value, onChange, idPrefix, attributeOpti
     <div className="dir-config">
       <div className="form-grid">
         <FormRow label="Search base" htmlFor={id('base')}>
-          <input id={id('base')} className="input mono" value={value.baseDn} onChange={(e) => set('baseDn', e.target.value)} placeholder="ou=people,dc=example,dc=com" />
+          <input id={id('base')} className="input mono" value={value.baseDn ?? ''} onChange={(e) => set('baseDn', e.target.value)} placeholder="ou=people,dc=example,dc=com" />
         </FormRow>
         <FormRow label="Scope" htmlFor={id('scope')}>
           <select id={id('scope')} className="input select" value={value.scope} onChange={(e) => set('scope', e.target.value as 'one' | 'sub')}>
@@ -53,14 +61,14 @@ export function DirectorySearchConfig({ value, onChange, idPrefix, attributeOpti
         </FormRow>
         <div className="span-2">
           <FormRow label="Filter" htmlFor={id('filter')} hint="Which entries are options, e.g. (&(objectClass=inetOrgPerson)(!(employeeType=Former)))">
-            <input id={id('filter')} className="input mono" value={value.filter} onChange={(e) => set('filter', e.target.value)} />
+            <input id={id('filter')} className="input mono" value={value.filter ?? ''} onChange={(e) => set('filter', e.target.value)} />
           </FormRow>
         </div>
         <FormRow label="Stored value" htmlFor={id('va')} hint='Attribute stored in the entry; "dn" stores the DN (for member/manager style links).'>
-          <input id={id('va')} className="input mono" list="attr-names" value={value.valueAttribute} onChange={(e) => set('valueAttribute', e.target.value)} />
+          <input id={id('va')} className="input mono" list="attr-names" value={value.valueAttribute ?? ''} onChange={(e) => set('valueAttribute', e.target.value)} />
         </FormRow>
         <FormRow label="Displayed label" htmlFor={id('la')}>
-          <input id={id('la')} className="input mono" list="attr-names" value={value.labelAttribute} onChange={(e) => set('labelAttribute', e.target.value)} />
+          <input id={id('la')} className="input mono" list="attr-names" value={value.labelAttribute ?? ''} onChange={(e) => set('labelAttribute', e.target.value)} />
         </FormRow>
       </div>
 

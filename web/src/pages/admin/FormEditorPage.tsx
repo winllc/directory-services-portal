@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlignLeft,
   ArrowDown,
@@ -376,6 +376,15 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
   });
   const [expanded, setExpanded] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
+  // What the server warned about on the last save (P2-FEP-06). It checks what this page cannot:
+  // the directory definitions that use the form, e.g. that a field made self-editable is the one
+  // a definition finds a user's own entry by, which turns self service off there. A new form's
+  // warnings come with the navigation to its own page.
+  const location = useLocation();
+  const [savedWarnings, setSavedWarnings] = useState<string[]>(() => {
+    const w = (location.state as { savedWarnings?: unknown } | null)?.savedWarnings;
+    return Array.isArray(w) ? w.filter((x): x is string => typeof x === 'string') : [];
+  });
 
   const set = <K extends keyof FormInput>(k: K, v: FormInput[K]) => setForm((s) => ({ ...s, [k]: v }));
   const lint = useMemo(() => lintForm(form, index), [form, index]);
@@ -413,13 +422,19 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
   const save = () => {
     const payload: FormInput = { ...form, description: form.description || undefined };
     const onSuccess = (r: { form: FormDefinition; warnings: string[] }) => {
-      toast.success(`Form “${r.form.name}” saved`);
-      if (!existing) navigate(`/admin/forms/${r.form.id}`, { replace: true });
+      const warnings = r.warnings ?? [];
+      // Those this page doesn't show already (its own check finds the schema ones).
+      const fromServer = warnings.filter((w) => !lint.warnings.includes(w));
+      if (fromServer.length) toast.info(`Form “${r.form.name}” saved, with ${fromServer.length === 1 ? 'a warning' : `${fromServer.length} warnings`}: see the top of the page`);
+      else toast.success(`Form “${r.form.name}” saved`);
+      setSavedWarnings(warnings);
+      if (!existing) navigate(`/admin/forms/${r.form.id}`, { replace: true, state: { savedWarnings: warnings } });
     };
     if (existing) update.mutate({ id: existing.id, form: payload }, { onSuccess });
     else create.mutate(payload, { onSuccess });
   };
   const saving = create.isPending || update.isPending;
+  const serverWarnings = savedWarnings.filter((w) => !lint.warnings.includes(w));
   const previewForm: FormDefinition = { ...form, id: 'preview', createdAt: '', updatedAt: '' };
 
   return (
@@ -447,6 +462,11 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
       {lint.errors.length > 0 && (
         <Alert tone="danger" title="Fix before saving">
           <ul className="alert-list">{lint.errors.map((e) => <li key={e}>{e}</li>)}</ul>
+        </Alert>
+      )}
+      {serverWarnings.length > 0 && (
+        <Alert tone="warning" title="Warnings from the last save">
+          <ul className="alert-list">{serverWarnings.map((e) => <li key={e}>{e}</li>)}</ul>
         </Alert>
       )}
       {lint.warnings.length > 0 && (

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -37,11 +37,21 @@ const def = (id: string, name: string, mode: 'readwrite' | 'readonly') => ({
   updatedAt: '',
 });
 
-function server() {
+interface Options {
+  /** The name list fails with this status (the form builder's own list always answers "not licensed"). */
+  namesFail?: number;
+  /** The LDAP directories; none: a single one, which the page does not show. */
+  directories?: { id: string; name: string }[] | Promise<{ id: string; name: string }[]>;
+  /** Answers a search for users or groups; none: two groups. */
+  subjects?: (params: URLSearchParams) => unknown[] | Promise<unknown[]>;
+}
+
+function server(opts: Options = {}) {
   const grants: PermissionGrant[] = [
     { id: 'g-bob', definitionId: 'def-devices', subjectType: 'user', subject: 'bob', subjectLabel: 'Bob Baker (bob)', access: 'write', createdAt: '' },
   ];
   const sent: { method: string; url: string; body: unknown }[] = [];
+  const searches: string[] = [];
   const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
   vi.stubGlobal(
     'fetch',
@@ -53,7 +63,30 @@ function server() {
       if (path === '/api/auth/me') return json({ user: admin, consentRequired: false });
       if (path === '/api/info') return json({ mode: 'memory', connected: true, version: '1' });
       if (path === '/api/license') return json({ mode: 'FULL', state: 'VALID', message: '', evaluation: false, features });
-      if (path === '/api/admin/definitions') return json([def('def-devices', 'Devices', 'readwrite'), def('def-whitepages', 'White pages', 'readonly')]);
+      // The form builder's list is not this page's to read: it answers as it does without that feature.
+      if (path === '/api/admin/definitions') {
+        return json({ error: "Form builder is not included in this portal's license.", code: 'feature_not_licensed', feature: 'form-builder' }, 403);
+      }
+      if (path === '/api/admin/definition-names') {
+        if (opts.namesFail) return json({ error: 'The configuration could not be read' }, opts.namesFail);
+        return json(
+          [def('def-devices', 'Devices', 'readwrite'), def('def-whitepages', 'White pages', 'readonly')].map((d) => ({
+            id: d.id,
+            slug: d.slug,
+            name: d.name,
+            baseDn: d.baseDn,
+            mode: d.mode,
+            everyoneCanRead: d.everyoneCanRead,
+          })),
+        );
+      }
+      if (path === '/api/admin/directories') {
+        const list = (await opts.directories) ?? [{ id: 'corp', name: 'Corporate' }];
+        return json({
+          directories: list.map((d, i) => ({ ...d, primary: i === 0, servers: [], serverSelection: 'failover', enabled: true, baseDn: B, x509: false, sso: false })),
+          multiDirectoryLicensed: true,
+        });
+      }
       if (path === '/api/admin/grants' && method === 'GET') return json(grants);
       if (path === '/api/admin/grants' && method === 'POST') {
         const g = body as PermissionGrant;
@@ -68,6 +101,8 @@ function server() {
         return new Response(null, { status: 204 });
       }
       if (path === '/api/admin/subjects') {
+        searches.push(url);
+        if (opts.subjects) return json(await opts.subjects(new URL(url, 'http://x').searchParams));
         return json([
           { type: 'group', id: HR, label: 'hr', dn: HR },
           { type: 'group', id: `cn=helpdesk,ou=groups,${B}`, label: 'helpdesk', dn: `cn=helpdesk,ou=groups,${B}` },
@@ -76,7 +111,7 @@ function server() {
       return json([]);
     }),
   );
-  return { sent, grants };
+  return { sent, grants, searches };
 }
 
 function renderAt(path: string) {
@@ -149,5 +184,80 @@ describe('permissions page', () => {
 
     expect(await screen.findByText('Granted read access to hr')).toBeInTheDocument();
     expect(api.sent.map((s) => (s.body as { access: string }).access)).toEqual(['read']);
+  });
+
+  /*
+   * P2-FEP-02: grants are core administration, but the page took the directories' names from the
+   * form builder's list, which a license without that feature refuses. It then said "No directory
+   * definitions: create one first" although they exist and have grants.
+   */
+  it('names the directories without the form builder', async () => {
+    server();
+    renderAt('/admin/permissions');
+    expect(await screen.findByText('Bob Baker (bob)')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /White pages/ })).toBeInTheDocument();
+    expect(screen.getByText(B)).toBeInTheDocument(); // the base DN under the name, as before
+    expect(screen.queryByText(/not included in this portal's license/)).toBeNull();
+  });
+
+  it('says that the directories could not be read, not that there are none', async () => {
+    server({ namesFail: 500 });
+    renderAt('/admin/permissions');
+    expect(await screen.findByText('The configuration could not be read')).toBeInTheDocument();
+    expect(screen.queryByText('No directory definitions')).toBeNull();
+    expect(screen.queryByText('Create a directory definition first.')).toBeNull();
+  });
+
+  /*
+   * P2-FEP-05: with several LDAP directories, the people found in one stayed on screen after
+   * another was chosen, until its own answer arrived. Picking one of them stored a grant for
+   * whoever has that login in the newly chosen directory.
+   */
+  it('offers only people found in the directory now chosen', async () => {
+    const u = userEvent.setup();
+    let release!: (rows: unknown[]) => void;
+    const partners = new Promise<unknown[]>((r) => (release = r));
+    const api = server({
+      directories: [
+        { id: 'corp', name: 'Corporate' },
+        { id: 'partner', name: 'Partners' },
+      ],
+      subjects: (q) =>
+        q.get('directory') === 'partner' ? partners : [{ type: 'user', id: 'bob', label: 'Bob Baker (bob)', dn: `uid=bob,ou=people,${B}` }],
+    });
+    renderAt('/admin/permissions?definition=def-devices');
+    await u.type(await screen.findByLabelText('Search users'), 'b');
+    expect(await screen.findByRole('button', { name: /^User Bob Baker/ })).toBeInTheDocument();
+
+    await u.selectOptions(screen.getByLabelText('Directory of the user or group'), 'partner');
+    // At once, before the other directory has answered: Corporate's Bob is not offered under Partners.
+    expect(screen.queryByRole('button', { name: /^User Bob Baker/ })).toBeNull();
+    release([{ type: 'user', id: 'bob', label: 'Robert Builder (bob)', dn: 'uid=bob,ou=people,dc=partner,dc=example' }]);
+    await u.click(await screen.findByRole('button', { name: /^User Robert Builder/ }));
+    await u.click(screen.getByRole('button', { name: 'Grant access' }));
+    await screen.findByText('Granted read access to Robert Builder (bob)');
+    expect(api.sent.at(-1)?.body).toMatchObject({ subject: 'bob', subjectLabel: 'Robert Builder (bob)', directory: 'partner' });
+
+    // Typing on within one directory keeps the list on screen (no flicker), as before.
+    await u.type(screen.getByLabelText('Search users'), 'u');
+    expect(screen.queryByText('No users found.')).toBeNull();
+  });
+
+  it('does not search before it knows which directories there are', async () => {
+    const u = userEvent.setup();
+    let release!: (list: { id: string; name: string }[]) => void;
+    const directories = new Promise<{ id: string; name: string }[]>((r) => (release = r));
+    const api = server({ directories, subjects: () => [] });
+    renderAt('/admin/permissions?definition=def-devices');
+    await u.type(await screen.findByLabelText('Search users'), 'b');
+    await new Promise((r) => setTimeout(r, 400)); // past the wait after typing
+    // Not yet: without the list nobody can say which directory "none given" would search.
+    expect(api.searches).toEqual([]);
+    release([
+      { id: 'corp', name: 'Corporate' },
+      { id: 'partner', name: 'Partners' },
+    ]);
+    await waitFor(() => expect(api.searches.length).toBeGreaterThan(0));
+    expect(api.searches.every((s) => s.includes('directory=corp'))).toBe(true);
   });
 });

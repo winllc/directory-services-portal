@@ -58,6 +58,57 @@ function AttributeSelect({
  * are reported normalized (unused options dropped). The title follows the configuration until
  * the user edits it.
  */
+/**
+ * A whole number between {@code min} and {@code max}, or nothing. What is typed stays as typed
+ * until the box is left (P2-FEC-05): a number in range is passed on at once, anything else when
+ * the box is left, brought into range then. Before, every keystroke was brought into range, so
+ * with a least value of 2 the "1" of "15" became 2 and the box read 25; an emptied box that shows
+ * a default snapped back to it before anything could be typed.
+ */
+function NumberInput({
+  id,
+  min,
+  max,
+  value,
+  shown,
+  placeholder,
+  onChange,
+}: {
+  id: string;
+  min: number;
+  max: number;
+  value: number | undefined;
+  /** What the box shows while there is no value (the default in effect). */
+  shown?: number;
+  placeholder?: string;
+  onChange: (n: number | undefined) => void;
+}) {
+  const [text, setText] = useState<string | null>(null);
+  const parse = (t: string) => (/^\d+$/.test(t.trim()) ? Number(t.trim()) : undefined);
+  return (
+    <input
+      id={id}
+      className="input"
+      type="number"
+      min={min}
+      max={max}
+      placeholder={placeholder}
+      value={text ?? value ?? shown ?? ''}
+      onChange={(e) => {
+        setText(e.target.value);
+        const n = parse(e.target.value);
+        if (n !== undefined && n >= min && n <= max) onChange(n);
+      }}
+      onBlur={() => {
+        if (text === null) return;
+        const n = parse(text);
+        setText(null);
+        onChange(n === undefined ? undefined : Math.min(max, Math.max(min, n)));
+      }}
+    />
+  );
+}
+
 export function WidgetEditor({
   value,
   onChange,
@@ -78,7 +129,7 @@ export function WidgetEditor({
   const [advanced, setAdvanced] = useState(!!value.filter);
 
   const update = (patch: Partial<MetricWidget>) => {
-    const next = normalizeWidget({ ...value, ...patch });
+    const next = normalizeWidget({ ...value, ...patch }, { editing: true });
     const nextSource = sources.find((s) => s.id === next.definitionId);
     onChange(titleTouched ? next : { ...next, title: suggestTitle(next, nextSource) });
   };
@@ -216,15 +267,7 @@ export function WidgetEditor({
               <div />
             )}
             <FormRow label="Show the top" htmlFor={`${uid}-limit`} hint="The rest are combined as “Other”">
-              <input
-                id={`${uid}-limit`}
-                className="input"
-                type="number"
-                min={1}
-                max={100}
-                value={value.limit ?? 10}
-                onChange={(e) => update({ limit: e.target.value ? Math.min(100, Math.max(1, Number(e.target.value))) : undefined })}
-              />
+              <NumberInput id={`${uid}-limit`} min={1} max={100} value={value.limit} shown={10} onChange={(limit) => update({ limit })} />
             </FormRow>
             <FormRow label="Order" htmlFor={`${uid}-sort`}>
               <select id={`${uid}-sort`} className="input select" value={value.sort ?? 'count'} onChange={(e) => update({ sort: e.target.value as 'count' | 'label' })}>
@@ -284,15 +327,7 @@ export function WidgetEditor({
               </select>
             </FormRow>
             <FormRow label="Show the last" htmlFor={`${uid}-tl`} hint="Periods; empty shows all">
-              <input
-                id={`${uid}-tl`}
-                className="input"
-                type="number"
-                min={1}
-                max={100}
-                value={value.limit ?? ''}
-                onChange={(e) => update({ limit: e.target.value ? Math.min(100, Math.max(1, Number(e.target.value))) : undefined })}
-              />
+              <NumberInput id={`${uid}-tl`} min={1} max={100} value={value.limit} onChange={(limit) => update({ limit })} />
             </FormRow>
             <div className="form-row-inline">
               <Toggle checked={!!value.cumulative} onChange={(v) => update({ cumulative: v })} label="Running total" />
@@ -317,16 +352,7 @@ export function WidgetEditor({
               </select>
             </FormRow>
             <FormRow label="Histogram bins" htmlFor={`${uid}-bins`} hint="Small whole-number ranges get one bin per number">
-              <input
-                id={`${uid}-bins`}
-                className="input"
-                type="number"
-                min={2}
-                max={50}
-                value={value.bins ?? ''}
-                placeholder="10"
-                onChange={(e) => update({ bins: e.target.value ? Math.min(50, Math.max(2, Number(e.target.value))) : undefined })}
-              />
+              <NumberInput id={`${uid}-bins`} min={2} max={50} value={value.bins} placeholder="10" onChange={(bins) => update({ bins })} />
             </FormRow>
           </>
         )}

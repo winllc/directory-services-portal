@@ -2,7 +2,7 @@ import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import type { AnalysisResult } from '@dsp/shared';
 import { jobActive } from '@dsp/shared';
-import { runFindings, useAdminDefinitions, useJob, useJobResult } from '../../api/hooks';
+import { runFindings, useDefinitionNames, useJob, useJobResult } from '../../api/hooks';
 import { Alert, EmptyState, ErrorAlert, PageHeader, Spinner } from '../../components/ui';
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { CompareResults } from '../../components/analysis/CompareResults';
@@ -14,7 +14,7 @@ export function AnalysisResultsPage() {
   const { jobId } = useParams();
   const job = useJob(jobId);
   const result = useJobResult<AnalysisResult>(jobId, job.data?.status === 'succeeded');
-  const defs = useAdminDefinitions();
+  const defs = useDefinitionNames();
 
   if (job.isLoading) return <Spinner label="Loading…" />;
   if (!job.data) {

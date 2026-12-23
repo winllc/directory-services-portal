@@ -225,7 +225,16 @@ function translate(p: string): string {
         }
         if (d === '[' || (d === '&' && p[i + 1] === '&')) throw new NotPortable();
         if (d === '\\') {
+          // A shorthand that stands for several characters (\s, \v: written out; \d, \w, \p{..}).
+          const set = 'svdDwWpP'.includes(p[i + 1] ?? '');
           out += escape(true);
+          // In Java a hyphen right after one is a hyphen (P2-FEC-04). Written bare, it made a range
+          // from the last character \s or \v was written out to (a space) to whatever followed, so
+          // [A-Za-z\s-']+ refused "Mary-Jane"; after \d, \w or \p{..} u mode refuses the class.
+          if (set && p[i] === '-') {
+            out += '\\-';
+            i++;
+          }
         } else {
           out += d;
           i++;

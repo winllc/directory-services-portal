@@ -58,14 +58,21 @@ export function chartsFor(w: Pick<MetricWidget, 'kind' | 'splitBy'>): ChartType[
   }
 }
 
-/** Drop options the widget's kind doesn't use, and make the chart fit the kind. */
-export function normalizeWidget(w: MetricWidget): MetricWidget {
+/**
+ * Drop options the widget's kind doesn't use, and make the chart fit the kind.
+ *
+ * <p>With {@code editing}, the filter is kept as typed (P2-FEC-05): the editor stores what this
+ * returns on every keystroke, and trimming there removed each space as it was typed at the end, so
+ * "(title=Software Engineer)" became "(title=SoftwareEngineer)", a filter that matches nothing.
+ * The pages normalise without it before a chart is computed, saved or put in a link.
+ */
+export function normalizeWidget(w: MetricWidget, opts: { editing?: boolean } = {}): MetricWidget {
   const out: MetricWidget = {
     id: w.id,
     title: w.title,
     description: w.description || undefined,
     definitionId: w.definitionId,
-    filter: w.filter?.trim() || undefined,
+    filter: (opts.editing ? w.filter : w.filter?.trim()) || undefined,
     kind: w.kind,
     chart: w.chart,
     width: w.width,

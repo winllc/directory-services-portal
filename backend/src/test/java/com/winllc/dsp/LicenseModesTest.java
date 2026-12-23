@@ -167,6 +167,34 @@ class LicenseModesTest extends ApiTestSupport {
       assertThat(status(admin.get(STAFF))).isEqualTo(200);
     }
 
+    /**
+     * P2-FEP-02: grants are core administration, and the page that manages them lists them under
+     * the directories they are for. Without the form builder it could not name one: the only list
+     * of definitions was the form builder's. The names come from a list of their own.
+     */
+    @Test
+    void namesTheDirectoriesForThePermissionsPageWithoutTheFormBuilder() throws Exception {
+      TestLicensing.use(TestLicenses.license().features("directory-editor", "white-pages").sign());
+      Client admin = login("admin");
+      assertThat(body(admin.get("/api/admin/definitions")).get("feature").asString()).isEqualTo("form-builder");
+      MvcResult r = admin.get("/api/admin/definition-names");
+      assertThat(status(r)).isEqualTo(200);
+      JsonNode names = body(r);
+      assertThat(names.size()).isEqualTo(store.snapshot().definitions.size()).isPositive();
+      for (JsonNode n : names) {
+        var def = store.snapshot().definitions.stream().filter(d -> d.id().equals(n.get("id").asString())).findFirst().orElseThrow();
+        assertThat(n.get("name").asString()).isEqualTo(def.name());
+        assertThat(n.get("slug").asString()).isEqualTo(def.slug());
+        assertThat(n.get("mode").asString()).isEqualTo(def.mode());
+        assertThat(n.get("everyoneCanRead").asBoolean()).isEqualTo(def.everyoneCanRead());
+        assertThat(n.get("baseDn").asString()).isEqualTo(def.baseDn());
+        // What the page shows and no more: the form, the filter, the lists and the rest stay with the form builder.
+        assertThat(n.propertyNames()).isSubsetOf("id", "slug", "name", "icon", "directory", "baseDn", "mode", "everyoneCanRead");
+      }
+      // For administrators only, like the grants themselves.
+      assertThat(status(login("bob").get("/api/admin/definition-names"))).isEqualTo(403);
+    }
+
     @Test
     void reportsEveryCatalogFeatureForTheUi() throws Exception {
       TestLicensing.use(TestLicenses.license().features("directory-editor", "metrics").sign());

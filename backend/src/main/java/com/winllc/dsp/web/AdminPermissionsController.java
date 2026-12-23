@@ -49,6 +49,26 @@ public class AdminPermissionsController {
     this.audit = audit;
   }
 
+  /**
+   * What the Permissions page and the analysis pages need to know about a directory definition:
+   * which there are, what they are called, which LDAP directory they are in and under which base
+   * DN (the Permissions page shows it under the name). The definitions
+   * themselves ({@code /api/admin/definitions}) are part of the form builder, a licensed feature;
+   * grants and analyses are not, so their pages could not name the directories they are about
+   * with a license that leaves the form builder out (P2-FEP-02).
+   */
+  @com.fasterxml.jackson.annotation.JsonInclude(com.fasterxml.jackson.annotation.JsonInclude.Include.NON_NULL)
+  public record DefinitionName(String id, String slug, String name, String icon, String directory, String baseDn, String mode,
+      boolean everyoneCanRead) {}
+
+  /** Every directory definition by name, for administrators, whatever the licensed features. */
+  @GetMapping("/definition-names")
+  public List<DefinitionName> definitionNames() {
+    return store.snapshot().definitions.stream()
+        .map(d -> new DefinitionName(d.id(), d.slug(), d.name(), d.icon(), d.directory(), d.baseDn(), d.mode(), d.everyoneCanRead()))
+        .toList();
+  }
+
   @GetMapping("/grants")
   public List<PermissionGrant> grants(@RequestParam(required = false) String definitionId) {
     // A definition may be named by its id or its slug; grants are stored under its id.

@@ -58,7 +58,7 @@ export function DirectorySearchSelect({
   // answered: until then Enter would pick a match for the previous text (FE-05).
   const settled = !enough || (q === typed && !search.isPlaceholderData && !search.isFetching);
   const canAddCustom = !!field.allowCustomValues && typed !== '' && !values.includes(typed) && !results.some((o) => o.value === typed);
-  const isDn = field.dropdown?.type === 'ldap' && field.dropdown.valueAttribute.toLowerCase() === 'dn';
+  const isDn = field.dropdown?.type === 'ldap' && field.dropdown.valueAttribute?.toLowerCase() === 'dn';
   const labelOf = (v: string) => seen.get(v)?.label ?? (isDn ? rdnValue(v) : v);
 
   const pick = (v: string) => {

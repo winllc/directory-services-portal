@@ -478,14 +478,14 @@
     },
     {
       "pattern": "[\\w-z]+",
-      "browser": "skips",
+      "browser": "checks",
       "accept": [
         "a-z"
       ],
       "reject": [
         "!"
       ],
-      "why": "a range from a class escape is an error in JavaScript's u mode"
+      "why": "a hyphen after \\w is a hyphen in Java; JavaScript's u mode refuses the class as written, so the browser translates it with the hyphen escaped (it used to leave this pattern to the server)"
     },
     {
       "pattern": "a{2}+",
@@ -733,6 +733,131 @@
         "a@b.c1"
       ],
       "why": "three open counts: checked on values up to some two hundred characters"
+    },
+    {
+      "pattern": "[A-Za-z\\s-']+",
+      "browser": "checks",
+      "accept": [
+        "Mary-Jane",
+        "O'Brien",
+        "Anna Maria",
+        "a\tb"
+      ],
+      "reject": [
+        "a!b",
+        "a#b",
+        "a&b",
+        "x1"
+      ],
+      "why": "a hyphen after a class shorthand is a hyphen (P2-FEC-04): the browser's translation must not turn it into a range"
+    },
+    {
+      "pattern": "[0-9\\s-()+]+",
+      "browser": "checks",
+      "accept": [
+        "555-1234",
+        "+1 (555) 123-4567"
+      ],
+      "reject": [
+        "5#5",
+        "5&5",
+        "5*5",
+        "555_1234",
+        "a"
+      ],
+      "why": "a hyphen after a class shorthand is a hyphen (P2-FEC-04): the browser's translation must not turn it into a range"
+    },
+    {
+      "pattern": "[\\w\\s-.]+",
+      "browser": "checks",
+      "accept": [
+        "file-name.txt",
+        "a b",
+        "a_b"
+      ],
+      "reject": [
+        "a,b",
+        "a!b",
+        "a/b",
+        "a+b"
+      ],
+      "why": "a hyphen after a class shorthand is a hyphen (P2-FEC-04): the browser's translation must not turn it into a range"
+    },
+    {
+      "pattern": "[^\\s-~]+",
+      "browser": "checks",
+      "accept": [
+        "abc",
+        "a.b",
+        "A1!"
+      ],
+      "reject": [
+        "a-b",
+        "a~b",
+        "a b",
+        "a\nb"
+      ],
+      "why": "a hyphen after a class shorthand is a hyphen (P2-FEC-04): the browser's translation must not turn it into a range"
+    },
+    {
+      "pattern": "[a\\v-z]+",
+      "browser": "checks",
+      "accept": [
+        "a-z",
+        "a\nz",
+        "zz"
+      ],
+      "reject": [
+        "abz",
+        "a z",
+        "m"
+      ],
+      "why": "a hyphen after a class shorthand is a hyphen (P2-FEC-04): the browser's translation must not turn it into a range"
+    },
+    {
+      "pattern": "[\\d-x]+",
+      "browser": "checks",
+      "accept": [
+        "1-x",
+        "42",
+        "x-x"
+      ],
+      "reject": [
+        "5a",
+        "1 2",
+        "w"
+      ],
+      "why": "a hyphen after \\d is a hyphen; JavaScript's u mode refuses the class as written, so it is translated with the hyphen escaped"
+    },
+    {
+      "pattern": "[\\p{L}-']+",
+      "browser": "checks",
+      "accept": [
+        "Mary-Jane",
+        "O'Neil",
+        "Ünï-cödé"
+      ],
+      "reject": [
+        "a b",
+        "a1",
+        "a+b"
+      ],
+      "why": "a hyphen after \\p{L} is a hyphen"
+    },
+    {
+      "pattern": "[\\s--0]+",
+      "browser": "checks",
+      "accept": [
+        "-./0",
+        " -0",
+        "\t."
+      ],
+      "reject": [
+        "1",
+        "a",
+        ","
+      ],
+      "why": "after the shorthand, the hyphen starts a range of its own: hyphen to 0"
     }
   ],
   "formats": {

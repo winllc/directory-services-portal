@@ -119,7 +119,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
   // Entry expiry: a date field (the end) and a DN field (the sponsor).
   const dateFields = form?.fields.filter((f) => f.format === 'date') ?? [];
   const sponsorFields =
-    form?.fields.filter((f) => f.format === 'dn' || (f.dropdown?.type === 'ldap' && f.dropdown.valueAttribute.toLowerCase() === 'dn')) ?? [];
+    form?.fields.filter((f) => f.format === 'dn' || (f.dropdown?.type === 'ldap' && f.dropdown.valueAttribute?.toLowerCase() === 'dn')) ?? [];
   const expiry: EntryExpiry = d.expiry ?? {};
   const setExpiry = (patch: Partial<EntryExpiry>) => set('expiry', { ...expiry, ...patch });
   const expiryOn = !!(expiry.dateAttribute || expiry.sponsorAttribute);

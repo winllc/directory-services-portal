@@ -36,7 +36,7 @@ const inputType = (field: FormField) => {
 export function optionLabel(options: OptionItem[] | undefined, value: string, field?: FormField): string {
   const found = options?.find((o) => o.value === value);
   if (found) return found.label ?? found.value;
-  if (field?.dropdown?.type === 'ldap' && field.dropdown.valueAttribute.toLowerCase() === 'dn') return rdnValue(value);
+  if (field?.dropdown?.type === 'ldap' && field.dropdown.valueAttribute?.toLowerCase() === 'dn') return rdnValue(value);
   return value;
 }
 

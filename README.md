@@ -67,6 +67,55 @@ Each package has its own README (`deploy/package/docker/README.md`,
 installers verify. Building from source, the demo compose stack in this repository and
 `docker build` are for development only (see [Development](#development)).
 
+### Upgrade notes: webhook backlog, governance console, abandoned searches and editors
+
+One optional setting is new: `WEBHOOK_MAX_AGE` (Helm `integrations.webhooks.maxAge`, default
+`72h`). With the shared database there is one migration (V18): a small table for webhook holds
+and an index on the delivery table. Building the index blocks writes to that table while it
+runs, which is noticeable only with a very large backlog waiting. What behaves differently:
+
+- **A receiver that is down is held as a whole.** After a failed connection the webhook waits
+  until the retry time of the delivery just tried; the deliveries behind it are not rewritten.
+  Before, every waiting delivery of that webhook was given a new time at each failure, which on
+  a large backlog took seconds and filled the database log. The delivery log shows the hold as
+  the next attempt time, as before. "Send test event" and a change of the URL end the hold.
+- **Deliveries expire.** One that has waited longer than `WEBHOOK_MAX_AGE` is failed with that
+  reason, and `webhook.delivery-expired` is audited once per webhook and hourly pass. Set `0` to
+  keep the old behaviour (no limit). The webhook stays enabled.
+- **Disabling or deleting a webhook** with a large backlog answers after the first 5,000
+  deliveries are failed; the rest follow right after. In file mode the outbox limits are shared
+  among the enabled webhooks, so one dead receiver cannot fill the outbox for the others.
+- **Governance console**: reading an answer has a deadline (a console that sends headers and
+  then stalls fails after 4 s instead of holding a request); lookups for a group list wait their
+  turn among 16 at a time within 1.5 s, so a list of 100 groups shows all their governance states
+  when the console is quick, not only the first 16; "My requests" asks for the states of all the
+  user's requests together and waits at most 1.5 s, showing the stored state for the rest.
+- **Audit page**: a search the page has moved on from is ended on the server (the page sends
+  `X-DSP-Search-Scope`; the replaced request is answered `409` `superseded`, which only that page
+  sees). When both search places are taken the page asks again twice before it says so and offers
+  **Try again**. API clients that send no such header are unaffected.
+- **Charts being tried out**: when a chart in the explorer or the chart dialog is changed while
+  its computation runs in the background, the replaced computation is cancelled and not
+  announced. Leaving the explorer still lets it finish and notifies, as before. Dashboards and
+  saved analyses are never cancelled this way.
+- **Permissions and Data analysis without the form builder**: these pages now name the
+  directories with a license that does not include `form-builder` (they read
+  `GET /api/admin/definition-names`: id, name, slug, icon, directory, base DN, mode and whether
+  everyone can read; administrators only). Before, the Permissions page said "No directory
+  definitions" and a new analysis never finished loading.
+- **Editors**: the analysis editor and the dashboard editor show and save the item the address
+  names (after following a notification from one item to another they kept the first item's
+  settings under the second's title, and Save put them over the second). In the chart editor
+  the filter keeps the spaces typed into it and the number boxes take what is typed. Emptying a
+  required setting of a directory-search drop-down no longer blanks the form editor. Warnings the
+  server returns when a form is saved are shown. A pattern such as `[A-Za-z\s-']+` is now also
+  checked in the browser (before, only when the entry was saved). When adding a grant with
+  several LDAP directories, only people found in the directory now chosen are offered.
+- During a rolling upgrade, instances of the previous release do not know holds: they try a
+  held webhook's deliveries at their own retry times, so a dead receiver gets more attempts than
+  afterwards, never fewer deliveries. After a rollback the new table and index are unused and
+  harmless. A hold is kept in memory in file mode and ends with a restart.
+
 ### Upgrade notes: unanswered writes, incomplete results, audit outputs and background tasks
 
 Nothing needs changing. What behaves differently:
@@ -530,7 +579,9 @@ the API with `@RequiresFeature` or in code, and the web client hides what isn't 
 
 A feature the license leaves out answers `403` with `"code": "feature_not_licensed"` and
 `"feature": "<id>"`. Core administration (schema, permissions, audit log, banners) needs only a
-license in effect. The size (`limit`, in directory users) is shown on the license screen but not
+license in effect; the Permissions page and the data-analysis pages take the directories' names
+from `GET /api/admin/definition-names` (administrators only), not from the form builder's list.
+The size (`limit`, in directory users) is shown on the license screen but not
 counted or enforced: counting directory users would mean scanning the whole directory.
 
 **License screen** (*Administration > License*, `/admin/license`; `GET /api/license` and

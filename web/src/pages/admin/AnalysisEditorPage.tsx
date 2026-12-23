@@ -1,4 +1,4 @@
-import { useEffect, useId, useMemo, useState } from 'react';
+import { useId, useMemo, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Play, Plus, Trash2 } from 'lucide-react';
 import type {
@@ -8,11 +8,12 @@ import type {
   AnalysisSource,
   AttributeMapping,
   CompareOptions,
+  DefinitionName,
   QualityRule,
   RuleFormat,
   RuleType,
 } from '@dsp/shared';
-import { runFindings, savedFindings, useAdminDefinitions, useAnalysis, useAnalysisMutations, useAnalysisResult, useMetricSources } from '../../api/hooks';
+import { runFindings, savedFindings, useAnalysis, useAnalysisMutations, useAnalysisResult, useDefinitionNames, useMetricSources } from '../../api/hooks';
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { useAnalysisRun } from '../../components/analysis/useAnalysisRun';
 import { Alert, Button, Card, ConfirmDialog, EmptyState, ErrorAlert, FormRow, PageHeader, Spinner, Toggle, useToast } from '../../components/ui';
@@ -137,47 +138,94 @@ function RuleEditor({ rule, onChange, onRemove, list, multiSource, error }: { ru
   );
 }
 
+/**
+ * Loads the analysis the address names and shows its editor. There is one editor per analysis
+ * (P2-FEP-01): the page stays mounted when only the id in the address changes (a finished run's
+ * notification leads from one analysis to another), and the editor used to keep the first
+ * analysis's settings under the second one's title, so Save put them over the second.
+ */
 export function AnalysisEditorPage() {
   const { id } = useParams();
   const [params] = useSearchParams();
   const isNew = id === 'new';
+  const existing = useAnalysis(isNew ? undefined : id);
+  const defs = useDefinitionNames();
+  // Which editor the address is shown in. Every change of address gets a new one, except the step
+  // from "new" to the analysis just created there: that editor goes on, with the run it shows.
+  const [createdId, setCreatedId] = useState<string>();
+  const [shown, setShown] = useState({ editor: 0, id });
+  let editor = shown.editor;
+  if (shown.id !== id) {
+    if (!(shown.id === 'new' && id === createdId)) editor++;
+    setShown({ editor, id });
+  }
+
+  if (isNew) {
+    // The directories a new analysis starts with come from the list: say so when it cannot be read.
+    if (!defs.data) return defs.isError ? <div className="page page-wide"><ErrorAlert error={defs.error} /></div> : <Spinner label="Loading…" />;
+    const type = params.get('type') === 'compare' ? 'compare' : 'quality';
+    return (
+      <AnalysisEditor
+        key={editor}
+        start={blank(type, defs.data[0]?.id, defs.data[1]?.id)}
+        definitions={defs.data}
+        definitionsError={defs.error}
+        onCreated={setCreatedId}
+      />
+    );
+  }
+  if (!existing.data) return existing.isError ? <EmptyState title="Analysis not found" /> : <Spinner label="Loading…" />;
+  return (
+    <AnalysisEditor
+      key={editor}
+      id={id}
+      existing={existing.data}
+      start={toInput(existing.data)}
+      definitions={defs.data}
+      definitionsError={defs.error}
+      onCreated={setCreatedId}
+    />
+  );
+}
+
+function AnalysisEditor({
+  id,
+  existing,
+  start,
+  definitions,
+  definitionsError,
+  onCreated,
+}: {
+  /** The saved analysis being edited; none for a new one. */
+  id?: string;
+  existing?: AnalysisDefinition;
+  /** What the editor starts from; read once, when the editor opens. */
+  start: AnalysisInput;
+  definitions: DefinitionName[] | undefined;
+  definitionsError: unknown;
+  onCreated: (id: string) => void;
+}) {
+  const isNew = !id;
   const navigate = useNavigate();
   const toast = useToast();
-  const existing = useAnalysis(isNew ? undefined : id);
-  const defs = useAdminDefinitions();
   const sources = useMetricSources();
   const { create, update, remove, run } = useAnalysisMutations();
-  const [draft, setDraft] = useState<AnalysisInput | null>(null);
-  const [saved, setSaved] = useState<string>('');
+  const [draft, setDraft] = useState<AnalysisInput>(start);
+  const [saved, setSaved] = useState<string>(() => (existing ? JSON.stringify(start) : ''));
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const latest = useAnalysisResult(isNew ? undefined : id);
-  const runState = useAnalysisRun(isNew ? undefined : id);
+  const latest = useAnalysisResult(id);
+  const runState = useAnalysisRun(id);
   const listId = useId();
 
-  useEffect(() => {
-    if (draft) return;
-    if (isNew && defs.data) {
-      const type = params.get('type') === 'compare' ? 'compare' : 'quality';
-      const d = blank(type, defs.data[0]?.id, defs.data[1]?.id);
-      setDraft(d);
-    } else if (existing.data) {
-      const d = toInput(existing.data);
-      setDraft(d);
-      setSaved(JSON.stringify(d));
-    }
-  }, [draft, isNew, defs.data, existing.data, params]);
-
   const attributes = useMemo(() => {
-    const used = new Set(draft?.sources.map((s) => s.definitionId));
+    const used = new Set(draft.sources.map((s) => s.definitionId));
     const names = new Set<string>();
     sources.data?.filter((s) => used.has(s.id)).forEach((s) => s.attributes.forEach((a) => names.add(a.attribute)));
     return [...names].sort((a, b) => a.localeCompare(b));
-  }, [draft?.sources, sources.data]);
-
-  if (!draft) return existing.isError ? <EmptyState title="Analysis not found" /> : <Spinner label="Loading…" />;
+  }, [draft.sources, sources.data]);
 
   const dirty = JSON.stringify(draft) !== saved;
-  const set = (patch: Partial<AnalysisInput>) => setDraft((d) => (d ? { ...d, ...patch } : d));
+  const set = (patch: Partial<AnalysisInput>) => setDraft((d) => ({ ...d, ...patch }));
   const setSource = (i: number, patch: Partial<AnalysisSource>) => set({ sources: draft.sources.map((s, j) => (j === i ? { ...s, ...patch } : s)) });
   const compare = draft.compare ?? defaultCompare();
   const setCompare = (patch: Partial<CompareOptions>) => set({ compare: { ...compare, ...patch } });
@@ -206,7 +254,11 @@ export function AnalysisEditorPage() {
       toast.success('Analysis saved');
       setSaved(JSON.stringify(toInput(a)));
       setDraft(toInput(a));
-      if (isNew) navigate(`/admin/analysis/${a.id}`, { replace: true });
+      if (isNew) {
+        // Before the address changes, so that this editor is the one that goes on under it.
+        onCreated(a.id);
+        navigate(`/admin/analysis/${a.id}`, { replace: true });
+      }
     } catch (e) {
       toast.error(e);
     }
@@ -236,7 +288,7 @@ export function AnalysisEditorPage() {
       </Link>
       <PageHeader
         icon={<AnalysisTypeIcon type={draft.type} size={22} />}
-        title={isNew ? (isCompare ? 'New comparison' : 'New quality check') : existing.data?.name}
+        title={isNew ? (isCompare ? 'New comparison' : 'New quality check') : existing?.name}
         subtitle={isCompare ? 'Match entries across directories by a key and report what is missing or different.' : 'Check entries for missing, malformed and duplicate values.'}
         actions={
           <>
@@ -255,6 +307,7 @@ export function AnalysisEditorPage() {
         }
       />
       <ErrorAlert error={create.error ?? update.error ?? run.error} />
+      {!!definitionsError && <ErrorAlert error={definitionsError} />}
       {runState.job && runState.running && <JobProgress job={runState.job} label={`Running “${runState.job.title}”`} />}
       {runState.job?.status === 'failed' && <Alert tone="danger" title="The run failed">{runState.job.error}</Alert>}
       {runState.job?.status === 'cancelled' && <Alert tone="info">The run was cancelled.</Alert>}
@@ -283,7 +336,7 @@ export function AnalysisEditorPage() {
             size="sm"
             icon={<Plus size={14} />}
             disabled={draft.sources.length >= MAX_SOURCES}
-            onClick={() => set({ sources: [...draft.sources, { definitionId: defs.data?.[0]?.id ?? '', keyAttribute: isCompare ? draft.sources[0]?.keyAttribute : undefined }] })}
+            onClick={() => set({ sources: [...draft.sources, { definitionId: definitions?.[0]?.id ?? '', keyAttribute: isCompare ? draft.sources[0]?.keyAttribute : undefined }] })}
           >
             Add source
           </Button>
@@ -298,7 +351,7 @@ export function AnalysisEditorPage() {
               </span>
               <FormRow label="Directory" htmlFor={`src-${i}`} error={err(`sources[${i}].definitionId`)}>
                 <select id={`src-${i}`} className="input select" value={s.definitionId} onChange={(e) => setSource(i, { definitionId: e.target.value })}>
-                  {defs.data?.map((d) => (
+                  {definitions?.map((d) => (
                     <option key={d.id} value={d.id}>
                       {d.name}
                     </option>
@@ -314,7 +367,7 @@ export function AnalysisEditorPage() {
                 <input id={`flt-${i}`} className="input mono input-sm" placeholder="optional, e.g. (employeeType=Contractor)" value={s.filter ?? ''} onChange={(e) => setSource(i, { filter: e.target.value })} />
               </FormRow>
               <FormRow label="Label" htmlFor={`lbl-${i}`}>
-                <input id={`lbl-${i}`} className="input input-sm" placeholder={defs.data?.find((d) => d.id === s.definitionId)?.name} value={s.label ?? ''} onChange={(e) => setSource(i, { label: e.target.value })} />
+                <input id={`lbl-${i}`} className="input input-sm" placeholder={definitions?.find((d) => d.id === s.definitionId)?.name} value={s.label ?? ''} onChange={(e) => setSource(i, { label: e.target.value })} />
               </FormRow>
               <button
                 type="button"
@@ -356,7 +409,7 @@ export function AnalysisEditorPage() {
                         value={m.attributes[j] ?? ''}
                         onChange={(v) => setMapping({ attributes: perSource ? draft.sources.map((_, k) => (k === j ? v : (m.attributes[k] ?? ''))) : [v] })}
                         list={listId}
-                        placeholder={perSource ? `in ${s.label || defs.data?.find((d) => d.id === s.definitionId)?.name || `source ${j + 1}`}` : 'attribute (all sources)'}
+                        placeholder={perSource ? `in ${s.label || definitions?.find((d) => d.id === s.definitionId)?.name || `source ${j + 1}`}` : 'attribute (all sources)'}
                       />
                     ))}
                   </div>
@@ -429,9 +482,9 @@ export function AnalysisEditorPage() {
             <Alert tone="info">The settings have changed since this run. Run it again to see current results.</Alert>
           )}
           {result.type === 'compare' ? (
-            <CompareResults result={result} definitions={defs.data} findings={findings!} name={draft.name} />
+            <CompareResults result={result} definitions={definitions} findings={findings!} name={draft.name} />
           ) : (
-            <QualityResults result={result} definitions={defs.data} findings={findings!} name={draft.name} />
+            <QualityResults result={result} definitions={definitions} findings={findings!} name={draft.name} />
           )}
         </section>
       )}
@@ -439,7 +492,7 @@ export function AnalysisEditorPage() {
       <ConfirmDialog
         open={confirmDelete}
         title="Delete analysis"
-        message={`Delete “${existing.data?.name}”?`}
+        message={`Delete “${existing?.name}”?`}
         loading={remove.isPending}
         onCancel={() => setConfirmDelete(false)}
         onConfirm={async () => {

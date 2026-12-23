@@ -1,7 +1,7 @@
 import { Fragment, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Download, Search } from 'lucide-react';
-import type { AnalysisResult, CompareRow, DirectoryDefinition } from '@dsp/shared';
+import type { AnalysisResult, CompareRow, DefinitionName } from '@dsp/shared';
 import { Alert, Badge, Button, Card, ErrorAlert, cx } from '../ui';
 import { BarChart, exact, pct } from '../charts';
 import { dnParam } from '../../api/client';
@@ -23,7 +23,7 @@ export function CompareResults({
   name = 'comparison',
 }: {
   result: AnalysisResult;
-  definitions?: DirectoryDefinition[];
+  definitions?: DefinitionName[];
   findings: FindingsSource;
   name?: string;
 }) {

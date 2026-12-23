@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Download, Search } from 'lucide-react';
-import type { AnalysisResult, DirectoryDefinition, QualityIssue, Severity } from '@dsp/shared';
+import type { AnalysisResult, DefinitionName, QualityIssue, Severity } from '@dsp/shared';
 import { Alert, Button, Card, ErrorAlert, cx } from '../ui';
 import { exact, pct } from '../charts';
 import { dnParam } from '../../api/client';
@@ -15,7 +15,7 @@ export function QualityResults({
   name = 'data-quality',
 }: {
   result: AnalysisResult;
-  definitions?: DirectoryDefinition[];
+  definitions?: DefinitionName[];
   findings: FindingsSource;
   name?: string;
 }) {

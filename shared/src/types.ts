@@ -178,6 +178,12 @@ export type SelfMatch =
   | { type: 'dn' }
   | { type: 'attribute'; entryAttribute: string; userAttribute: string };
 
+/**
+ * What an administrator is told about every definition whatever the licensed features: which
+ * there are, what they are called and where they are, not their form, filter or lists.
+ */
+export type DefinitionName = Pick<DirectoryDefinition, 'id' | 'slug' | 'name' | 'icon' | 'directory' | 'baseDn' | 'mode' | 'everyoneCanRead'>;
+
 export interface DirectoryDefinition {
   id: string;
   name: string;
