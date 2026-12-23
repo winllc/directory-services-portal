@@ -2,7 +2,7 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useRef, use
 import { useQueryClient } from '@tanstack/react-query';
 import { Navigate, useLocation } from 'react-router-dom';
 import type { SessionUser } from '@dsp/shared';
-import { api, ApiError, setUnauthorizedHandler } from '../api/client';
+import { api, ApiError, setUnauthorizedHandler, UNEXPECTED_ANSWER } from '../api/client';
 
 interface AuthState {
   user: SessionUser | null;
@@ -35,6 +35,8 @@ interface MeResponse {
 }
 
 const AuthContext = createContext<AuthState | null>(null);
+
+const NOT_THE_PORTAL = 'The answer did not come from the portal, so the session may still be open.';
 
 /**
  * Leaving the portal for another site: signing out at the identity provider after signing out
@@ -141,7 +143,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // The API's own answer says ok. A 2xx without it came from something in between (a gateway's
       // sign-in page, a captive portal): the API never ended the session.
       if (typeof r !== 'object' || r === null || r.ok !== true) {
-        setSignOutError('The answer did not come from the portal, so the session may still be open.');
+        setSignOutError(NOT_THE_PORTAL);
         return;
       }
       setConsentRequired(!!r.consentRequired);
@@ -153,7 +155,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       // user. Only an answer that says the session is over counts: success, or 401 (it was over
       // already). Otherwise the user stays signed in here and is told.
       if (!(e instanceof ApiError && e.status === 401)) {
-        setSignOutError(e instanceof ApiError ? e.message : 'The server could not be reached.');
+        // A 2xx that is not JSON is refused by the client itself: the same case as above.
+        setSignOutError(e instanceof ApiError ? (e.code === UNEXPECTED_ANSWER ? NOT_THE_PORTAL : e.message) : 'The server could not be reached.');
         return;
       }
     }

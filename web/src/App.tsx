@@ -15,6 +15,7 @@ import { NewGroupPage } from './pages/NewGroupPage';
 import { NotLicensedPage } from './pages/NotLicensedPage';
 import { EmptyState } from './components/ui';
 import { SiteBanners } from './components/SiteBanners';
+import { AppFrame } from './components/PageFrame';
 import { lazyPage } from './lib/lazyPage';
 
 // Administration and metrics pages: fetched the first time they are shown (FE-07), so that what
@@ -66,7 +67,7 @@ const shell = (
 
 export function App() {
   return (
-    <>
+    <AppFrame>
       <SiteBanners />
       <Routes>
         <Route path="/login" element={<LoginPage />} />
@@ -102,6 +103,6 @@ export function App() {
           <Route path="*" element={<EmptyState title="Page not found">The page you requested does not exist.</EmptyState>} />
         </Route>
       </Routes>
-    </>
+    </AppFrame>
   );
 }

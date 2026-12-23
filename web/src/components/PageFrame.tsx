@@ -4,7 +4,7 @@ import { RotateCw } from 'lucide-react';
 import { PageLoadError } from '../lib/lazyPage';
 import { Button, EmptyState, Spinner } from './ui';
 
-type BoundaryProps = { resetKey: string; children: ReactNode };
+type BoundaryProps = { resetKey: string; children: ReactNode; wholeApp?: boolean };
 type BoundaryState = { error: unknown; resetKey: string };
 
 /**
@@ -26,7 +26,7 @@ class PageErrorBoundary extends Component<BoundaryProps, BoundaryState> {
   override render() {
     if (!this.state.error) return this.props.children;
     const notLoaded = this.state.error instanceof PageLoadError;
-    return (
+    const message = (
       <EmptyState
         title={notLoaded ? 'This page could not be loaded' : 'Something went wrong on this page'}
         action={
@@ -40,7 +40,22 @@ class PageErrorBoundary extends Component<BoundaryProps, BoundaryState> {
           : 'Reload to try again. If this keeps happening, tell your administrator.'}
       </EmptyState>
     );
+    // In place of the whole app there is no layout around the message: it is the page's main content.
+    return this.props.wholeApp ? <main className="content">{message}</main> : message;
   }
+}
+
+/**
+ * Around the whole app (P2-FEC-14): the same message for what the shell throws while it renders
+ * (the menu, the bell, the banners, the sign-in page). Those are outside every page's frame, so a
+ * failure there used to take the whole app down and leave a blank page with no way back.
+ */
+export function AppFrame({ children }: { children: ReactNode }) {
+  return (
+    <PageErrorBoundary resetKey="" wholeApp>
+      {children}
+    </PageErrorBoundary>
+  );
 }
 
 /** Where a page goes in a layout: a spinner while its code loads, and a message if it fails. */
