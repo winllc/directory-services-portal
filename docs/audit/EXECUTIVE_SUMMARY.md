@@ -25,6 +25,8 @@ The audit was run a second time on the code as it now stands: every batch of the
 
 **Remediation status (2026-12-22, Batch P2-A, code commit `fe8d667`):** both Critical findings (P2-JOB-01, P2-SEC-01), four of the six High findings (P2-SEC-02, P2-AUD-01, P2-SEC-03, P2-JOB-02) and the Medium startup blocker (P2-GRP-03) are fixed, each with regression tests that fail on the code before. The table and the next steps below describe the code as audited. Still open: the High findings P2-GRP-01 and P2-AUD-02 (batch P2-B) and the other 131 findings. The portal withstands the two attacks a signed-in user could end or stall it with; the remaining Medium security findings (among them the forwarded-address trust of P2-INF-01) are not yet fixed. Details, deviations and what was not verified are in REMEDIATION_PLAN.md, "Batch P2-A"; each fixed finding carries a "Remediation" line.
 
+**Batch P2-B (2026-12-23, code commit `0e47ca6`):** the two remaining High findings (P2-GRP-01, the request counter; P2-AUD-02, the audit files read backwards) and seven Medium and Low hot spots are fixed, so no Critical or High finding of the second pass is open. Measured before and after on this machine: the request counter reads the directory once (61 searches per call before); a rare-match audit search over 100,000 events takes 0.35–0.67 s (3.3–3.6 s before) and an entry's History 0.6 s (6.7 s before); a search that stops at its limit can be continued further back. The owner's three decisions for the later batches are recorded in REMEDIATION_PLAN.
+
 ### Critical and High findings
 
 | ID | What happens | Severity | Lead verification | Report |

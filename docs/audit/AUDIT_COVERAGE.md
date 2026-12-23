@@ -290,9 +290,9 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 4 Runtime analysis | Done within the limits of §10.5 |
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
-| 7 Remediation approval | Batch P2-A approved 2026-12-22. Batches P2-B to P2-F each need their own approval |
-| 8 Implementation | Batch P2-A done (§10.9; REMEDIATION_PLAN "Batch P2-A"). The other batches not started |
-| 9 Final verification | Done for Batch P2-A (§10.9); not started for the rest |
+| 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
+| 8 Implementation | Batches P2-A (§10.9) and P2-B (§10.10) done. P2-C to P2-F and the later batch not started |
+| 9 Final verification | Done for Batches P2-A and P2-B (§10.9, §10.10); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
 
@@ -403,3 +403,20 @@ Critical execution paths traced end to end in this pass: chart request → job �
 
 **Side effects.** Three demo servers on loopback ports (two of the new revision's build, one of `4119553` from a temporary worktree, which the B-13 reproduction ended once as intended), one local nginx with a stand-in upstream, and one throwaway PostgreSQL cluster were started; all were stopped and the cluster and worktree deleted. Synthetic data only (25,008 seeded people, one 5,000-member group). No external system was contacted.
 
+### 10.10 Batch P2-B (2026-12-23)
+
+**Files changed** (code commit `0e47ca6`): `audit/FileAuditStore`, `AuditStore`, `JdbcAuditStore`, `AuditSearch` and the new `AuditRenames`; `web/AdminAuditController`; `groups/AccessRequests`, `GroupService`; `service/EntryService`, `EntryListCache`, `DirectoryOptions`; `expiry/EntryExpiryService`; `ldap/LdapDirectory`, `SchemaMapper`; `shared/src/validation.ts`, `types.ts` and the pattern fixture; `web/src/pages/admin/AuditPage.tsx`, `components/EntryForm.tsx`, `api/hooks.ts`; `README.md`; the tests listed in TESTING_AND_BENCHMARK_PLAN §7.9.
+
+**Tests and tools executed.**
+
+| What | Result |
+|---|---|
+| Backend suite, `./mvnw -B -o test`, PostgreSQL tests against a throwaway local PostgreSQL 16 | 943 tests, 0 failures, 0 errors, 1 skipped by design |
+| Web: typecheck, vitest, production build | pass; 256 tests |
+| The new tests on revision `1853f58` (git worktree, removed afterwards) | fail as listed in REMEDIATION_PLAN "Batch P2-B" |
+| Before-and-after probes (JUnit and vitest classes written for the measurement, removed afterwards) | TESTING_AND_BENCHMARK_PLAN §7.9 |
+| Independent review of the batch's diff by a second reviewer, read-only | findings and what was done about them in REMEDIATION_PLAN "Batch P2-B" |
+
+**Not run:** the accessibility suite, the Helm lint and the nginx checks (nothing they cover changed); a demo server (every measurement was taken at the class or the test's HTTP level).
+
+**Side effects:** a throwaway PostgreSQL cluster and a worktree of the previous revision were created under the scratch and PostgreSQL directories and removed; nothing outside the repository and the scratch directory was changed, and no outbound request was made.

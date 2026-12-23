@@ -502,6 +502,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Remediation status (2026-12-22, Batch P2-A, code commit `fe8d667`):** P2-GRP-03 is fixed. The findings below describe the code as audited. Details, deviations and what was not verified are in REMEDIATION_PLAN.md, "Batch P2-A"; each fixed finding carries a "Remediation" line.
 
+**Batch P2-B (2026-12-23, code commit `0e47ca6`):** no finding of this report was in the batch (it fixed nine findings of PERFORMANCE_REPORT).
+
 No functional finding of this pass is rated Critical or High. Fifteen are Medium. The ones with the widest effect:
 
 - **P2-GRP-03:** one stored access request with a NUL character in its reason stops `v0.0.14` and later from starting on the shared database, and any user of an older release can plant it.

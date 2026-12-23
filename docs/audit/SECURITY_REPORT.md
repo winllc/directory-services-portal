@@ -351,6 +351,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Remediation status (2026-12-22, Batch P2-A, code commit `fe8d667`):** P2-JOB-01, P2-SEC-01, P2-SEC-02, P2-AUD-01 and P2-SEC-03 are fixed. The summary table and the findings below describe the code as audited. Details, deviations and what was not verified are in REMEDIATION_PLAN.md, "Batch P2-A"; each fixed finding carries a "Remediation" line.
 
+**Batch P2-B (2026-12-23, code commit `0e47ca6`):** no finding of this report was in the batch. Two of its changes bear on security and were reviewed for it: the kept order of a portal-sorted list is now shared between the users who may read that definition (it holds DNs only; every page's entries are still read and filtered for the person asking), and the owners of groups with open requests are kept 30 s for the navigation count (the review list and every decision still read the directory).
+
 ### P2.1 Summary
 
 | ID | Finding | Severity | Confidence | Against the first audit | Effort |

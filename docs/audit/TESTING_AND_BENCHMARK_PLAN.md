@@ -904,3 +904,47 @@ Notes on these runs:
 
 To repeat: start the two servers as in §7.4 with the heap options above, run `populate.py PORT 5000`, import the group as §7.5 describes, wait for the import job, send the P2-JOB-01 request and read the process's state; for the two-user run load 25,008 people and send the four requests at once from two sessions each.
 
+### 7.9 Results after Batch P2-B (2026-12-23)
+
+**Regression tests added** (all fail on revision `1853f58`, the code before the batch, unless noted).
+
+| Finding | Test | What it checks |
+|---|---|---|
+| P2-GRP-01 | `GroupsTest.theRequestCounterReadsTheDirectoryOnceForEveryone` (also run on PostgreSQL by `SharedGroupsTest`) | 63 open requests on 60 groups, one for a group that no longer exists and one governed: the first count makes at most 2 directory searches and the following ones none; the numbers are those of the review list; an administrator counts all; a rejection shows at once; a new group costs one search; an owner changed outside the portal is followed; a request for a group no longer owned cannot be decided |
+| P2-AUD-02 | `audit/ReverseLinesTest` | The new reader returns what a copy of the earlier reader returns on random files (empty lines, CRLF, no final newline, lines longer than a block, multi-byte characters on block edges); 100,000 lines are read backwards in under a second; a scan can start below any seq, in any file (no old-code run for the equivalence test: it holds the old reader itself) |
+| P2-AUD-02 | `audit/AuditSearchTest.aCutSearchIsContinuedFromWhereItStopped`, `theCheapTimeCheckNeverDropsAMatch`; `audit/SharedAuditAppendTest.aScanCanStartBelowAnySeq` (PostgreSQL); web `audit.test.tsx` | A search cut by its limit says where to continue and, continued, reaches every match once; the textual time check keeps exactly what the full check keeps, also for impossible dates and times; the table store scans below a seq; the page offers "Search further back" and sends `beforeSeq` |
+| P2-AUD-04 | `audit/AuditSearchTest.theRenamesAreReadOnceAndThenOnlyWhatIsNew`, `renamesThatCouldNotAllBeReadAreReportedAndReadOnTheNextRequest` | A second History request reads only events newer than the first read; after pruning the names are read again; an unfinished read is reported and finished by the next request |
+| P2-ENT-03 | `ldap/LdapPoolTest.aScanSomeoneWaitsForIsNotQueuedBehindLongReads`, `withASmallPoolAPromptScanStillFailsFast`; `EntryExpiryTest` | With every background permit held, a prompt scan answers; with a pool too small for a permit of its own it fails after the LDAP timeout, not the scan's limit; the sponsored-entries query makes no scan |
+| P2-ENT-08 | `EntryListPortalSortTest.usersPagingTheSameListShareOneOrder`, `service/EntryListCacheTest` | A second user's pages reuse the first user's order (no further scan); a list as long as the setting is kept |
+| P2-ENT-04, P2-ENT-05 | `service/LabelTemplateTest` | A label from a value with 100,000 spaces in under 100 ms; 200,000 random labels equal the earlier clean-up's; the cut at 500 characters never splits a character; schema text with 200,000 spaces after a keyword in under a second, and the forms it reads are read as before |
+| P2-FEC-02 | web `validation-parity.test.ts` | 50,000 values de-duplicated in under 100 ms, in the same order |
+| P2-FEC-03 | web `validation-parity.test.ts`; `ValidationParityTest.refusedPatternsAreRefused`; the shared fixture (17 new pattern cases, 10 refused patterns) | Six patterns that backtrack without bound are left to the server and a value they refuse returns in under 50 ms; ten patterns with several open counts (11 s to over a minute on 400 to 4,096 characters before) are run only up to their limit and answer within a second in all; ordinary patterns keep the 4,096-character limit; values over the limit are not matched; the form lint says where a pattern is checked; the server judges every new case as listed and refuses the refused ones |
+
+**Measured before and after** (this machine, 4 vCPUs; before = revision `1853f58` in a worktree, after = the batch; the same probe classes run in both, removed afterwards).
+
+| Measurement | Before | After | Target |
+|---|---|---|---|
+| B-16: directory searches per request-counter call, ordinary user, 63 open requests on 60 groups | 61 (61.0 over 20 calls) | 1 on the first call, 0 on the following | at most 2 |
+| Directory searches for the review list, same data | 63 | 1 | (none set) |
+| B-17: `ReverseLines` over 100,000 lines of 885 bytes, five runs | 2,336–2,386 ms | 72–118 ms | under 300 ms |
+| The same file read forwards (`BufferedReader`), five runs | 100–139 ms | 91–152 ms | (reference) |
+| Audit search in file mode, 100,000 events of about 900 bytes, an actor seen once at the oldest event | 3,448–3,601 ms | 514–666 ms | (re-measure) |
+| …free text seen nowhere | 3,286–3,293 ms | 349–368 ms | |
+| …one entry's History | 6,720–6,781 ms | 583–607 ms (1,054 ms for the first request) | |
+| …no filter, first page | 17–19 ms | 2–3 ms | |
+| History over 400,000 events | not run (at the rate above it passes the 20 s limit) | 2,377–2,586 ms (3,804 ms for the first request) | completes |
+| Rare-match search over 400,000 events (actor / text) | not run | 2,028–2,211 ms / 1,429–1,489 ms | |
+| Label from a value with 16,000 spaces | 1,695 ms | 0.7 ms | milliseconds |
+| Label from a value with 100,000 / 1,000,000 spaces | not run | 0.4 ms / 0.6 ms | |
+| Schema text: keyword and 1,000 spaces | 1,759 ms | 1 ms | |
+| Schema text: 200,000 / 1,999,980 spaces | not run | 23 ms / 98 ms | |
+| `normalizeValues`, 1,000 / 5,000 / 20,000 values (Node, the web test runtime) | 11.7 / 238 / 3,173 ms | 0.4 / 1.5 / 11.5 ms | no long task |
+| `([A-Za-z]+ ?)+` on a value it refuses, 23 / 25 / 27 characters | 187 / 124 / 495 ms (the first includes warm-up) | not run by the browser (under 2 ms) | |
+| Patterns without nested counts, on a value they refuse (timed in the review of the batch, before the step bound): `^(.*),(.*),(.*),(.*);$` on 400 commas; `\d*\d*\d*\d*\d*\d*x` on 120 digits; `^\w+\s*\w+\s*\w+\s*\w+$` on 400 letters; `^[A-Za-z]+,? ?[A-Za-z]* ?[A-Za-z]*$` on 4,000 letters | 11 s; 46 s; 27 s; 57 s | run on at most 32, 0, 0 and 55 characters: 0.6 ms, not run, not run, 0.8 ms | |
+| The worst value each of 37 patterns is still run on (at its `browserPatternLimit`), Node | | 64 ms at most (`(?:a|aa){1,20}c` on 40 characters); 27 ms for `(a+){3}b` on 170; under 15 ms for the others | within a second on a slow device |
+
+**How to repeat the pattern timings.** Copy `shared/src/*.ts` to a scratch folder, make the relative imports end in `.ts`, and run a script with `node --experimental-strip-types` that calls `browserPatternLimit(p)` and times `browserPattern(p).test(v)` on the worst value of that length.
+
+**How to repeat.** B-16: the counter test prints nothing; add a print of `searches()` around `GET /api/groups/requests/summary`, or use the §7.5 method against a running server. B-17 and the searches: a JUnit class in package `com.winllc.dsp.audit` that writes the file (or appends 100,000 events with `AuditSearchTest.event` through `FileAuditStore.appendAll`) and times `new FileAuditStore.ReverseLines(file)` to the start, or `AuditSearch.page(query, 1, 50, false)` four times. Labels and schema text: time `DirectoryOptions.applyTemplate("{cn} ({mail})", entry)` and `SchemaMapper.parseText("objectclass" + spaces + "x", "custom")`. Browser checks: a vitest file that imports `shared/src/validation` from both revisions and times `normalizeValues` and `validateFieldValues`.
+
+**Suites.** Backend with PostgreSQL: 943 tests, 0 failures, 0 errors, 1 skipped by design. Web: 256 tests, typecheck and build pass.
