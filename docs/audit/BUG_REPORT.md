@@ -516,6 +516,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-I (2026-12-23, code commits `aa145b8` to `84553d8`):** the remaining frontend findings of this report (R2-5.3): P2-FEC-08, P2-FEC-11, P2-FEC-12, P2-FEC-13, P2-FEC-15, P2-FEC-16, P2-FEP-07, P2-FEP-08, P2-FEP-09, P2-FEP-11, P2-FEP-12, P2-FEP-13, P2-FEP-14, P2-FEP-15, P2-FEP-18. Thirteen are fixed and two in part (P2-FEC-08: labels are asked for 50 values at a time, but still for every value; P2-FEC-15: two rare date differences are left where the browser is the stricter side, and one statement of the finding about the server is corrected). Only the web client and the shared validation package changed. Each finding has its remediation line; the log is in REMEDIATION_PLAN (Batch P2-I) and the results, with ten checks in a browser, in TESTING_AND_BENCHMARK_PLAN §7.16.
 
+**Batch P2-J (2026-12-23, code commits `003bd83` to `f86ead6`):** the last batch of the plan (R2-5.4, the remaining test-suite hygiene, and R2-5.5, the informational deployment notes). One finding of this report was in it, P2-INF-20: of its 18 notes, 9 are resolved, 2 are resolved in their main point with the rest accepted, 3 are answered in the documentation, and 4 are recorded as accepted, each with its reason in the finding's remediation line. Two findings were made during the batch, both by tests the batch added, and are fixed in it: P2-GRP-18 (Low: when a run of the membership-expiry job outlasted its 30-minute lock, a second replica's run joined it and the end of one membership was audited, counted and sent to webhooks twice) and P2-FEP-19 (Low: six pages scrolled sideways in a window 320 CSS pixels wide). The log is in REMEDIATION_PLAN (Batch P2-J) and the results in TESTING_AND_BENCHMARK_PLAN §7.17.
+
 No functional finding of this pass is rated Critical or High. Fifteen are Medium. The ones with the widest effect:
 
 - **P2-GRP-03:** one stored access request with a NUL character in its reason stops `v0.0.14` and later from starting on the shared database, and any user of an older release can plant it.
@@ -579,6 +581,8 @@ No functional finding of this pass is rated Critical or High. Fifteen are Medium
 | P2-INF-12 | Native package: settings in `portal.env` that do nothing, a smaller header limit than the container, and an installer that overwrites the site and reports success on a broken one | Low | Confirmed | Fix incomplete (Batch N native package); installer points are a first-pass gap | M |
 | P2-INF-13 | The pre-upgrade backup archives a live data directory: it aborts when a file changes, and is not a point-in-time copy when it does not | Low | Confirmed | First-pass gap | S |
 | P2-INF-21 | A jar built with the Maven wrapper records 1 February 1980 as its build time, the date perpetual licenses' maintenance is checked against | Low | Confirmed for wrapper builds; Potential for released images | New, found in Batch P2-F | S |
+| P2-GRP-18 | The end of one membership is handled by two replicas when a run of the job outlasts its lock: audited, counted and sent to webhooks twice | Low | Confirmed | First-pass gap, found in Batch P2-J | S |
+| P2-FEP-19 | Six pages scroll sideways in a window 320 CSS pixels wide (WCAG 1.4.10, reflow) | Low | Confirmed (Chromium) | First-pass gap, found in Batch P2-J | S |
 | P2-JOB-06 | One entry more than the scan limit is analysed, so counts, the "Only the first N" warning and the analysis summaries disagree at the limit | Low | Confirmed (reviewer's run) | First-pass gap | S |
 | P2-JOB-07 | Deleting a saved analysis while its run is in progress leaves its stored result behind for good | Low | Confirmed (reviewer's run) | First-pass gap | S |
 | P2-AUD-12 | Minor observations (Informational) | Informational | High confidence | Mixed | S |
@@ -2189,6 +2193,63 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 ---
 - **Lead verification:** Reproduced by the lead with both Maven versions on 2026-12-23. The builder image's Maven version (3.9) was read from the image's configuration in the registry on 2026-12-23, after the independent review reported it; the build time inside a released image was not checked.
 
+#### P2-GRP-18: The end of one membership is handled by two replicas when a run of the job outlasts its lock: audited, counted and sent to webhooks twice
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed** (two replicas made to act at the same moment, in a test). Effort S. Found while implementing Batch P2-J (2026-12-23) by the test written for gap 3 of P2-TEST-13, not by the second-pass review.
+- **Status:** first-pass gap. P2-GRP-16 had noted that the group jobs run once per replica per period; it did not look at two runs overlapping.
+- **Remediation:** **Fixed in Batch P2-J** (`003bd83`): with the shared database each record is acted on under a lock of its own (`Cluster.runExclusively`, a PostgreSQL advisory lock taken with `pg_try_advisory_xact_lock` in a transaction on a connection of its own; `MembershipExpiries.exclusively` names it after the definition, group and member). A replica that does not get the lock leaves the record to the one that has it. The one that gets it afterwards reads the record again, as `expire` always did, finds it gone and does nothing. **What the fix does not cover:** the lock's connection is idle in a transaction while the directory is written to; the database ends such a session after `idle_in_transaction_session_timeout` (twice the statement timeout: 60 s with the defaults), and a removal that takes longer runs on without the lock, as before the fix. One more pooled connection is in use for each record being acted on (one at a time per replica). Without the shared database there is one server and nothing changed.
+- **Category / Severity / Confidence:** Concurrency, multi-instance (groups) / Low / Confirmed by test.
+- **Location:** `backend/src/main/java/com/winllc/dsp/groups/GroupAccessJobs.java:73` (`cluster.runLocked("group-membership-expiry", Duration.ofMinutes(30), Duration.ofMinutes(1), …)`); `groups/GroupService.java` (`expireMemberships`, `expire`); after the fix also `cluster/Cluster.java:100` (`runExclusively`) and `groups/MembershipExpiries.java:371` (`exclusively`).
+- **What happens:** the job that ends memberships past their end date runs on every replica and is kept to one replica at a time by a cluster lock that is held for at most 30 minutes. A run that takes longer (a slow directory, many records, each removal a write) loses the lock while it works, and the next replica's run starts beside it. Both read the same due record. `expire` reads the record once more before it acts, but both replicas do that before either has removed it. Both then remove the member (the directory accepts the removal of a value that has just gone), both write `group.membership-expired` and the entry's `entry.update`, both count it, and both hand the change to the webhooks.
+- **Root cause:** the job's lock has a time limit, and nothing below it kept two replicas from acting on one record.
+- **Conditions:** the shared database with two or more API replicas, and a run of the job that lasts longer than 30 minutes; or, in general, any two runs that overlap.
+- **Affected path:** `GroupAccessJobs` (scheduled) → `GroupService.expireMemberships` → `expire` → `Memberships.change` → the directory; the audit log; the webhook outbox.
+- **Impact:** no wrong membership: the member is removed, once in effect. The record of it is doubled: two audit events for one end, a count of 2 where 1 membership ended, and two webhook events, which a receiver that acts on each event (a ticket, a mail) repeats.
+- **Under load:** more likely the more records are due at once and the slower the directory, since both lengthen a run; with a run inside 30 minutes it does not happen.
+- **Existing code (before the fix):**
+  ```java
+  if (!due || (x.lastAttempt() != null && Instant.parse(x.lastAttempt()).isAfter(now.minus(EXPIRY_RETRY)))) continue;
+  Expired outcome = expire(def, field, x, now);
+  if (outcome == Expired.REMOVED) removed++;
+  ```
+- **Recommended remediation / proposed change:** a lock per record under the job's lock (done). An alternative, a version column on the record with a conditional delete before the directory write, would also need the directory write to be undone when the delete loses; the lock is the smaller change.
+- **Effort / regression risk:** S / low. A record whose lock another replica holds is skipped for this run and is seen again at the next.
+- **Regression tests:** `SharedGroupAccessTest.aMembershipEndsOnceWhenBothReplicasRunTheJobAtTheSameMoment` (two replicas released together by a barrier: one removal, one audit event; it failed before the fix, which is how the defect was found) and `.workOnOneRecordIsDoneByOneReplicaAtATime` (the lock itself: the second replica is refused while the first works, and gets it afterwards).
+- **Evidence:** the first of the two tests, run against the code before the fix, counted 2 where 1 was expected.
+
+---
+- **Lead verification:** Found and reproduced by the lead on 2026-12-23 with two replicas on one PostgreSQL 16 database. A real run longer than 30 minutes was not produced; the test releases two runs at the same moment instead.
+
+#### P2-FEP-19: Six pages scroll sideways in a window 320 CSS pixels wide (WCAG 1.4.10, reflow)
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed** in Chromium. Effort S. Found while implementing Batch P2-J (2026-12-23) by the accessibility suite's new run at 320 pixels (P2-TEST-12), not by the second-pass review.
+- **Status:** first-pass gap. The accessibility self-audit already said that reflow at 320 CSS pixels had not been verified.
+- **Remediation:** **Fixed in Batch P2-J** (`f86ead6`): four style changes in `web/src/styles/app.css`, one per cause (below). The accessibility suite checks every page, dialog and message it visits for sideways scrolling, in all three of its runs, and no longer carries a list of known exceptions. Run against the stylesheet from before the fix, nine checks of the 320 pixel run fail on these six pages (a tenth, which follows one of them in the same test, is not reached); with it, all 141 tests pass.
+- **Category / Severity / Confidence:** Frontend, accessibility (layout) / Low / Confirmed by measurement (`document.documentElement.scrollWidth` against `clientWidth`).
+- **Location:** `web/src/styles/app.css`: `.identity-grid`, `.table-wrap`, `.form-grid` inside `@media (max-width: 700px)`, `.add-grant-actions`. Pages: `pages/MyProfilePage.tsx`, `pages/GroupsPage.tsx` (requests to review, and a group's requests under two dialogs), `pages/SponsoredPage.tsx`, `pages/admin/DefinitionEditorPage.tsx`, `pages/admin/PermissionsPage.tsx`.
+- **What happens:** at 320 CSS pixels, the width WCAG 1.4.10 names (a 1280 pixel window zoomed to 400 %), the page itself is wider than the window on six pages and has to be scrolled sideways to be read. Measured widths of the content before the fix: My profile 412 px (402 px for a user without administration), requests to review 734 px, a group's requests 678 px, sponsored entries 393 px, a directory definition 401 to 403 px, permissions 349 px. Four causes:
+  1. The card about the signed-in user (`.identity-grid`) gave its value column the width of the longest unbroken value, a DN or an address.
+  2. The hidden "Actions" heading of a table's last column (`.sr-only`, absolutely positioned) was positioned against the page and not against the table's scroll box, so a table that scrolls in its own box still widened the page by its full width.
+  3. Below 700 px the form grid has one column of `1fr`, which is never narrower than its widest field: the Base DN field with its Browse button.
+  4. On the permissions page the access level and "Grant access" stayed on one line.
+- **Root cause:** layouts written for the desktop width and for a phone in portrait at about 375 px, with nothing that measured them at 320 px.
+- **Conditions:** a window 320 CSS pixels wide: a small phone, or a desktop browser zoomed to 400 %.
+- **Affected path:** rendering only; no request is involved.
+- **Impact:** people who read at high zoom have to scroll in two directions on these pages; on My profile the values were pushed out of view. Nothing is unreachable.
+- **Under load:** not load dependent.
+- **Existing code (before the fix):**
+  ```css
+  .identity-grid { display: grid; grid-template-columns: max-content 1fr; gap: 6px 18px; align-items: start; }
+  @media (max-width: 700px) { .form-grid { grid-template-columns: 1fr; } }
+  ```
+- **Recommended remediation / proposed change (done):** (1) the value column may be narrower than its content, values break where they must, and below 560 px each label stands above its value; (2) the table's scroll box is the containing block of what is positioned inside it (`position: relative`); (3) `minmax(0, 1fr)` for the single column; (4) the two controls wrap.
+- **Effort / regression risk:** S / low. The profile card was looked at at 320 px (each label above its value) and at 600 px (as before; the change applies below 560 px), and the page does not scroll sideways at 320, 480, 600 and 1280 px. Making `.table-wrap` the containing block changes only what was positioned against the page from inside a table: the hidden headings, and the invisible checkbox of a toggle. Pop-up lists have a positioned parent of their own and are where they were.
+- **Regression test:** the reflow check in `web/e2e/a11y.spec.ts` (`checkReflow`), run for every check of the `narrow` project.
+- **Evidence:** the 320 pixel run with the stylesheet of the commit before the fix: 38 of 47 tests pass, 9 fail with "the page scrolls sideways (… px of content in a 320px window)"; with the fix 47 of 47.
+
+---
+- **Lead verification:** Measured and fixed by the lead on 2026-12-23 in Chromium, with screenshots of the profile card at four widths. Not checked in another browser, on a phone, or with text-only zoom. The pages and states the suite does not visit were not measured.
+
 #### P2-JOB-06: One entry more than the scan limit is analysed, so counts, the "Only the first N" warning and the analysis summaries disagree at the limit
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's run)**, effort S. First-pass gap.
@@ -2422,6 +2483,7 @@ Each confirmed by reading the code; none has a demonstrated serious consequence.
 #### P2-INF-20: Informational notes
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed**, effort S each. Notes.
+- **Remediation:** **Batch P2-J** (`508773f`), note by note, in the order below. **Resolved (9):** the `.trivyignore` comment now says that the web image's build updates its packages too (the exceptions themselves are unchanged). The web image's Dockerfile empties the base image's document directory before the client is copied in (not built here: no container engine). `env.template` carries the three sign-in limits. `PORT`, `LOGIN_HINT` and `DEMO_DIRECTORIES` are in the README. The chart README no longer says "there is no database" and "one replica" beside the section on several replicas (the main README's Releases paragraph had been corrected in Batch P2-G). The installer says in the same line that `generate-dev-certs.sh` makes throw-away keys with a published password, for a test only. A CI run for `main` or a tag is no longer cancelled by a later one (`cancel-in-progress` only for pull requests). The chart's NOTES warn when an ingress or route is on and `web.trustedProxies` is empty. The documented PostgreSQL minimum is 15 (13 left upstream support in November 2025 and 14 in November 2026). **Resolved in the main point (2):** an upload over `MAX_BODY_SIZE` to `/api` is answered by the web tier with 413 in the API's JSON error format (`code: too_large`), in both templates, checked by the new `scripts/test-nginx-refusals.sh` against a real nginx; the web tier's 429 still has no `Retry-After`, accepted: the limiter does not say when it will admit the next request, the portal's client does not read the header, and a fixed number would be a guess. The chart validation step now fails when a values file does not render (`set -o pipefail` in that step); a workflow-wide `defaults: run: shell: bash` was not set, because it changes how every step of a pipeline fails that cannot be run from here. **Answered in the documentation (3):** HTTPS without certificate sign-in (`X509_ENABLED=false` after installing; the installer's flag still sets both, since changing its meaning would change existing install scripts). The settings the chart has no value for are listed with `api.extraEnv` in the chart README. The `ulimit -n` line under `/bin/sh` has a shellcheck directive that says why it stays (the image's `sh` has it); the `ENGINE_QUIET` warning is a false positive, as the note says. **Accepted, unchanged (4):** no upstream keep-alive (harmless at this scale, as the note says, and it needs the dynamic resolution reworked). `packages: write` on pull-request runs of the `image` job (removing it means a publish job of its own: a change to the release pipeline, which cannot be rehearsed here, see R2-4.1). Versions pinned inside scripts are not seen by Dependabot (it reads manifests only; they stay on the hand-kept list). The systemd unit's restart without a start limit (no systemd here to try one on, and a unit that gives up after a few tries would also stay down after a database that was briefly away at boot).
 - **Status:** new or first-pass gap, as each note says. **Category / Severity / Confidence:**
   Documentation, hygiene / Informational / Confirmed by reading unless a note says otherwise.
 - Each note names its own location and fix; none needs a regression test beyond the change itself, and

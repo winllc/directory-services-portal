@@ -291,7 +291,7 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
-| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13), P2-F (§10.14), P2-G (§10.15), P2-H (§10.16) and P2-I (§10.17) done; of P2-F the parts that need a container engine, a cluster or a release tag are written and not run. R2-5.4 and R2-5.5 follow |
+| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13), P2-F (§10.14), P2-G (§10.15), P2-H (§10.16), P2-I (§10.17) and P2-J (§10.18) done: every item of the plan has been worked on. Of P2-F and P2-J the parts that need a container engine, a cluster, a release tag or CI are written and not run |
 | 9 Final verification | Done for Batches P2-A to P2-E (§10.9 to §10.13); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
@@ -311,7 +311,7 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | Lead | Dependency scan (P2-BUILD-01) | | | | 1 | | 1 |
 | **All** | | **2** | **6** | **39** | **76** | **17** | **140** |
 
-One more finding was made during remediation and is not in this table: P2-INF-21 (Low, Batch P2-F, BUG_REPORT).
+Three more findings were made during remediation and are not in this table, all Low, all fixed in the batch that found them, all in BUG_REPORT: P2-INF-21 (Batch P2-F), P2-GRP-18 and P2-FEP-19 (Batch P2-J).
 
 Files: all 222 Java files under `backend/src/main/java` except the bootstrap class `PortalApplication` appear in a reviewer's list of files read in full or in the stated part; likewise all 73 non-test files under `web/src`, the 5 files of `shared/src`, all 9 migrations, `application.yml` and `application-mtls.yml`, both Dockerfiles, the three compose files, the nginx configuration, the whole Helm chart with its 11 CI value files, the Docker and native packages, the packaging scripts and the three workflows.
 
@@ -372,6 +372,9 @@ Critical execution paths traced end to end in this pass: chart request → job �
 | P2-CLU-01 to P2-CLU-04 | Statement costs measured locally; two real replicas and a pooler not available |
 | All frontend findings marked "needs a browser" | Steps are in the findings |
 | M-1 | The cost of sorted pages on a real directory server |
+| P2-GRP-18 (Batch P2-J) | A real run of the membership-expiry job longer than its 30-minute lock; a directory write longer than the idle-transaction limit, after which the per-record lock is gone |
+| P2-FEP-19 (Batch P2-J) | Browsers other than Chromium, phones, text zoom; the pages and states the accessibility suite does not visit |
+| P2-TEST-11 (Batch P2-J) | The governance exchange files are written by hand from the client; a console has to confirm them |
 
 ### 10.8 Side effects of the second pass
 
@@ -614,3 +617,34 @@ Critical execution paths traced end to end in this pass: chart request → job �
 | Each new test without its fix, beyond the seven sampled | Sampled by the lead; the implementing agent reports the rest | TESTING_AND_BENCHMARK_PLAN §7.16 names the seven |
 
 **Open after this batch.** P2-FEP-17 part (b): a conflict check when two administrators save the same form, definition, dashboard or analysis (server work). The six small observations listed in the batch's log.
+
+### 10.18 Batch P2-J (2026-12-23)
+
+**Scope.** R2-5.4 and R2-5.5 of the second-pass plan, the last two: eight test-suite findings (P2-TEST-05, -07, -08, -09, -10, -11, -12, -14), gaps 2 to 6 of P2-TEST-13, and the 18 informational deployment notes of P2-INF-20. Code commits `003bd83`, `508773f`, `0219667`, `fea628e`, `94cadae`, `f86ead6`. Two findings were made on the way and fixed: P2-GRP-18 and P2-FEP-19 (BUG_REPORT).
+
+**How it was done.** The lead wrote the backend tests, the deployment changes and the style fixes. The accessibility suite (P2-TEST-12) was rewritten by a separate agent in a working copy of its own; the lead read its diff, took its commit as it was, ran the suite, and then fixed the ten sideways-scrolling checks the agent had listed as known instead of leaving the list in the suite. The agent first started from an old revision of `main`; it moved its work onto this branch without conflicts and ran everything again before handing it over.
+
+**Files changed (production).** `cluster/Cluster.java` (`runExclusively`), `groups/MembershipExpiries.java`, `groups/GroupService.java` (the per-record lock, P2-GRP-18); `audit/AuditEmitter.java`, `audit/AuditLog.java` (the output thread ends at shutdown); `webhooks/WebhookService.java` (`useConfigured`, for tests); `jobs/JobMirror.java` (four statements as named constants, text unchanged). Web: `styles/app.css`, `components/analysis/CompareResults.tsx`, `components/analysis/QualityResults.tsx`, `pages/admin/LdapDirectoriesPage.tsx`. Deployment: both nginx templates, `web/Dockerfile`, `.github/workflows/ci.yml`, the chart's `NOTES.txt`, `values.yaml` and README, `deploy/package/docker` (`env.template`, `install.sh`, README), `deploy/openldap/entrypoint.sh`, `.trivyignore` (comment only), `README.md`, the two documents under `docs/accessibility`.
+
+**Tests added.** Backend, 35 more tests than before the batch (1,173 → 1,208): `WebhookConfiguredSendingTest` (2), `SharedDatabaseOutageTest` (1), `EndpointInventoryTest` (6), `jobs/JobMirrorPlansTest` (2, replacing one in `SharedStoreTest`), `groups/GovernanceContractTest` (12, with ten exchange files), `service/MailerTest` (8), and single tests in `ConcurrentEditsTest`, `SharedGroupAccessTest` (2), `AuditGroupCommitTest` and `EntryExpiryTest`. Test support: `TestDirs`, `RecordingMailSender`, `GovernanceContract`, `junit-platform.properties`. Accessibility suite: 33 → 47 tests a run, and a third run at 320 px. Scripts: `scripts/test-nginx-refusals.sh`, also a step of CI's bundle job.
+
+**Tests and tools executed here.** The backend suite with the PostgreSQL tests required: once before the batch, once after each part, and twenty times in a row at the end. Web typecheck, unit tests and build. The accessibility suite in its three runs, twice, and its 320 px run against the old stylesheet. The two nginx scripts against a real nginx. The native package and its installer test. `helm lint --strict` and `helm template` for every example values file. shellcheck. Nine changes made against the new tests and restored (TESTING_AND_BENCHMARK_PLAN §7.17). A probe of all 144 endpoints as an anonymous caller and as a user without administration. Screenshots of four pages at 320 px, and of the profile card at four widths.
+
+**Checked and found sound.** A subject with line breaks does not add a mail header, and an address with control characters is refused before anything is sent (asked because `Mailer` takes a subject built from directory data). No endpoint outside the public list answered an anonymous caller, and none of the 65 administrator endpoints answered a user without administration.
+
+**Not run, and why.**
+
+| What | Why | Where it would be verified |
+|---|---|---|
+| CI: the workflow with its changed steps (concurrency, `pipefail` in the chart step, the new nginx step in the bundle job, the accessibility job with its third run) | A branch push starts no workflow; nothing was dispatched by hand | The first pull request from this branch |
+| "20 runs in a row on CI" | As above | Repeated runs of the workflow |
+| The web image built without the base image's sample pages | No container engine | CI's image job; then `curl` for `/poweredby.png` |
+| The PostgreSQL container with `fsync=off` and `max_connections=300` | No container engine; the tests ran against a local server | CI's `api-test` job |
+| The governance contract against a real console | No console here; the exchange files are written by hand from the client | Replace the files with captured exchanges (the README beside them says how) |
+| Mail through a real server | The tests stop at the sender | A deployment with `SMTP_HOST` |
+| A database restart or failover under load | Sessions were ended, the server kept running | A PostgreSQL service with a standby |
+| A run of the membership-expiry job longer than its 30-minute lock | The test releases two runs together instead | A directory slow enough, or a lock time shortened for the purpose |
+| The narrow layouts in other browsers, on phones, with text zoom | Only Chromium is installed | Manual |
+| CI's fonts for the width checks | The suite ran with this machine's fonts, and the implementing agent repeated it with two other sets | The accessibility job |
+
+**Open after this batch.** Nothing of the plan. Carried forward as known limits: the image tag of the test database is not pinned (P2-TEST-05); the suite runs in one JVM (P2-TEST-14); the four accepted notes of P2-INF-20; the pages and states the accessibility suite does not visit (P2-TEST-12); and what the earlier batches left open (§10.14 to §10.17).

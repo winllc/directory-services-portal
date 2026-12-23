@@ -337,3 +337,20 @@ The six findings of this report, and the sixteen frontend findings placed in BUG
 **In a browser.** The second pass had run nothing in a browser. Ten checks were run in Chromium for this batch (dialog focus, the unsaved-changes question, failed and unexpected answers, a session's end, the license status, the sign-in page during a directory outage), and the accessibility suite passes (66 of 66).
 
 **Still open in the frontend.** P2-FEP-17 part (b), the conflict check on configuration saves (it needs the server). Labels for very large multi-valued fields are still asked for every value (P2-FEC-08). The six small observations listed in the batch's log.
+
+### P2.6 After Batch P2-J (2026-12-23)
+
+No finding of this report was in the batch; it changed the accessibility suite (P2-TEST-12) and, through it, four style rules and three components.
+
+**Libraries.** Nothing was added, removed or upgraded.
+
+**The accessibility suite, as it stands now.** 47 tests a run, in three runs: light, dark, and a window 320 × 640 CSS pixels (33 tests in two runs before). Each page is scanned once something that arrives with its data is on screen. A visible error message fails the check unless the test expects it. A page that scrolls sideways fails in every run. New: sponsored entries, the explorer, a directory's overview, a dashboard and its editor, both analyses with results, a background run's message and the tasks panel, the question before deleting an entry, the open menu, and three states drawn from replaced API answers (the consent notice, sign-in after a session timed out, the page shown without a license).
+
+**Found by it, and fixed.**
+
+| What | Where | Fix |
+|---|---|---|
+| Six pages scrolled sideways at 320 px (P2-FEP-19, BUG_REPORT) | `styles/app.css`: the profile card, hidden column headings in scrolling tables, the one-column form grid, the permission controls | Four style rules; on the profile card each label stands above its value below 560 px |
+| Three tables scroll in a box the keyboard cannot reach (axe `scrollable-region-focusable`, serious) | `components/analysis/CompareResults.tsx`, `components/analysis/QualityResults.tsx`, `pages/admin/LdapDirectoriesPage.tsx` | The box is a focusable region with a name |
+
+**Still open in the frontend.** As after Batch P2-I: P2-FEP-17 part (b), P2-FEC-08's remainder, and the six small observations. The suite fails only on serious and critical violations, runs in Chromium only, and does not visit "page not found", the administration pages without a license, error messages, the other tabs of the audit and integrations pages, or the "new" forms of the editors.

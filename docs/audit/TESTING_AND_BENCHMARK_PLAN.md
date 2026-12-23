@@ -681,7 +681,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-13: Coverage gaps that matter (searched for, not found)
 
 - **Classification (lead):** severity **Medium**, confidence **High confidence**, effort M. First-pass gap.
-- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): gap 1 only. `UpgradedDatabaseTest` migrates an empty database to the previous release's last version (V16), inserts rows as that release wrote them (a pending sign-on, access requests, an end date, a job, webhook deliveries), migrates to the head and reads them through the stores. **Gaps 2 to 6 are open** (two real concurrent saves of one entry; the end of a membership on two replicas at once; a database restart under a running context; an endpoint inventory for authorization; the plans of the job queries) and are carried into the later batch (R2-5.4).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): gap 1 only. `UpgradedDatabaseTest` migrates an empty database to the previous release's last version (V16), inserts rows as that release wrote them (a pending sign-on, access requests, an end date, a job, webhook deliveries), migrates to the head and reads them through the stores. **Gaps 2 to 6: closed in Batch P2-J** (`003bd83`, `0219667`). (2) `ConcurrentEditsTest.twoSavesFromTheSameReadSentAtTheSameMomentAreSavedOnceAndRefusedOnce` sends two saves from two threads released together: one is saved, one is refused as a conflict. (3) `SharedGroupAccessTest.aMembershipEndsOnceWhenBothReplicasRunTheJobAtTheSameMoment` releases two replicas together; it failed, which is finding P2-GRP-18 (BUG_REPORT), fixed in the same batch. (4) `SharedDatabaseOutageTest` ends every database session under a running context (`pg_terminate_backend`, the leader's among them) and asks until 20 requests in a row are answered: the signed-in user stays signed in, a second user signs in, leadership is taken again within 40 s, and no session from before is left. In three runs with the count printed, none of the first 20 requests failed. **It ends sessions; it does not restart or fail over the server.** (5) `EndpointInventoryTest` lists all 144 handler methods, gives each a class (65 administrator, 11 public, 10 token, 58 signed-in) and fails for one that has none; without a session only the public ones answer, a user who is no administrator is refused on every administrator endpoint, and a browser session does not open the token endpoints. With one endpoint taken off its list and the administrator rule narrowed, two of its tests fail. Not covered by it: Spring Security's own single sign-on routes, the actuator endpoints, and the grants checked inside an endpoint. (6) The four statements are constants of `JobMirror`, and `JobMirrorPlansTest` asserts for each an `Index Cond` on its index and no sequential scan, and that they find their rows; with a statement's condition wrapped in `lower()` it fails.
 - Status: first-pass gap
 - Category: coverage. Severity: **Low** each, except the first, which is **Medium** because it concerns stored data. Confidence: **High confidence** that the tests do not exist (searched by keyword and by reading the method lists); none of the uncovered behaviours was shown to be broken.
 - Gaps:
@@ -720,6 +720,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-05: Shared-database test contexts are never closed: about 88 server connections held to the end of the run, against a limit of 100 in CI; the two PostgreSQL paths differ; databases and temp files are never removed
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New.
+- **Remediation:** **Fixed in part in Batch P2-J** (`003bd83`): everything but the image tag. Every shared-database context has the product's smallest pool (`portal.database.pool-size` 4), and the container is started with `max_connections=300`. The databases a run creates on an external server are dropped when its JVM ends (`DSP_TEST_DATABASE_KEEP=true` leaves them, to look into one after a failure). One temporary directory per test JVM, removed at its end (`TestDirs`), takes the place of the directories each test left in the system's temp folder. The lock-wait queries of `SharedStoreTest` count only their own database. Measured here on one full run, before and after: most connections at once 96 → 45; test databases left behind 54 → 0; entries left in the temp folder 81 → 3. **Not done:** the image is still named `postgres:16-alpine`, not a patch release or digest. **Not run here:** the container path (no container engine); CI runs it.
 - Status: new
 - Category: test infrastructure, resource leaks, CI versus local differences. Severity: **Low**. Confidence: pool size **Confirmed** by probe (`probe3`); the total against the CI container is **Potential** (not measured end to end; needs `SELECT count(*) FROM pg_stat_activity` at the end of a CI run).
 - Location: `backend/src/test/java/com/winllc/dsp/SharedDatabaseSupport.java:37-40` (`new PostgreSQLContainer("postgres:16-alpine")`), `:67` (`CREATE DATABASE`), class comment ("The test databases are left there"); `backend/src/main/java/com/winllc/dsp/cluster/SharedDatabase.java` (`setMaximumPoolSize(Math.max(4, props.getPoolSize()))`, no `minimumIdle`); `ApiTestSupport.java:89` (`registry.add("portal.data-dir", () -> tempDir())`).
@@ -763,6 +764,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-07: `aPatternTooDeepForTheValueFailsAsALimit` depends on the thread stack size and on JIT state
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New (test for MET-01).
+- **Remediation:** **Fixed in Batch P2-J** (`003bd83`): the value is matched on a thread whose stack the test chose (256 kB), small enough to overflow whatever `-Xss` the JVM has, and the limit is asserted there; on the test's own thread only "answered or refused as a limit, never an error" is asserted. Run here with `-Xss512k` and `-Xss4m`: passes with both; the test as it was fails with `-Xss4m` ("Expecting code to raise a throwable").
 - Status: new (test added for MET-01)
 - Category: environment-dependent test. Severity: **Low**. Confidence: **Confirmed** by probe (`probe1`) for the stack sizes tried; the default stack size on aarch64 was not checked on such a machine.
 - Location: `backend/src/test/java/com/winllc/dsp/util/SafeRegexTest.java:120-127`.
@@ -783,6 +785,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-08: Assertions that sit inside a loop or an `if` and are skipped when the collection is empty or the condition is false
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. First-pass gap.
+- **Remediation:** **Fixed in Batch P2-J** (`003bd83`): the five assertions that could be skipped now check something. `IntegrationApiTest` asserts that the revoked token is listed, as revoked. `MetricsTest`, `GroupsTest` and `LicenseModesTest` assert that their list is not empty before they assert about its members. `A11yDemoServerTest` compares the listing of the working copy's data directory before and after, also where one exists. `EntryListPortalSortTest` was sound, as the finding says, and is unchanged. As in the finding, the list is complete only for the two patterns searched for.
 - Status: first-pass gap (older tests) and new (`A11yDemoServerTest`)
 - Category: tests that assert less than their name says. Severity: **Low**. Confidence: **High confidence** (code reading; found by pattern search over all backend tests, so the list is complete only for these two patterns).
 - Location and what could slip through:
@@ -801,6 +804,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-09: Wall-clock bounds with little margin, and waits used as synchronization
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. New and first-pass gap.
+- **Remediation:** **Fixed in Batch P2-J** (`003bd83`), row by row. `DirectoryReachabilityTest`: the 20 calls are timed together (under 3 s; callers that each waited would take 6 s), not each under 150 ms. `WebhookThroughputTest`: the duration is printed and no longer asserted; requests seen at the same moment prove the sending at once. `AggregatorTest`: the cost of the result is asserted as memory allocated by the thread (under 16 MB), which does not depend on how busy the machine is; with `Aggregator` altered to build more than it shows, the test fails on that bound. `SharedAuditAppendTest`: the fixed 1.5 s sleep is replaced by waiting until one writer waits for the lock in the database and the other nine are parked. `JobQueueTest`: skipped, with the reason, in a JVM started with `-XX:+DisableExplicitGC`. `GroupSearchTest`: the wait is 6 s for a 4 s timeout (was 4.5 s). The two vitest bounds are 1,000 ms. `AuditPruneConcurrencyTest` was dealt with under P2-TEST-04. **One more of the kind was found by the baseline run of this batch** and fixed: `DatabaseTimeoutsTest.theLeaderUsesItsOwnConnectionWithTheSameSettings` asked once, at once, whether the leader's advisory lock was gone after its connection closed; the server ends the session a moment later, and the test failed in one full run. It now asks until the lock is gone, for at most 10 s.
 - Status: new for the tests added since the first audit; first-pass gap for the older ones
 - Category: timing-dependent tests. Severity: **Low**. Confidence: **High confidence** (code reading; none of these failed in the lead's run; no failure rate was measured).
 - The appendix lists every wall-clock bound found. Most are wide (a 50 ms budget checked against 1 s, a 1 s statement timeout against 5 s) and separate "bounded" from "unbounded" reliably. These are the ones worth changing:
@@ -824,6 +828,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-10: Singletons of the shared Spring context are left modified after a test
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. New.
+- **Remediation:** **Fixed in Batch P2-J** (`003bd83`): `WebhookService.useConfigured()` puts back the guard and the sender the settings made, and the webhook test classes call it after each test (`WebhooksTest`, `WebhookThroughputTest`, `SharedWebhookOutboxTest`; `SharedStoreTest` uses it in place of its own copy). New `WebhookConfiguredSendingTest` checks, over the API, that the configured guard refuses this machine and private addresses, and that a test's own sending is replaced by the configured one. The lockout rows of `SharedStoreTest` are deleted in a `finally`, so a failed assertion there no longer fails the sign-ins of the tests after it.
 - Status: new
 - Category: order dependence. Severity: **Low**. Confidence: **High confidence** (code reading; no failing order was produced).
 - Location: `WebhooksTest.java:69-94` (`startReceiver`, `service.use(guard, new WebhookSender(clientTls, …))`) and `:96-104` (`stopReceiver`, which removes the webhooks and resets two properties but does not put the production guard and sender back); `WebhookRuns.java:163-167` (`sendLocally`, used by `WebhookThroughputTest` and the four `WebhooksTest` run-limit tests); `SharedStoreTest.java:251` (`jdbc.update("DELETE FROM dsp_login_failure")` as the last statement of `theLockoutHoldsOnEveryReplica`, after its assertions, not in `finally`).
@@ -837,6 +842,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-11: The hand-written stand-ins have no recorded contract to be checked against
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S–M. First-pass gap.
+- **Remediation:** **Fixed in part in Batch P2-J** (`fea628e`): there is a written contract now, with one limit that matters: **the exchanges are written by hand from the client's code, not recorded from a real console.** Ten exchanges (three lookups, three submissions, four request states) are files under `backend/src/test/resources/governance/exchanges/`, each with the request the client sends and the answer it gets; a README beside them says how to replace one with a captured exchange, and each file's `recorded` field is empty until that is done. `GovernanceContractTest` (12 tests) runs the real `GovernanceClient` against a local server that compares each request with its file, and fails for a call of the client that has no file. The stand-ins of `GovernanceClientTest`, `GovernedRequestsTest` and `GroupSearchTest` answer from the same files, so they cannot drift from them. With the client made to send `nativeId` for `native_id`, and one file's answer field renamed, four tests fail. Mail: `MailerTest` (8 tests) runs `Mailer` with mail switched on against a sender that records or fails (the message as built; a send or sign-in failure; refused addresses, with line breaks among them; line breaks in a subject; mail off without a host or sender; the default sender; the kept list; an exception that is no mail failure), and `EntryExpiryTest.aMailServerThatFailsForOneNoticeLeavesThatOneUnmailed` runs the expiry job with one notice failing. With `Mailer` made to catch only one kind of mail failure, two tests fail. **Checked and not a defect:** a subject with line breaks adds no header (Jakarta Mail folds it into continuation lines), and an address with control characters is refused before anything is sent. **Not covered:** a real console, and a real mail server (the tests stop short of the connection).
 - Status: first-pass gap
 - Category: mocks that can drift. Severity: **Low**. Confidence: **High confidence** that no contract exists in the repository (searched); whether the stubs differ from the real systems is **not verified** (no access to them).
 - Location: the governance console stub in `groups/GovernanceClientTest`, `GovernedRequestsTest`, `GroupSearchTest` (paths `/api/v1/governance/entitlements/lookup`, `/requests`, `/requests/{id}/state`, and the fields `known`, `requestable`, `managed_by`, `state`, `detail`); `EntryExpiryTest.aNoticeThatFailsDoesNotStopTheOthers` (lines 193-212); `ldap/LdapPoolTest` (the interceptor that counts the size limit over the whole search).
@@ -853,6 +859,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-12: The accessibility run can scan a page whose data failed to load, and leaves 8 routes unscanned
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort M. First-pass gap.
+- **Remediation:** **Fixed in part in Batch P2-J** (`94cadae`, written by a separate agent and reviewed by the lead; `f86ead6`): points 1 and 2 in full, 3 in part, 4 by a comment. (1) Every page in the list has a locator for something that arrives with its data, awaited before the scan, and a visible error message fails the check unless the test names the text it expects. The implementing agent reports, from copies of both specs, that a list request answered with 500 passes the old one and fails the new one on four pages; the lead did not repeat that. (2) Added: sponsored entries (empty and with an entry), the explorer, a directory's overview, a dashboard and its editor with two dialogs, both analyses with results, the results of an unsaved run, the "is ready" message, the background tasks panel, the question before deleting an entry, the open menu, and three states drawn from replaced API answers (the consent notice, sign-in after a session timed out, the page shown without a license). (3) A third run at 320 × 640 pixels checks every page; all three runs fail a page that scrolls sideways. That run found P2-FEP-19 (six pages, fixed) and, through axe, three tables that scrolled in a box the keyboard could not reach (fixed: focusable, named regions). Still only serious and critical violations fail, in one browser, with no check at 200 % text zoom. (4) Reusing a developer's own servers locally is unchanged and now said in the configuration. The suite has 47 tests a run, 141 in all, and takes about 4 minutes here (33 tests a run in two runs, and about 1.5 minutes, before). **Not scanned:** "page not found", the administration pages without a license, error messages and the "Extend" message, the other tabs of the audit and integrations pages, the "new" forms of the editors, widths between 320 px and the desktop.
 - Status: first-pass gap
 - Category: accessibility suite. Severity: **Low**. Confidence: **High confidence** (code reading of the spec and of the pages' error states; the suite was not run).
 - Location: `web/e2e/a11y.spec.ts:16-42` (`check`), `:93-100` (the page loop), `:64-91` (the list).
@@ -871,6 +878,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-14: No test timeout, one JVM, never-stopped helper threads
 
 - **Classification (lead):** severity **Informational**, confidence **High confidence**, effort S. First-pass gap.
+- **Remediation:** **Fixed in part in Batch P2-J** (`003bd83`): everything but the single JVM. A test has five minutes by default (`junit-platform.properties`; two, as proposed, is too close to the slowest test, which waits out a minute of webhook deliveries), is ended with a dump of every thread, and is not timed while a debugger is attached. Tried with a test that hangs and a 3 s limit: ended after 3 s, named, with the dump. `AuditEmitter.close` ends the output thread at shutdown after what is queued has been written, called by `AuditLog.close` (`AuditGroupCommitTest.closingEndsTheThreadAfterWhatIsQueuedAndLaterLinesAreStillWritten`). The suite still runs in one JVM.
 - Status: first-pass gap
 - Category: test infrastructure. Severity: **Informational**. Confidence: **High confidence** (code reading).
 - `backend/pom.xml` configures nothing for surefire and there is no `junit-platform.properties`: no default per-test timeout, so a hung test holds the job until the workflow's 30 minutes pass and reports nothing about which test hung. `AuditEmitter` starts a daemon thread (`ens-audit-output`) per instance that nothing stops, so the test JVM ends with one per context and per directly constructed emitter. `WebhooksTest.savingAWebhookDoesNotWaitForeverOnANameServer` leaves a resolver thread sleeping up to 60 s.
@@ -1330,3 +1338,67 @@ The other fourteen fixes were not switched off by the lead; their author reports
 | Splitting `api/hooks.ts` | Not tried |
 
 **To repeat.** With the demo API on port 3001 and `npx vite preview --port 8080 --strictPort` in `web`: the accessibility suite as CI runs it; the browser checks are a Playwright script of the steps in the table above (sign in, then one `page.route` per injected failure).
+
+### 7.17 Results after Batch P2-J (2026-12-23)
+
+Code commits `003bd83`, `508773f`, `0219667`, `fea628e`, `94cadae` and `f86ead6`. The acceptance criterion of R2-5.4 is "the suite passes 20 runs in a row locally and on CI". **The local half was done; CI was not run** (the branch has no pull request, and a branch push starts no workflow).
+
+**Twenty backend runs in a row** (`./mvnw -B -o test`, PostgreSQL tests required, local PostgreSQL 16, 4 vCPUs):
+
+| | Result |
+|---|---|
+| Runs | 20 of 20 passed: 1,208 tests, 0 failures, 0 errors, 1 skipped by design, in every run |
+| Time for a run | 311 s to 401 s (median 370 s) |
+| Most database connections at once | 45 to 50 |
+| Test databases left on the server | 0 over the 20 runs |
+| Entries left in the system's temp folder | 3 to 3 a run |
+
+**20 runs of the web suite in a row** (`npm test -w web`): 20 of 20 passed, 413 tests in 44 files each time.
+
+**The suite before and after the batch**, one full backend run each on this machine:
+
+| | Before (`ab83b76`) | After part 1 (`003bd83`) | After (`fea628e`) |
+|---|---|---|---|
+| Tests | 1,173, **1 failure** | 1,179, 0 failures | 1,208, 0 failures |
+| Time | 5:58 min | 6:15 min | 6:48 min |
+| Most database connections at once | 96 | 43 | 45 |
+| Test databases left on the server | 54 | 0 | 0 |
+| Entries left in the system's temp folder | 81 | 3 | 3 |
+
+The failure before the batch was `DatabaseTimeoutsTest.theLeaderUsesItsOwnConnectionWithTheSameSettings` (it asked once, at once, whether a lock was gone that the server frees a moment after the connection closes). It is recorded as a failure of the existing suite, not one the batch introduced, and is fixed under P2-TEST-09.
+
+**Other checks.**
+
+| Check | Result |
+|---|---|
+| `npm run typecheck -w web` | Pass |
+| `npm test -w web` | 413 tests in 44 files, 0 failures |
+| `npm run build -w web` | Pass |
+| Accessibility suite, three runs (light, dark, 320 px wide) | 141 of 141 (47 a run), twice; about 4 minutes |
+| The same, 320 px run only, with the stylesheet from before `f86ead6` | 38 of 47; 9 fail with "the page scrolls sideways" (P2-FEP-19) |
+| `scripts/test-nginx-refusals.sh` (real nginx 1.24, both templates) | Pass as root and as another user; fails on the templates from before `508773f` |
+| `scripts/test-nginx-client-network.sh` | Pass |
+| Native package built, and its installer test | 70 checks, 0 failed |
+| `helm lint --strict` and `helm template` for the 12 example values files | Pass; the new note is rendered for exactly the four files with an ingress or route and no trusted proxies |
+| shellcheck, as CI runs it | Clean |
+| `.github/workflows/ci.yml` | Parses; **not run** |
+
+**Tests without their fix, or with the code changed against them.** Each change was made in place, the test was run, and the file was restored.
+
+| What was changed | Test | Result |
+|---|---|---|
+| The code before the per-record lock (P2-GRP-18) | `SharedGroupAccessTest.aMembershipEndsOnceWhenBothReplicasRunTheJobAtTheSameMoment` | Fails: 2 removals counted for 1 |
+| `-Xss4m`, the test as it was (P2-TEST-07) | `SafeRegexTest.aPatternTooDeepForTheValueFailsAsALimit` | Fails ("Expecting code to raise a throwable"); the new test passes with `-Xss512k` and `-Xss4m` |
+| `Aggregator` altered to build more than it shows (P2-TEST-09) | `AggregatorTest.aTimelineFromYear1601ByDayListsOnlyWhatItShows` | Fails on the memory bound |
+| A test that hangs, with a 3 s limit (P2-TEST-14) | a scratch test, not kept | Ended after 3 s, named, with a dump of every thread |
+| A job statement's condition wrapped in `lower()` (gap 6) | `JobMirrorPlansTest.eachStatementIsAnsweredByAConditionOnItsIndex` | Fails |
+| One endpoint taken off its list, and the administrator rule narrowed to one sub-path (gap 5) | `EndpointInventoryTest` | 2 of 6 fail |
+| The client sends `nativeId` for `native_id`; one file's answer field renamed (P2-TEST-11) | `GovernanceContractTest` | 4 of 12 fail |
+| `Mailer` catches only one kind of mail failure (P2-TEST-11) | `MailerTest` | 2 of 8 fail |
+| The stylesheet from before the fix (P2-FEP-19) | the 320 px accessibility run | 9 of 47 fail |
+
+**Database sessions ended under a running context (gap 4).** `SharedDatabaseOutageTest`, three runs with the count printed: after every session of the test's database was ended (the leader's too), 0 of the next 20 requests failed each time; the pool replaced the dead connections before they were used. The test allows as many failures as the pool has connections.
+
+**Endpoints (gap 5).** 144 handler methods: 65 under `/api/admin/`, 11 public, 10 for API tokens, 58 for any signed-in user. An anonymous caller got 401 on all but the public ones, and a user without administration 403 on all 65 administrator endpoints.
+
+**To repeat.** The twenty runs: a loop around the backend command of §7.1 that keeps each run's totals; the connections are `select count(*) from pg_stat_activity` for the test role, sampled every 5 s. The accessibility suite: `npm run test:a11y -w web` (it starts the demo API and the built client itself; build the client first). The nginx checks: `scripts/test-nginx-refusals.sh` with nginx and curl installed.

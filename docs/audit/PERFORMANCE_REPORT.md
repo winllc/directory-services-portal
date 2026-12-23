@@ -564,6 +564,8 @@ Sections 1 to 8 above describe revision `5792c26` and the fixes made since. This
 
 **Batch P2-I (2026-12-23, code commits `aa145b8` to `84553d8`):** the one frontend finding of this report in R2-5.3, P2-FEP-10, is fixed: the permissions matrix has a row per person and directory and one look-up per cell. Its rendering time with thousands of grants was not measured, before or after. The build grew by 9,193 bytes of JavaScript (705,090 to 714,283, 1.3 %); P2-FEC-17's measurements of the entry chunks are in TESTING_AND_BENCHMARK_PLAN §7.16.
 
+**Batch P2-J (2026-12-23, code commits `003bd83` to `f86ead6`):** no finding of this report was in the batch. Three things bear on performance. The plans of the four job statements every replica runs every two seconds are now asserted from the product's own SQL (`JobMirrorPlansTest`: a condition on the index, no sequential scan), so a change to a statement that loses its index fails a test. The per-record lock of P2-GRP-18 uses one more pooled connection while a membership's end is acted on, one at a time per replica. The test run itself holds at most 45 database connections at once where it held 96, and leaves no databases behind.
+
 ### P2.1 Measurement environment and its limits
 
 - One cloud VM: 4 vCPUs, 15 GB RAM, Linux 6.18, JDK 21.0.13, no Docker. Load generator, servers and the embedded directory share the machine, so absolute numbers are low and noisy; ratios between two revisions run side by side are the result.
