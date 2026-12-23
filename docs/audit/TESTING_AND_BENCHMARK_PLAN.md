@@ -1402,3 +1402,56 @@ The failure before the batch was `DatabaseTimeoutsTest.theLeaderUsesItsOwnConnec
 **Endpoints (gap 5).** 144 handler methods: 65 under `/api/admin/`, 11 public, 10 for API tokens, 58 for any signed-in user. An anonymous caller got 401 on all but the public ones, and a user without administration 403 on all 65 administrator endpoints.
 
 **To repeat.** The twenty runs: a loop around the backend command of §7.1 that keeps each run's totals; the connections are `select count(*) from pg_stat_activity` for the test role, sampled every 5 s. The accessibility suite: `npm run test:a11y -w web` (it starts the demo API and the built client itself; build the client first). The nginx checks: `scripts/test-nginx-refusals.sh` with nginx and curl installed.
+
+### 7.18 Final verification (Stage 9, 2026-12-23)
+
+The final code is `f86ead6`; the commits after it change documents only. Everything below ran on the audit machine (4 vCPUs, 15 GB, Java 21, Node 22, PostgreSQL 16 and nginx 1.24 installed locally; no container engine, cluster or systemd). What could not be run is listed in AUDIT_COVERAGE §10.19.
+
+**Rebuild and checks on the final code.**
+
+| Check | Result |
+|---|---|
+| Backend jar from a clean target (`./mvnw -B -o -DskipTests clean package`) | Built, 71.5 MB |
+| Backend suite, PostgreSQL tests required | 1,208 tests, 0 failures, 0 errors, 1 skipped by design, in each of 20 runs in a row (§7.17) |
+| Web typecheck and production build | Pass |
+| Web suite | 413 tests in 44 files, in each of 20 runs in a row (§7.17) |
+| Accessibility suite against the rebuilt client and API | 141 of 141 (47 each: light, dark, 320 px wide), 3.2 minutes |
+| `scripts/test-nginx-refusals.sh` and `scripts/test-nginx-client-network.sh`, real nginx | Pass, both templates |
+| `helm lint --strict` and `helm template`, default values and the 12 example files | Pass |
+| shellcheck, the two commands of CI's lint step | Clean |
+| The four workflow files | Parse as YAML. **Not run** |
+| `npm audit --omit=dev --audit-level=high` | 0 advisories in what ships |
+| `npm audit` (development packages too) | 2 high, in `parse5` and, through it, `jsdom`, which only the web tests use (3 at the start of the second pass). `jsdom` 31 was tried in Batch P2-F and not taken (P2-BUILD-01) |
+| Native package and its installer test | Not repeated: no file of the packages, the scripts or the nginx templates changed after `508773f`, where the test passed 70 checks (§7.17) |
+
+**The suites, from the first audit to now.**
+
+| | First audit (`5792c26`) | Released `v0.0.15` (`2d1cf59`) | Final (`f86ead6`) |
+|---|---|---|---|
+| Backend tests | 476, of which 40 skipped (the PostgreSQL tests) | 879, 1 skipped by design | 1,208, 1 skipped by design |
+| Web tests | 111 | 219 | 413 |
+| Accessibility checks a run | not counted then | 66 | 141 |
+
+**Size of the client.**
+
+| | First audit | Released `v0.0.15` (§7.1) | Final |
+|---|---|---|---|
+| Scripts every visit loads | one file, 665.23 kB | entry 141.71 kB + vendor 297.70 kB + hooks 49.35 kB = 488.76 kB (148.23 kB gzip) | entry 148.27 kB + vendor 296.14 kB + hooks 57.59 kB = 502.00 kB (153.01 kB gzip) |
+| Style sheet | | 48.99 kB (10.41 kB gzip) | 49.23 kB (10.46 kB gzip) |
+
+The second pass's frontend changes added 13.24 kB (2.7 %) to what every visit loads, 4.78 kB after gzip. The other 28 script files, among them every administration and metrics page, still load on demand (the largest is 25.09 kB).
+
+**Speed against both baselines.** Three servers side by side, built from the first audit's code, the released code and the final code, with the same 20,008 people and the same Java options; tables and reading in PERFORMANCE_REPORT M-8. In short: the entry list costs the same as in the release (and still two to three and a half times the first audit's capped list, the recorded trade-off); audit searches that read the whole store take 48 to 130 ms where both earlier versions took about 550 to 720 ms; fourteen common requests are unchanged; start-up is unchanged at about 4 s.
+
+**The Critical and High findings, re-run on the final code and, for contrast, on the released code.**
+
+| Finding | Request | Released `v0.0.15` | Final |
+|---|---|---|---|
+| P2-JOB-01 (Critical) | A user without administration charts `member` split by `member` over groups that include one with 5,000 members; heap limit 1,152 MB | The process ended while the chart was being computed: `java.lang.OutOfMemoryError: Java heap space` (a freshly started server with 5,008 people) | Answered in 133 to 173 ms (three calls), 11 rows, with the warning that one entry's split is counted under "Other"; resident memory 1,218 MB before and 1,226 MB at its peak; the process stayed up |
+| P2-SEC-01 (Critical) | Two users each send two charts whose pattern is 30 nested lookbehinds | About four minutes after the run began all four chart threads were still inside the pattern, at 390 % CPU; six ordinary charts asked then did not finish within 100 s, when the run was ended | Each refused in 3 to 9 ms ("A lookbehind inside another lookaround is not accepted"); no chart thread inside a pattern 5 s later; another user's ordinary chart over 20,008 people was done 2.3 s after it was asked |
+| P2-AUD-01 (High) | One user without administration asks 1,000 different administration addresses, then one address 200 times | 1,000 audit events, then 1 | 9 events, then none: further denials are counted in an open window. A second 1,000 shortly afterwards added none within two seconds; one more event for that user followed about a minute later |
+| P2-SEC-02 (High) | A cross-site `POST` without the request header, to an address with an encoded letter (`/%61pi/…`, `/a%70i/…`) | Passed the check: 200 for the two encoded sign-out addresses, and 400, not 403, for the encoded license address | 403 for every form of the address |
+
+The other High findings were not re-run by hand: each has its regression test in the suite above (P2-JOB-02, P2-SEC-03, P2-GRP-01, P2-AUD-02), and the audit search's speed is in M-8.
+
+**To repeat.** Build each revision in a worktree of its own (`git worktree add --detach <dir> <revision>`, then `./mvnw -B -o test-compile dependency:build-classpath -Dmdep.outputFile=<file>` in its `backend`). Start each as `DATA_DIR=<empty dir> java -Xmx1152m -XX:+ExitOnOutOfMemoryError -Dserver.port=<port> -cp target/test-classes:target/classes:<classpath> com.winllc.dsp.A11yDemoServer` (the first audit's code writes into `backend/data` of its worktree unless `DATA_DIR` is set). Import the same people into each through `POST /api/directories/def-staff/import?format=csv&mode=create`, 5,000 a request. Load: threads that sign in once and repeat one `GET` for 12 s, one server after the other for each request, the whole list twice. The reproductions: §7.8 (P2-JOB-01, P2-SEC-01, P2-AUD-01, P2-SEC-02), with `"refresh": true` in the chart request so that a stored result is not returned.

@@ -292,7 +292,7 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
 | 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13), P2-F (§10.14), P2-G (§10.15), P2-H (§10.16), P2-I (§10.17) and P2-J (§10.18) done: every item of the plan has been worked on. Of P2-F and P2-J the parts that need a container engine, a cluster, a release tag or CI are written and not run |
-| 9 Final verification | Done for Batches P2-A to P2-E (§10.9 to §10.13); the final pass over everything follows the last batch |
+| 9 Final verification | Done after every batch (§10.9 to §10.18) and over everything on the final code (§10.19). CI, the images, the chart on a cluster and the release job were not run |
 
 ### 10.3 Slices, files and findings
 
@@ -648,3 +648,37 @@ Critical execution paths traced end to end in this pass: chart request → job �
 | CI's fonts for the width checks | The suite ran with this machine's fonts, and the implementing agent repeated it with two other sets | The accessibility job |
 
 **Open after this batch.** Nothing of the plan. Carried forward as known limits: the image tag of the test database is not pinned (P2-TEST-05); the suite runs in one JVM (P2-TEST-14); the four accepted notes of P2-INF-20; the pages and states the accessibility suite does not visit (P2-TEST-12); and what the earlier batches left open (§10.14 to §10.17).
+
+### 10.19 Final verification (Stage 9, 2026-12-23)
+
+**Scope.** The final code `f86ead6` (documents only after it): rebuild, every check that runs on this machine, a comparison of speed against the first audit's code and the released code, the Critical and High reproductions, and the list of what remains. Results: TESTING_AND_BENCHMARK_PLAN §7.18, PERFORMANCE_REPORT M-8; remaining risks: REMEDIATION_PLAN, "Final verification and remaining risks".
+
+**Tools executed.**
+
+| Tool | What for | Result |
+|---|---|---|
+| Maven (offline), JDK 21 | Jar from a clean target; the backend suite 20 times in a row against a local PostgreSQL 16 | Built; 1,208 tests, 0 failures each time |
+| npm, TypeScript, Vite, vitest | Typecheck, build, the web suite 20 times in a row | Pass; 413 tests each time |
+| Playwright with axe, Chromium | Accessibility suite | 141 of 141 |
+| nginx 1.24, curl | The two nginx check scripts | Pass |
+| Helm 3, shellcheck | Chart lint and render with 13 sets of values; CI's two shellcheck commands | Pass, clean |
+| `npm audit` | Advisories | 0 in what ships; 2 in development packages |
+| Three demo servers built from `5792c26`, `2d1cf59` and `f86ead6`, Python load scripts, `jstat`, `jstack` | Entry list, audit search, common requests, start-up, memory; four reproductions | PERFORMANCE_REPORT M-8, TESTING_AND_BENCHMARK_PLAN §7.18 |
+
+**Outcome of the second pass's findings.** 143 findings (140 from the review, 3 made during remediation): 129 fixed, 9 fixed in part, 3 left as they are by decision, 1 with nothing to change, 1 (P2-INF-20) acted on note by note. Counted from the remediation line of every finding in these reports.
+
+**Not run, and where it would be.**
+
+| What | Why not here | Where |
+|---|---|---|
+| The CI workflow as changed by Batches P2-F, P2-G and P2-J, with its container, package and chart steps | A branch push starts no workflow; no container engine | A pull request's CI run |
+| The release job (publish by digest after approval, the already-released check, signing, the bundle upload) | No tag may be pushed from here; the settings are the repository's | A pre-release tag, after the pull request's run |
+| Image builds and the image scan | No container engine | CI |
+| The chart on a cluster; the systemd units of the native package | No cluster, no systemd | A test cluster; a test host |
+| Entry list, sign-in, writes and paging against Active Directory and OpenLDAP | Only the embedded directory | A test directory of each kind |
+| Several replicas under load, a database failover, a pooler in transaction mode | One machine, one local database | A staging environment |
+| Governance console, mail server, identity provider, Splunk and syslog collectors, a SIEM reading the changed events | None available | Each integration's test system |
+| Browsers other than Chromium, phones, text zoom, Interaction to Next Paint | Only Chromium | Manual, or a browser matrix in CI |
+| JFR, async-profiler, a load tool such as k6 or Gatling, Lighthouse | The first pass's JFR and browser measurements stand; the load here came from small scripts, described in TESTING_AND_BENCHMARK_PLAN §7.18 | TESTING_AND_BENCHMARK_PLAN §3 and §4 |
+
+**Left on the audit machine.** Everything the audit started was stopped and removed (test servers, the local database and its data, worktrees, the tests' temporary files), except one small directory in the machine's root (`/parent-chart`, a copy of the chart left by a chart step of Batch P2-F), which the environment does not allow to be removed (REMEDIATION_PLAN, Batch P2-F). Nothing of it is in the repository.

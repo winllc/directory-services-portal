@@ -1420,3 +1420,62 @@ Most of the batch is tests. It changed production code in four places, each smal
 **Verification.** Backend, PostgreSQL tests required: 1,208 tests, 0 failures, 1 skipped by design, in each of 20 runs in a row (311 to 401 s a run, about 121 minutes in all; at most 50 database connections at once; 0 databases left behind). Before the batch: 1,173 tests with 1 failure, the racy `DatabaseTimeoutsTest` case that P2-TEST-09 now covers. Web: typecheck and build pass; 413 tests in 44 files pass, in 20 runs in a row. Accessibility suite: 141 of 141 in its three runs, twice; its 320 px run fails 9 of 47 with the stylesheet from before the fix. The two nginx scripts pass against a real nginx; the native package builds and its installer test passes (70 checks); `helm lint --strict` and `helm template` pass for the 12 example values files; shellcheck is clean. Nine changes made against the new tests each made them fail (TESTING_AND_BENCHMARK_PLAN §7.17). **CI was not run.**
 
 **Not verified here.** CI, with every workflow change of this batch; the web image; the PostgreSQL container path; a real governance console and a real mail server; a database restart or failover; a job run longer than its lock; browsers other than Chromium. AUDIT_COVERAGE §10.18 lists where each would be verified.
+
+### Final verification and remaining risks (Stage 9, 2026-12-23)
+
+Both plans have been worked through. The first pass's five phases (Batches A to S, and the follow-up SEC-19) are merged and released as `v0.0.14` and `v0.0.15`. The second pass's five phases (Batches P2-A to P2-J) are on the branch `claude/hopeful-curie-57fx5r`: **not merged, not released, and never run by CI.** This entry closes Stage 9 of the audit. What was run on the final code is in TESTING_AND_BENCHMARK_PLAN §7.18; where each open point would be verified is in AUDIT_COVERAGE §10.19.
+
+**Where the second pass's findings stand.** 143 findings: 140 from the review and 3 made during remediation (P2-INF-21, P2-GRP-18, P2-FEP-19). 129 are fixed, 9 fixed in part, 3 left as they are by a recorded decision, 1 had nothing to change, and the 18 deployment notes of P2-INF-20 were taken one by one (14 acted on, 4 accepted). Both Critical findings and all six High findings are fixed, each with regression tests.
+
+**Not fixed in full.**
+
+| Finding | What is left | Why |
+|---|---|---|
+| P2-FEP-17, part (b) | Two administrators who save the same form, definition, dashboard or analysis: the later save wins, without a warning | Needs a version check on every configuration endpoint (server work); proposed as a follow-up |
+| P2-FEC-08 | Labels are asked for every value of a multi-valued drop-down (50 a request), not only for the values on screen | The larger change (labelling what is rendered) was not needed to remove the failure the finding showed |
+| P2-FEC-15 | Two inputs the browser refuses and the server accepts (a generalized time on 29 February of the year 100; a `+` in an attribute type of a DN) | The browser is the stricter side; no value a directory writes |
+| P2-TEST-05 | The test database's image is named by a moving tag (`postgres:16-alpine`), and the container path was not run here | Not changed in the batch |
+| P2-TEST-11 | The governance contract files are written by hand from the client, not recorded from a console | No console is available to this audit |
+| P2-TEST-12 | The accessibility run fails only on serious and critical violations, in Chromium, and does not visit every page and state | Listed in the finding |
+| P2-TEST-14 | The backend suite runs in one JVM | Not changed; a hanging test is now ended after five minutes, named, with a dump of every thread |
+| P2-AUD-12, P2-CLU-09 | The informational notes not acted on | Recorded in each finding |
+| P2-GRP-15, P2-GRP-16, P2-GRP-17 | Left as they are | Decided in Batch P2-H: the cost is measured and small, the results are correct, or the change would be a feature |
+| P2-INF-20 | Four notes accepted: no upstream keep-alive in nginx, `packages: write` on pull-request runs of the image job, Dependabot does not see versions pinned in scripts, no start limit in the systemd unit | Recorded in the finding |
+
+**Decisions that are the owner's to make.**
+
+1. **Self service that finds a person's entry by DN.** Where someone with a write grant on another definition can put their own name into such an entry, the portal warns (form editor and startup log) and still matches. Attribute matching in the same situation is refused, as decided for P2-ENT-02. Refusing DN matching too would stop self service on upgrade for installations set up that way.
+2. **The entry list's default.** Sorted pages over all matches cost two to three times the earlier capped list per page on the embedded test directory (PERFORMANCE_REPORT M-1 and M-8). On a real directory with a sort index the cost may be much lower or, without one, higher: it has not been measured. Measure it, then choose between the two list settings.
+3. **The chart's NetworkPolicy** stays off by default (it would cut installations whose ingress controller or directory it does not know).
+4. **The krb5 exceptions in `.trivyignore`** are still there. Removing them was proposed on 2026-12-13 and not approved. The fixed package is in the base image's repository, so they are probably no longer needed; a scan without them has not been run.
+5. **Mail before a group membership ends, and to owners about a new request** (P2-GRP-17): features, not corrections.
+6. **A governed request cancelled in the console** counts as a decision in the request history (finding 10 of the review of Batch P2-G).
+7. **The release pipeline's settings**, which only a repository administrator can change: a tag ruleset for `v*`, required reviewers on the `release` environment, `s3:GetObject` and `s3:ListBucket` for the release role, bucket versioning or Object Lock for the release prefix. The checksum signature stays optional until a key exists (`RELEASE_REQUIRE_GPG`).
+
+**Written and not run. This is the largest remaining risk.** The machine used for this audit has no container engine, no Kubernetes cluster and no systemd, may not push tags, and its branch pushes start no workflow. So these have never run:
+
+- The CI workflow as changed by Batches P2-F, P2-G and P2-J: the release job (tagging by digest after approval, the already-released check, signing and verifying), the Docker and Podman package steps, the new nginx checks, the chart checks, the accessibility job with its third run.
+- The image builds, with the collector and heap settings, the removed sample pages and the stop signals.
+- The chart on a cluster: generated secrets, the disruption budget and spread, readiness on the serving port, a rolling upgrade.
+- The native package's systemd units.
+
+**A version tag is pushed about a minute after each merge to `main`. The first run of the rewritten release job after a merge of this branch would therefore be a real release.** Before merging: let a pull request's CI run pass (it rehearses the tagging step against a registry on the runner), then push a pre-release tag such as `v0.0.16-rc1` and watch the release job end to end.
+
+**Not verifiable on this machine, by area.**
+
+| Area | What is unverified |
+|---|---|
+| Directories | Active Directory and OpenLDAP: result codes at sign-in and on sorted pages, attributes returned in ranges, `;binary` certificates, attribute aliases in DNs, the cost of sorted pages, a failover during a write |
+| Database | Several replicas behind a load balancer under load; a pooler in transaction mode (the leader steps down by design); a restart or failover (only ended sessions were tested); a production-size migration of access requests |
+| Integrations | The real governance console (idempotency key, states, "not found"); a real mail server; Splunk and syslog collectors behind a load balancer; a SIEM reading the changed events and export details; a real identity provider with many users behind one address |
+| Web tier | IPv6 clients reaching nginx directly; a revocation responder behind a real proxy; the web image's own nginx |
+| Browsers | Anything but Chromium; phones; text zoom; the browser's own unsaved-changes dialog; a spreadsheet program other than LibreOffice Calc reading the CSV export |
+| Scale | The permissions matrix with thousands of grants; request history at its real limits; an expiry-job run longer than its 30-minute lock |
+
+**What an upgrade from `v0.0.15` brings.** With the shared database, two migrations (V17, V18), applied at start. Three things an installation may have to act on:
+
+- A proxy of its own in front of the API (not the portal's web tier) must send the proxy secret or be listed in `API_TRUSTED_PROXIES`; otherwise its forwarded headers are ignored.
+- With Helm, a scrape configuration of its own that named the API Service's management port needs the new metrics Service.
+- Self service that matches by an attribute a non-administrator can write is refused until the definition is changed or the opt-out is set.
+
+Everything else needs no action and is listed in the README's "Upgrade notes" sections, one per batch, and in each batch's entry above. Most likely to be noticed: denied-access audit events collapsed per user, audit exports marked partial when cut short, API and audit pull tokens refused after five minutes without the database, sign-in answered 503 while the directory has trouble, G1 with 60 % of the memory limit as the heap, and the web tier's own 413 and 429 refusals in the API's JSON error format.

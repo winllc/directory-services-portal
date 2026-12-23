@@ -354,3 +354,10 @@ No finding of this report was in the batch; it changed the accessibility suite (
 | Three tables scroll in a box the keyboard cannot reach (axe `scrollable-region-focusable`, serious) | `components/analysis/CompareResults.tsx`, `components/analysis/QualityResults.tsx`, `pages/admin/LdapDirectoriesPage.tsx` | The box is a focusable region with a name |
 
 **Still open in the frontend.** As after Batch P2-I: P2-FEP-17 part (b), P2-FEC-08's remainder, and the six small observations. The suite fails only on serious and critical violations, runs in Chromium only, and does not visit "page not found", the administration pages without a license, error messages, the other tabs of the audit and integrations pages, or the "new" forms of the editors.
+
+### P2.7 Final verification (Stage 9, 2026-12-23)
+
+- **Bundle.** Entry 148.27 kB (41.59 kB gzip), vendor 296.14 kB (92.48 kB gzip), hooks 57.59 kB (18.94 kB gzip), style sheet 49.23 kB (10.46 kB gzip), and 28 script files loaded on demand (largest 25.09 kB). Every visit loads 502.00 kB of script against 488.76 kB at the release (+2.7 %; 153.01 kB against 148.23 kB after gzip) and 665.23 kB in one file at the first audit. The vendor chunk shrank slightly; no library was added in the second pass.
+- **Advisories.** None in what ships. Two against development packages (`parse5` and, through it, `jsdom`, the test environment), as after Batch P2-F.
+- **Tests.** 413 web tests, 20 runs in a row; the accessibility suite 141 of 141 in Chromium, light, dark and 320 px wide.
+- **Still open.** As in P2.6. Not verified: any browser but Chromium, phones, text zoom, Interaction to Next Paint.

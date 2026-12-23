@@ -380,3 +380,32 @@ sequenceDiagram
 - 154 of 205 first-pass fix verdicts were "holds", most with a probe.
 - The data migrations of the fix batches (audit import, access requests, membership end dates) survived the review with one defect (P2-GRP-03).
 - The process now fails fast on memory exhaustion and restarts, which is the right behaviour once the causes (A-1) are bounded.
+
+### 10.6 State after the second-pass remediation (Stage 9, 2026-12-23, `f86ead6`)
+
+**The risks of §10.4, as they stand.**
+
+| # | State | What changed |
+|---|---|---|
+| A-1 | Closed for the findings listed | Charts: one memory budget for the charts of a scan, a cap on one entry's combinations and on a breakdown's cells (P2-A). Denials: a window per path for a user's first paths and one shared window after that (P2-A). Webhooks: the outbox limits are shared among the enabled webhooks, so one dead receiver fills only its share (P2-E) |
+| A-2 | Closed, and guarded by a test | One call for every per-client limit; `RequestRulesTest` fails the build when another class reads the client address or the path itself (P2-G) |
+| A-3 | Closed | `RequestClient` and `ApiPaths` are the only readers of the address and the path; forwarded headers count only from a proxy that sends the proxy secret or is listed as trusted (P2-C, P2-G) |
+| A-4 | Closed for the findings listed | Pattern shapes that make no progress are refused before they run (P2-A); analysis jobs have a time limit and check for cancellation while matching (P2-D); the HEC forwarder has one deadline for the whole request (P2-D); the governance client reads the answer's body under the call's deadline (P2-E) |
+| A-5 | Closed | An abandoned chart job is cancelled, a superseded audit search is ended on the server, and list and type-ahead requests carry the abort signal (P2-E) |
+| A-6 | Closed | The directory pool retries only searches and compares; a write is sent once and, when no answer comes back, read back before anything else is done (P2-D) |
+| A-7 | Closed | A comparison beyond the scan limit says "not checked", an export cut short is named and marked partial, and an entry's history says when its renames could not all be read (P2-B, P2-D) |
+| A-8 | **Changed, not run** | The workflow publishes after the approval, by digest, and refuses to replace a release (P2-F). It has not run on a tag; the tagger and the repository settings are outside the repository |
+| A-9 | Changed; the cluster part not run | Tokens are refused after five minutes without the database (P2-C); the HA values give the web tier replicas, a disruption budget and a spread (P2-F, rendered only) |
+| A-10 | Closed locally; CI not run | The PostgreSQL tests are required and counted; the suite has tests for two changes and two replicas at the same moment, ended database sessions, every endpoint's access rule, a governance contract and mail (P2-F, P2-J) |
+
+**What the second-pass batches changed structurally.**
+
+- **Database.** Two migrations, V17 (the member's id beside a group membership's end date) and V18 (a held webhook). The membership-expiry job takes a lock per record, so two replicas whose runs overlap end a membership once (P2-J).
+- **Trust boundary of the API.** Who a request comes from is decided in one place; a proxy other than the portal's web tier must send the proxy secret or be listed in `API_TRUSTED_PROXIES`.
+- **Self service.** A definition that finds a person's entry by an attribute a non-administrator can write is refused unless the installation opts out (the owner's decision for P2-ENT-02).
+- **Directory writes.** One path for every write, without a blind retry.
+- **Background work.** Budgets for memory (charts) and time (analyses, pattern checks), and cancellation from the browser.
+- **Audit.** The file store is read backwards in blocks; rename pairs are kept between requests; the output thread ends at shutdown after what is queued has been written.
+- **Deployment.** The API runs with G1 and 60 % of the memory limit as its heap; with Helm, metrics are on a headless Service of their own; the web tier answers its own refusals (413, 429) in the API's error format and its image no longer carries the base image's sample pages (the image was not built here).
+
+**Unchanged by design:** one process per replica with the embedded job pools, the file stores without a database, the shared database as the only coordination between replicas, and the entry list's sorted pages (the trade-off measured in PERFORMANCE_REPORT M-1 and M-8).

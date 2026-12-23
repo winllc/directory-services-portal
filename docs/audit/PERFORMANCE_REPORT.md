@@ -623,6 +623,62 @@ No request failed in any run. The serial collector stopped every request for up 
 
 **M-7 Hostile input re-checks (B-10, B-11).** The four first-pass hostile patterns are refused in 6–17 ms; two backtracking-prone patterns that are accepted ran as background jobs in 4.5–5.6 s over 20,008 people, the same as a benign pattern, and the server was idle afterwards. 500 anonymous rejected requests from one address took 0.85 s and added 1 audit event. The patterns of P2-SEC-01 and the routes of P2-AUD-01 are not covered by those two checks, which is how both got through.
 
+**M-8 Final comparison, three revisions side by side (Stage 9, 2026-12-23).** The first audit's code (`5792c26`), the released code (`2d1cf59`, `v0.0.15`, the second pass's baseline) and the final code (`f86ead6`), each started with `-Xmx1152m`, the embedded directory and the file stores, and loaded with the same 20,008 people. Nothing else ran on the machine; the first round began right after the imports. Method and commands: TESTING_AND_BENCHMARK_PLAN §7.18.
+
+*Entry list (B-1).* 12 s per cell, the three servers one after the other, two rounds (both shown, separated by a semicolon). No request failed.
+
+| Request | Users | First audit `5792c26`: requests/s, p50, p95 | Released `2d1cf59` (`v0.0.15`): requests/s, p50, p95 | Final `f86ead6`: requests/s, p50, p95 | p50, final ÷ released | p50, final ÷ first audit |
+|---|---|---|---|---|---|---|
+| Page 1 | 1 | 16.6, 59 ms, 69 ms; 17.6, 57 ms, 61 ms | 5.7, 175 ms, 235 ms; 6.0, 172 ms, 180 ms | 5.4, 176 ms, 279 ms; 6.1, 170 ms, 176 ms | 1.01×; 0.99× | 3.0×; 3.0× |
+| Page 1 | 8 | 65.8, 122 ms, 162 ms; 69.4, 114 ms, 156 ms | 20.2, 360 ms, 685 ms; 24.3, 328 ms, 416 ms | 15.9, 445 ms, 770 ms; 23.0, 348 ms, 434 ms | 1.24×; 1.06× | 3.6×; 3.1× |
+| Page 1 | 32 | 53.5, 592 ms, 767 ms; 48.1, 656 ms, 928 ms | 24.2, 1304 ms, 2249 ms; 24.2, 1318 ms, 2226 ms | 23.1, 1339 ms, 2314 ms; 24.0, 1311 ms, 2330 ms | 1.03×; 0.99× | 2.3×; 2.0× |
+| Page 2 | 8 | 60.6, 132 ms, 181 ms; 58.7, 137 ms, 184 ms | 23.5, 343 ms, 443 ms; 24.7, 324 ms, 403 ms | 23.5, 350 ms, 428 ms; 24.0, 336 ms, 423 ms | 1.02×; 1.04× | 2.7×; 2.5× |
+| Page 1 sorted by `sn` | 8 | 70.0, 115 ms, 154 ms; 68.9, 116 ms, 159 ms | 23.4, 346 ms, 433 ms; 23.2, 347 ms, 440 ms | 24.1, 333 ms, 421 ms; 24.2, 335 ms, 421 ms | 0.96×; 0.97× | 2.9×; 2.9× |
+| Page 30 | 8 | 69.7, 114 ms, 155 ms; 68.3, 117 ms, 157 ms | 24.3, 333 ms, 431 ms; 24.0, 336 ms, 439 ms | 23.7, 340 ms, 419 ms; 24.2, 324 ms, 428 ms | 1.02×; 0.96× | 3.0×; 2.8× |
+
+Against the release the final code is within 6 % in eleven of the twelve pairs; the twelfth (page 1 with 8 users, first round) is 24 % slower and 6 % in the second round, which is run-to-run spread, not a change: the second pass did not touch the path that asks the directory for a sorted page. Against the first audit it is two to three and a half times slower per page, as measured in M-1: the first audit's list read at most 1,000 entries and showed "1,000" as the total; the list now pages over all 20,008 in order. **The cost on a real directory server is still unmeasured** (P2.5, the unverified hypotheses): with a sort index it may be far lower, without one higher.
+
+*Audit search (B-5), file store, about 20,140 events, median of 5 calls, two rounds.*
+
+| Search | First audit `5792c26` | Released `2d1cf59` | Final `f86ead6` |
+|---|---|---|---|
+| Page 1, exact total | 673; 596 ms | 707; 644 ms | 130; 120 ms |
+| Page 1 as the audit page asks | 667; 642 ms | 19; 19 ms | 4.8; 5.2 ms |
+| Page 5 as the audit page asks | 673; 644 ms | 28; 27 ms | 5.7; 5.2 ms |
+| Text matching one entry | 577; 546 ms | 613; 604 ms | 85; 85 ms |
+| Text matching nothing | 597; 628 ms | 597; 648 ms | 76; 87 ms |
+| Action auth.login | 637; 669 ms | 584; 590 ms | 48; 48 ms |
+| Actor with no events | 593; 598 ms | 715; 627 ms | 112; 122 ms |
+
+A search that has to read the whole store is five to fourteen times faster than in either earlier version (Batch P2-B: the file store is read backwards in 64 KB blocks, where it used to be read a byte at a time). The first audit's code read the whole store for every page; the release already stopped early for the unfiltered page, and the final code is about four times faster again there.
+
+*Common requests, one user.*
+
+| Request (median of 15, two rounds) | First audit | Released | Final |
+|---|---|---|---|
+| Who am I | 1.0; 1.0 ms | 1.2; 1.1 ms | 1.1; 1.0 ms |
+| Portal info | 1.2; 1.0 ms | 1.1; 1.1 ms | 1.2; 1.3 ms |
+| Definitions | 1.4; 1.3 ms | 1.3; 1.2 ms | 1.4; 1.2 ms |
+| My groups | 69; 68 ms | 54; 54 ms | 54; 51 ms |
+| Requests to review (navigation badge) | 1.1; 1.1 ms | 1.2; 1.0 ms | 1.2; 1.0 ms |
+| Background tasks | 1.0; 1.1 ms | 1.2; 1.3 ms | 1.2; 1.0 ms |
+| Entry search by text, 1 match | 63; 67 ms | 72; 72 ms | 64; 63 ms |
+| Entry search by text, several matches | 67; 66 ms | 65; 72 ms | 68; 66 ms |
+| Admin: definitions | 1.3; 1.0 ms | 1.3; 1.3 ms | 1.1; 1.3 ms |
+| Admin: forms | 1.4; 1.5 ms | 1.4; 1.1 ms | 1.5; 1.2 ms |
+| Admin: grants | 1.1; 0.9 ms | 1.2; 1.1 ms | 1.3; 1.0 ms |
+| One entry | 1.7; 1.7 ms | 2.1; 1.9 ms | 2.0; 1.9 ms |
+| Group search by text | 71; 70 ms | 72; 71 ms | 73; 76 ms |
+| Metrics home | 1.0; 1.0 ms | 1.3; 1.2 ms | 1.4; 1.2 ms |
+
+No request changed beyond its run-to-run spread, except "My groups", which is about a fifth faster than at the first audit.
+
+*Start-up.* Time from starting the process to the first healthy answer, three starts each, one server at a time: final 4.10, 4.05 and 4.22 s; released 4.01, 4.02 and 4.13 s; first audit 3.99, 3.99 and 4.14 s. Unchanged. (This is the demo configuration; a start against a database also runs the migrations.)
+
+*Memory.* After the same sequence (the imports, the entry-list cells, the audit searches, the common requests) the final server held 968 MB resident, the released one 1,133 MB and the first audit's 1,061 MB, with no full collection on the final and the released server and one on the first audit's. The three did not do the same amount of work (each cell runs for a fixed time, and the first audit's list answers about three times as many requests), so this shows only that nothing grew out of proportion.
+
+*What ends the process or stalls it.* The two Critical reproductions of this pass were repeated on the final and the released server; results in TESTING_AND_BENCHMARK_PLAN §7.18. On the released code one chart request ends the process and four chart requests occupy every chart thread for minutes; on the final code the first is answered in 133 to 173 ms and the others are refused in 3 to 9 ms.
+
 **Not measured in this pass:** B-2 to B-4, B-6 to B-9 and B-12 were not repeated (the first pass's before-and-after numbers stand); JFR and GC logs (GC logs were read later, for M-6 in Batch P2-F); anything in a browser; Interaction to Next Paint; any real directory, database over a network, or multi-server setup.
 
 ### P2.3 Findings (summary)
