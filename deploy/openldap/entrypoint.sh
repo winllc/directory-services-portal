@@ -9,6 +9,7 @@ CONF=/etc/ldap/slapd.conf
 
 # slapd sizes internal tables by the open-file limit; very high container defaults make it
 # hang or run out of memory, so keep it modest.
+# shellcheck disable=SC3045 # the image's sh is dash, which has ulimit -n; elsewhere the line does nothing
 ulimit -n "${LDAP_NOFILE:-1024}" 2>/dev/null || true
 
 ROOT_PW=$(slappasswd -s "${LDAP_ADMIN_PASSWORD:-admin}")

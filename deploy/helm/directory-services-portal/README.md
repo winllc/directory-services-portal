@@ -5,13 +5,16 @@ with each release:
 
 | Workload | Image | |
 |---|---|---|
-| `<release>-directory-services-portal-api` | `ghcr.io/winllc/directory-services-portal-api` | the Spring Boot API on port 3001, one replica, `Recreate`; never exposed outside the cluster |
+| `<release>-directory-services-portal-api` | `ghcr.io/winllc/directory-services-portal-api` | the Spring Boot API on port 3001; by default one replica, replaced with `Recreate`, or several with rolling updates once `database.url` is set (see [Several API replicas](#several-api-replicas-high-availability)); never exposed outside the cluster |
 | `<release>-directory-services-portal-web` | `ghcr.io/winllc/directory-services-portal-web` | nginx serving the web client on 8080 (and HTTPS on 8443 with `tls.enabled`), proxying `/api` to the API |
 
 The Service `<release>-directory-services-portal` (the web tier) is what users, the Ingress and
 the Route reach. The API keeps two volumes: the **license volume** (`/var/lib/ens`: the ENS
 license and this installation's id) and the **data volume** (`/data`: forms, definitions,
-grants, dashboards, analyses and the audit store). Both are PVCs. There is no database.
+grants, dashboards, analyses and the audit store). Both are PVCs. By default there is no
+database; with `database.url` (PostgreSQL) the configuration, sessions, jobs and the audit store
+live there, which is what several API replicas need (see
+[Several API replicas](#several-api-replicas-high-availability)).
 
 Full installation guide: <https://winllc.github.io/ens-apps-documentation/directory-services-portal/install/>.
 
@@ -237,7 +240,8 @@ instead. An OpenShift Route cannot forward client certificates: use passthrough 
 
 ### Several API replicas (high availability)
 
-More than one API pod needs the shared PostgreSQL database (13 or later). It holds sessions, the
+More than one API pod needs the shared PostgreSQL database (15 or later, a version the PostgreSQL
+project still supports; the portal's tests run on 16). It holds sessions, the
 sign-in lockout, configuration, the audit store, background jobs and cluster locks; the API
 creates its tables (Flyway). Upgrade in two steps so the first start can import the data volume:
 
@@ -498,7 +502,7 @@ Existing claims (`existingClaim`) are never touched.
 | `web.signInLimitPerMinute` | `60` | sign-in requests (login, certificate, consent) per client address a minute that the web tier passes on (`WEB_SIGN_IN_LIMIT_PER_MINUTE`); `0` = no limit there. Keep it at least twice `server.login.rateLimitPerMinute` |
 | `web.ssoLimitPerMinute` | `1200` | single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute that the web tier passes on (`WEB_SSO_LIMIT_PER_MINUTE`); over it the browser is sent to the login page; `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` |
 | `api.*` / `web.*`: `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | empty | scheduling and metadata |
-| `api.*` / `web.*`: `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | anything else |
+| `api.*` / `web.*`: `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | anything else. Settings the chart has no value for go through `api.extraEnv`, by the names in the main README: mail (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `MAIL_FROM`; `SMTP_PASSWORD` from a Secret, through `api.extraEnvFrom` or a `valueFrom` entry), `API_FAILED_TOKEN_LIMIT_PER_MINUTE`, `SSO_START_LIMIT_PER_MINUTE`, the job timeouts (`JOBS_*_TIMEOUT_MINUTES`) and the webhook timeouts (`WEBHOOK_*_TIMEOUT`) |
 
 ### Persistence and license
 

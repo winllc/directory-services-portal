@@ -291,7 +291,8 @@ persistence:
     annotations: {}
 
 # --- Shared database (several API replicas) ----------------------------------------------------
-# PostgreSQL 13 or later (DSP_DATABASE_*). Optional with one replica, required for more: it holds
+# PostgreSQL 15 or later, a version its project still supports (DSP_DATABASE_*; tested on 16).
+# Optional with one replica, required for more: it holds
 # sessions (Spring Session), the sign-in lockout, configuration, the audit store, jobs and cluster
 # locks; the schema is created and upgraded by the API (Flyway). On the first start with it, the
 # API imports portal-config.json, the audit files and analysis results from the data volume, so

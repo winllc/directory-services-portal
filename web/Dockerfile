@@ -38,6 +38,8 @@ COPY web/nginx/nginx.conf /etc/nginx/nginx.conf
 COPY web/nginx/templates/ /etc/nginx/templates/
 COPY web/nginx/templates-mtls/ /etc/nginx/templates-mtls/
 COPY --chmod=0755 web/nginx/entrypoint.sh /usr/local/bin/dsp-entrypoint.sh
+# The base image's sample pages (404.html, 50x.html, its logos) would be served next to the client.
+RUN rm -rf /usr/share/nginx/html/*
 COPY --from=build /opt/app-root/src/web/dist /usr/share/nginx/html
 # Rendered configs go to a group-0 writable directory, so the image runs as its unprivileged
 # user (uid 1001) or under an arbitrary UID.

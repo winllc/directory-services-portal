@@ -13,9 +13,12 @@ on:
 permissions:
   contents: read
 
+# A newer push to a pull request replaces its run. A run for main or for a tag is never cancelled
+# by a later one (it may be between pushing the two images, or between signing and the upload):
+# the later run waits for it.
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   api-test:
@@ -196,6 +199,8 @@ jobs:
 
       - name: Validate the rendered manifests
         run: |
+          # A chart that does not render must fail here, not hand kubeconform an empty stream.
+          set -o pipefail
           for f in "$CHART"/ci/*.yaml; do
             echo "::group::kubeconform $f"
             # The OpenShift Route and the Prometheus Operator's ServiceMonitor have no schema in the
@@ -497,7 +502,8 @@ jobs:
           shellcheck --version
           shellcheck -x --source-path=SCRIPTDIR deploy/package/docker/*.sh
           shellcheck -S warning scripts/package.sh deploy/package/native/install.sh \
-            scripts/test-native-install.sh scripts/test-package-backup.sh scripts/test-nginx-client-network.sh
+            scripts/test-native-install.sh scripts/test-package-backup.sh scripts/test-nginx-client-network.sh \
+            scripts/test-nginx-refusals.sh
 
       - name: Install podman-compose
         run: |
@@ -693,6 +699,14 @@ jobs:
         # some 20,000 client addresses compared with their networks, and a limit keyed that way
         # shared by a /64 and by nothing else (P2-SEC-07).
         run: scripts/test-nginx-client-network.sh
+
+      - name: The web tier refuses in the API's error format
+        # A real nginx with each template as the containers' entrypoint renders it: an upload over
+        # MAX_BODY_SIZE and a sign-in over the limit get JSON the page can show, with the server's
+        # security headers, and an upload under the limit reaches the API (P2-INF-20).
+        run: |
+          command -v envsubst >/dev/null || { sudo apt-get update -qq && sudo apt-get install -y -qq gettext-base; }
+          scripts/test-nginx-refusals.sh
 
   demo-directory:
     # The demo OpenLDAP image (docker compose up --build, and package.sh --with-openldap). No

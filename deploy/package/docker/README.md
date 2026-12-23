@@ -196,6 +196,10 @@ certificates in `./certs` and asks browsers for an (optional) client certificate
 
 Set `X509_ENABLED=true` (done by the installer) and adjust `X509_USER_FILTER` to map certificates to
 directory users. Password sign-in keeps working unless `PASSWORD_LOGIN_ENABLED=false`.
+For HTTPS without certificate sign-in, set `X509_ENABLED=false` in `.env` after installing and
+run `./portal.sh up` (it recreates the containers with the new setting): the API then ignores
+certificates. nginx still asks browsers for an optional one, so a browser that holds a certificate
+from a CA in `certs/ca.pem` shows its prompt.
 nginx forwards the verified certificate to the API together with `X509_PROXY_SECRET`, a random
 secret `install.sh` writes to `.env` (and `upgrade.sh` adds when an older `.env` has none): the
 API accepts a forwarded certificate only with it, and checks it against `certs/ca.pem` too. Keep

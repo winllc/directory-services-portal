@@ -60,6 +60,13 @@ Directory Services Portal {{ .Chart.AppVersion }} is installed as release "{{ .R
    web tier, so a drain or failure of the one node that runs its pod takes the portal down while
    the API replicas run. Set web.replicaCount to 2 or more.
 {{- end }}
+{{- if and (or $v.ingress.enabled $v.route.enabled) (not $v.web.trustedProxies) }}
+
+   NOTE: {{ ternary "ingress.enabled" "route.enabled" $v.ingress.enabled }}=true and web.trustedProxies is empty. The web tier then sees the
+   {{ ternary "ingress controller's" "router's" $v.ingress.enabled }} address for every user: the per-address sign-in limits count everyone together
+   and the audit trail shows that one address. Set web.trustedProxies to the addresses it connects
+   from (see Notes in the chart's README).
+{{- end }}
 
 4. Check it
    helm test {{ .Release.Name }} -n {{ .Release.Namespace }}

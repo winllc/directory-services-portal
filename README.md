@@ -196,7 +196,15 @@ No new required setting and no database migration. What an installation notices:
 - **Web tier.** Responses are compressed for clients that reach nginx through a proxy or load
   balancer speaking HTTP/1.0 or adding `Via` (they got them uncompressed, three to eleven times
   larger in our measurements), and a slow download buffers at most 8 MB on disk a request
-  instead of up to 1 GB, nginx's default.
+  instead of up to 1 GB, nginx's default. An upload over `MAX_BODY_SIZE` to `/api` is refused
+  with 413 in the API's error format (`{"error": …, "code": "too_large"}`) instead of nginx's
+  HTML page, so the page shows why. The web image no longer serves the base image's sample
+  files (`/poweredby.png`, `/404.html` and the like).
+- **PostgreSQL.** The documented minimum is now version 15: the PostgreSQL project no longer
+  supports 13 and 14. Nothing in the portal changed; it still runs on them.
+- **Membership end dates with several API replicas.** One end is carried out by one replica
+  even when a run of the job outlasts its 30-minute lock: before, two replicas could then both
+  remove the member, and the end was audited and sent to webhooks twice.
 - **Releases** (this repository's administrators): the images of a release tag are published
   under the version's tags only once the `release` job is approved, a version that is already
   released is not replaced, and two optional repository variables are new. See
@@ -859,7 +867,9 @@ why at ERROR.
 | `SELF_MATCH_TRUST_WRITERS` | `false` (default): self service that finds a user's entry by an attribute is refused while people with a write grant on another definition can change that attribute. `true`: allowed, as before; see [End users](#end-users). Helm: `api.extraEnv` |
 | `DATA_DIR` | where `portal-config.json` (forms, definitions, grants, custom schema) and the audit log are stored. Each save keeps the previous version as `portal-config.json.bak`; if `portal-config.json` can't be read at start (a write cut short, a typo in a hand edit), the API starts from the backup, logs a warning and keeps the unreadable file as `portal-config.json.unreadable` |
 | `AUDIT_DIR` | where the audit store goes (default `$DATA_DIR/audit`). `AUDIT_MEMORY_EVENTS` is still accepted but no longer used. Outputs and retention: `ENS_AUDIT_*`, see [Audit logging](#audit-logging) |
-| `PORT`, `ENS_COOKIE_SECURE`, `SERVER_FORWARD_HEADERS_STRATEGY` | HTTP settings (see [Security headers and cookies](#security-headers-and-cookies)); session timeouts and sign-in lockout are under [Sessions](#sessions) |
+| `PORT` (the port the API listens on, default `3001`), `ENS_COOKIE_SECURE`, `SERVER_FORWARD_HEADERS_STRATEGY` | HTTP settings (see [Security headers and cookies](#security-headers-and-cookies)); session timeouts and sign-in lockout are under [Sessions](#sessions) |
+| `LOGIN_HINT` | text shown on the sign-in page, for example a help-desk contact (default: none; with the built-in demo directory, the demo sign-in names) |
+| `DEMO_DIRECTORIES` | with `DIRECTORY_MODE=memory` only: `2` runs a second built-in demo directory ("lab") next to the first, to try several directories without a real one (default `1`) |
 
 Users sign in with their own directory password (the portal verifies it with an LDAP bind).
 The service account needs read access to the schema and to the namespaces you expose, and write
@@ -1747,8 +1757,9 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   `details.stopped`, `details.tried` and the reason *Stopped (why) after N of M rows*. After 5
   rows in a row the directory gave no answer for, the import gives up: the rows left are
   reported as *Not tried*. In LDIF, two values for a field that takes one are refused. Limits: `IMPORT_MAX_BYTES` (5 MiB;
-  raise the web tier's `MAX_BODY_SIZE` with it) and `IMPORT_MAX_ROWS` (5,000). A long import runs
-  as a background task.
+  raise the web tier's `MAX_BODY_SIZE` with it) and `IMPORT_MAX_ROWS` (5,000). A file over either
+  size limit is refused with 413 and a message that names the setting, whichever tier refused it.
+  A long import runs as a background task.
 - **Bulk membership**: on an entry with a member field, *Change members in bulk* adds and removes
   many members (one per line) in one audited change, up to `BULK_MAX_MEMBERS` (5,000). Sent as
   value-level adds and deletes with the permissive modify control (never a replace of the list),
@@ -2240,8 +2251,9 @@ sign-in (CAC/PIV), and set `PASSWORD_LOGIN_ENABLED=false`.
 ### High availability (several API instances)
 By default the API is a single instance: sessions, the sign-in lockout and background tasks are
 in its memory, and configuration and the audit store are files in `DATA_DIR`. To run several
-API instances behind one web tier or load balancer, give them a shared **PostgreSQL** (13 or
-later) database:
+API instances behind one web tier or load balancer, give them a shared **PostgreSQL** database:
+version 15 or later, a version the PostgreSQL project still supports (the portal's tests run on
+16; 13 and 14 work with it but no longer get security fixes from the project):
 
 | variable | default | |
 |---|---|---|

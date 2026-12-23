@@ -130,6 +130,9 @@ server {
         proxy_set_header X-Forwarded-Prefix "";
         proxy_set_header X-Forwarded-Port "";
         proxy_read_timeout 120s;
+        # An upload over MAX_BODY_SIZE is refused here, before the API sees it: answered in the
+        # API's error format, so the page shows why (nginx's own answer is an HTML page).
+        error_page 413 = @dsp_too_large;
         # What a client reads more slowly than the API writes it, nginx keeps in a temporary file,
         # and in the containers /tmp is memory inside the web tier's limit. At most 8m of one
         # answer is kept there (nginx's default is 1024m): nearly every answer still leaves the
@@ -154,6 +157,7 @@ server {
         location ~ ^/api/auth/(login|x509|consent)$ {
             ${DSP_SIGN_IN_LIMIT}
             error_page 429 = @dsp_sign_in_limited;
+            error_page 413 = @dsp_too_large;
             set $api_upstream ${API_URL};
             proxy_pass $api_upstream;
         }
@@ -162,9 +166,15 @@ server {
         location ~ ^/api/auth/sso/ {
             ${DSP_SSO_LIMIT}
             error_page 429 = @dsp_sso_limited;
+            error_page 413 = @dsp_too_large;
             set $api_upstream ${API_URL};
             proxy_pass $api_upstream;
         }
+    }
+
+    location @dsp_too_large {
+        default_type application/json;
+        return 413 '{"error":"The upload is larger than the web tier accepts (MAX_BODY_SIZE).","code":"too_large"}';
     }
 
     # What a browser gets when the limit refuses a sign-in: the API's error format, so the login

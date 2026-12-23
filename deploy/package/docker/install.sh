@@ -194,7 +194,7 @@ if [ -n "$https_port" ] || grep -q '^COMPOSE_FILE=.*mtls' .env; then
   if [ ! -f certs/server.pem ] || [ ! -f certs/server.key ] || [ ! -f certs/ca.pem ]; then
     echo
     echo "HTTPS needs certs/server.pem, certs/server.key and certs/ca.pem."
-    echo "For a test setup: scripts/generate-dev-certs.sh certs"
+    echo "For a test only (throw-away keys with a published password, never for real use): scripts/generate-dev-certs.sh certs"
   fi
 fi
 
