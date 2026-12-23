@@ -141,6 +141,7 @@ function DirectoryView({ slug }: { slug: string }) {
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const entryLink = (dn: string) => `/d/${definition.slug}/entry?dn=${encodeURIComponent(dn)}`;
   const activeSort = (sort ?? definition.titleAttribute).toLowerCase();
+  // One export at a time (P2-FEP-16): the button of the other format started a second one meanwhile.
   const exportAs = async (format: 'csv' | 'ldif') => {
     setExporting(format);
     try {
@@ -167,10 +168,10 @@ function DirectoryView({ slug }: { slug: string }) {
         }
         actions={
           <div className="toolbar-actions">
-            <Button icon={<Download size={16} />} loading={exporting === 'csv'} onClick={() => exportAs('csv')} title={q ? 'Export the matching entries' : 'Export every entry'}>
+            <Button icon={<Download size={16} />} loading={exporting === 'csv'} disabled={exporting !== null} onClick={() => exportAs('csv')} title={q ? 'Export the matching entries' : 'Export every entry'}>
               Export CSV
             </Button>
-            <Button icon={<Download size={16} />} loading={exporting === 'ldif'} onClick={() => exportAs('ldif')} title={q ? 'Export the matching entries' : 'Export every entry'}>
+            <Button icon={<Download size={16} />} loading={exporting === 'ldif'} disabled={exporting !== null} onClick={() => exportAs('ldif')} title={q ? 'Export the matching entries' : 'Export every entry'}>
               Export LDIF
             </Button>
             {definition.access === 'write' && (

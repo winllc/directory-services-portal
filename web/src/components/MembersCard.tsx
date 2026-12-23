@@ -43,9 +43,16 @@ export function MembersCard({
   const [open, setOpen] = useState(false);
   const [add, setAdd] = useState('');
   const [remove, setRemove] = useState('');
+  // One export at a time (P2-FEP-16): every click read all members again.
+  const [exporting, setExporting] = useState<'csv' | 'ldif' | null>(null);
   if (!field) return null;
   const count = getAttr(attributes, field.attribute).length;
-  const exportAs = (format: 'csv' | 'ldif') => downloadMembers(definitionId, dn, format, field.attribute).catch((e) => toast.error(e));
+  const exportAs = (format: 'csv' | 'ldif') => {
+    setExporting(format);
+    downloadMembers(definitionId, dn, format, field.attribute)
+      .catch((e) => toast.error(e))
+      .finally(() => setExporting(null));
+  };
   const close = () => {
     setOpen(false);
     change.reset();
@@ -56,10 +63,10 @@ export function MembersCard({
       title={`${field.label} (${count})`}
       actions={
         <div className="toolbar-actions">
-          <Button size="sm" icon={<Download size={14} />} onClick={() => exportAs('csv')}>
+          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'csv'} disabled={exporting !== null} onClick={() => exportAs('csv')}>
             Export CSV
           </Button>
-          <Button size="sm" icon={<Download size={14} />} onClick={() => exportAs('ldif')}>
+          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'ldif'} disabled={exporting !== null} onClick={() => exportAs('ldif')}>
             Export LDIF
           </Button>
           {canWrite && (

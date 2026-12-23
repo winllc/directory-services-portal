@@ -456,10 +456,11 @@ function EventsTab() {
           </Button>
         )}
         <div className="toolbar-right">
-          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'csv'} onClick={() => exportAs('csv')}>
+          {/* One export at a time (P2-FEP-16): each reads the whole history and holds one of the two places for searching it. */}
+          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'csv'} disabled={exporting !== null} onClick={() => exportAs('csv')}>
             Export CSV
           </Button>
-          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'ndjson'} onClick={() => exportAs('ndjson')}>
+          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'ndjson'} disabled={exporting !== null} onClick={() => exportAs('ndjson')}>
             Export NDJSON
           </Button>
         </div>

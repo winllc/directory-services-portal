@@ -378,6 +378,8 @@ function Members({ detail }: { detail: GroupDetail }) {
   const [pasting, setPasting] = useState(false);
   // The member export is the directory editor's, as on the directory's own pages.
   const exports = useFeature('directory-editor');
+  // While an export runs its button waits (P2-FEP-16): every click read all members again.
+  const [exporting, setExporting] = useState(false);
   const id = useId();
   const max = detail.maxMembershipDays;
   const data = members.data;
@@ -413,11 +415,14 @@ function Members({ detail }: { detail: GroupDetail }) {
             <Button
               size="sm"
               icon={<Download size={14} />}
-              onClick={() =>
+              loading={exporting}
+              onClick={() => {
+                setExporting(true);
                 downloadGroupMembers(g.definitionId, g.dn)
                   .then((r) => r.truncated && toast.success(`Only the first ${r.count} members were exported.`))
                   .catch((e) => toast.error(e))
-              }
+                  .finally(() => setExporting(false));
+              }}
             >
               Export CSV
             </Button>

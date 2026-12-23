@@ -434,7 +434,9 @@ function WebhooksTab({ onSecret }: { onSecret: (secret: ShownOnce) => void }) {
                 <Button
                   size="sm"
                   icon={<Send size={14} />}
-                  disabled={!w.enabled}
+                  // While one is being queued the button waits (P2-FEP-16): every click queued another delivery.
+                  loading={m.test.isPending && m.test.variables === w.id}
+                  disabled={!w.enabled || m.test.isPending}
                   onClick={() => m.test.mutate(w.id, { onSuccess: () => (setOpen(w.id), toast.success('Test event queued.')) })}
                 >
                   Send test event

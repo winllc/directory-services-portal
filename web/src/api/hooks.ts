@@ -1341,10 +1341,14 @@ export const useGroupRequestSummary = (enabled: boolean) =>
 
 export function useGroupMutations() {
   const qc = useQueryClient();
+  const refreshed = () =>
+    Promise.all([
+      qc.invalidateQueries({ queryKey: keys.groups }),
+      // Entry pages of the group show its members too.
+      qc.invalidateQueries({ queryKey: ['entry'] }),
+    ]);
   const refresh = () => {
-    qc.invalidateQueries({ queryKey: keys.groups });
-    // Entry pages of the group show its members too.
-    qc.invalidateQueries({ queryKey: ['entry'] });
+    void refreshed();
   };
   // A group that is new or gone: the directory's own lists show it too.
   const listsChanged = () => {
@@ -1368,7 +1372,10 @@ export function useGroupMutations() {
         api.post<AccessRequest>(groupUrl(v.definitionId, 'requests', v.dn), { reason: v.reason || undefined, until: v.until || undefined }),
       onSuccess: refresh,
     }),
-    cancel: useMutation({ mutationFn: (id: string) => api.post<AccessRequest>(`/api/groups/requests/${encodeURIComponent(id)}/cancel`), onSuccess: refresh }),
+    // Withdrawing and joining stay pending until the lists are read again (P2-FEP-16): their
+    // buttons are in those lists, and came back for a moment with the request or the group as it
+    // was; a second click then withdrew a request already withdrawn, or joined twice.
+    cancel: useMutation({ mutationFn: (id: string) => api.post<AccessRequest>(`/api/groups/requests/${encodeURIComponent(id)}/cancel`), onSuccess: refreshed }),
     decide: useMutation({
       mutationFn: (v: { id: string; approve: boolean; note?: string; until?: string }) =>
         api.post<AccessRequest>(`/api/groups/requests/${encodeURIComponent(v.id)}/${v.approve ? 'approve' : 'reject'}`, {
@@ -1379,7 +1386,7 @@ export function useGroupMutations() {
     }),
     join: useMutation({
       mutationFn: (v: { definitionId: string; dn: string }) => api.post<MembershipChangeResult>(groupUrl(v.definitionId, 'join', v.dn)),
-      onSuccess: refresh,
+      onSuccess: refreshed,
     }),
     /** Approves or rejects several requests with one note; the answer says what was decided and what was not. */
     decideMany: useMutation({
