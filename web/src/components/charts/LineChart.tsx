@@ -14,7 +14,11 @@ const TOP = 14;
 export function LineChart({ rows, label, area }: { rows: BarDatum[]; label: string; area?: boolean }) {
   const [ref, width] = useWidth<HTMLDivElement>();
   const [tip, setTip] = useState<TipState | null>(null);
-  const [hover, setHover] = useState<number | null>(null);
+  const [pointed, setPointed] = useState<number | null>(null);
+  // The highlighted point, while the data still has it (P2-FEC-11). The chart is given new rows
+  // while the pointer rests on it (a shorter period chosen from the keyboard): the point of the
+  // longer series was then read from the shorter one, and the page failed while drawing.
+  const hover = pointed !== null && pointed < rows.length ? pointed : null;
   const max = Math.max(0, ...rows.map((r) => r.value));
   const ticks = niceTicks(max, 4, rows.every((r) => Number.isInteger(r.value)));
   const top = ticks[ticks.length - 1] || 1;
@@ -32,8 +36,9 @@ export function LineChart({ rows, label, area }: { rows: BarDatum[]; label: stri
   const last = rows.length - 1;
 
   const showAt = (i: number) => {
-    setHover(i);
     const r = rows[i];
+    if (!r) return;
+    setPointed(i);
     setTip({ x: x(i), y: y(r.value), content: <TipRow value={exact(r.value)} label={r.label} swatch="var(--series-1)" line /> });
   };
   const onMove = (e: React.PointerEvent) => {
@@ -48,7 +53,7 @@ export function LineChart({ rows, label, area }: { rows: BarDatum[]; label: stri
     showAt(Math.max(0, Math.min(last, cur + (e.key === 'ArrowRight' ? 1 : -1))));
   };
   const hide = () => {
-    setHover(null);
+    setPointed(null);
     setTip(null);
   };
 
@@ -99,7 +104,7 @@ export function LineChart({ rows, label, area }: { rows: BarDatum[]; label: stri
           )}
         </svg>
       )}
-      <Tooltip tip={tip} width={width} />
+      <Tooltip tip={hover === null ? null : tip} width={width} />
     </div>
   );
 }
