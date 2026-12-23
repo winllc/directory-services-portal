@@ -58,7 +58,8 @@ export function CompareResults({
 
       <div className="split split-even">
         <Card title="Sources">
-          <div className="table-wrap">
+          {/* Wider than its card on most screens: focusable, so keyboard users can scroll it. */}
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Sources">
             <table className="table table-compact">
               <thead>
                 <tr>

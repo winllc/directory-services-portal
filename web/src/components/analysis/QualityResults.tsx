@@ -70,7 +70,8 @@ export function QualityResults({
           )
         }
       >
-        <div className="table-wrap">
+        {/* Wider than a narrow screen: focusable, so keyboard users can scroll it. */}
+        <div className="table-wrap" tabIndex={0} role="region" aria-label="Rules">
           <table className="table table-compact">
             <thead>
               <tr>
