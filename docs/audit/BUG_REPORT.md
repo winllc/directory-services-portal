@@ -504,6 +504,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-B (2026-12-23, code commit `0e47ca6`):** no finding of this report was in the batch (it fixed nine findings of PERFORMANCE_REPORT).
 
+**Batch P2-C (2026-12-23, code commits `94442fd` and `11fbba6`):** no finding of this report was in the batch (it fixed six findings of SECURITY_REPORT). P2-GRP-05, filed there, is also a correctness fix: a time-limited membership no longer becomes permanent without a record when the member or a unit above the group is renamed.
+
 No functional finding of this pass is rated Critical or High. Fifteen are Medium. The ones with the widest effect:
 
 - **P2-GRP-03:** one stored access request with a NUL character in its reason stops `v0.0.14` and later from starting on the shared database, and any user of an older release can plant it.

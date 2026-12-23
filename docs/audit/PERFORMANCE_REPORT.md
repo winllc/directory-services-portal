@@ -552,6 +552,8 @@ Sections 1 to 8 above describe revision `5792c26` and the fixes made since. This
 
 **Batch P2-B (2026-12-23, code commit `0e47ca6`):** P2-GRP-01 and P2-AUD-02 (the two High findings of this report), P2-AUD-04, P2-ENT-03, P2-ENT-04, P2-FEC-02 and P2-FEC-03 (Medium), and P2-ENT-05 and P2-ENT-08 (Low) are fixed; each finding below carries a Remediation line with the numbers measured before and after on this machine. See REMEDIATION_PLAN "Batch P2-B" and TESTING_AND_BENCHMARK_PLAN §7.9.
 
+**Batch P2-C (2026-12-23, code commits `94442fd` and `11fbba6`):** no finding of this report was in the batch. Two of its changes add directory reads and were kept small: a write of a time-limited membership reads the members' stable ids in one batched search, and the administrators' group guard reads a group's nesting once a minute per group.
+
 ### P2.1 Measurement environment and its limits
 
 - One cloud VM: 4 vCPUs, 15 GB RAM, Linux 6.18, JDK 21.0.13, no Docker. Load generator, servers and the embedded directory share the machine, so absolute numbers are low and noisy; ratios between two revisions run side by side are the result.

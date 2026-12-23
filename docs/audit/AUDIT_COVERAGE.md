@@ -291,8 +291,8 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
-| 8 Implementation | Batches P2-A (§10.9) and P2-B (§10.10) done. P2-C to P2-F and the later batch not started |
-| 9 Final verification | Done for Batches P2-A and P2-B (§10.9, §10.10); the final pass over everything follows the last batch |
+| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10) and P2-C (§10.11) done. P2-D to P2-F and the later batch not started |
+| 9 Final verification | Done for Batches P2-A, P2-B and P2-C (§10.9 to §10.11); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
 
@@ -420,3 +420,25 @@ Critical execution paths traced end to end in this pass: chart request → job �
 **Not run:** the accessibility suite, the Helm lint and the nginx checks (nothing they cover changed); a demo server (every measurement was taken at the class or the test's HTTP level).
 
 **Side effects:** a throwaway PostgreSQL cluster and a worktree of the previous revision were created under the scratch and PostgreSQL directories and removed; nothing outside the repository and the scratch directory was changed, and no outbound request was made.
+
+### 10.11 Batch P2-C (2026-12-23)
+
+**Files changed** (code commits `94442fd` and `11fbba6`): `config/TrustedForwardedHeaderFilter`, `ForwardedHeaders` and `SelfMatchNotices` (new), `config/PortalProperties`, `StartupChecks`; `schema/SelfMatchCheck`; `service/SelfMatchWriters` (new), `EntryService`; `web/AdminFormsController`, `AuditEventsController`; `groups/GroupService`, `MembershipExpiries`, `AccessRequests`; `ldap/Dns`; `cluster/SharedJsonList`, `SharedDocuments`, `SharedDatabase`, `DatabaseProperties`; `integration/ApiTokens`, `ApiTokenFilter`; `audit/AuditTokens`; `application.yml`; migration `V17__group_membership_member_id.sql`; the Helm chart (`_helpers.tpl`, `secret.yaml`, both deployments, `configmap.yaml`, `services.yaml`, `servicemonitor.yaml`, `values.yaml`, `NOTES.txt`); `.github/workflows/ci.yml` (one chart check); `deploy/package/docker/env.template`, `deploy/package/native/install.sh` and its README; `web/src/lib/auth.tsx`, `web/src/components/Layout.tsx`; `README.md`; and the tests listed in TESTING_AND_BENCHMARK_PLAN §7.10.
+
+**Changed again by the follow-up (`11fbba6`):** `groups/GroupService`; `schema/SelfMatchCheck`, `config/SelfMatchNotices`; `config/TrustedForwardedHeaderFilter`, `PortalProperties`; `cluster/SharedJsonList`, `DatabaseProperties`, `SharedDatabase`; `audit/AuditTokens`; `web/src/lib/auth.tsx`; the Helm chart's `_helpers.tpl`, `services.yaml` and `NOTES.txt`; `.github/workflows/ci.yml`; `README.md`; and the tests named in TESTING_AND_BENCHMARK_PLAN §7.10.
+
+**Tests and tools executed.**
+
+| What | Result |
+|---|---|
+| Backend suite, `./mvnw -B -o test`, PostgreSQL tests against a throwaway local PostgreSQL 16 | 1000 tests, 0 failures, 0 errors, 1 skipped by design |
+| Web: typecheck, vitest, production build | pass; 261 tests |
+| Each new test with its fix switched off in place | fails as listed in TESTING_AND_BENCHMARK_PLAN §7.10 |
+| `helm lint --strict` (default values and the 11 CI value files), the chart steps of CI's `helm` job run locally, `bash -n` on the native installer | pass |
+| Independent review of the first code commit by a second reviewer, read-only | 14 points: 11 fixed in the follow-up commit, 2 documented limits, 1 open decision for the owner; REMEDIATION_PLAN "Batch P2-C" |
+| The follow-up's 12 new backend tests and 2 new web tests against the first commit's code | fail as listed in TESTING_AND_BENCHMARK_PLAN §7.10 |
+| The chart rendered with a 53-character release name | every Service name at most 63 characters (71 before the follow-up) |
+
+**Not run:** a cluster install or upgrade, kubeconform (not installed here), the accessibility suite, a demo server.
+
+**Side effects:** the throwaway PostgreSQL cluster of Batch P2-B was reused for the suite (migration V17 was applied to it by the tests); nothing outside the repository and the scratch directory was changed, and no outbound request was made.
