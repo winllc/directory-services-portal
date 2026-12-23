@@ -94,6 +94,8 @@ public class FileAuditStore extends AuditStore {
   /** The open month file (AUD-09): appends no longer open, sync and close it for every event. */
   private FileChannel channel;
   private Path channelFile;
+  /** The file opened last: where the lines that still wait for their sync were written, also once the channel is gone. */
+  private Path writtenFile;
   /** The open file's identity, to notice a file deleted or replaced behind the store's back. */
   private Object channelKey;
   /** The open file's size up to its last synced line, where a failed sync cuts it back to. */
@@ -164,6 +166,13 @@ public class FileAuditStore extends AuditStore {
       settle();
     } catch (IOException e) {
       log.warn("Could not sync the audit file before reading the store again: {}", e.getMessage());
+    }
+    try {
+      removeUncut();
+    } catch (IOException e) {
+      // The files are read as they are, as after a restart: what could not be cut counts as stored from here on.
+      log.error("{} They are read as stored events from now on.", e.getMessage());
+      uncut = null;
     }
     headSeq = 0;
     headHash = AuditJson.GENESIS;
@@ -241,7 +250,24 @@ public class FileAuditStore extends AuditStore {
     return stored;
   }
 
+  /**
+   * P2-AUD-07: file channel calls made on a thread whose interrupt flag is set close the channel.
+   * The open file is kept across appends, so one append on an interrupted thread (a delivery or
+   * webhook thread being stopped, a request the web server is ending) left a closed channel behind
+   * that failed every later append until a restart, with readiness still up. The flag is taken off
+   * for the write and put back after it: the event is stored, and other writers' events, which the
+   * same sync covers, do not fail with it.
+   */
   private Stored write(AuditEvent event, Consumer<Stored> afterCommit) throws IOException {
+    boolean interrupted = Thread.interrupted();
+    try {
+      return writeNow(event, afterCommit);
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
+    }
+  }
+
+  private Stored writeNow(AuditEvent event, Consumer<Stored> afterCommit) throws IOException {
     Stored stored;
     long failuresBefore;
     synchronized (this) {
@@ -270,8 +296,21 @@ public class FileAuditStore extends AuditStore {
         end = channel.size();
       } catch (IOException | RuntimeException e) {
         lastWriteFailure = Instant.now();
-        if (before >= 0) truncate(file, before);
-        throw e instanceof IOException io ? io : new IOException(e.getMessage(), e);
+        IOException io = e instanceof IOException x ? x : new IOException(e.getMessage(), e);
+        if (channel != null && !channel.isOpen() && !pending.isEmpty()) {
+          // An interrupt that arrived during the write closed the channel while other writers'
+          // lines, written through it, still waited for their sync. That sync can no longer
+          // happen: they fail as after a failed sync and are cut from the file with this line.
+          // (Only closing the channel here left their lines in the file while their appends
+          // failed, and the next event then took the sequence number one of them has.)
+          syncFailed(new IOException("The audit file was closed by an interrupt before it was synced", io));
+          notifyAll();
+        } else {
+          // Closed by an interrupt with nothing else waiting: the next append opens the file again.
+          if (channel != null && !channel.isOpen()) closeChannel();
+          if (before >= 0) truncate(file, before);
+        }
+        throw io;
       }
       headSeq = seq;
       headHash = hash;
@@ -297,7 +336,7 @@ public class FileAuditStore extends AuditStore {
 
   /** Whether {@code file} is the open file, still the one in the directory. */
   private boolean isOpen(Path file) {
-    if (channel == null || !file.equals(channelFile)) return false;
+    if (channel == null || !channel.isOpen() || !file.equals(channelFile)) return false;
     try {
       return Objects.equals(Files.readAttributes(file, BasicFileAttributes.class).fileKey(), channelKey);
     } catch (IOException e) {
@@ -308,10 +347,12 @@ public class FileAuditStore extends AuditStore {
   /** Opens {@code file} for appending, after syncing and closing the file open before. Holds the monitor. */
   private void open(Path file) throws IOException {
     settle();
+    removeUncut();
     try {
       Files.createDirectories(dir);
       channel = FileChannel.open(file, StandardOpenOption.CREATE, StandardOpenOption.WRITE, StandardOpenOption.APPEND);
       channelFile = file;
+      writtenFile = file;
       channelKey = Files.readAttributes(file, BasicFileAttributes.class).fileKey();
       durableSize = channel.size();
     } catch (IOException | RuntimeException e) {
@@ -354,7 +395,7 @@ public class FileAuditStore extends AuditStore {
         IOException failed = null;
         try {
           if (ch == null) throw new IOException("The audit file was closed before it was synced");
-          sync(ch);
+          syncUninterrupted(ch);
         } catch (IOException e) {
           failed = e;
         } catch (RuntimeException e) {
@@ -402,15 +443,56 @@ public class FileAuditStore extends AuditStore {
     failedSyncs++;
     syncFailure = e;
     lastWriteFailure = Instant.now();
-    log.error("Could not sync audit file {}: {}; the {} events written since its last sync are removed", channelFile, e.getMessage(),
-        pending.size());
+    // The file the unsynced lines are in: the open one, or the one opened last when the channel
+    // is gone already (nothing rewrites a file while lines wait for their sync).
+    Path file = channelFile != null ? channelFile : pending.isEmpty() ? null : writtenFile;
+    // Nothing open and nothing waiting: a sync that was under way when the channel was lost, whose lines are cut already.
+    if (file == null) return;
+    log.error("Could not sync audit file {}: {}; the {} events written since its last sync are not stored and are cut from the file",
+        file, e.getMessage(), pending.size());
     pending.clear();
     headSeq = durableSeq;
     headHash = durableHash;
     headMonth = durableMonth;
-    Path file = channelFile;
     closeChannel();
-    if (file != null) truncate(file, durableSize);
+    if (file != null && !truncate(file, durableSize)) {
+      // P2-AUD-10: the cut failing as well was only logged. The file was then opened again as it
+      // was, its length taken for what is stored, and the next event written after the lines that
+      // were never stored, with the sequence number one of them has: a chain broken for good.
+      uncut = new Uncut(file, durableSize);
+      log.error("Audit file {} still holds events that are not stored and could not be cut from it: no event is stored until they can be",
+          file);
+    }
+  }
+
+  /** What a failed sync left in a file that could not be cut from it: nothing is appended until it is. */
+  private record Uncut(Path file, long size) {}
+
+  private Uncut uncut;
+
+  /** Cuts what {@link #syncFailed} could not; holds the monitor. */
+  private void removeUncut() throws IOException {
+    if (uncut == null) return;
+    if (!truncate(uncut.file(), uncut.size())) {
+      lastWriteFailure = Instant.now();
+      throw new IOException("The audit file " + uncut.file().getFileName()
+          + " holds events that were not stored and cannot be removed from it; no event is stored until they can be");
+    }
+    log.info("Audit file {}: the events that were not stored are removed", uncut.file());
+    uncut = null;
+  }
+
+  /**
+   * Syncs with the thread's interrupt flag taken off (and put back after): a sync covers other
+   * writers' events too, and an interrupted thread's sync closes the channel and fails them all.
+   */
+  private void syncUninterrupted(FileChannel ch) throws IOException {
+    boolean interrupted = Thread.interrupted();
+    try {
+      sync(ch);
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
+    }
   }
 
   /**
@@ -427,10 +509,17 @@ public class FileAuditStore extends AuditStore {
       }
     }
     if (interrupted) Thread.currentThread().interrupt();
-    if (channel == null) return;
+    if (channel == null) {
+      // Nothing closes the file while events wait for their sync; if something did, they fail and are cut here.
+      if (!pending.isEmpty()) {
+        syncFailed(new IOException("The audit file was closed before its last events were synced"));
+        notifyAll();
+      }
+      return;
+    }
     if (!pending.isEmpty()) {
       try {
-        sync(channel);
+        syncUninterrupted(channel);
       } catch (IOException | RuntimeException e) {
         IOException io = e instanceof IOException x ? x : new IOException(e.getMessage(), e);
         syncFailed(io);
@@ -458,16 +547,23 @@ public class FileAuditStore extends AuditStore {
 
   /**
    * Cuts what a failed append left (part of a line, the disk being full) so the next event does not
-   * share its line; when that fails too, the next append ends the partial line first.
+   * share its line; when that fails too, the next append ends the partial line first. Returns
+   * whether the file is now no longer than {@code size}.
    */
-  private static void truncate(Path file, long size) {
+  boolean truncate(Path file, long size) {
+    // On the caller's thread, which may be one that is being interrupted: see write().
+    boolean interrupted = Thread.interrupted();
     try (FileChannel ch = FileChannel.open(file, StandardOpenOption.WRITE)) {
       if (ch.size() > size) {
         ch.truncate(size);
         ch.force(true);
       }
+      return true;
     } catch (IOException | RuntimeException e) {
-      log.warn("Could not remove the partial line a failed append left in {}: {}", file, e.getMessage());
+      log.warn("Could not remove what a failed append left in {}: {}", file, e.getMessage());
+      return false;
+    } finally {
+      if (interrupted) Thread.currentThread().interrupt();
     }
   }
 
@@ -1000,6 +1096,7 @@ public class FileAuditStore extends AuditStore {
     long size;
     synchronized (this) { // between appends, everything synced: the file ends with a whole line
       settle();
+      removeUncut();
       size = Files.exists(f) ? Files.size(f) : 0;
     }
     Path tmp = f.resolveSibling(f.getFileName() + ".prune.tmp");
@@ -1035,6 +1132,7 @@ public class FileAuditStore extends AuditStore {
     try {
       synchronized (this) {
         settle(); // the open file is about to be replaced
+        removeUncut();
         synchronized (offsets) {
           offsets.clear();
         }

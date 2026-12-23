@@ -62,9 +62,17 @@ public class JobService implements DisposableBean {
    * the job already running, and within {@code reuseFor} after it finished gets its result.
    */
   public record Spec(String kind, String title, Job.Target target, String link, String dedupeKey, Pool pool, Duration reuseFor,
-      boolean latestOnly, List<String> reads) {
+      boolean latestOnly, List<String> reads, boolean noTimeLimit) {
     public Spec(String kind, String title, Job.Target target, String link, String dedupeKey, Pool pool, Duration reuseFor) {
-      this(kind, title, target, link, dedupeKey, pool, reuseFor, false, null);
+      this(kind, title, target, link, dedupeKey, pool, reuseFor, false, null, false);
+    }
+
+    /**
+     * The same work, never stopped for taking long: work that writes as it goes (an import), which
+     * a time limit would leave half done with no report of how far it got.
+     */
+    public Spec withoutTimeLimit() {
+      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, latestOnly, reads, true);
     }
 
     /**
@@ -72,7 +80,7 @@ public class JobService implements DisposableBean {
      * (from the job list too) only while they can still read all of them ({@link Job.View#reads()}).
      */
     public Spec reading(List<String> definitionIds) {
-      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, latestOnly, definitionIds);
+      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, latestOnly, definitionIds, noTimeLimit);
     }
 
     /**
@@ -81,7 +89,7 @@ public class JobService implements DisposableBean {
      * and all (an unsaved analysis run: each one can hold tens of megabytes of findings).
      */
     public Spec latest() {
-      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, true, reads);
+      return new Spec(kind, title, target, link, dedupeKey, pool, reuseFor, true, reads, noTimeLimit);
     }
   }
 
@@ -107,6 +115,17 @@ public class JobService implements DisposableBean {
   private final Map<String, ArrayDeque<Waiting>> metricsWaiting = new HashMap<>();
   /** A metrics job that stops (fails) at its next checkpoint once it has run this long. */
   Duration metricsTimeout;
+  /**
+   * The same for a job on the analysis pool (P2-JOB-08: they had no limit, and two slow analyses
+   * held both threads, and every import behind them, for as long as they ran), unless its
+   * {@link Spec#withoutTimeLimit()} says otherwise.
+   */
+  Duration analysisTimeout;
+  /**
+   * A job answered within its request is kept at least this long after it finished, whatever its
+   * reuse window: the request that waited for it may be about to move it to the background.
+   */
+  Duration foregroundGrace = Duration.ofMinutes(1);
   private final Duration retain;
   private final int maxJobs;
   /** The shared copy (null alone). */
@@ -122,7 +141,8 @@ public class JobService implements DisposableBean {
     PortalProperties.Jobs cfg = props.getJobs();
     this.maxActivePerUser = Math.max(1, cfg.getMaxActivePerUser());
     this.maxMetricsPerUser = Math.max(1, Math.max(1, cfg.getMetricsThreads()) / 2);
-    this.metricsTimeout = Duration.ofMinutes(Math.max(1, cfg.getMetricsTimeoutMinutes()));
+    this.metricsTimeout = timeLimit(cfg.getMetricsTimeoutMinutes());
+    this.analysisTimeout = timeLimit(cfg.getAnalysisTimeoutMinutes());
     this.retain = Duration.ofMinutes(Math.max(1, cfg.getRetainMinutes()));
     this.maxJobs = Math.max(50, cfg.getMaxJobs());
     // Metrics jobs reach their pool at most maxMetricsPerUser per user (the rest wait in
@@ -183,13 +203,11 @@ public class JobService implements DisposableBean {
     try {
       job.done.get(wait.toMillis(), TimeUnit.MILLISECONDS);
     } catch (TimeoutException e) {
-      job.makeBackground();
-      publish(job);
+      toBackground(job);
       return new Outcome(null, job);
     } catch (InterruptedException e) {
       Thread.currentThread().interrupt();
-      job.makeBackground();
-      publish(job);
+      toBackground(job);
       return new Outcome(null, job);
     } catch (Exception e) {
       // done never completes exceptionally; the job records its own outcome.
@@ -205,17 +223,53 @@ public class JobService implements DisposableBean {
   }
 
   /**
+   * The request stopped waiting: the job shows in the user's list from here on. If it finished at
+   * that very moment and was already dropped as a foreground job, it is kept after all.
+   */
+  private void toBackground(Job job) {
+    job.makeBackground();
+    synchronized (this) {
+      jobs.putIfAbsent(job.id, job);
+    }
+    publish(job);
+  }
+
+  /**
    * A result from the background is kept at least this long for the same request, so following
    * the "ready" notification shows it instead of starting over.
    */
   static final Duration BACKGROUND_REUSE = Duration.ofMinutes(15);
 
-  private synchronized Job recent(SessionUser user, Spec spec) {
+  /**
+   * What a job keeps of its reuse key (P2-JOB-03): its SHA-256, not the text, which is the whole
+   * request (168,507 characters for the largest valid one, kept for as long as the job was). The
+   * user's role is part of it: a result computed with administrator rights is not reused once the
+   * user has lost them (P2-JOB-05).
+   */
+  static String reuseKey(SessionUser user, Spec spec) {
+    if (spec.dedupeKey() == null) return null;
+    try {
+      java.security.MessageDigest sha = java.security.MessageDigest.getInstance("SHA-256");
+      sha.update((user.isAdmin() ? "admin|" : "user|").getBytes(java.nio.charset.StandardCharsets.UTF_8));
+      return java.util.HexFormat.of().formatHex(sha.digest(spec.dedupeKey().getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+    } catch (java.security.NoSuchAlgorithmException e) {
+      throw new IllegalStateException(e);
+    }
+  }
+
+  private Job recent(SessionUser user, Spec spec) {
+    String key = reuseKey(user, spec);
+    synchronized (this) {
+      return recent(user, spec, key);
+    }
+  }
+
+  private Job recent(SessionUser user, Spec spec, String key) {
     Duration reuse = spec.reuseFor() == null ? Duration.ZERO : spec.reuseFor();
     Instant now = Instant.now();
     Job best = null;
     for (Job j : jobs.values()) {
-      if (!Objects.equals(j.dedupeKey, spec.dedupeKey()) || !j.owner.equals(user.key()) || j.status() != Job.Status.SUCCEEDED) continue;
+      if (!Objects.equals(j.dedupeKey, key) || !j.owner.equals(user.key()) || j.status() != Job.Status.SUCCEEDED) continue;
       Duration window = j.background() && BACKGROUND_REUSE.compareTo(reuse) > 0 ? BACKGROUND_REUSE : reuse;
       if (j.finishedAt() != null && j.finishedAt().isAfter(now.minus(window)) && (best == null || j.finishedAt().isAfter(best.finishedAt()))) {
         best = j;
@@ -238,32 +292,42 @@ public class JobService implements DisposableBean {
   private Job start(SessionUser user, Spec spec, Supplier<Object> asked, boolean forceNew, boolean background) {
     // The events the work records name the request that started it: its address, request id and session (INF-07).
     Supplier<Object> work = AuditLog.carryOrigin(asked);
-    Job job;
+    String key = reuseKey(user, spec);
+    Job job = null;
+    Job joined = null;
+    ApiException refused = null;
     // Asked before taking the lock: a query to the database under it held up every job request (JOB-01).
     long activeElsewhere = mirror != null ? activeShared(user) : 0;
     List<String> unshare;
     synchronized (this) {
-      unshare = housekeeping();
-      if (spec.dedupeKey() != null) {
+      // Room for the job about to be added: whoever adds one makes the room for it.
+      unshare = housekeeping(1);
+      if (key != null && !forceNew) {
         for (Job j : jobs.values()) {
           // Join the same work already running for this user, unless a fresh run was asked for.
-          if (!j.status().finished() && j.owner.equals(user.key()) && spec.dedupeKey().equals(j.dedupeKey) && !forceNew) {
-            unshare(unshare);
-            return j;
+          if (!j.status().finished() && j.owner.equals(user.key()) && key.equals(j.dedupeKey)) {
+            joined = j;
+            break;
           }
         }
       }
-      long active = activeHere(user.key()) + activeElsewhere;
-      if (active >= maxActivePerUser) {
-        unshare(unshare);
-        throw tooMany(active);
+      long active = joined != null ? 0 : activeHere(user.key()) + activeElsewhere;
+      if (joined == null && active >= maxActivePerUser) {
+        refused = tooMany(active);
+      } else if (joined == null) {
+        job = new Job("job-" + UUID.randomUUID(), spec.kind(), spec.title(), user.key(), spec.target(), spec.link(), key,
+            spec.latestOnly(), spec.reads());
+        job.reuseFor = spec.reuseFor() == null ? Duration.ZERO : spec.reuseFor();
+        job.asAdmin = user.isAdmin();
+        if (background) job.makeBackground();
+        jobs.put(job.id, job);
       }
-      job = new Job("job-" + UUID.randomUUID(), spec.kind(), spec.title(), user.key(), spec.target(), spec.link(), spec.dedupeKey(),
-          spec.latestOnly(), spec.reads());
-      if (background) job.makeBackground();
-      jobs.put(job.id, job);
     }
+    // After the lock on every path (P2-JOB-09): joining a job and the "too many" refusal removed
+    // the shared copies while holding it, one DELETE each, with every job request waiting behind.
     unshare(unshare);
+    if (joined != null) return joined;
+    if (refused != null) throw refused;
     publish(job);
     if (background && mirror != null) {
       // Counted again once its own row is written; this replica's count includes the job itself.
@@ -290,7 +354,10 @@ public class JobService implements DisposableBean {
     Job running = job;
     if (spec.pool() == Pool.ANALYSIS) {
       try {
-        running.future = analysis.submit(() -> execute(running, work, null));
+        Duration limit = spec.noTimeLimit() ? null : analysisTimeout;
+        running.future = analysis.submit(() -> execute(running, work, limit,
+            limit == null ? null : "This took longer than " + describe(limit) + " and was stopped. Narrow it down (fewer sources or rules,"
+                + " a smaller filter), or raise JOBS_ANALYSIS_TIMEOUT_MINUTES."));
       } catch (RejectedExecutionException e) {
         synchronized (this) {
           jobs.remove(running.id);
@@ -328,7 +395,8 @@ public class JobService implements DisposableBean {
     try {
       w.job().future = metrics.submit(() -> {
         try {
-          execute(w.job(), w.work(), metricsTimeout);
+          execute(w.job(), w.work(), metricsTimeout, "This computation took longer than " + describe(metricsTimeout)
+              + " and was stopped. Narrow it down (fewer charts, a smaller filter) or try again later.");
         } finally {
           metricsFinished(w.job().owner);
         }
@@ -363,18 +431,18 @@ public class JobService implements DisposableBean {
     if (next != null) submitMetrics(next);
   }
 
-  private void execute(Job job, Supplier<Object> work, Duration timeout) {
+  private void execute(Job job, Supplier<Object> work, Duration timeout, String timeoutMessage) {
     if (!job.start()) {
       publish(job);
       job.done.complete(null);
       return;
     }
     publish(job);
-    JobContext ctx = timeout == null ? new JobContext(job)
-        : new JobContext(job, System.nanoTime() + timeout.toNanos(),
-            "This computation took longer than " + describe(timeout) + " and was stopped. Narrow it down (fewer charts, a smaller filter) or try again later.");
-    JobContext.bind(ctx);
+    // From here on every way out ends the job: one left "running" counts against its user's limit until a restart.
+    JobContext ctx = new JobContext(job);
     try {
+      if (timeout != null) ctx = new JobContext(job, System.nanoTime() + timeout.toNanos(), timeoutMessage);
+      JobContext.bind(ctx);
       Object value = work.get();
       if (job.cancelRequested()) job.cancelled();
       else job.succeed(value, ctx.entries());
@@ -397,6 +465,18 @@ public class JobService implements DisposableBean {
     }
   }
 
+  /** The longest time limit: a setting above it (to "switch the limit off", say) means this, not an overflow. */
+  static final long MAX_TIMEOUT_MINUTES = 366L * 24 * 60;
+
+  /**
+   * A time limit from its setting in minutes. Kept to a year: the limit is added to the clock in
+   * nanoseconds, where a much larger number of minutes overflowed after the job had been marked
+   * running, and the job then stayed "running" until a restart.
+   */
+  static Duration timeLimit(long minutes) {
+    return Duration.ofMinutes(Math.min(Math.max(1, minutes), MAX_TIMEOUT_MINUTES));
+  }
+
   private static String describe(Duration d) {
     long minutes = d.toMinutes();
     if (minutes >= 1) return minutes + (minutes == 1 ? " minute" : " minutes");
@@ -405,14 +485,26 @@ public class JobService implements DisposableBean {
   }
 
   /**
-   * Drop finished jobs past their retention, the runs replaced by a later successful one of the
-   * same user and target ({@link Spec#latest()}), and the oldest finished jobs beyond the cap. Under
-   * the lock; returns the jobs whose shared copy is to be removed, for {@link #unshare} after it.
+   * Drop finished jobs past their retention, jobs answered within their request once nothing can
+   * reuse them, the runs replaced by a later successful one of the same user and target ({@link
+   * Spec#latest()}), and finished jobs beyond the cap, leaving {@code room} places. Under the lock;
+   * returns the jobs whose shared copy is to be removed, for {@link #unshare} after it.
+   *
+   * <p>P2-JOB-03: every quick metrics request left a finished job for the whole retention (24
+   * hours), and the cap then dropped the oldest finished job of anyone: 520 quick requests, from
+   * one user in 9 s or from everyone over a day, removed every older result, an administrator's
+   * unsaved analysis that took minutes included. Now a foreground job lasts as long as its reuse
+   * window, the cap takes foreground jobs first, and then the oldest result of whoever holds the
+   * most: a user loses results to the cap only when nobody holds more than they do.
    */
-  private List<String> housekeeping() {
-    Instant cutoff = Instant.now().minus(retain);
+  private List<String> housekeeping(int room) {
+    Instant now = Instant.now();
+    Instant cutoff = now.minus(retain);
     jobs.values().removeIf(j -> {
-      boolean old = j.status().finished() && j.finishedAt() != null && j.finishedAt().isBefore(cutoff);
+      Job.Snapshot s = j.snapshot();
+      if (!s.status().finished() || s.finishedAt() == null) return false;
+      Duration keep = s.background() ? retain : j.reuseFor.compareTo(foregroundGrace) > 0 ? j.reuseFor : foregroundGrace;
+      boolean old = s.finishedAt().isBefore(cutoff) || !s.finishedAt().isAfter(now.minus(keep));
       if (old && mirror != null) mirror.forget(j.id);
       return old;
     });
@@ -435,15 +527,38 @@ public class JobService implements DisposableBean {
       jobs.remove(j.id);
       if (mirror != null) unshare.add(j.id);
     }
-    if (jobs.size() <= maxJobs) return unshare;
-    List<Job> finished = jobs.values().stream().filter(j -> j.status().finished()).sorted(Comparator.comparing(Job::finishedAt)).toList();
-    for (Job j : finished) {
-      if (jobs.size() <= maxJobs) break;
-      jobs.remove(j.id);
-      // JOB-05: its last written revision is not needed any more.
-      if (mirror != null) mirror.forget(j.id);
+    int allowed = Math.max(1, maxJobs - room);
+    if (jobs.size() <= allowed) return unshare;
+    List<Job> foreground = new ArrayList<>();
+    Map<String, ArrayDeque<Job>> byOwner = new HashMap<>();
+    jobs.values().stream().filter(j -> j.status().finished()).sorted(Comparator.comparing(Job::finishedAt)).forEach(j -> {
+      if (j.background()) byOwner.computeIfAbsent(j.owner, k -> new ArrayDeque<>()).add(j);
+      else foreground.add(j);
+    });
+    for (Job j : foreground) {
+      if (jobs.size() <= allowed) break;
+      evict(j);
+    }
+    while (jobs.size() > allowed && !byOwner.isEmpty()) {
+      // The oldest result of the user who holds the most (of several such users, the one whose oldest is oldest).
+      ArrayDeque<Job> most = null;
+      for (ArrayDeque<Job> q : byOwner.values()) {
+        if (most == null || q.size() > most.size()
+            || (q.size() == most.size() && q.peekFirst().finishedAt().isBefore(most.peekFirst().finishedAt()))) {
+          most = q;
+        }
+      }
+      Job j = most.pollFirst();
+      if (most.isEmpty()) byOwner.remove(j.owner);
+      evict(j);
     }
     return unshare;
+  }
+
+  private void evict(Job j) {
+    jobs.remove(j.id);
+    // JOB-05: its last written revision is not needed any more.
+    if (mirror != null) mirror.forget(j.id);
   }
 
   /** Removes the shared copies {@link #housekeeping} returned (not under the lock). */
@@ -468,7 +583,7 @@ public class JobService implements DisposableBean {
   public List<Job.View> list(SessionUser user) {
     List<String> unshare;
     synchronized (this) {
-      unshare = housekeeping();
+      unshare = housekeeping(0);
     }
     unshare(unshare);
     if (mirror != null) return shared(user, null, null);
@@ -578,6 +693,30 @@ public class JobService implements DisposableBean {
   }
 
   /**
+   * Cancels every unfinished job about a target, whoever started it: what the job is about was
+   * deleted (P2-JOB-07: a deleted analysis went on running, for minutes, to a result nobody could
+   * open). Jobs on other replicas are asked to stop, as {@link #cancel} does.
+   */
+  public void cancelTarget(String type, String id) {
+    List<Job> local;
+    synchronized (this) {
+      local = jobs.values().stream()
+          .filter(j -> !j.status().finished() && j.target != null && type.equals(j.target.type()) && Objects.equals(id, j.target.id()))
+          .toList();
+    }
+    for (Job j : local) {
+      cancelLocal(j);
+      publish(j);
+    }
+    if (mirror == null) return;
+    try {
+      mirror.requestCancelOf(type, id);
+    } catch (RuntimeException e) {
+      log.warn("Could not cancel the shared jobs about {} {}: {}", LogSafe.of(type), LogSafe.of(id), LogSafe.of(e.getMessage()));
+    }
+  }
+
+  /**
    * Cancels a job of this replica. One that hasn't started yet also leaves its queue now, with its
    * work and whatever that holds (an import's uploaded file): before, it stayed queued, holding
    * them, until a thread got to it (JOB-03).
@@ -680,6 +819,11 @@ public class JobService implements DisposableBean {
     } catch (RuntimeException e) {
       log.warn("Could not synchronize the shared jobs: {}", LogSafe.of(e.getMessage()));
     }
+  }
+
+  /** The jobs kept here, finished ones included (tests). */
+  int kept() {
+    return jobs.size();
   }
 
   /** Wait for a job (tests). */

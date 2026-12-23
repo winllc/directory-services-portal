@@ -173,6 +173,9 @@ portal:
     max-entries: ${METRICS_MAX_ENTRIES:100000}
     cache-seconds: ${METRICS_CACHE_SECONDS:60}
     max-issues: ${ANALYSIS_MAX_ISSUES:50000}
+    # What one check of an analysis may spend matching its pattern over a whole run (each match has
+    # its own 50 ms). Past it the check is skipped on the entries that follow, and the result says so.
+    analysis-pattern-seconds: ${ANALYSIS_PATTERN_SECONDS:10}
     # Metrics that take longer than this continue in the background and notify when ready.
     wait-millis: ${METRICS_WAIT_MILLIS:2000}
     # What one request's charts may keep in memory together while a directory is read (an
@@ -187,6 +190,8 @@ portal:
     retain-minutes: ${JOBS_RETAIN_MINUTES:1440}
     # A metrics computation (dashboard, overview, explorer) running longer than this is stopped.
     metrics-timeout-minutes: ${JOBS_METRICS_TIMEOUT_MINUTES:10}
+    # The same for an analysis (saved or unsaved). An import is never stopped for taking long.
+    analysis-timeout-minutes: ${JOBS_ANALYSIS_TIMEOUT_MINUTES:60}
   # The optional shared database (PostgreSQL) that lets several API replicas run side by side:
   # sessions, the sign-in lockout, configuration, the audit store, jobs and cluster locks. Unset,
   # all of these stay in memory and DATA_DIR as before (a single instance). Prefer

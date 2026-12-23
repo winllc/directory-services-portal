@@ -796,6 +796,8 @@ export interface AuditOutputStatus {
   lastError: string | null;
   lastErrorAt: string | null;
   failingSince: string | null;
+  /** stdout and file: events not written since the server started because the output was blocked; null for the others. */
+  dropped?: number | null;
 }
 
 export interface AuditStatus {
@@ -1196,6 +1198,7 @@ export interface CompareRow {
   key: string;
   status: 'missing' | 'different' | 'duplicate';
   duplicate?: boolean;
+  /** Per source, among the entries read: for a source larger than the scan limit (its `truncated`), false is "not checked". */
   present: boolean[];
   /** DNs per source (null where absent). */
   dns: (string[] | null)[];
@@ -1204,7 +1207,17 @@ export interface CompareRow {
 
 export interface CompareResult {
   sources: AnalysisSourceStats[];
-  summary: { keys: number; inAll: number; identical: number; different: number; partial: number; onlyIn: number[]; duplicates: number };
+  summary: {
+    keys: number;
+    inAll: number;
+    identical: number;
+    different: number;
+    partial: number;
+    onlyIn: number[];
+    duplicates: number;
+    /** Keys not found only in sources larger than the scan limit: neither missing nor listed. Absent when none. */
+    unchecked?: number | null;
+  };
   attributes: { label: string; attributes: string[]; differences: number }[];
   /** Not sent by the API: fetched a page at a time (see FindingsPage). */
   rows?: CompareRow[];
@@ -1302,6 +1315,11 @@ export interface Job {
    * user can still read all of them (otherwise 403; run it again).
    */
   reads?: string[];
+  /**
+   * The result was computed with administrator rights (an administrator may chart any attribute):
+   * shown only while the user is still one (otherwise 403; run it again).
+   */
+  asAdmin?: boolean;
 }
 
 /** 202 answer of an endpoint whose work continues in the background. */

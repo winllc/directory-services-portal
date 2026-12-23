@@ -1188,10 +1188,19 @@ public class EntryService {
           applied.add(renamedTo);
           event.changes(List.of(renamedTo));
         }
-        event.detail("partial", (renamed ? "renamed, but its other values were not set: " : "not renamed: ") + e.getMessage());
+        // No answer from the directory, and reading the entry did not settle it: the rename (or the
+        // values set after it) may have been made. Saying "not renamed" sent people to the old name.
+        boolean unknown = e.unconfirmed();
+        if (unknown) event.detail("outcome", "unconfirmed");
+        event.detail("partial", (renamed ? (unknown ? "renamed, but whether its other values were set is not known: "
+            : "renamed, but its other values were not set: ") : (unknown ? "whether it was renamed is not known: " : "not renamed: "))
+            + e.getMessage());
         recordUpdate(event, user, def, form, current, values, nowAt, applied, self);
-        throw new ApiException(e.status(), "The other changes were saved, but " + (renamed ? "not all values of " + form.rdnAttribute()
-            : "the entry was not renamed") + ": " + e.getMessage() + ". The entry is now " + nowAt + ".", "partially_saved");
+        String what = renamed ? (unknown ? "whether all values of " + form.rdnAttribute() + " were set is not known" : "not all values of "
+            + form.rdnAttribute()) : (unknown ? "whether the entry was renamed is not known" : "the entry was not renamed");
+        String where = unknown && !renamed ? ". The entry is " + current.dn() + ", or " + targetDn + " if the rename arrived."
+            : ". The entry is now " + nowAt + ".";
+        throw new ApiException(e.status(), "The other changes were saved, but " + what + ": " + e.getMessage() + where, "partially_saved");
       }
     }
     recordUpdate(event, user, def, form, current, values, targetDn, all, self);
@@ -1464,6 +1473,9 @@ public class EntryService {
       }
       throw e;
     } catch (DirectoryException e) {
+      // No answer from the directory and nothing to read the outcome from: the event says so, since
+      // "failure" alone would read as "not made" (P2-ENT-01).
+      if (e.unconfirmed()) event.detail("outcome", "unconfirmed");
       event.failed(e.getMessage());
       count(operation, "failure");
       throw e;

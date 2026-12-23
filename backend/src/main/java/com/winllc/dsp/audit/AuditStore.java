@@ -225,6 +225,14 @@ public abstract class AuditStore {
         return true;
       }
       String body = AuditJson.bodyOf(s.line());
+      // P2-AUD-09: a stored line is taken for an event by its start, its hash and a seq. One that
+      // does not end in a prevHash (a forged or cut line) made the check itself fail with an error
+      // page, and nothing was recorded or forwarded: it is what the check is there to report.
+      if (!endsInPrevHash(body)) {
+        broken[0] = s.seq();
+        problem[0] = "the event does not end in a prevHash";
+        return false;
+      }
       String prev = body.substring(body.length() - 66, body.length() - 2);
       String recorded = AuditJson.hashOf(s.line());
       if (body.contains(",\"action\":\"audit.pruned\",")) sawPruned[0] = true;
@@ -248,6 +256,20 @@ public abstract class AuditStore {
             return false;
           }
         }
+      } else if (s.seq() > last[0] + 1 && prunedSince(s.seq() - 1)) {
+        // P2-AUD-06: retention ran while the chain was being read (the shared store reads a page at
+        // a time, and any replica may prune): the events between the last one read and this one
+        // are ones it chose to delete, which was reported as "events … are missing", a false
+        // tamper alert. This event is where the chain starts now, judged as the first one is.
+        Problem misplaced = anchorProblem(prunedThrough(), s.seq(), prev);
+        if (misplaced != null) {
+          broken[0] = misplaced.seq();
+          problem[0] = misplaced.problem();
+          return false;
+        }
+        anchor[0] = s.seq();
+        genesis[0] = false;
+        checked[0] = 0;
       } else if (s.seq() != last[0] + 1) {
         broken[0] = last[0] + 1;
         problem[0] = s.seq() <= last[0] ? "seq " + s.seq() + " is out of order" : "events " + (last[0] + 1) + " to " + (s.seq() - 1) + " are missing";
@@ -277,6 +299,23 @@ public abstract class AuditStore {
     }
     return new Verification(broken[0] == null, broken[0], problem[0], anchor[0], genesis[0],
         anchor[0] == null ? null : last[0], checked[0], unreadable[0]);
+  }
+
+  /** Whether retention records, now, that it pruned through {@code seq} or further. */
+  private boolean prunedSince(long seq) {
+    PrunedThrough now = prunedThrough();
+    return now != null && now.seq() >= seq;
+  }
+
+  /** {@code …,"prevHash":"<64 hex digits>"}}: how the hashed part of every stored event ends. */
+  static boolean endsInPrevHash(String body) {
+    int at = body == null ? -1 : body.length() - 79;
+    if (at < 0 || !body.endsWith("\"}") || !body.startsWith(",\"prevHash\":\"", at)) return false;
+    for (int i = at + 13; i < body.length() - 2; i++) {
+      char c = body.charAt(i);
+      if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
   }
 
   record Problem(long seq, String problem) {}

@@ -67,6 +67,52 @@ Each package has its own README (`deploy/package/docker/README.md`,
 installers verify. Building from source, the demo compose stack in this repository and
 `docker build` are for development only (see [Development](#development)).
 
+### Upgrade notes: unanswered writes, incomplete results, audit outputs and background tasks
+
+Nothing needs changing. What behaves differently:
+
+- **A directory write with no answer is no longer sent again blindly.** When a change gets no
+  answer (a time-out, a connection dropped mid-request), the portal reads the entry to see
+  whether it was made. If it was, the request succeeds as usual. If it was not and the
+  connection was found dead before anything could have arrived, it is sent once more. Otherwise
+  the request fails with `503` and a message to look at the entry first, and its audit event has
+  `details.outcome` `unconfirmed`. Before, the change was sent a second time and the refusal of
+  the second ("already exists", "no such attribute value") was reported although the change had
+  been made.
+- **Audit exports that were cut short say so.** An export that stopped at its 100,000 events, at
+  `ENS_AUDIT_QUERY_MAX_SCAN` or at the search time limit is still delivered, but its file name
+  ends in `-partial`, the response has `X-Audit-Truncated: true`, the `audit.exported` event has
+  `details.truncated` and the severity `warning`, and the page keeps a warning on screen.
+- **Comparisons count what they could not check.** When a source is larger than
+  `METRICS_MAX_ENTRIES`, keys that were not found in it are reported as "not checked" (CSV cell
+  `not checked`, summary field `unchecked`), no longer as missing. The limit now counts entries,
+  so a source of exactly the limit is not marked as cut.
+- **Background tasks**: an analysis stops after `JOBS_ANALYSIS_TIMEOUT_MINUTES` (new, default 60;
+  imports have no limit); a quality check's pattern stops being tried after
+  `ANALYSIS_PATTERN_SECONDS` (new, default 10) of matching in one run, and the result says on how
+  many entries it was not checked; deleting an analysis cancels its runs; stored results whose
+  analysis no longer exists are removed at startup once they are an hour old. A chart answered
+  within its request is kept only as long as it can be reused, so quick requests no longer push
+  other users' finished results out of the list. A chart result computed with administrator
+  rights is refused (403, run it again) once the user is no longer an administrator.
+- **Audit outputs**: sending to Splunk HEC has a deadline for the whole request (twice the
+  time-out), not only for each read; a token containing white space is not used (the output
+  reports the error, without the token). The
+  delivery status shows, for stdout and the file, how many lines wait and how many were dropped,
+  and readiness details name dropped lines (the server stays ready: the events are stored).
+  **Verify integrity** reports a stored line without its chain field as broken, and no longer
+  fails when retention deletes events during the check. In file mode, when a failed write could
+  not be cut off the file again, audited requests are refused until it can. A send that ends
+  because the output is stopped (shutdown, or another instance took over delivering) is no longer
+  shown as a failed delivery.
+- During a rolling upgrade, instances of the previous release do not cancel a deleted analysis's
+  run and may store its result; the upgraded instances remove it at their next start (unless no
+  analysis is defined at all: then nothing is removed, because an empty list is also what a
+  configuration that did not load looks like). An instance of the previous release shows a key
+  that was not checked as "not present" and exports it as `no`, as before. A chart result it
+  marks as seen or expired loses the note that it was computed with administrator rights, so
+  that result is not refused later; this ends with the result, after `JOBS_RETAIN_MINUTES` at most.
+
 ### Upgrade notes: who the API believes, self service, group access and tokens
 
 - **A proxy of your own in front of the API** (not the portal's web tier) must now either send
@@ -1145,7 +1191,13 @@ out of date when the analysis settings change afterwards. Running with unsaved c
 saved result and shows the draft's result separately; each user keeps one draft result, which the
 next draft run replaces once it succeeds. A saved analysis's task keeps only the run's
 summary: its findings are the stored result's, until the analysis runs again. A run's counts cover every entry read;
-the list of individual findings is capped at `ANALYSIS_MAX_ISSUES` (default 50,000). The
+the list of individual findings is capped at `ANALYSIS_MAX_ISSUES` (default 50,000). At most
+`METRICS_MAX_ENTRIES` entries are read per source; in a comparison, a key not found in a source
+that was cut there is counted as *not checked*, not as missing. A pattern rule (or a form
+field's pattern) may spend `ANALYSIS_PATTERN_SECONDS` (10) matching in one run; after that the
+rule is skipped on the remaining entries and the result says on how many. Deleting an analysis
+cancels its runs and removes its stored result; a result left behind by a run that ended after
+the delete is removed at the next start. The
 server pages, filters and searches the findings, so large results stay fast in the browser. The
 CSV download includes every finding that matches the current filters, not just the page shown.
 Each finding links to the entry.
@@ -1198,8 +1250,18 @@ Analyses, and metrics that take a while, run on the server independently of the 
   with what it holds (an import's file). Metrics and analyses have separate worker pools (`JOBS_METRICS_THREADS`,
   `JOBS_ANALYSIS_THREADS`), so a long analysis never holds up dashboards. One user's metrics tasks
   use at most half of the metrics threads; their other tasks wait their turn (shown as queued). A
-  metrics task stops (fails) after `JOBS_METRICS_TIMEOUT_MINUTES` (10). Finished tasks are kept
-  for `JOBS_RETAIN_MINUTES`.
+  metrics task stops (fails) after `JOBS_METRICS_TIMEOUT_MINUTES` (10), an analysis after
+  `JOBS_ANALYSIS_TIMEOUT_MINUTES` (60); either setting counts as at most a year (there is no
+  value for "no limit"). An import has no time limit, because stopping one
+  half-way would leave no report of the rows already written (it is bounded by the upload limit
+  and the directory time-outs, and can be cancelled). Finished tasks are kept for
+  `JOBS_RETAIN_MINUTES`, except those answered within their request (a quick chart): they are
+  kept only while the same request can reuse them, at least a minute. When the server holds its
+  most tasks (`portal.jobs.max-jobs`), it drops those first, then the oldest finished task of
+  whoever holds the most, so one user's requests don't push out another's results.
+- A result is shown only while the user may still read what it was computed from: the
+  directories it read, and for a chart computed as an administrator, the administrator role
+  (otherwise 403; run it again).
 - Tasks live in the API's memory: a restart cancels running ones (saved analysis results on disk
   are kept). Run a single API instance.
 
@@ -1501,7 +1563,10 @@ nor is a save that changes nothing.
   filtered to that entry, including events from before a rename (the renames are read once and
   then only the new ones; if they could not all be read in time the page says so, and
   `renamesIncomplete` is true). **Export** writes the current
-  filter (up to 100,000 events) as CSV or NDJSON (`audit.exported`). **Verify integrity**
+  filter (up to 100,000 events) as CSV or NDJSON (`audit.exported`). An export cut short (by
+  that number, by `ENS_AUDIT_QUERY_MAX_SCAN` or by the search time limit) is delivered as
+  `audit-<date>-partial.<format>` with the header `X-Audit-Truncated: true`; its event has
+  `details.truncated` and the severity `warning`, and the page says how to narrow the search. **Verify integrity**
   recomputes the chain: intact, or the first broken seq; after pruning, the first retained
   event is the anchor, and it must be the event right after the last one retention deleted
   (recorded in `audit-pruned` next to the files, or in the shared database), chained to its
@@ -1541,7 +1606,20 @@ stored, so a slow reader of the container's stdout no longer slows the request t
 When 10,000 lines are waiting, further lines are dropped from those two outputs only, counted by
 `ens_audit_output_dropped_total` and logged as an error at most once a minute; the store, and
 Splunk and syslog delivery from it, keep every event. At shutdown the API waits up to 5 seconds for
-the waiting lines.
+the waiting lines. **Delivery** on the audit page shows, for stdout and the file, how many lines
+wait (`backlog`) and how many were dropped since the server started (`dropped`, with the time of
+the last one), and the readiness details of `auditLog` carry `outputDropped`; the server stays
+ready, since the events are stored.
+
+A batch to Splunk HEC must be sent and answered within twice the forwarder's time-out, however
+slowly the collector reads or answers; past that it fails and is retried. Only the first 8 KB of
+an answer are read. A token with white space or control characters (a file with two lines, say)
+is not used: the output logs an error and fails its batches (shown under **Delivery**) until the
+token is one value, and the token itself is never logged.
+
+In file mode, an event whose write fails is cut off the file again so the chain stays whole. If
+that cut fails too, the store refuses further events (and with them audited requests, 503) until
+the cut works, instead of appending after a half-written line.
 
 Syslog over `tcp` and `tls` has no delivery acknowledgement, so it is best effort. Before each
 batch the forwarder checks that the collector has not closed the connection, and it opens a new
@@ -2042,7 +2120,7 @@ The API uses Spring Boot's probes, which need no sign-in or license:
 | path | answers |
 |---|---|
 | `/actuator/health/liveness` (also `/livez`) | the API itself is running |
-| `/actuator/health/readiness` (also `/readyz`) | it can serve: the directory answers (`ldap`), the audit log is writable (`auditLog`), and the data disk has 10 MB free (`diskSpace`); `503` otherwise |
+| `/actuator/health/readiness` (also `/readyz`) | it can serve: the directory answers (`ldap`), the audit log is writable (`auditLog`; its details name audit lines dropped from stdout or the file, without making the server unready), and the data disk has 10 MB free (`diskSpace`); `503` otherwise |
 | `/actuator/health` | both; details (components and errors) only for signed-in administrators |
 | `/api/health` | kept for existing monitoring: always `{"ok":true}` while the API runs (liveness only) |
 

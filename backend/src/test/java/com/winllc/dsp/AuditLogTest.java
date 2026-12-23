@@ -329,6 +329,47 @@ class AuditLogTest extends ApiTestSupport {
     assertThat(actions.get("actions").toString()).contains("\"auth.login\"", "\"entry.self_update\"", "\"audit.verified\"");
   }
 
+  /**
+   * P2-AUD-03: an export whose search stopped before the oldest event (its scan or time limit) was
+   * delivered exactly like a complete one. It is still delivered, but the file name, a header and
+   * the audit event of the export say that it is partial.
+   */
+  @Test
+  void anExportThatWasCutShortSaysSo() throws Exception {
+    Client admin = login("admin");
+    for (int i = 0; i < 6; i++) login("bob");
+    int configured = auditProperties.getQueryMaxScan();
+    try {
+      MvcResult whole = admin.get("/api/admin/audit/export?format=csv&action=auth.login&from=" + enc(since));
+      assertThat(whole.getResponse().getHeader("X-Audit-Truncated")).isNull();
+      assertThat(whole.getResponse().getHeader("Content-Disposition")).doesNotContain("partial");
+      int all = Integer.parseInt(whole.getResponse().getHeader("X-Audit-Count"));
+      assertThat(all).isGreaterThanOrEqualTo(7);
+
+      // The search may read three events: it stops long before the first sign-in.
+      auditProperties.setQueryMaxScan(3);
+      for (String format : List.of("csv", "ndjson")) {
+        MvcResult cut = admin.get("/api/admin/audit/export?format=" + format + "&action=auth.login&from=" + enc(since));
+        assertThat(status(cut)).isEqualTo(200);
+        assertThat(Integer.parseInt(cut.getResponse().getHeader("X-Audit-Count"))).isLessThan(all);
+        assertThat(cut.getResponse().getHeader("X-Audit-Truncated")).isEqualTo("true");
+        assertThat(cut.getResponse().getHeader("X-Audit-Limited")).isNull();
+        assertThat(cut.getResponse().getHeader("Content-Disposition")).contains("-partial." + format);
+      }
+    } finally {
+      auditProperties.setQueryMaxScan(configured);
+    }
+    List<JsonNode> exported = events(admin, "&action=audit.exported");
+    assertThat(exported).hasSize(3);
+    assertThat(exported.get(2).get("details").get("truncated").asBoolean()).isFalse();
+    assertThat(exported.get(2).get("severity").asString()).isEqualTo("info");
+    for (JsonNode cut : exported.subList(0, 2)) {
+      assertThat(cut.get("details").get("truncated").asBoolean()).isTrue();
+      assertThat(cut.get("outcome").asString()).isEqualTo("success");
+      assertThat(cut.get("severity").asString()).isEqualTo("warning");
+    }
+  }
+
   @Test
   void exportsTheCurrentFilterAsCsvAndNdjsonAndRecordsIt() throws Exception {
     Client admin = login("admin");
@@ -374,6 +415,13 @@ class AuditLogTest extends ApiTestSupport {
     assertThat(st.get("outputs")).extracting(o -> o.get("output").asString()).containsExactly("stdout", "file", "splunk", "syslog");
     assertThat(st.get("outputs").get(1).get("enabled").asBoolean()).isTrue();
     assertThat(st.get("outputs").get(2).get("enabled").asBoolean()).isFalse();
+    // P2-AUD-11: the file's row says what its queue holds and dropped (nothing here); the background outputs drop nothing.
+    audit.flushOutputs(java.time.Duration.ofSeconds(5));
+    JsonNode file = body(admin.get("/api/admin/audit/status")).get("outputs").get(1);
+    assertThat(file.get("dropped").asLong()).isZero();
+    assertThat(file.get("backlog").asLong()).isLessThanOrEqualTo(1);
+    assertThat(file.get("lastError").isNull()).isTrue();
+    assertThat(st.get("outputs").get(2).get("dropped").isNull()).isTrue();
   }
 
   @Test

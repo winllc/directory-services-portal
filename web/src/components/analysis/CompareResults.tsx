@@ -43,12 +43,16 @@ export function CompareResults({
           {w}
         </Alert>
       ))}
-      {c.sources.some((x) => x.truncated) && <Alert tone="warning">Some sources were larger than the scan limit; results cover the entries read.</Alert>}
+      {/* The API says which sources and what follows from it; this line is for a result of an earlier release. */}
+      {c.sources.some((x) => x.truncated) && !result.warnings?.length && (
+        <Alert tone="warning">Some sources were larger than the scan limit; results cover the entries read.</Alert>
+      )}
       <div className="stat-row">
         <Kpi label="Keys" value={exact(s.keys)} sub={`${exact(s.inAll)} in every source`} />
         <Kpi label="Identical" value={exact(s.identical)} sub={pct(s.keys ? s.identical / s.keys : 0) + ' of keys'} tone="good" />
         <Kpi label="Values differ" value={exact(s.different)} tone={s.different ? 'critical' : undefined} />
         <Kpi label="Missing from a source" value={exact(s.partial)} tone={s.partial ? 'warning' : undefined} />
+        {!!s.unchecked && <Kpi label="Not checked" value={exact(s.unchecked)} sub="beyond the scan limit" tone="warning" />}
         <Kpi label="Duplicate keys" value={exact(s.duplicates)} tone={s.duplicates ? 'warning' : undefined} />
       </div>
 
@@ -169,6 +173,8 @@ export function CompareResults({
                                 </div>
                               );
                             })
+                          ) : c.sources[i]?.truncated ? (
+                            <span className="muted">not checked</span>
                           ) : (
                             <span className="muted">not present</span>
                           )}

@@ -148,7 +148,12 @@ public final class AnalysisFindings {
         base.add(r.key());
         base.add(STATUS_LABEL.getOrDefault(r.status(), r.status())
             + (Boolean.TRUE.equals(r.duplicate()) && !"duplicate".equals(r.status()) ? " (duplicate key)" : ""));
-        for (int s = 0; s < labels.size(); s++) base.add(r.present() != null && s < r.present().size() && r.present().get(s) ? "yes" : "no");
+        for (int s = 0; s < labels.size(); s++) {
+          boolean there = r.present() != null && s < r.present().size() && Boolean.TRUE.equals(r.present().get(s));
+          // Not found among the entries read of a source larger than the scan limit: not known (P2-JOB-04).
+          boolean cutShort = c.sources() != null && s < c.sources().size() && c.sources().get(s).truncated();
+          base.add(there ? "yes" : cutShort ? "not checked" : "no");
+        }
         for (int s = 0; s < labels.size(); s++) base.add(r.dns() != null && s < r.dns().size() ? joined(r.dns().get(s)) : "");
         if (r.differences() == null || r.differences().isEmpty()) {
           List<Object> row = new ArrayList<>(base);

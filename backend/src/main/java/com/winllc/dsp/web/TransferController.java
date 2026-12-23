@@ -134,7 +134,7 @@ public class TransferController {
     String ip = request.getRemoteAddr();
     String agent = request.getHeader("User-Agent");
     JobService.Spec spec = new JobService.Spec("import", (dryRun ? "Check import into " : "Import into ") + def.name(),
-        new Job.Target("directory", def.id()), "/d/" + def.slug(), null, JobService.Pool.ANALYSIS, null);
+        new Job.Target("directory", def.id()), "/d/" + def.slug(), null, JobService.Pool.ANALYSIS, null).withoutTimeLimit();
     return JobsController.respond(jobs.runOrWait(user, spec, () -> transfer.run(user, def, parsed, f, m, dryRun, ip, agent), WAIT, true));
   }
 

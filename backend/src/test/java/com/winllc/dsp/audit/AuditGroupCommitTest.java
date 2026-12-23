@@ -200,4 +200,46 @@ class AuditGroupCommitTest {
     List<Long> seqs = written.stream().map(l -> AuditStore.parse(l).seq()).toList();
     assertThat(seqs).isSorted().startsWith(1L, 2L, 3L);
   }
+
+  /** P2-AUD-11: what the status page shows for stdout and the file comes from these. */
+  @Test
+  void theOutputQueueSaysWhatWaitsAndWhatWasDropped() throws Exception {
+    CountDownLatch taken = new CountDownLatch(1);
+    CountDownLatch blocked = new CountDownLatch(1);
+    AuditEmitter outputs = new AuditEmitter(line -> {
+      taken.countDown();
+      try {
+        blocked.await(30, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }, () -> {}, 2);
+    assertThat(outputs.dropped()).isZero();
+    assertThat(outputs.lastDropAt()).isNull();
+    outputs.submit("1");
+    assertThat(taken.await(10, TimeUnit.SECONDS)).isTrue();
+    for (int i = 2; i <= 6; i++) outputs.submit(String.valueOf(i));
+    // One line is with the blocked output, two wait, three were dropped.
+    assertThat(outputs.queued()).isEqualTo(2);
+    assertThat(outputs.dropped()).isEqualTo(3);
+    assertThat(outputs.lastDropAt()).isNotNull();
+    blocked.countDown();
+    assertThat(outputs.flush(Duration.ofSeconds(10))).isTrue();
+    assertThat(outputs.queued()).isZero();
+  }
+
+  /** P2-AUD-11: an Error from an appender ended the writing thread; every later line was then dropped. */
+  @Test
+  void anErrorFromAnOutputDoesNotStopTheLinesAfterIt() throws Exception {
+    List<String> written = new CopyOnWriteArrayList<>();
+    AuditEmitter outputs = new AuditEmitter(line -> {
+      if (line.equals("2")) throw new AssertionError("appender failed");
+      written.add(line);
+    }, () -> {}, 10);
+    for (int i = 1; i <= 4; i++) outputs.submit(String.valueOf(i));
+    // Before: the thread ended at line 2, and the flush timed out.
+    assertThat(outputs.flush(Duration.ofSeconds(5))).isTrue();
+    assertThat(written).containsExactly("1", "3", "4");
+    assertThat(outputs.dropped()).isZero();
+  }
 }

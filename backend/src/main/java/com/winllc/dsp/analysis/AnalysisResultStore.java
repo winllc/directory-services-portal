@@ -158,4 +158,46 @@ public class AnalysisResultStore {
       cache.remove(id);
     }
   }
+
+  /** Results written within this time are left alone by {@link #removeOrphans}: their analysis may have been created a moment ago on another replica. */
+  static final java.time.Duration ORPHAN_AGE = java.time.Duration.ofHours(1);
+
+  /**
+   * Removes the stored results whose analysis no longer exists (P2-JOB-07, P2-CLU-07: results
+   * stored after their analysis was deleted stayed for good, and nothing listed them). The stored
+   * results are listed first and the analyses that exist asked for after, so a result is never
+   * taken for an orphan because its analysis is newer than the list of them. Returns how many were removed.
+   */
+  public int removeOrphans(java.util.function.Supplier<java.util.Set<String>> existing) {
+    return removeOrphans(existing, ORPHAN_AGE);
+  }
+
+  int removeOrphans(java.util.function.Supplier<java.util.Set<String>> existing, java.time.Duration age) {
+    java.util.Set<String> stored = new java.util.LinkedHashSet<>();
+    if (shared != null) {
+      for (String name : shared.names("analysis-result/", age)) stored.add(name.substring("analysis-result/".length()));
+    }
+    if (Files.isDirectory(dir)) {
+      long before = System.currentTimeMillis() - age.toMillis();
+      try (java.util.stream.Stream<Path> files = Files.list(dir)) {
+        for (Path f : (Iterable<Path>) files::iterator) {
+          String name = f.getFileName().toString();
+          if (!name.endsWith(".json") || !Files.isRegularFile(f) || Files.getLastModifiedTime(f).toMillis() >= before) continue;
+          stored.add(name.substring(0, name.length() - ".json".length()));
+        }
+      } catch (IOException e) {
+        log.warn("Could not list the stored analysis results: {}", LogSafe.of(e.getMessage()));
+      }
+    }
+    stored.removeIf(id -> !SAFE_ID.matcher(id).matches() || id.startsWith("."));
+    if (stored.isEmpty()) return 0;
+    java.util.Set<String> kept = existing.get();
+    int removed = 0;
+    for (String id : stored) {
+      if (kept.contains(id)) continue;
+      delete(id);
+      removed++;
+    }
+    return removed;
+  }
 }

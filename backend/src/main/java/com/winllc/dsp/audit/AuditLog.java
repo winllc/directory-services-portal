@@ -493,6 +493,13 @@ public class AuditLog {
     files.close();
   }
 
+  /** The queue in front of stdout and {@code ENS_AUDIT_FILE} on this server: lines dropped since it started, lines waiting. */
+  public record OutputQueue(long dropped, int queued, java.time.Instant lastDropAt) {}
+
+  public OutputQueue outputQueue() {
+    return new OutputQueue(outputs.dropped(), outputs.queued(), outputs.lastDropAt());
+  }
+
   private void countDropped() {
     MeterRegistry registry = meters.getIfAvailable();
     if (registry != null) {

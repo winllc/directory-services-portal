@@ -25,15 +25,23 @@ public final class Job {
   /**
    * The API representation. {@code link} is the portal page that shows the result. {@code reads}:
    * the directory definitions the result was computed from (null: none in particular); its owner
-   * sees the result only while they can still read all of them (MET-15).
+   * sees the result only while they can still read all of them (MET-15). {@code asAdmin}: true
+   * when it was computed with administrator rights (absent otherwise); a metrics result computed
+   * that way may hold attributes only administrators can chart, and is shown only while its
+   * owner still is one (P2-JOB-05).
    */
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record View(String id, String kind, String title, String status, Target target, String link, long entries, Long expectedEntries,
       String phase, String createdAt, String startedAt, String finishedAt, String error, boolean seen,
-      List<String> reads) {
+      List<String> reads, Boolean asAdmin) {
+    public View(String id, String kind, String title, String status, Target target, String link, long entries, Long expectedEntries,
+        String phase, String createdAt, String startedAt, String finishedAt, String error, boolean seen, List<String> reads) {
+      this(id, kind, title, status, target, link, entries, expectedEntries, phase, createdAt, startedAt, finishedAt, error, seen, reads, null);
+    }
+
     public View(String id, String kind, String title, String status, Target target, String link, long entries, Long expectedEntries,
         String phase, String createdAt, String startedAt, String finishedAt, String error, boolean seen) {
-      this(id, kind, title, status, target, link, entries, expectedEntries, phase, createdAt, startedAt, finishedAt, error, seen, null);
+      this(id, kind, title, status, target, link, entries, expectedEntries, phase, createdAt, startedAt, finishedAt, error, seen, null, null);
     }
   }
 
@@ -48,6 +56,10 @@ public final class Job {
   final boolean latestOnly;
   /** See {@link View#reads()}. */
   final List<String> reads;
+  /** How long after it finished the same request gets this job's result (set before the job is listed). */
+  volatile java.time.Duration reuseFor = java.time.Duration.ZERO;
+  /** See {@link View#asAdmin()}. */
+  volatile boolean asAdmin;
   final Instant createdAt = Instant.now();
   private Status status = Status.QUEUED;
   private Instant startedAt;
@@ -109,6 +121,7 @@ public final class Job {
     j.seen = v.seen();
     j.result = result;
     j.background = background;
+    j.asAdmin = Boolean.TRUE.equals(v.asAdmin());
     j.done.complete(null);
     return j;
   }
@@ -251,6 +264,7 @@ public final class Job {
     // "{job}" in a link stands for the job's own id (pages that show one job's result).
     return new View(id, kind, title, status.name().toLowerCase(Locale.ROOT), target, link == null ? null : link.replace("{job}", id), entries, expectedEntries, phase,
         remoteCreatedAt != null ? remoteCreatedAt : createdAt.toString(),
-        startedAt == null ? null : startedAt.toString(), finishedAt == null ? null : finishedAt.toString(), error, seen, reads);
+        startedAt == null ? null : startedAt.toString(), finishedAt == null ? null : finishedAt.toString(), error, seen, reads,
+        asAdmin ? Boolean.TRUE : null);
   }
 }

@@ -85,15 +85,22 @@ public class MetricsController {
     return JobsController.respond(jobs.runOrWait(user, spec, work, wait, refresh));
   }
 
-  /** The directories of these widgets the user can read now, by id. */
+  /**
+   * The directories of these widgets the user can read now, by id. A widget may name its directory
+   * by slug, as the engine accepts ({@code EntryService.definition}): looked up by id only, such a
+   * widget gave no directory to re-check, and its result stayed readable after the user lost
+   * access to it (P2-JOB-05).
+   */
   private List<String> readableOf(SessionUser user, List<MetricWidget> widgets) {
-    Map<String, DirectoryDefinition> byId = new HashMap<>();
-    store.snapshot().definitions.forEach(d -> byId.put(d.id(), d));
+    List<DirectoryDefinition> all = store.snapshot().definitions;
     return widgets.stream()
         .map(MetricWidget::definitionId)
-        .filter(id -> id != null && byId.containsKey(id))
+        .filter(java.util.Objects::nonNull)
         .distinct()
-        .filter(id -> entries.access(user, byId.get(id)).atLeast(AccessLevel.READ))
+        .map(name -> all.stream().filter(d -> d.id().equals(name) || d.slug().equals(name)).findFirst().orElse(null))
+        .filter(d -> d != null && entries.access(user, d).atLeast(AccessLevel.READ))
+        .map(DirectoryDefinition::id)
+        .distinct()
         .sorted()
         .toList();
   }

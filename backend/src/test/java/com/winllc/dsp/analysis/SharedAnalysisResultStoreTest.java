@@ -94,4 +94,22 @@ class SharedAnalysisResultStoreTest {
     b.delete("an-1");
     assertThat(a.load("an-1")).isNull();
   }
+
+  /** P2-CLU-07: a result saved after its analysis was deleted came back as a document nothing lists or removes. */
+  @Test
+  void documentsWhoseAnalysisIsGoneAreRemovedAndTheOthersKept() throws Exception {
+    AnalysisResultStore a = replica();
+    for (String id : List.of("an-kept", "an-gone", "an-new")) {
+      a.save(id, new AnalysisResultStore.Stored("2026-12-01T00:00:00Z", "alice", null));
+    }
+    JdbcTemplate jdbc = new JdbcTemplate(ds);
+    jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES ('other/an-gone', 1, '{}')");
+    jdbc.update("UPDATE dsp_document SET updated_at = now() - interval '3 hours' WHERE name <> 'analysis-result/an-new'");
+
+    assertThat(a.removeOrphans(() -> java.util.Set.of("an-kept"))).isEqualTo(1);
+    assertThat(jdbc.queryForList("SELECT name FROM dsp_document WHERE name LIKE '%an-%' ORDER BY name", String.class))
+        .containsExactly("analysis-result/an-kept", "analysis-result/an-new", "other/an-gone");
+    assertThat(a.load("an-gone")).isNull();
+    assertThat(a.load("an-kept").ranBy()).isEqualTo("alice");
+  }
 }

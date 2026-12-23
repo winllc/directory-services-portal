@@ -177,6 +177,8 @@ public class PortalProperties {
     private int cacheSeconds = 60;
     /** Most individual findings an analysis run keeps (counts always cover every entry); they are browsed a page at a time. */
     private int maxIssues = 50_000;
+    /** The time one check of an analysis may spend matching its pattern over a whole run; past it the check is skipped on the entries that follow. */
+    private int analysisPatternSeconds = 10;
     /** How long a request waits for metrics before they carry on in the background. */
     private int waitMillis = 2_000;
     /**
@@ -192,6 +194,8 @@ public class PortalProperties {
     public void setCacheSeconds(int cacheSeconds) { this.cacheSeconds = cacheSeconds; }
     public int getMaxIssues() { return maxIssues; }
     public void setMaxIssues(int maxIssues) { this.maxIssues = maxIssues; }
+    public int getAnalysisPatternSeconds() { return analysisPatternSeconds; }
+    public void setAnalysisPatternSeconds(int analysisPatternSeconds) { this.analysisPatternSeconds = analysisPatternSeconds; }
     public int getWaitMillis() { return waitMillis; }
     public void setWaitMillis(int waitMillis) { this.waitMillis = waitMillis; }
     public int getJobMemoryMb() { return jobMemoryMb; }
@@ -209,6 +213,8 @@ public class PortalProperties {
     private int maxJobs = 500;
     /** A metrics computation that runs longer than this is stopped (it fails). */
     private int metricsTimeoutMinutes = 10;
+    /** An analysis that has run this long stops at its next checkpoint (imports are never stopped half-way). */
+    private int analysisTimeoutMinutes = 60;
 
     public int getMetricsThreads() { return metricsThreads; }
     public void setMetricsThreads(int metricsThreads) { this.metricsThreads = metricsThreads; }
@@ -222,6 +228,8 @@ public class PortalProperties {
     public void setMaxJobs(int maxJobs) { this.maxJobs = maxJobs; }
     public int getMetricsTimeoutMinutes() { return metricsTimeoutMinutes; }
     public void setMetricsTimeoutMinutes(int metricsTimeoutMinutes) { this.metricsTimeoutMinutes = metricsTimeoutMinutes; }
+    public int getAnalysisTimeoutMinutes() { return analysisTimeoutMinutes; }
+    public void setAnalysisTimeoutMinutes(int analysisTimeoutMinutes) { this.analysisTimeoutMinutes = analysisTimeoutMinutes; }
   }
 
   /**

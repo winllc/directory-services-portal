@@ -120,16 +120,23 @@ public class AdminAuditController {
     if (!format.equals("csv") && !format.equals("ndjson")) throw ApiException.badRequest("Use format=csv or format=ndjson");
     AuditSearch.Query query = query(q, category, action, outcome, severity, actor, target, ip, definitionId, from, to);
     AuditSearch.Matches m = search.matches(query, AuditSearch.MAX_EXPORT);
+    // P2-AUD-03: an export can stop short in two ways, at 100,000 events (limited) or because the
+    // search ran out of time or reached its scan limit before the oldest event (truncated). The
+    // second was delivered as if it were complete. The file is still delivered (the owner's choice),
+    // but its name, a header and the audit event of the export all say that it is partial.
+    boolean partial = m.limited() || m.truncated();
     AuditLog.Draft event = audit.event("audit.exported").target("audit-log", audit.product(), "Audit log")
-        .detail("format", format).detail("count", m.events().size()).detail("limited", m.limited());
+        .detail("format", format).detail("count", m.events().size()).detail("limited", m.limited()).detail("truncated", m.truncated());
     filterDetails(query).forEach(event::detail);
+    if (partial) event.severity("warning");
     event.success();
 
     String stamp = Instant.now().toString().substring(0, 10);
     response.setCharacterEncoding("UTF-8");
-    response.setHeader("Content-Disposition", "attachment; filename=\"audit-" + stamp + "." + format + "\"");
+    response.setHeader("Content-Disposition", "attachment; filename=\"audit-" + stamp + (partial ? "-partial" : "") + "." + format + "\"");
     response.setHeader("X-Audit-Count", String.valueOf(m.events().size()));
     if (m.limited()) response.setHeader("X-Audit-Limited", "true");
+    if (m.truncated()) response.setHeader("X-Audit-Truncated", "true");
     response.setContentType(format.equals("csv") ? "text/csv" : "application/x-ndjson");
     Writer w = response.getWriter();
     if (format.equals("ndjson")) {
@@ -188,6 +195,14 @@ public class AdminAuditController {
     AuditStore.Verification v;
     try {
       v = audit.store().verify();
+    } catch (RuntimeException e) {
+      // P2-AUD-09: a check that cannot be completed is itself something to look at, and left no
+      // trace: only an error page for whoever asked. Recorded like a broken chain (never the
+      // exception's own text, which can quote stored lines), then reported as the error it is.
+      audit.event("audit.verified").target("audit-log", audit.product(), "Audit log").detail("intact", false)
+          .detail("error", e.getClass().getSimpleName()).severity(AuditEvent.ALERT)
+          .failed("The integrity check could not be completed (" + e.getClass().getSimpleName() + ")");
+      throw e;
     } finally {
       verifying.set(false);
     }

@@ -29,10 +29,30 @@ public class DirectoryException extends RuntimeException {
   }
 
   private final Code code;
+  private final boolean unconfirmed;
 
   public DirectoryException(Code code, String message) {
+    this(code, message, false);
+  }
+
+  private DirectoryException(Code code, String message, boolean unconfirmed) {
     super(message);
     this.code = code;
+    this.unconfirmed = unconfirmed;
+  }
+
+  /**
+   * A write the directory gave no answer to, where reading the entry did not show the change
+   * either (or could not be done): the change may still have been made, or be made later.
+   * {@link Code#UNAVAILABLE} (503), told apart by {@link #unconfirmed()}.
+   */
+  public static DirectoryException unconfirmed(String message) {
+    return new DirectoryException(Code.UNAVAILABLE, message, true);
+  }
+
+  /** Whether the outcome of the write is not known ({@link #unconfirmed(String)}), rather than refused. */
+  public boolean unconfirmed() {
+    return unconfirmed;
   }
 
   public Code code() {

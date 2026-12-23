@@ -179,6 +179,39 @@ class AuditChainTest {
     assertThat(v.problem()).contains("retention has pruned nothing");
   }
 
+  /**
+   * P2-AUD-09: a forged line that passes for an event (the start, a seq, a hash) but does not end
+   * in a prevHash made the check throw (an error page, nothing recorded) instead of reporting it.
+   */
+  @Test
+  void aForgedLineWithoutAPrevHashIsReportedAsBroken() throws Exception {
+    AuditStore store = new FileAuditStore(dir);
+    for (int i = 0; i < 4; i++) store.append(event("system.started", "2026-01-0" + (i + 1) + "T00:00:00.000Z"), null);
+    Path file = dir.resolve("audit-2026-01.jsonl");
+    List<String> lines = new ArrayList<>(Files.readAllLines(file));
+    String original = lines.get(1);
+    lines.set(1, "{\"schema\":\"ens-audit/1\",\"seq\":2,\"x\":1,\"hash\":\"" + "ab".repeat(32) + "\"}");
+    Files.write(file, lines);
+
+    // Before: StringIndexOutOfBoundsException.
+    AuditStore.Verification v = new FileAuditStore(dir).verify();
+    assertThat(v.intact()).isFalse();
+    assertThat(v.brokenSeq()).isEqualTo(2);
+    assertThat(v.problem()).isEqualTo("the event does not end in a prevHash");
+
+    // Long enough, but with something else where the prevHash belongs.
+    lines.set(1, original.replace("\"prevHash\":\"", "\"prevHush\":\""));
+    Files.write(file, lines);
+    v = new FileAuditStore(dir).verify();
+    assertThat(v.intact()).isFalse();
+    assertThat(v.brokenSeq()).isEqualTo(2);
+    assertThat(v.problem()).isEqualTo("the event does not end in a prevHash");
+
+    lines.set(1, original);
+    Files.write(file, lines);
+    assertThat(new FileAuditStore(dir).verify().intact()).isTrue();
+  }
+
   @Test
   void afterPruningTheAnchorMustBeTheEventAfterTheLastPruned() throws Exception {
     AuditStore store = new FileAuditStore(dir);

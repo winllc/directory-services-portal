@@ -298,6 +298,62 @@ describe('audit log page', () => {
     expect(await screen.findByText('Exported 1 event as CSV.')).toBeInTheDocument();
   });
 
+  // P2-AUD-03 / P2-FEP-03: only X-Audit-Count was read, so a file that stopped at the search's
+  // limits, or at 100,000 events, was announced like a complete one.
+  it.each([
+    ['X-Audit-Truncated', 'The search stopped before it reached the oldest events'],
+    ['X-Audit-Limited', 'More than 2 events match'],
+  ])('says so when the exported file is not complete (%s)', async (header, explanation) => {
+    mockApi(admin, {
+      '/api/admin/audit': page([event(1)]),
+      '/api/admin/audit/export': () => new Response('seq,time\r\n1,x\r\n2,y\r\n', { status: 200, headers: { 'X-Audit-Count': '2', [header]: 'true' } }),
+    });
+    const saved: string[] = [];
+    const createObjectURL = vi.fn(() => 'blob:x');
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push(this.download);
+    });
+    try {
+      const user = userEvent.setup();
+      renderAt('/admin/audit');
+      await screen.findByText('Signed in');
+      await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+      // It stays on the page, and the saved file's name carries it too.
+      const note = await screen.findByText('The exported file is not complete');
+      expect(note.closest('[role="alert"], .alert')?.textContent ?? document.body.textContent).toContain(explanation);
+      expect(document.body.textContent).toContain('Narrow the search with a start and end time');
+      expect(screen.queryByText('Exported 2 events as CSV.')).not.toBeInTheDocument();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatch(/^audit-\d{4}-\d{2}-\d{2}-partial\.csv$/);
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it('names a complete export without "partial"', async () => {
+    mockApi(admin, {
+      '/api/admin/audit': page([event(1)]),
+      '/api/admin/audit/export': () => new Response('seq,time\r\n1,x\r\n', { status: 200, headers: { 'X-Audit-Count': '1' } }),
+    });
+    const saved: string[] = [];
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push(this.download);
+    });
+    try {
+      const user = userEvent.setup();
+      renderAt('/admin/audit');
+      await screen.findByText('Signed in');
+      await user.click(screen.getByRole('button', { name: 'Export NDJSON' }));
+      expect(await screen.findByText('Exported 1 event as NDJSON.')).toBeInTheDocument();
+      expect(screen.queryByText('The exported file is not complete')).not.toBeInTheDocument();
+      expect(saved[0]).toMatch(/^audit-\d{4}-\d{2}-\d{2}\.ndjson$/);
+    } finally {
+      click.mockRestore();
+    }
+  });
+
   it('verifies the chain and shows the result', async () => {
     mockApi(admin, {
       '/api/admin/audit': page([]),

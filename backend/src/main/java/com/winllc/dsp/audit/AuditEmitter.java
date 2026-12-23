@@ -31,6 +31,7 @@ final class AuditEmitter {
   private final AtomicLong written = new AtomicLong();
   private final AtomicLong dropped = new AtomicLong();
   private volatile long lastDropLog = System.nanoTime() - DROP_LOG_EVERY_NANOS;
+  private volatile java.time.Instant lastDropAt;
 
   AuditEmitter(Consumer<String> sink, Runnable onDrop) {
     this(sink, onDrop, CAPACITY);
@@ -50,6 +51,7 @@ final class AuditEmitter {
       return;
     }
     long n = dropped.incrementAndGet();
+    lastDropAt = java.time.Instant.now();
     try {
       onDrop.run();
     } catch (RuntimeException e) {
@@ -66,6 +68,16 @@ final class AuditEmitter {
   /** Events not written to the outputs because they were blocked. */
   long dropped() {
     return dropped.get();
+  }
+
+  /** Lines waiting to be written. */
+  int queued() {
+    return queue.size();
+  }
+
+  /** When a line was last dropped, or null. */
+  java.time.Instant lastDropAt() {
+    return lastDropAt;
   }
 
   /** Waits until the lines queued before the call are written; false when {@code timeout} passes first. */
@@ -89,8 +101,9 @@ final class AuditEmitter {
       }
       try {
         sink.accept(line);
-      } catch (RuntimeException e) {
-        log.error("Could not write an audit event to the outputs: {}", e.getMessage());
+      } catch (Throwable e) {
+        // P2-AUD-11: an Error from an appender ended this thread, and every line after it was dropped.
+        log.error("Could not write an audit event to the outputs: {}", e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage());
       } finally {
         written.incrementAndGet();
       }

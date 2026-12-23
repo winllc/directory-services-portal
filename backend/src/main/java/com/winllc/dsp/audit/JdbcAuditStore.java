@@ -392,11 +392,14 @@ public class JdbcAuditStore extends AuditStore {
     }
   }
 
+  /** Rows per query when the chain is walked oldest first (smaller in tests). */
+  int walkPage = PAGE;
+
   @Override
   public void scanOldestFirst(Visitor visitor) {
     long after = Long.MIN_VALUE;
     while (true) {
-      List<Stored> rows = jdbc.query("SELECT seq, line FROM dsp_audit_event WHERE seq > ? ORDER BY seq LIMIT ?", ROW, after, PAGE);
+      List<Stored> rows = jdbc.query("SELECT seq, line FROM dsp_audit_event WHERE seq > ? ORDER BY seq LIMIT ?", ROW, after, walkPage);
       if (rows.isEmpty()) return;
       for (Stored row : rows) {
         after = row.seq();

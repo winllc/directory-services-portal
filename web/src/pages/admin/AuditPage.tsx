@@ -25,6 +25,7 @@ import {
   useCreateAuditToken,
   useRevokeAuditToken,
   useVerifyAudit,
+  type AuditExportResult,
   type AuditFilters,
 } from '../../api/hooks';
 import {
@@ -279,6 +280,7 @@ function EventsTab() {
   const debounced = useDebounced(text, 300);
   const [open, setOpen] = useState<AuditEvent | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
+  const [partialExport, setPartialExport] = useState<AuditExportResult | null>(null);
   const actions = useAuditActions();
 
   const category = params.get('category') ?? '';
@@ -347,9 +349,17 @@ function EventsTab() {
 
   const exportAs = async (format: 'csv' | 'ndjson') => {
     setExporting(format);
+    setPartialExport(null);
     try {
-      const count = await downloadAuditExport(format, filters);
-      toast.success(`Exported ${count.toLocaleString()} event${count === 1 ? '' : 's'} as ${format.toUpperCase()}.`);
+      const done = await downloadAuditExport(format, filters);
+      const what = `${done.count.toLocaleString()} event${done.count === 1 ? '' : 's'} as ${format.toUpperCase()}`;
+      if (done.limited || done.truncated) {
+        // Stays on the page until the next export: a toast would be gone before the file is opened.
+        setPartialExport(done);
+        toast.info(`Exported ${what}, but the file is not complete: see the note on this page.`);
+      } else {
+        toast.success(`Exported ${what}.`);
+      }
     } catch (e) {
       toast.error(e);
     } finally {
@@ -437,6 +447,14 @@ function EventsTab() {
       </div>
 
       <ErrorAlert error={audit.error} />
+      {partialExport && (
+        <Alert tone="warning" title="The exported file is not complete">
+          {partialExport.truncated
+            ? `The search stopped before it reached the oldest events, so the file (named "…-partial") holds the ${partialExport.count.toLocaleString()} newest matches it found and may miss older ones. `
+            : `More than ${partialExport.count.toLocaleString()} events match, so the file (named "…-partial") holds only the newest ${partialExport.count.toLocaleString()}. `}
+          Narrow the search with a start and end time, or more filters, and export each part.
+        </Alert>
+      )}
 
       <div className="table-wrap">
         <table className="table">

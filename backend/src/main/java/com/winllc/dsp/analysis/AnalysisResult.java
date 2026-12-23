@@ -31,9 +31,13 @@ public record AnalysisResult(String type, String ranAt, long durationMs, Compare
   /**
    * {@code keys}: distinct keys over all sources; {@code inAll}: keys present in every source,
    * split into {@code identical} and {@code different}; {@code partial}: keys missing from at
-   * least one source; {@code onlyIn[i]}: keys found only in source i.
+   * least one source that was read completely; {@code onlyIn[i]}: keys found only in source i,
+   * all the others having been read completely; {@code unchecked} (null when none, P2-JOB-04):
+   * keys not found only in sources larger than the scan limit, which says nothing about whether
+   * they are there, so they are neither missing nor listed.
    */
-  public record CompareSummary(long keys, long inAll, long identical, long different, long partial, List<Long> onlyIn, long duplicates) {}
+  public record CompareSummary(long keys, long inAll, long identical, long different, long partial, List<Long> onlyIn, long duplicates,
+      Long unchecked) {}
 
   public record AttributeStats(String label, List<String> attributes, long differences) {}
 
@@ -46,6 +50,10 @@ public record AnalysisResult(String type, String ranAt, long durationMs, Compare
    * on more than one entry; {@code duplicate} is also set alongside the other statuses).
    */
   @JsonInclude(JsonInclude.Include.NON_NULL)
+  /**
+   * {@code present[i]}: whether source i has the key among the entries read. For a source larger
+   * than the scan limit ({@code sources[i].truncated}) false means "not checked", not "absent".
+   */
   public record CompareRow(String key, String status, Boolean duplicate, List<Boolean> present, List<List<String>> dns, List<Difference> differences) {}
 
   /** {@code rows}: up to the findings limit; {@code rowCount} counts all. */

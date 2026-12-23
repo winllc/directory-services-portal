@@ -7,6 +7,7 @@ import com.winllc.dsp.analysis.AnalysisResultStore;
 import com.winllc.dsp.analysis.AnalysisService;
 import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.jobs.Job;
+import com.winllc.dsp.jobs.JobContext;
 import com.winllc.dsp.jobs.JobService;
 import com.winllc.dsp.license.LicensedFeature;
 import com.winllc.dsp.license.RequiresFeature;
@@ -164,6 +165,8 @@ public class AdminAnalysisController {
       s.analyses.remove(a);
       return a;
     });
+    // P2-JOB-07: its runs went on, for minutes, and then stored a result under the deleted id.
+    jobs.cancelTarget("analysis", id);
     results.delete(id);
     event("analysis.delete", removed, null).success();
     return ResponseEntity.noContent().build();
@@ -194,12 +197,27 @@ public class AdminAnalysisController {
         "analysis:" + id, JobService.Pool.ANALYSIS, null);
     return JobsController.accepted(jobs.submit(user, spec, () -> {
       AnalysisResult r = analysis.run(user, a);
+      // A run cancelled during its last step stored its result all the same, while its job said "cancelled".
+      JobContext.current().checkCancelled();
       results.save(id, new AnalysisResultStore.Stored(a.updatedAt(), user.username(), r));
       AnalysisDefinition.LastRun last = lastRun(user, r);
-      store.update(s -> {
-        s.analyses.replaceAll(x -> x.id().equals(id) ? x.withLastRun(last) : x);
-        return null;
+      // P2-JOB-07, P2-CLU-07: an analysis deleted during its run got its result stored after the
+      // delete had removed it, under an id nothing lists, for good (up to tens of megabytes of DNs
+      // and values). Whether it still exists is checked after the result is stored, and the delete
+      // removes the definition before the result: whichever comes last removes it.
+      boolean exists = store.update(s -> {
+        boolean[] found = {false};
+        s.analyses.replaceAll(x -> {
+          if (!x.id().equals(id)) return x;
+          found[0] = true;
+          return x.withLastRun(last);
+        });
+        return found[0];
       });
+      if (!exists) {
+        results.delete(id);
+        throw new ApiException(HttpStatus.CONFLICT, "The analysis was deleted while it ran; its result was not kept");
+      }
       return r.withoutFindings();
     }));
   }
@@ -308,7 +326,8 @@ public class AdminAnalysisController {
       AnalysisResult.CompareSummary c = r.compare().summary();
       long entries = r.compare().sources().stream().mapToLong(AnalysisResult.SourceStats::entries).sum();
       return new AnalysisDefinition.LastRun(r.ranAt(), user.username(), entries, r.compare().rowCount(),
-          c.keys() + " keys: " + c.identical() + " identical, " + c.different() + " different, " + c.partial() + " missing from a source");
+          c.keys() + " keys: " + c.identical() + " identical, " + c.different() + " different, " + c.partial() + " missing from a source"
+              + (c.unchecked() == null ? "" : ", " + c.unchecked() + " not checked (a source is larger than the scan limit)"));
     }
     AnalysisResult.QualitySummary q = r.quality().summary();
     return new AnalysisDefinition.LastRun(r.ranAt(), user.username(), q.entries(), q.issues(),

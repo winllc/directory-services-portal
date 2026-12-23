@@ -61,7 +61,30 @@ public class EmbeddedDirectory implements AutoCloseable {
     this.interceptor = interceptor;
   }
 
+  /** For tests: closes every client connection without notice, as a server restart or a load balancer does. */
+  public void dropConnections() {
+    server.closeAllConnections(false);
+  }
+
   private final class Hook extends com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor {
+    @Override
+    public void processAddResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedAddResult result) {
+      var i = interceptor;
+      if (i != null) i.processAddResult(result);
+    }
+
+    @Override
+    public void processDeleteResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedDeleteResult result) {
+      var i = interceptor;
+      if (i != null) i.processDeleteResult(result);
+    }
+
+    @Override
+    public void processModifyDNResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedModifyDNResult result) {
+      var i = interceptor;
+      if (i != null) i.processModifyDNResult(result);
+    }
+
     @Override
     public void processModifyRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedModifyRequest request) throws LDAPException {
       var i = interceptor;

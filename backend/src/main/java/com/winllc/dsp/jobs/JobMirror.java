@@ -91,6 +91,22 @@ final class JobMirror {
     published.remove(id);
   }
 
+  /**
+   * Asks the replicas running an unfinished job about this target to stop it. The target is in
+   * the job's view, so the unfinished jobs (a handful) are read and compared here.
+   */
+  void requestCancelOf(String type, String targetId) {
+    for (Map<String, Object> row : jdbc.queryForList("SELECT id, view_json FROM dsp_job WHERE status IN ('QUEUED', 'RUNNING') AND NOT cancel_requested")) {
+      Job.Target target;
+      try {
+        target = mapper.readValue((String) row.get("view_json"), Job.View.class).target();
+      } catch (RuntimeException e) {
+        continue;
+      }
+      if (target != null && type.equals(target.type()) && java.util.Objects.equals(targetId, target.id())) requestCancel((String) row.get("id"));
+    }
+  }
+
   private record Row(String owner, String view, String result, boolean background, boolean present) {}
 
   private final RowMapper<Row> rows = (rs, i) -> new Row(rs.getString(1), rs.getString(2), rs.getString(3), rs.getBoolean(4), true);
@@ -164,7 +180,7 @@ final class JobMirror {
       String id = (String) row.get("id");
       Job.View v = mapper.readValue((String) row.get("view_json"), Job.View.class);
       Job.View failed = new Job.View(v.id(), v.kind(), v.title(), "failed", v.target(), v.link(), v.entries(), v.expectedEntries(), null,
-          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen(), v.reads());
+          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen(), v.reads(), v.asAdmin());
       // Conditional, so a replica that is still alive after all (its heartbeat came in meanwhile) keeps its job.
       int n = jdbc.update("UPDATE dsp_job SET status = 'FAILED', view_json = ?, finished_at = now() WHERE id = ? AND " + STALE,
           mapper.writeValueAsString(failed), id, STOPPED_AFTER.toMillis());

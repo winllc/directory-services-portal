@@ -582,12 +582,26 @@ export function useRevokeAuditToken() {
   });
 }
 
-/** Download the events matching the filters (up to 100,000) as CSV or NDJSON. The server records the export. */
-export async function downloadAuditExport(format: 'csv' | 'ndjson', filters: AuditFilters) {
+/** What an audit export held, and the two ways it can be incomplete (P2-AUD-03, P2-FEP-03). */
+export interface AuditExportResult {
+  count: number;
+  /** More than 100,000 events matched: the file holds the newest 100,000. */
+  limited: boolean;
+  /** The search stopped (its time or scan limit) before the oldest event: older matches may be missing. */
+  truncated: boolean;
+}
+
+/**
+ * Download the events matching the filters (up to 100,000) as CSV or NDJSON. The server records the
+ * export. A file that does not hold every match is named "…-partial" and reported as such.
+ */
+export async function downloadAuditExport(format: 'csv' | 'ndjson', filters: AuditFilters): Promise<AuditExportResult> {
   const res = await fetch(`/api/admin/audit/export${qs({ ...filters, format })}`, { credentials: 'same-origin' });
   if (!res.ok) throw await responseError(res, 'Export failed');
-  saveBlob(await res.blob(), `audit-${new Date().toISOString().slice(0, 10)}.${format}`);
-  return Number(res.headers.get('X-Audit-Count') ?? 0);
+  const limited = res.headers.get('X-Audit-Limited') === 'true';
+  const truncated = res.headers.get('X-Audit-Truncated') === 'true';
+  saveBlob(await res.blob(), `audit-${new Date().toISOString().slice(0, 10)}${limited || truncated ? '-partial' : ''}.${format}`);
+  return { count: Number(res.headers.get('X-Audit-Count') ?? 0), limited, truncated };
 }
 
 // ---------------------------------------------------------------------------

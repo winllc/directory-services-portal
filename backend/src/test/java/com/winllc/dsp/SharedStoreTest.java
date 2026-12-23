@@ -500,6 +500,110 @@ class SharedStoreTest extends ApiTestSupport {
     }
   }
 
+  /**
+   * P2-JOB-09: joining a job already running removed the shared copies of replaced runs while
+   * holding the service's lock: a DELETE that waits (a locked row, a slow database) held up every
+   * job request on the replica.
+   */
+  @Test
+  void joiningARunningJobRemovesNoSharedCopyUnderTheLock() throws Exception {
+    SessionUser frank = new SessionUser("frank", "uid=frank,ou=people," + B, "Frank", null, List.of(), false, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch finish = new CountDownLatch(1);
+    java.util.concurrent.ExecutorService joiner = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      JobService.Spec keyed = new JobService.Spec("metrics", "Long", new Job.Target("test", "long"), "/metrics", "long", JobService.Pool.METRICS,
+          Duration.ZERO);
+      Job running = other.submit(frank, keyed, () -> {
+        try {
+          finish.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return "done";
+      });
+      // Two unsaved analysis runs: the second, once it succeeded, replaces the first.
+      JobService.Spec draft = new JobService.Spec("analysis", "Draft", new Job.Target("analysis-draft", null), "/r/{job}", null,
+          JobService.Pool.ANALYSIS, null).latest();
+      Job first = other.submit(frank, draft, () -> Map.of("total", 1));
+      other.await(first, Duration.ofSeconds(10));
+      Job second = other.submit(frank, draft, () -> Map.of("total", 2));
+      other.await(second, Duration.ofSeconds(10));
+      long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      while (jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE id IN (?, ?) AND status = 'SUCCEEDED'", Long.class, first.id(), second.id()) < 2
+          && System.nanoTime() < deadline) {
+        Thread.sleep(20);
+      }
+      try (java.sql.Connection lock = context.getBean(javax.sql.DataSource.class).getConnection()) {
+        lock.setAutoCommit(false);
+        try (var st = lock.prepareStatement("SELECT 1 FROM dsp_job WHERE id = ? FOR UPDATE")) {
+          st.setString(1, first.id());
+          st.executeQuery().close();
+        }
+        // The same request again joins the running job; removing the replaced run's shared copy waits for the row.
+        java.util.concurrent.Future<Job> joined = joiner.submit(() -> other.submit(frank, keyed, () -> "again"));
+        String waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM dsp_job%'";
+        deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (jdbc.queryForObject(waiting, Long.class) == 0 && System.nanoTime() < deadline) Thread.sleep(20);
+        assertThat(jdbc.queryForObject(waiting, Long.class)).as("the delete is waiting").isEqualTo(1);
+
+        // Before: these waited behind it, for as long as the database took.
+        Duration quick = Duration.ofSeconds(1);
+        assertThat(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.list(frank)))
+            .extracting(Job.View::id).contains(running.id(), second.id());
+        Job next = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.submit(frank, new JobService.Spec("metrics",
+            "Next", new Job.Target("test", "next"), "/metrics", "next", JobService.Pool.METRICS, Duration.ZERO), () -> "ok"));
+        lock.commit();
+        assertThat(joined.get(10, TimeUnit.SECONDS).id()).isEqualTo(running.id());
+        other.await(next, Duration.ofSeconds(10));
+      }
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE id = ?", Long.class, first.id())).isZero();
+    } finally {
+      finish.countDown();
+      joiner.shutdownNow();
+      other.destroy();
+    }
+  }
+
+  /** P2-JOB-07: deleting what a job is about stops its runs on the other replicas too. */
+  @Test
+  void aTargetsRunsAreCancelledOnTheReplicaThatRunsThem() throws Exception {
+    SessionUser gina = new SessionUser("gina", "uid=gina,ou=people," + B, "Gina", null, List.of(), true, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      java.util.function.Supplier<Object> work = () -> {
+        try {
+          while (!release.await(20, TimeUnit.MILLISECONDS)) JobContext.current().checkCancelled();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return "done";
+      };
+      Job run = jobs.submit(gina, new JobService.Spec("analysis", "Quality", new Job.Target("analysis", "an-deleted"), "/admin/analysis/an-deleted",
+          "analysis:an-deleted", JobService.Pool.ANALYSIS, null), work);
+      Job unrelated = jobs.submit(gina, new JobService.Spec("analysis", "Other", new Job.Target("analysis", "an-other"), "/admin/analysis/an-other",
+          "analysis:an-other", JobService.Pool.ANALYSIS, null), work);
+
+      other.cancelTarget("analysis", "an-deleted");
+      // The replica running it picks the request up on its next sync.
+      invokeSync(jobs);
+      jobs.await(run, Duration.ofSeconds(5));
+      assertThat(run.status()).isEqualTo(Job.Status.CANCELLED);
+      assertThat(unrelated.status().finished()).isFalse();
+
+      // On the replica that runs it, at once.
+      jobs.cancelTarget("analysis", "an-other");
+      jobs.await(unrelated, Duration.ofSeconds(5));
+      assertThat(unrelated.status()).isEqualTo(Job.Status.CANCELLED);
+      jobs.dismiss(gina, run.id());
+      jobs.dismiss(gina, unrelated.id());
+    } finally {
+      release.countDown();
+      other.destroy();
+    }
+  }
+
   @Test
   void jobsOfAStoppedReplicaFailAndNoLongerCount() throws Exception {
     // Not "alice": the other job tests in this context use her.

@@ -64,6 +64,12 @@ public class SharedDocuments {
   }
 
   /** The current version, 0 when the document doesn't exist (a cheap check before re-reading). */
+  /** The names of the documents starting with {@code prefix} (which holds no LIKE wildcard) not written for {@code olderThan}. */
+  public List<String> names(String prefix, Duration olderThan) {
+    return jdbc.queryForList("SELECT name FROM dsp_document WHERE name LIKE ? AND updated_at < now() - ? * interval '1 millisecond'",
+        String.class, prefix + "%", olderThan.toMillis());
+  }
+
   public long version(String name) {
     List<Long> rows = jdbc.query("SELECT version FROM dsp_document WHERE name = ?", (rs, i) -> rs.getLong(1), name);
     return rows.isEmpty() ? 0 : rows.get(0);

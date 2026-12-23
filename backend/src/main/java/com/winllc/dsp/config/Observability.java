@@ -88,10 +88,20 @@ public class Observability {
    */
   @Bean
   HealthIndicator auditLogHealthIndicator(AuditLog audit) {
-    return () -> {
-      String problem = audit.unavailable();
-      return problem == null ? Health.up().build() : Health.down().withDetail("error", problem).build();
-    };
+    return () -> auditHealth(audit.unavailable(), audit.outputQueue());
+  }
+
+  /**
+   * P2-AUD-11: lines dropped because stdout or the file was blocked leave the server ready (the
+   * events are stored), but the detail says so: where that output is the way to the SIEM, the
+   * events never reach it.
+   */
+  static Health auditHealth(String problem, AuditLog.OutputQueue queue) {
+    if (problem != null) return Health.down().withDetail("error", problem).build();
+    if (queue == null || queue.dropped() == 0) return Health.up().build();
+    return Health.up().withDetail("outputDropped", queue.dropped()).withDetail("warning", queue.dropped()
+        + " audit event(s) were not written to stdout or ENS_AUDIT_FILE since this server started, because the output was blocked. They are stored")
+        .build();
   }
 
   /** {@code /actuator/prometheus} only on the management port; without one, not at all. */
