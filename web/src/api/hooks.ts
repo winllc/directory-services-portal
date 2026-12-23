@@ -250,13 +250,39 @@ const optionLabelsQuery = (source: OptionsSource, definitionId: string, fieldId:
   staleTime: 60_000,
 });
 
-export const useOptionLabels = (definitionId: string, fieldId: string, values: string[], enabled: boolean) => {
-  const source = useContext(OptionsSourceContext);
-  return useQuery({ ...optionLabelsQuery(source, definitionId, fieldId, values), enabled: enabled && values.length > 0 });
+/** Values per label request (keeps the query string short; the server refuses more than 200). */
+const LABELS_PER_REQUEST = 50;
+
+const inRequests = (values: string[]) => {
+  const out: string[][] = [];
+  for (let i = 0; i < values.length; i += LABELS_PER_REQUEST) out.push(values.slice(i, i + LABELS_PER_REQUEST));
+  return out;
 };
 
-/** Values per label request in useFieldLabels (keeps the query string short). */
-const LABELS_PER_REQUEST = 50;
+/**
+ * Labels of one field's stored values (entry details, the edit form), asked for 50 values at a
+ * time (P2-FEC-08). One request for all of them was refused by the server above 200 values, so a
+ * large group showed its members' raw values. The requests made so far are remembered: a value
+ * added in the edit form asks for that value's label only and a removed one for nothing, where
+ * each change used to ask for every label again.
+ */
+export const useOptionLabels = (definitionId: string, fieldId: string, values: string[], enabled: boolean) => {
+  const source = useContext(OptionsSourceContext);
+  const field = `${source}|${definitionId}|${fieldId}`;
+  const asked = useRef<{ field: string; requests: string[][] }>({ field, requests: [] });
+  if (asked.current.field !== field) asked.current = { field, requests: [] };
+  const wanted = new Set(enabled ? values : []);
+  if (wanted.size) {
+    const known = new Set(asked.current.requests.flat());
+    const fresh = [...wanted].filter((v) => !known.has(v)).sort();
+    if (fresh.length) asked.current.requests = [...asked.current.requests, ...inRequests(fresh)];
+  }
+  return useQueries({
+    // Only the requests that hold a value still shown.
+    queries: asked.current.requests.filter((r) => r.some((v) => wanted.has(v))).map((r) => optionLabelsQuery(source, definitionId, fieldId, r)),
+    combine: (results) => ({ data: results.some((r) => r.data) ? { options: results.flatMap((r) => r.data?.options ?? []) } : undefined }),
+  });
+};
 
 /**
  * Labels of several directory-search drop-down fields' values at once, e.g. a list page's columns:
@@ -264,12 +290,7 @@ const LABELS_PER_REQUEST = 50;
  * Returns the labels found per field id (undefined while loading).
  */
 export function useFieldLabels(definitionId: string, wanted: { fieldId: string; values: string[] }[]): Record<string, OptionItem[] | undefined> {
-  const chunks = wanted.flatMap(({ fieldId, values }) => {
-    const distinct = [...new Set(values)].sort();
-    const out: { fieldId: string; values: string[] }[] = [];
-    for (let i = 0; i < distinct.length; i += LABELS_PER_REQUEST) out.push({ fieldId, values: distinct.slice(i, i + LABELS_PER_REQUEST) });
-    return out;
-  });
+  const chunks = wanted.flatMap(({ fieldId, values }) => inRequests([...new Set(values)].sort()).map((part) => ({ fieldId, values: part })));
   const results = useQueries({
     queries: chunks.map((c) => ({ ...optionLabelsQuery('directory', definitionId, c.fieldId, c.values), enabled: !!definitionId })),
   });
