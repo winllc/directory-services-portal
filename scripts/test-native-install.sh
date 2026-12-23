@@ -39,7 +39,7 @@ work="$(mktemp -d)"
 # The license directory may be there without a portal (the API was run by hand): it is kept, and
 # gets its owner and mode back. The system user dsp, which the installer creates, is left.
 license_dir_was=""; [ -e "$LICENSE_DIR" ] && license_dir_was="$(stat -c '%u:%g %a' "$LICENSE_DIR")"
-erase() { rm -rf "$PREFIX" "$ETC" "$DATA" "$BACKUPS" "$UNIT" "$CONF"; }
+erase() { rm -rf "$PREFIX" "$ETC" "$DATA" "$BACKUPS" "$UNIT" "$CONF"; }  # rm of a link removes the link
 cleanup() {
   erase
   if [ -z "$license_dir_was" ]; then
@@ -200,7 +200,59 @@ installed_as_previous_version
 set_env MAX_BODY_SIZE lots
 run --start
 check "the exit status is not 0" test "$rc" != 0
-check "the API, stopped for the backup, is started again" first_and_last_call "stop directory-services-portal" "start directory-services-portal"
+check "the API is never stopped" not called "stop directory-services-portal"
+check "the installed jar is not replaced" test "$(cat "$JAR")" = "the version before"
+check "no backup is taken" not test -e "$BACKUPS"
+
+echo "K. A portal.env with Windows line ends, and a setting written as the API also reads it"
+erase; run
+sed -i 's/$/\r/' "$ETC/portal.env"
+printf 'ENS_CSP_REPORT_ONLY=TRUE\r\nMAX_BODY_SIZE=20m\r\n' >> "$ETC/portal.env"
+run
+check "exit 0" test "$rc" = 0
+check "MAX_BODY_SIZE=20m is read without the carriage return" site_has "client_max_body_size 20m;"
+check "ENS_CSP_REPORT_ONLY=TRUE is read as true" site_has 'add_header Content-Security-Policy-Report-Only "'
+check "nginx accepts the site" nginx -t
+
+echo "L. A site changed by hand is kept past the next two runs"
+erase; run
+echo "# changed by hand" >> "$CONF"
+cp "$CONF" "$work/run/site.edited"
+run
+set_env MAX_BODY_SIZE 20m
+run
+edited_copy() { find "$ETC" -maxdepth 1 -name 'nginx-site.edited-*' | head -n 1; }
+check "a dated copy of it exists" test -n "$(edited_copy)"
+check "it is the site as it was changed by hand" cmp -s "$(edited_copy)" "$work/run/site.edited"
+check "it is readable by root only" mode_is 600 "$(edited_copy)"
+check "the copy from the run before is something else by now" not cmp -s "$ETC/nginx-site.previous" "$work/run/site.edited"
+check "a site this installer wrote gets no dated copy" test "$(find "$ETC" -maxdepth 1 -name 'nginx-site.edited-*' | wc -l)" = 1
+
+echo "M. The address the site listens on changes"
+erase; run
+set_env NGINX_LISTEN 8080
+run
+check "exit 0" test "$rc" = 0
+check "nginx is restarted" called "restart nginx"
+check "nginx is not just reloaded (a reload keeps the old address)" not called "reload nginx"
+set_env MAX_BODY_SIZE 20m
+run
+check "another setting changes: a reload is enough" called "reload nginx"
+check "and nginx is not restarted" not called "restart nginx"
+
+echo "N. An upgrade with --start, where the data directory is a link and the audit trail is elsewhere"
+installed_as_previous_version
+mv "$DATA" "$work/data-volume"; ln -s "$work/data-volume" "$DATA"
+echo "a result" > "$work/data-volume/result.json"
+mkdir -p "$work/audit-volume"; echo "an event" > "$work/audit-volume/2026-12.jsonl"
+set_env AUDIT_DIR "$work/audit-volume"
+run --start
+check "exit 0" test "$rc" = 0
+check "the archive holds what the link points to" archive_holds "${work#/}/data-volume/result.json"
+check "the archive holds the link" archive_holds "var/lib/directory-services-portal"
+check "the archive holds the audit trail (AUDIT_DIR)" archive_holds "${work#/}/audit-volume/2026-12.jsonl"
+check "the output names what was archived" grep -q "Archived to .*$work/data-volume" "$work/run/install.log"
+rm -f "$DATA"
 
 echo
 echo "$passed checks passed, $failed failed."

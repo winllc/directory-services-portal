@@ -439,6 +439,17 @@ jobs:
           [ "$(helm template dsp "$CHART" -f "$d" --set networkPolicy.enabled=true | grep -c 'kind: NetworkPolicy')" -ge 1 ]
           helm template dsp "$CHART" -f "$d" --set api.podAnnotations.anything=1 --set api.nodeSelector.zone=a \
             --set global.other.chart=1 > /dev/null
+          # As a dependency of another chart: Helm passes the condition's key down with the
+          # values, and the schema must take it (it refused "enabled").
+          parent="$RUNNER_TEMP/parent-chart"
+          mkdir -p "$parent/charts"
+          cp -r "$CHART" "$parent/charts/directory-services-portal"
+          printf '%s\n' 'apiVersion: v2' 'name: parent' 'version: 0.1.0' 'dependencies:' \
+            '  - name: directory-services-portal' '    version: "*"' \
+            '    condition: directory-services-portal.enabled' > "$parent/Chart.yaml"
+          { echo "directory-services-portal:"; echo "  enabled: true"; sed 's/^/  /' "$d"; } > "$parent/values.yaml"
+          [ "$(helm template dsp "$parent" | grep -c '^kind: Deployment')" -ge 2 ]
+          [ "$(helm template dsp "$parent" --set directory-services-portal.enabled=false | grep -c '^kind:')" = 0 ]
 
       - name: Check that the restart annotations describe the stored secrets
         # A generated secret is drawn once per render: the annotation that restarts the web
@@ -805,6 +816,11 @@ jobs:
             type=sha
             type=ref,event=branch
             type=raw,value=latest,enable={{is_default_branch}}
+          # The version label is the build's version, not the tag this action would derive it
+          # from (on a release that is now "sha-<commit>"). These labels are passed to the
+          # build and take precedence over the Dockerfile's.
+          labels: |
+            org.opencontainers.image.version=${{ steps.bundle.outputs.version }}
 
       - name: Work out the web tags
         id: web-meta
@@ -816,6 +832,8 @@ jobs:
             type=sha
             type=ref,event=branch
             type=raw,value=latest,enable={{is_default_branch}}
+          labels: |
+            org.opencontainers.image.version=${{ steps.bundle.outputs.version }}
 
       - name: Build the API image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
@@ -843,6 +861,17 @@ jobs:
             PACKAGES_REFRESH=${{ github.run_id }}-${{ github.run_attempt }}
           cache-from: type=gha,scope=web
           cache-to: type=gha,mode=max,scope=web
+
+      - name: Check the images' version label
+        # What "docker inspect" and a registry show as the image's version is this build's
+        # version (a release: the tag's), whatever tags the image is pushed under.
+        env:
+          VERSION: ${{ steps.bundle.outputs.version }}
+        run: |
+          for image in dsp-api:ci dsp-web:ci; do
+            label="$(docker inspect -f '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$image")"
+            [ "$label" = "$VERSION" ] || { echo "::error::$image is labelled version '$label'; this build is $VERSION"; exit 1; }
+          done
 
       # The collector and the heap are decided by the image, not by what the JVM makes of the
       # container (P2-INF-04): under the packaged 1536m limit it would pick the serial collector.
@@ -1077,12 +1106,14 @@ jobs:
           web="$(push dsp-web:ci "$base-web:candidate-1")"
           echo "built: api $api, web $web"
           export IMAGE_BASE="$base" VERSION=9.8.7 CANDIDATE=candidate-1 API_DIGEST="$api" WEB_DIGEST="$web"
+          # The refusals below are provoked on purpose: printed, not annotated on the run.
+          export REHEARSAL=1
 
           scripts/release-images.sh publish
-          for ref in "$base-api:9.8.7" "$base-api:9.8"; do
+          for ref in "$base-api:9.8.7" "$base-api:9.8" "$base-api:latest"; do
             [ "$(digest "$ref")" = "$api" ] || { echo "$ref is not the build"; exit 1; }
           done
-          for ref in "$base-web:9.8.7" "$base-web:9.8"; do
+          for ref in "$base-web:9.8.7" "$base-web:9.8" "$base-web:latest"; do
             [ "$(digest "$ref")" = "$web" ] || { echo "$ref is not the build"; exit 1; }
           done
 
@@ -1106,7 +1137,9 @@ jobs:
 
           # A pre-release gets its own tag only.
           VERSION=9.9.0-rc1 scripts/release-images.sh publish
+          [ "$(digest "$base-api:9.9.0-rc1")" = "$api" ] || { echo "the pre-release was not tagged"; exit 1; }
           if digest "$base-api:9.9" > /dev/null 2>&1; then echo "a pre-release moved the 9.9 tag"; exit 1; fi
+          [ "$(digest "$base-api:latest")" = "$api2" ] || { echo "a pre-release moved the latest tag"; exit 1; }
           docker rm -f release-rehearsal > /dev/null
           echo "Release tagging rehearsed"
 

@@ -177,6 +177,12 @@ verbose "Downloading to: $TMP_DOWNLOAD_DIR/$distributionUrlName"
 
 # select .zip or .tar.gz
 if ! command -v unzip >/dev/null; then
+  # A change of this repository's (keep it when the wrapper is upgraded): the checksum in
+  # maven-wrapper.properties is the .zip's, so the .tar.gz taken here would be refused as
+  # "might be compromised", which it is not.
+  if [ -n "${distributionSha256Sum-}" ]; then
+    die "unzip is needed to unpack Maven on its first download (the wrapper verifies the .zip): install unzip, or build with a Maven 3.9 or later of your own (mvn)."
+  fi
   distributionUrl="${distributionUrl%.zip}.tar.gz"
   distributionUrlName="${distributionUrl##*/}"
 fi

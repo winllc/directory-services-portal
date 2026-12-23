@@ -101,11 +101,19 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   settings in `portal.env`: `NGINX_LISTEN`, `PUBLIC_HOST`, `WEB_TRUSTED_PROXIES`, `MAX_BODY_SIZE`
   (the largest upload nginx passes on; raise it together with `IMPORT_MAX_BYTES`),
   `ENS_CSP_REPORT_ONLY`, `WEB_SIGN_IN_LIMIT_PER_MINUTE` and `WEB_SSO_LIMIT_PER_MINUTE` (0 = no
-  limit in nginx). Change one, then run `install.sh` again. A change made in the installed site
-  file itself does not survive the next run: the site that was installed is kept as
-  `/etc/directory-services-portal/nginx-site.previous` to compare with. For anything the settings
-  do not cover (TLS in nginx, another location), use a site of your own that includes or copies
-  the packaged one.
+  limit in nginx). Change one, then run `install.sh` again. The settings are read as the API
+  reads them (`ENS_CSP_REPORT_ONLY=TRUE` is true; a file with Windows line ends is fine) and are
+  checked **before anything is changed**: a value the installer refuses ends the run with the
+  installed version untouched and running. A change made in the installed site file itself does
+  not survive the next run. The site that was installed is kept as
+  `/etc/directory-services-portal/nginx-site.previous`, which every run that changes the site
+  overwrites; a site the installer did not write as it stood (changed by hand, or from a release
+  before 0.0.16) is also kept as `nginx-site.edited-<time>`, which later runs leave alone. For
+  anything the settings do not cover (TLS in nginx, another location), use a site of your own
+  that includes or copies the packaged one.
+- When `NGINX_LISTEN` changes, `install.sh` restarts nginx; for any other change it reloads it.
+  A reload cannot move a listening address: nginx fails to bind the new one while the old is
+  open, goes on with the old configuration and still reports success.
 - If nginx refuses its configuration with the new site, `install.sh` puts the site that was
   installed back (or installs none), does not reload nginx, keeps the refused site as
   `/etc/directory-services-portal/nginx-site.rejected`, prints what nginx reported and ends with
@@ -119,7 +127,11 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
     `/etc/directory-services-portal` to
     `/var/backups/directory-services-portal/before-<version>-<time>.tar.gz` (root only), installs
     and starts the new version. `--no-backup` skips the archive. If the archive cannot be written,
-    nothing is changed and the API is started again.
+    nothing is changed and the API is started again. The archive also takes the directories
+    `portal.env` moves things to (`DATA_DIR`, `AUDIT_DIR`, `ENS_LICENSE_STATE_DIR`, the directory
+    of `ENS_LICENSE_FILE`), and where one of these directories is a link to another volume, what
+    the link points to; the run prints the list. A link further down inside them is stored as a
+    link: back such a volume up yourself.
   - Without `--start`, nothing is stopped or restarted: take the backup yourself with the API
     stopped (the installer prints the commands), then `systemctl restart directory-services-portal`.
   - With `DSP_DATABASE_URL` the shared database is not in the archive: back it up with `pg_dump`

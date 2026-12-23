@@ -14,9 +14,12 @@
 #                                  to it; both readable by this user only. --stop stops the API for
 #                                  the copy and starts it again: one moment's state, where a copy
 #                                  of a portal in use fails when a file changes while it is read
-#   ./portal.sh restore <file>     replace the portal data with a backup (stops the API meanwhile);
-#                                  asks whether to restore the license volume too when its archive
-#                                  is next to the file
+#   ./portal.sh restore [--with-license] <file>
+#                                  replace the portal data with a backup (stops the API meanwhile).
+#                                  The license volume is replaced too, from the archive next to
+#                                  the file, with --with-license, or after a yes to a second
+#                                  question that is asked on a terminal only: an answer from a
+#                                  pipe (yes | ./portal.sh restore ...) never replaces it
 #   ./portal.sh license [--if-missing] <file>
 #                                  install an ENS license file: sets ENS_LICENSE in .env, which the
 #                                  API installs as it starts (and, without the shared database,
@@ -150,27 +153,48 @@ case "$cmd" in
     fi
     ;;
   restore)
-    file="${1:-}"; [ -f "$file" ] || die "Usage: ./portal.sh restore <backup.tar.gz>"
+    with_license=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --with-license) with_license=1 ;;
+        -*) die "Unknown option: $1 (./portal.sh restore [--with-license] <backup.tar.gz>)" ;;
+        *) break ;;
+      esac
+      shift
+    done
+    file="${1:-}"; [ -f "$file" ] || die "Usage: ./portal.sh restore [--with-license] <backup.tar.gz>"
     # Checked before anything is stopped or deleted.
     if ! gzip -t "$file" 2>/dev/null || ! tar -tzf "$file" >/dev/null; then
       die "$file is not a complete backup (gzip-compressed tar); nothing was changed"
     fi
+    license_file="$(license_archive_of "$file")"; restore_license=""
+    if [ -n "$with_license" ] && [ ! -f "$license_file" ]; then
+      die "--with-license: $license_file is not there; nothing was changed"
+    fi
     read -r -p "Replace ALL portal data with $file? [y/N] " answer
     [ "$answer" = y ] || [ "$answer" = Y ] || exit 1
-    # The license volume's archive, when it is next to the file: asked for separately, and
-    # checked like the first before anything is stopped. No answer means no.
-    license_file="$(license_archive_of "$file")"; restore_license=""
-    if [ -f "$license_file" ]; then
+    # The license volume's archive, when it is next to the file, is restored only when asked for:
+    # with --with-license, or by a yes to a second question. That question is asked on a terminal
+    # only, so that a script which answers the first one from a pipe (yes | ./portal.sh restore)
+    # replaces the data and nothing else, as it did before the license archive existed.
+    if [ -n "$with_license" ]; then
+      restore_license=1
+    elif [ -f "$license_file" ]; then
       echo "$license_file holds the license volume (this installation's id and the installed license)."
       echo "Restore it on a new host, where the license must find the id it was issued for; going back"
       echo "after an upgrade does not need it."
-      answer=""
-      read -r -p "Replace the license volume with it too? [y/N] " answer || true
-      if [ "$answer" = y ] || [ "$answer" = Y ]; then
-        if ! gzip -t "$license_file" 2>/dev/null || ! tar -tzf "$license_file" >/dev/null; then
-          die "$license_file is not a complete archive (gzip-compressed tar); nothing was changed"
-        fi
-        restore_license=1
+      if [ -t 0 ]; then
+        answer=""
+        read -r -p "Replace the license volume with it too? [y/N] " answer || true
+        if [ "$answer" = y ] || [ "$answer" = Y ]; then restore_license=1; fi
+      else
+        echo "It is left alone here: run ./portal.sh restore --with-license $file to replace it too."
+      fi
+    fi
+    # Checked like the first archive, before anything is stopped.
+    if [ -n "$restore_license" ]; then
+      if ! gzip -t "$license_file" 2>/dev/null || ! tar -tzf "$license_file" >/dev/null; then
+        die "$license_file is not a complete archive (gzip-compressed tar); nothing was changed"
       fi
     fi
     dc stop api
@@ -252,5 +276,5 @@ case "$cmd" in
     fi
     ;;
   version) echo "$VERSION" ;;
-  *) sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//' ;;
+  *) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0" ;;   # the comment at the top of this file
 esac

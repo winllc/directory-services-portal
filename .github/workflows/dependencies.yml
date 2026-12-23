@@ -96,9 +96,13 @@ jobs:
           # npm audit exits 1 when it finds anything; the report is what this step is for. An
           # audit that could not run at all (no JSON) does fail.
           npm audit --json > "$RUNNER_TEMP/audit.json" || true
-          python3 - "$RUNNER_TEMP/audit.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          # The packages that ship are the job above: what it would also report is left out
+          # here, so that nothing in this list is called "not shipped" that is.
+          npm audit --omit=dev --json > "$RUNNER_TEMP/audit-shipped.json" || true
+          python3 - "$RUNNER_TEMP/audit.json" "$RUNNER_TEMP/audit-shipped.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
           import json, sys
-          found = json.load(open(sys.argv[1]))["vulnerabilities"]
+          shipped = json.load(open(sys.argv[2]))["vulnerabilities"]
+          found = {k: v for k, v in json.load(open(sys.argv[1]))["vulnerabilities"].items() if k not in shipped}
           rank = {"critical": 0, "high": 1, "moderate": 2, "low": 3, "info": 4}
           rows = sorted(found.values(), key=lambda v: (rank.get(v["severity"], 9), v["name"]))
           print("### Advisories against development packages\n")

@@ -20,16 +20,28 @@ mkdir -p "$work/bin"
 cat > "$work/bin/docker" <<'STANDIN'
 #!/usr/bin/env bash
 # A stand-in for docker: $FAKE/data and $FAKE/license are the volumes, $FAKE/api.running says
-# the API runs, $FAKE/calls lists the compose calls that change something.
+# the API runs, $FAKE/api.image names the image its container was created from, $FAKE/images
+# lists the images on the host, $FAKE/calls lists the calls that change something.
 set -u
 case "${1:-}" in
   --version) echo "Docker version 27.0.0, a stand-in"; exit 0 ;;
   info) [ "${2:-}" = --format ] && echo json-file; exit 0 ;;
   version) echo 27.0.0; exit 0 ;;
-  ps) [ -e "$FAKE/api.running" ] && echo 0123456789ab; exit 0 ;;
-  inspect) echo healthy; exit 0 ;;
+  ps)
+    case " $* " in
+      *" -a "*) [ -e "$FAKE/api.image" ] && echo 0123456789ab ;;   # the container, running or not
+      *) [ -e "$FAKE/api.running" ] && echo 0123456789ab ;;
+    esac
+    exit 0 ;;
+  inspect)
+    case "$*" in *Config.Image*) cat "$FAKE/api.image" ;; *) echo healthy ;; esac
+    exit 0 ;;
   volume) exit 0 ;;
-  image) exit 1 ;;
+  image) grep -qxF -- "${3:-}" "$FAKE/images" 2>/dev/null; exit $? ;;   # image inspect <name>
+  pull)
+    echo "pull $2" >> "$FAKE/calls"
+    [ ! -e "$FAKE/pull-fails" ] || { echo "stand-in: the registry does not answer" >&2; exit 1; }
+    echo "$2" >> "$FAKE/images"; exit 0 ;;
   compose) shift ;;
   *) echo "stand-in docker: unexpected $*" >&2; exit 64 ;;
 esac
@@ -41,7 +53,10 @@ case "${1:-}" in
   stop) echo "stop $2" >> "$FAKE/calls"; rm -f "$FAKE/api.running" ;;
   up)
     shift; echo "up $*" >> "$FAKE/calls"
-    [ ! -e "$FAKE/up-fails" ] || exit 1
+    # The start of the whole portal fails before anything is replaced; "up -d api" still works.
+    case " $* " in *" --remove-orphans "*) [ ! -e "$FAKE/up-fails" ] || exit 1 ;; esac
+    sed -n 's/^API_IMAGE=//p' .env | tail -n 1 > "$FAKE/api.image"
+    [ ! -e "$FAKE/up-fails-late" ] || exit 1            # the new container exists, and fails
     touch "$FAKE/api.running" ;;
   run)
     shift
@@ -82,6 +97,8 @@ fresh() {  # a running portal with something in both volumes, and nothing left f
   echo '{"event":1}' > "$FAKE/data/audit/audit.jsonl"
   echo "id-1" > "$FAKE/license/installation-id"
   touch "$FAKE/api.running"; : > "$FAKE/calls"
+  echo "example/api:1" > "$FAKE/api.image"
+  printf '%s\n' "$NEW_API" "$NEW_WEB" > "$FAKE/images"   # the package's images are on the host
   printf 'CONTAINER_ENGINE=docker\nAPI_IMAGE=example/api:1\nWEB_IMAGE=example/web:1\nWEB_PORT=8080\n' > "$PKG/.env"
 }
 portal() { (cd "$PKG" && ./portal.sh "$@") > "$work/out.log" 2>&1; rc=$?; }
@@ -94,6 +111,9 @@ no_part_files() { [ -z "$(find "$work" "$PKG" -name '*.part' 2>/dev/null)" ]; }
 env_has() { grep -qx "$1" "$PKG/.env"; }
 upgrade_archive() { find "$PKG/backups" -name 'pre-upgrade-*.tar.gz' ! -name '*.license.tar.gz' 2>/dev/null | head -n 1; }
 B="$work/out.tar.gz"; L="$work/out.license.tar.gz"
+NEW_API="$(sed -n 's/^API_IMAGE="\(.*\)"$/\1/p' "$PKG/upgrade.sh")"
+NEW_WEB="$(sed -n 's/^WEB_IMAGE="\(.*\)"$/\1/p' "$PKG/upgrade.sh")"
+[ -n "$NEW_API" ] && [ -n "$NEW_WEB" ] || { echo "upgrade.sh names no images: is $1 a built package?" >&2; exit 2; }
 
 echo "1. backup of an idle portal"
 fresh; portal backup "$B"
@@ -139,9 +159,17 @@ check "exit 0" test "$rc" = 0
 check "the data is restored" grep -q '"event":1' "$FAKE/data/audit/audit.jsonl"
 check "the license volume is left alone without a second yes" grep -qx "id-2" "$FAKE/license/installation-id"
 echo '{"event":2}' > "$FAKE/data/audit/audit.jsonl"
-(cd "$PKG" && printf 'y\ny\n' | ./portal.sh restore "$B") > "$work/out.log" 2>&1; rc=$?
-check "with a second yes the license volume is restored too" eval '[ "$rc" = 0 ] && grep -qx "id-1" "$FAKE/license/installation-id" && grep -q "\"event\":1" "$FAKE/data/audit/audit.jsonl"'
+(cd "$PKG" && yes | ./portal.sh restore "$B") > "$work/out.log" 2>&1; rc=$?
+check "a yes to everything from a pipe restores the data" eval '[ "$rc" = 0 ] && grep -q "\"event\":1" "$FAKE/data/audit/audit.jsonl"'
+check "and still leaves the license volume alone" grep -qx "id-2" "$FAKE/license/installation-id"
+check "the output names --with-license" grep -q -- "--with-license" "$work/out.log"
+echo '{"event":2}' > "$FAKE/data/audit/audit.jsonl"
+(cd "$PKG" && echo y | ./portal.sh restore --with-license "$B") > "$work/out.log" 2>&1; rc=$?
+check "with --with-license the license volume is restored too" eval '[ "$rc" = 0 ] && grep -qx "id-1" "$FAKE/license/installation-id" && grep -q "\"event\":1" "$FAKE/data/audit/audit.jsonl"'
 check "the API runs again" api_runs
+echo "id-2" > "$FAKE/license/installation-id"; rm -f "$L"; : > "$FAKE/calls"
+(cd "$PKG" && echo y | ./portal.sh restore --with-license "$B") > "$work/out.log" 2>&1; rc=$?
+check "--with-license without the license archive: refused, and nothing is stopped" eval '[ "$rc" != 0 ] && calls_are "" && api_runs'
 
 echo "8. upgrade of a portal in use"
 fresh; touch "$FAKE/in-use"; upgrade
@@ -165,6 +193,38 @@ check ".env names the new images" not env_has "API_IMAGE=example/api:1"
 echo "11. upgrade --no-backup"
 fresh; upgrade --no-backup
 check "exit 0, and the API is not stopped for a copy" eval '[ "$rc" = 0 ] && calls_are "up -d --remove-orphans;" && [ ! -e "$PKG/backups" ]'
+
+echo "12. upgrade, the new images are not on the host and the registry does not answer"
+fresh; : > "$FAKE/images"; touch "$FAKE/pull-fails"; upgrade
+check "the exit status is not 0" test "$rc" != 0
+check "the API is never stopped" eval 'api_runs && calls_are "pull $NEW_API;"'
+check ".env is as it was" env_has "API_IMAGE=example/api:1"
+check "no backup is taken" not test -e "$PKG/backups"
+
+echo "13. upgrade, the new images are fetched"
+fresh; : > "$FAKE/images"; upgrade
+check "exit 0" test "$rc" = 0
+check "both are fetched before the API is stopped" calls_are "pull $NEW_API;pull $NEW_WEB;stop api;up -d --remove-orphans;"
+
+echo "14. upgrade, and starting fails before the new API is created"
+fresh; touch "$FAKE/up-fails"; upgrade
+check "the exit status is not 0" test "$rc" != 0
+check ".env is as it was" env_has "API_IMAGE=example/api:1"
+check "the version that was running is started again" eval 'api_runs && calls_are "stop api;up -d --remove-orphans;up -d api;"'
+
+echo "15. upgrade, and the new API is created but does not come up"
+fresh; touch "$FAKE/up-fails-late"; upgrade
+check "the exit status is not 0" test "$rc" != 0
+check "the version that ran is not started over data the new one may have changed" calls_are "stop api;up -d --remove-orphans;"
+check ".env names the new images" env_has "API_IMAGE=$NEW_API"
+check "the output names the backup and the .env from before" eval 'grep -q "portal.sh restore backups/pre-upgrade-" "$work/out.log" && grep -q "\.env\.bak-" "$work/out.log"'
+
+echo "16. the whole of the help is printed"
+fresh; portal help
+check "portal.sh: down to its last line" grep -q "portal.sh version" "$work/out.log"
+upgrade --help
+check "upgrade.sh: down to its last line" grep -q "Published ports and addresses are kept" "$work/out.log"
+check "upgrade.sh --help changes nothing" calls_are ""
 
 echo
 echo "$passed checks passed, $failed failed."

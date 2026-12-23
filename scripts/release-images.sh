@@ -15,6 +15,8 @@
 #   CANDIDATE        the tag the image job pushed, e.g. candidate-1.4.2-123456-1
 #   API_DIGEST, WEB_DIGEST   sha256:... of what the image job pushed
 #   ALLOW_REPLACE    optional: this exact version may be replaced (a deliberate re-release)
+#   REHEARSAL        optional: refusals are printed as plain lines, not as annotations on the
+#                    workflow run (the pull request rehearsal provokes them on purpose)
 #
 # A released version is never replaced by accident: when $IMAGE_BASE-<part>:$VERSION exists and
 # is another build, the script stops, unless ALLOW_REPLACE names this version. The same build
@@ -26,7 +28,8 @@ case "$mode" in check | publish) ;; *) echo "usage: release-images.sh check|publ
 : "${IMAGE_BASE:?}" "${VERSION:?}" "${CANDIDATE:?}" "${API_DIGEST:?}" "${WEB_DIGEST:?}"
 ALLOW_REPLACE="${ALLOW_REPLACE:-}"
 
-error() { echo "::error::$*" >&2; }
+error() { if [ -n "${REHEARSAL:-}" ]; then echo "Refused: $*" >&2; else echo "::error::$*" >&2; fi; }
+warning() { if [ -n "${REHEARSAL:-}" ]; then echo "Warning: $*"; else echo "::warning::$*"; fi; }
 
 # Sets DIGEST to the digest a reference has in the registry. Returns 1 (DIGEST empty) when the
 # registry says the reference does not exist, and stops the script on any other failure: a
@@ -34,13 +37,18 @@ error() { echo "::error::$*" >&2; }
 # stop would only end the subshell.
 DIGEST=""
 lookup() {
-  local ref="$1" out
+  local ref="$1" out err
   DIGEST=""
-  if out="$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>&1)"; then
+  # The answer is what the command prints; what it writes to its error output (a warning next
+  # to a good answer, or the reason it failed) is kept apart.
+  err="$(mktemp)"
+  if out="$(docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}' 2>"$err")"; then
+    rm -f "$err"
     [[ "$out" =~ ^sha256:[0-9a-f]{64}$ ]] || { error "Unexpected answer about $ref: $out"; exit 1; }
     DIGEST="$out"
     return 0
   fi
+  out="$out$(cat "$err")"; rm -f "$err"
   if grep -qiE 'not found|manifest unknown|name unknown' <<<"$out"; then return 1; fi
   echo "$out" >&2
   error "Could not ask the registry about $ref"
@@ -52,9 +60,11 @@ for d in "$API_DIGEST" "$WEB_DIGEST"; do
 done
 [[ "$VERSION" =~ ^[0-9A-Za-z][0-9A-Za-z._-]*$ ]] || { error "Not a version that can be an image tag: '$VERSION'"; exit 1; }
 
-# The tags of a release: the version, and <major>.<minor> for a release that is not a pre-release.
+# The tags of a release: the version and, for a release that is not a pre-release,
+# <major>.<minor> and "latest". (A build of the main branch also writes "latest", until the
+# release that follows it moves the tag to the released, signed image: as before this script.)
 tags=("$VERSION")
-if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then tags+=("${BASH_REMATCH[1]}"); fi
+if [[ "$VERSION" =~ ^([0-9]+\.[0-9]+)\.[0-9]+$ ]]; then tags+=("${BASH_REMATCH[1]}" latest); fi
 
 replace=false
 if [ -n "$ALLOW_REPLACE" ]; then
@@ -74,7 +84,7 @@ for part in api web; do
     if [ "$released" = "$built" ]; then
       echo "$image:$VERSION is already this build"
     elif [ "$replace" = true ]; then
-      echo "::warning::$image:$VERSION is $released and will be replaced by $built (RELEASE_ALLOW_REPLACE names this version)"
+      warning "$image:$VERSION is $released and will be replaced by $built (RELEASE_ALLOW_REPLACE names this version)"
     else
       error "$image:$VERSION is already released as $released; this run built $built. A released version is not replaced: release a new version, or set the repository variable RELEASE_ALLOW_REPLACE to $VERSION for a deliberate re-release (and remove it afterwards)."
       taken=1

@@ -30,7 +30,7 @@ while [ $# -gt 0 ]; do
     --no-start) start="" ;;
     --skip-verify) install_args+=(--skip-verify) ;;
     --engine) [ -n "${2:-}" ] || die "--engine needs docker or podman"; install_args+=(--engine "$2"); engine="$2"; shift ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) awk 'NR > 1 && !/^#/ { exit } NR > 1 { sub(/^# ?/, ""); print }' "$0"; exit 0 ;;   # the comment at the top
     -*) die "Unknown option: $1 (see --help)" ;;
     *) [ -z "$prev" ] || die "Only one previous directory"; prev="$1" ;;
   esac
@@ -69,6 +69,20 @@ setenv() { # setenv KEY VALUE: replace (or add) the KEY= line in .env
   else echo "$1=$2" >> .env; fi
 }
 
+# --- The new images, before anything is stopped -------------------------------------
+# A package without images (they come from a registry) has loaded nothing above. They are
+# fetched now, while the running version still runs: a registry that cannot be reached must end
+# this run here, not after the API was stopped for the backup.
+if [ -n "$start" ]; then
+  for image in "$API_IMAGE" "$WEB_IMAGE"; do
+    if ! "$ENGINE" image inspect "$image" >/dev/null 2>&1; then
+      say "Fetching $image"
+      "$ENGINE" pull "$image" >/dev/null \
+        || die "$image is not on this host and could not be fetched; nothing was changed. Check the registry (or its login), or use the package that carries the images."
+    fi
+  done
+fi
+
 # --- Back up the data with the running version ------------------------------------
 project="$(env_value COMPOSE_PROJECT_NAME)"; project="${project:-directory-services-portal}"
 if [ -n "$(env_value DSP_DATABASE_URL)" ]; then
@@ -85,7 +99,7 @@ fi
 # the API writes to is either refused by tar (a file changed while it was read) or not one
 # moment's state. From here until the new version starts the portal is down; if this script ends
 # before that, .env goes back to what it was and the version that was running is started again.
-api_stopped=""; env_bak=""
+api_stopped=""; env_bak=""; backup_file=""
 # shellcheck disable=SC2329 # run by the trap
 back_to_running() {
   [ -n "$api_stopped" ] || return 0
@@ -93,7 +107,7 @@ back_to_running() {
   printf '\033[31mError:\033[0m %s\n' "The upgrade stopped before the new version was started." >&2
   if [ -n "$env_bak" ] && [ -f "$env_bak" ]; then cp -p "$env_bak" .env; fi
   if compose up -d api >/dev/null 2>&1; then
-    echo "       .env is as it was, and the version that was running was started again." >&2
+    echo "       .env is as it was, and the version that was running runs again." >&2
   else
     echo "       The API is stopped: check .env${env_bak:+ (the copy from before is $env_bak)} and run ./portal.sh up." >&2
   fi
@@ -127,9 +141,38 @@ if [ -f license/license.lic ]; then
   ./portal.sh license --if-missing license/license.lic
 fi
 
+# True unless it is certain that no API container was created from the new image: what cannot
+# be read counts as created, because the version that ran before must never be started over data
+# the new one may already have changed.
+new_api_was_created() {
+  local ids id image
+  ids="$("$ENGINE" ps -a -q --filter "label=com.docker.compose.project=$(engine_project)" \
+      --filter "label=com.docker.compose.service=api" 2>/dev/null)" || return 0
+  for id in $ids; do
+    image="$("$ENGINE" inspect -f '{{.Config.Image}}' "$id" 2>/dev/null)" || return 0
+    if [ -z "$image" ] || [ "$image" = "$API_IMAGE" ]; then return 0; fi
+  done
+  return 1
+}
+
 if [ -n "$start" ]; then
-  api_stopped=""   # from here the new version is what starts; portal.sh says why if it does not
-  ./portal.sh up
+  # Starting can fail before anything is replaced (a port that is taken, a project the engine
+  # refuses) or after the new API was created (it did not become ready). Only in the first case
+  # is it safe to go back to the version that ran, and then this script does.
+  if ! ./portal.sh up; then
+    if new_api_was_created; then
+      api_stopped=""
+      printf '\033[31mError:\033[0m %s\n' "The new version was created but did not come up (above, and ./portal.sh logs api)." >&2
+      echo "       .env names the new images (the one from before is $env_bak). The version that ran is NOT started" >&2
+      echo "       again: the new one may have changed the data. Fix what the log reports and run ./portal.sh up;" >&2
+      echo "       or go back: ./portal.sh down, put $env_bak back as .env${backup_file:+, ./portal.sh restore $backup_file}," >&2
+      echo "       then ./portal.sh up." >&2
+      exit 1
+    fi
+    api_stopped=1   # nothing of the new version exists: .env goes back and the old one runs
+    exit 1
+  fi
+  api_stopped=""
 else
   echo "    Start the new version with: ./portal.sh up"
 fi

@@ -89,21 +89,28 @@ No new required setting and no database migration. What an installation notices:
   `<file>.license.tar.gz` with the license volume (the installation id a license is bound to),
   and takes `--stop` for a copy with the API stopped. `./upgrade.sh` now takes its backup that
   way, so the portal is down from the copy until the new version is healthy; if the upgrade ends
-  in between, `.env` is put back and the running version is started again. A scheduled
+  in between, `.env` is put back and the running version is started again, unless the new API
+  was already created (then it stays, and the script says how to go on or back). Images that
+  come from a registry are fetched before the API is stopped. `./portal.sh restore` replaces
+  the license volume only with `--with-license` or a yes typed on a terminal. A scheduled
   `./portal.sh backup` of a busy portal that failed now and then ("file changed as we read it")
   still fails, and now says to use `--stop`.
 - **Native package.** `install.sh` writes the nginx site from `portal.env` on every run
   (`MAX_BODY_SIZE`, `ENS_CSP_REPORT_ONLY` and the two web-tier limits now take effect; they were
   offered in `portal.env` and ignored), and a change made by hand in the installed site is
-  replaced (the old site is kept as `/etc/directory-services-portal/nginx-site.previous`). When
+  replaced (the old site is kept as `/etc/directory-services-portal/nginx-site.previous`, and a
+  site that was changed by hand also as `nginx-site.edited-<time>`). The settings are checked
+  before anything is stopped or replaced, and nginx is restarted when `NGINX_LISTEN` changes. When
   nginx refuses the new site, the previous one is put back and **`install.sh` ends with an
   error**, where it used to report success and leave a site nginx could not load. An option it
   does not know is refused, not ignored. On an upgrade, `--start` stops the API, archives its
-  data to `/var/backups/directory-services-portal` and keeps the previous jar next to the new one.
+  data to `/var/backups/directory-services-portal` (with the directories `portal.env` moves it
+  to, and what a linked data directory points to) and keeps the previous jar next to the new one.
 - **Helm chart.** A values key the chart does not know (a misspelling such as
   `networkPolicy.enable`, or a key from another chart version) now fails `helm install` and
   `helm upgrade` with *Additional property ... is not allowed*: run `helm template` with your
-  values file before upgrading. `api.javaOpts` has the new default above. Readiness is always
+  values file before upgrading. As a dependency of another chart, the usual condition key
+  (`directory-services-portal.enabled`) is accepted. `api.javaOpts` has the new default above. Readiness is always
   asked on the port that serves users. With more than one replica, pods are spread over nodes
   where possible, and the web tier gets a PodDisruptionBudget; with several API replicas run at
   least two web replicas (`web.replicaCount`), since every request passes through the web tier.
@@ -498,7 +505,7 @@ GitHub Release, whose own "Source code" archives are not an installable package.
 keys) below are set, and fails before anything is built or published if they aren't. It builds
 and tests the images, pushes them as candidates and builds the bundle; the **`release` job** then,
 in the GitHub environment `release`, checks that the version is not released already, tags the
-images, pushes the chart, signs the images and chart (cosign, by digest), checks those signatures
+images (`<version>` and, unless it is a pre-release, `<major>.<minor>` and `latest`), pushes the chart, signs the images and chart (cosign, by digest), checks those signatures
 the way a customer would, signs `SHA256SUMS` (GPG) and uploads the bundle with short-lived
 credentials from an IAM role assumed through GitHub OIDC. Only that job gets `id-token: write`,
 and only on a release tag: pull requests never reach it (they rehearse the tagging against a

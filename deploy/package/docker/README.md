@@ -242,9 +242,12 @@ data. Not in either: `.env` (keep a copy, with the secrets key it names), `certs
   and no archive. `./portal.sh backup --stop` stops the API for the copy and starts it again, a
   few seconds of downtime for one moment's state; use it for scheduled backups of a busy portal
   and before an upgrade (`upgrade.sh` does).
-- **Restore.** `./portal.sh restore <file>` replaces the data volume. When the license archive is
-  next to the file it asks, separately, whether to replace the license volume too: say yes on a
-  new host, no when going back after an upgrade.
+- **Restore.** `./portal.sh restore <file>` replaces the data volume, and only that. The license
+  volume is replaced too, from the archive next to the file, with
+  `./portal.sh restore --with-license <file>`, or after a yes to a second question that is asked
+  on a terminal only: on a new host yes, when going back after an upgrade no. A script that
+  answers from a pipe (`yes | ./portal.sh restore <file>`) therefore replaces the data alone, as
+  it did before the license archive existed.
 
 ### Container logs
 
@@ -291,6 +294,11 @@ restarts with `./portal.sh up`. The data volume and the
 license volume (`ens-license`: installed license and installation id) are reused; a
 `license/license.lic` is set as `ENS_LICENSE` in `.env`, installed unless a different usable license,
 or a newer revision of it, is installed already.
+The new images are loaded or fetched before the API is stopped: a registry that cannot be
+reached ends the upgrade with nothing changed. If starting fails before the new API container
+exists, `.env` is put back and the version that ran is started again; once the new API was
+created it is **not** replaced by the old one (it may have changed the data), and the script
+prints how to go on or go back.
 To go back, run `./portal.sh up` in the old directory and, if needed, `./portal.sh restore` the
 backup. With the shared database (`DSP_DATABASE_URL`) the configuration and license state are in
 the database, which the upgrade does not back up and the new version may update as it starts:

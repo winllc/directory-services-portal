@@ -10,9 +10,9 @@ USER 0
 WORKDIR /src
 # Uses the image's Red Hat Maven build (the wrapper would download Maven, and the builder image
 # has no unzip/gzip to unpack it).
-# .mvn limits the Shibboleth repository to its own groups where this Maven can apply it (a
-# Maven older than 3.9 reads the two settings and does nothing with them; the repository order
-# in the POM, Central first, holds for every Maven).
+# .mvn limits the Shibboleth repository to its own groups. The image's Maven is 3.9, which
+# applies that (a Maven older than 3.9 would read the two settings and do nothing with them;
+# the repository order in the POM, Central first, holds for every Maven).
 COPY .mvn .mvn
 COPY pom.xml ./
 RUN mvn -q -B dependency:go-offline
