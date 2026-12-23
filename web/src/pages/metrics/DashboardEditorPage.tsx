@@ -5,6 +5,7 @@ import type { Dashboard, MetricWidget } from '@dsp/shared';
 import { isNotFound } from '../../api/client';
 import { useDashboard, useDashboardMutations, useEvaluate, useMetricSources } from '../../api/hooks';
 import { Button, Card, ConfirmDialog, EmptyState, ErrorAlert, FormRow, Modal, PageHeader, Spinner, Toggle, useDebounced, useToast } from '../../components/ui';
+import { UnsavedGuard, useUnsaved } from '../../components/UnsavedGuard';
 import { MetricCard } from '../../components/metrics/MetricCard';
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { MetricGrid } from '../../components/metrics/MetricGrid';
@@ -83,6 +84,8 @@ function DashboardEditor({ id, existing }: { id?: string; existing?: Dashboard }
   const [widgets, setWidgets] = useState<MetricWidget[]>(() => existing?.widgets.map((w) => (w.id ? w : { ...w, id: draftId() })) ?? []);
   const [editing, setEditing] = useState<{ index: number; widget: MetricWidget } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  // Saving and deleting leave the page themselves: only what was typed and not saved is asked about.
+  const unsaved = useUnsaved({ name, description, shared, widgets });
 
   const keyed = useMemo(() => widgets.map((w) => ({ ...w, id: w.id ?? draftId() })), [widgets]);
   const debounced = useDebounced(keyed, 300);
@@ -109,6 +112,7 @@ function DashboardEditor({ id, existing }: { id?: string; existing?: Dashboard }
 
   return (
     <div className="page page-wide">
+      <UnsavedGuard dirty={unsaved.dirty} />
       <Link to={isNew ? '/metrics' : `/metrics/dashboards/${id}`} className="back-link">
         <ArrowLeft size={14} /> {isNew ? 'Metrics' : 'Dashboard'}
       </Link>

@@ -1,10 +1,12 @@
 import { useMemo, useState, type FormEvent, type ReactNode } from 'react';
+import { useInRouterContext } from 'react-router-dom';
 import type { EntryAttributes, FormDefinition, FormField } from '@dsp/shared';
 import { getAttr, isFieldWritable, normalizeValues, validateFormValues, type ValidationMode } from '@dsp/shared';
 import { ApiError } from '../api/client';
 import { useFieldOptions, useOptionLabels, type Values } from '../api/hooks';
 import { FieldInput } from './FieldInput';
 import { Alert, Button, FormRow } from './ui';
+import { UnsavedGuard } from './UnsavedGuard';
 
 export function groupBySection(fields: FormField[]): { section: string; fields: FormField[] }[] {
   const groups: { section: string; fields: FormField[] }[] = [];
@@ -107,6 +109,8 @@ export interface EntryFormProps {
    */
   onSubmit: (values: Values, expected?: Values) => void;
   onCancel?: () => void;
+  /** A form shown to try it out (the form builder's preview): what is typed into it is not work to lose. */
+  preview?: boolean;
   /** Extra controls rendered above the fields (e.g. container picker). */
   header?: ReactNode;
   /** Hide fields the user cannot change instead of showing them disabled. */
@@ -117,7 +121,7 @@ export interface EntryFormProps {
  * Renders a form definition for create / update / self-service editing, validates with the
  * same rules as the server and submits only changed attributes on update.
  */
-export function EntryForm({ definitionId, form, mode, entry, submitLabel, submitting, error, onSubmit, onCancel, header, hideReadOnly }: EntryFormProps) {
+export function EntryForm({ definitionId, form, mode, entry, submitLabel, submitting, error, onSubmit, onCancel, header, hideReadOnly, preview }: EntryFormProps) {
   // The values the form was opened with: what is sent is what differs from them. Fixed for the
   // form's life, so a refetch of the entry (someone else's change) is never sent back as an edit.
   const [initial, setInitial] = useState<Values>(() => initialValues(form, entry));
@@ -145,6 +149,8 @@ export function EntryForm({ definitionId, form, mode, entry, submitLabel, submit
     () => form.fields.some((f) => !sameValues(values[f.attribute.toLowerCase()] ?? [], initial[f.attribute.toLowerCase()] ?? [])),
     [form, values, initial],
   );
+  // Asking before unsaved values are left needs the application's router; a form on its own has nowhere to go.
+  const routed = useInRouterContext();
 
   const submit = (e: FormEvent) => {
     e.preventDefault();
@@ -172,6 +178,7 @@ export function EntryForm({ definitionId, form, mode, entry, submitLabel, submit
 
   return (
     <form className="entry-form" onSubmit={submit} noValidate>
+      {!preview && routed && <UnsavedGuard dirty={dirty} />}
       {header}
       {changedElsewhere && (
         <Alert tone="warning" title="This entry changed since you opened it">

@@ -18,6 +18,7 @@ import { runFindings, savedFindings, useAnalysis, useAnalysisMutations, useAnaly
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { useAnalysisRun } from '../../components/analysis/useAnalysisRun';
 import { Alert, Button, Card, ConfirmDialog, EmptyState, ErrorAlert, FormRow, PageHeader, Spinner, Toggle, useToast } from '../../components/ui';
+import { UnsavedGuard } from '../../components/UnsavedGuard';
 import { CompareResults } from '../../components/analysis/CompareResults';
 import { QualityResults } from '../../components/analysis/QualityResults';
 import { AnalysisTypeIcon } from './AnalysisListPage';
@@ -233,6 +234,9 @@ function AnalysisEditor({
   }, [draft.sources, sources.data]);
 
   const dirty = JSON.stringify(draft) !== saved;
+  // A new analysis has nothing saved to differ from: it has unsaved work once it differs from what it started as.
+  const [untouched] = useState(() => JSON.stringify(start));
+  const unsavedWork = JSON.stringify(draft) !== (saved || untouched);
   const set = (patch: Partial<AnalysisInput>) => setDraft((d) => ({ ...d, ...patch }));
   const setSource = (i: number, patch: Partial<AnalysisSource>) => set({ sources: draft.sources.map((s, j) => (j === i ? { ...s, ...patch } : s)) });
   const compare = draft.compare ?? defaultCompare();
@@ -291,6 +295,7 @@ function AnalysisEditor({
 
   return (
     <div className="page page-wide">
+      <UnsavedGuard dirty={unsavedWork} />
       <Link to="/admin/analysis" className="back-link">
         <ArrowLeft size={14} /> Data analysis
       </Link>

@@ -17,6 +17,7 @@ import { DnBrowser } from '../../components/DnBrowser';
 import { DEFINITION_ICONS } from '../../components/Layout';
 import { TagSelect } from '../../components/TagSelect';
 import { Alert, Button, Card, ErrorAlert, FormRow, PageHeader, Spinner, Toggle, cx, useToast } from '../../components/ui';
+import { UnsavedGuard, useUnsaved } from '../../components/UnsavedGuard';
 
 /** A number-of-days setting as typed: a whole number from 1 to `max`, or none. */
 const wholeDays = (text: string, max: number) => {
@@ -157,7 +158,9 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
     }
   };
 
+  const unsaved = useUnsaved(d);
   const save = () => {
+    const sent = d;
     const payload: DefinitionInput = {
       ...d,
       groups: d.groups
@@ -175,6 +178,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
       directory: chooseDirectory ? ldapDirectory?.id : d.directory,
     };
     const onSuccess = (r: DirectoryDefinition) => {
+      unsaved.saved(sent);
       toast.success(`“${r.name}” saved`);
       if (!existing) navigate(`/admin/definitions/${r.id}`, { replace: true });
     };
@@ -186,6 +190,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
 
   return (
     <div className="page">
+      <UnsavedGuard dirty={unsaved.dirty} />
       <Link to="/admin/definitions" className="back-link">
         <ArrowLeft size={16} /> Directory definitions
       </Link>

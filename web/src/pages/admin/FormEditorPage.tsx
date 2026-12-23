@@ -21,6 +21,7 @@ import { EntryForm } from '../../components/EntryForm';
 import { TagSelect } from '../../components/TagSelect';
 import { DirectorySearchConfig } from '../../components/DirectorySearchConfig';
 import { Alert, Badge, Button, Card, ErrorAlert, FormRow, PageHeader, Spinner, Toggle, cx, useToast } from '../../components/ui';
+import { UnsavedGuard, useUnsaved } from '../../components/UnsavedGuard';
 
 let seq = 0;
 const newId = () => `f-${Date.now().toString(36)}-${(seq++).toString(36)}`;
@@ -423,9 +424,12 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
       return { ...s, fields };
     });
 
+  const unsaved = useUnsaved(form);
   const save = () => {
+    const sent = form;
     const payload: FormInput = { ...form, description: form.description || undefined };
     const onSuccess = (r: { form: FormDefinition; warnings: string[] }) => {
+      unsaved.saved(sent);
       const warnings = r.warnings ?? [];
       // Those this page doesn't show already (its own check finds the schema ones).
       const fromServer = warnings.filter((w) => !lint.warnings.includes(w));
@@ -443,6 +447,7 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
 
   return (
     <div className="page page-wide">
+      <UnsavedGuard dirty={unsaved.dirty} />
       <Link to="/admin/forms" className="back-link">
         <ArrowLeft size={16} /> Forms
       </Link>
@@ -563,7 +568,7 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
           <aside className="editor-preview">
             <Card title="Preview" subtitle="How the form renders when creating an entry. Directory-backed drop downs load when used in a directory.">
               {form.fields.length ? (
-                <EntryForm key={form.fields.map((f) => `${f.id}:${f.attribute}:${f.widget}:${f.multiValued}`).join('|')} definitionId="" form={previewForm} mode="create" submitLabel="Validate" onSubmit={() => toast.success('All values are valid')} />
+                <EntryForm key={form.fields.map((f) => `${f.id}:${f.attribute}:${f.widget}:${f.multiValued}`).join('|')} definitionId="" form={previewForm} mode="create" preview submitLabel="Validate" onSubmit={() => toast.success('All values are valid')} />
               ) : (
                 <p className="muted">Add fields to see a preview.</p>
               )}
