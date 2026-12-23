@@ -6,6 +6,7 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { FormDefinition } from '@dsp/shared';
 import { App } from '../../App';
 import { AuthProvider } from '../../lib/auth';
+import { PersonSearch } from '../groups/GroupParts';
 import { ToastProvider } from '../ui';
 
 /*
@@ -137,6 +138,30 @@ describe('a group that could not be read', () => {
     await user.click(screen.getByRole('button', { name: 'Try again' }));
     expect(await screen.findByText('Group not found')).toBeInTheDocument();
     expect(requests('/api/groups/def-groups/group')).toHaveLength(2);
+  });
+});
+
+describe('a person search that failed', () => {
+  // P2-FEC-12: the list under the search box was empty, with neither an error nor "No one matches".
+  it('shows the error, and "No one matches" only when the search answered', async () => {
+    const requests = server({
+      '/api/groups/def-groups/people': [{ status: 503, body: { error: 'The directory did not answer in time' } }, ok([])],
+    });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <PersonSearch definitionId="def-groups" dn={LAB} label="Find someone to add" placeholder="Name, login or e-mail" actionLabel="Add" pending={false} onPick={() => undefined} />
+      </QueryClientProvider>,
+    );
+    await user.type(screen.getByLabelText('Find someone to add'), 'geo');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The directory did not answer in time');
+    expect(screen.queryByText(/No one matches/)).not.toBeInTheDocument();
+
+    // Another search, which the directory answers: nobody by that name, and no error left.
+    await user.type(screen.getByLabelText('Find someone to add'), 'rge');
+    expect(await screen.findByText('No one matches “george”.')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(requests('/api/groups/def-groups/people')).toHaveLength(2);
   });
 });
 

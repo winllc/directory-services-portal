@@ -367,6 +367,12 @@ export function PersonSearch({
       {who.length >= 2 && (
         <ul className="plain-list person-results" aria-live="polite">
           {people.isFetching && <li className="muted small">Searching…</li>}
+          {/* A search that failed says so (P2-FEC-12): the list was simply empty, as if nobody matched. */}
+          {people.isError && !people.isFetching && (
+            <li>
+              <ErrorAlert error={people.error} />
+            </li>
+          )}
           {!people.isFetching && people.data?.length === 0 && <li className="muted small">No one matches “{who}”.</li>}
           {people.data?.map((p) => (
             <li key={p.value} className="person-result">
