@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, useLocation } from 'react-router-dom';
@@ -420,6 +420,38 @@ describe('audit log page', () => {
     await waitFor(() =>
       expect(fetchMock.mock.calls.some((c) => (c[0] as string).endsWith('/api/admin/audit/tokens/t1') && c[1]?.method === 'DELETE')).toBe(true),
     );
+  });
+
+  /*
+   * P2-FEP-14: the new token is shown once. Its dialog closed on Escape and on a click beside it,
+   * and the value was handed to the tab that asked: a tab left before the answer came never got it.
+   */
+  it('keeps a new API token up until Done, also when its tab was left before the answer came', async () => {
+    let answer!: (r: Response) => void;
+    mockApi(admin, {
+      '/api/admin/audit': page([]),
+      '/api/admin/audit/tokens': ((_url: URL, init?: RequestInit) =>
+        init?.method === 'POST' ? new Promise<Response>((r) => (answer = r)) : new Response('[]')) as unknown as Handler,
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/audit');
+    await user.click(await screen.findByRole('tab', { name: 'API tokens' }));
+    await user.type(await screen.findByLabelText('New token'), 'SIEM');
+    await user.click(screen.getByRole('button', { name: 'Create token' }));
+    // The answer is slow, and the administrator looks at another tab meanwhile.
+    await user.click(screen.getByRole('tab', { name: 'Events' }));
+    await act(async () => answer(new Response(JSON.stringify({ token: { id: 't2', name: 'SIEM', prefix: 'ensat_abcdef' }, secret: 'ensat_SECRETVALUE' }), { status: 201 })));
+    expect(await screen.findByTestId('audit-token-secret')).toHaveTextContent('ensat_SECRETVALUE');
+
+    // Shown once: neither Escape nor a click beside the dialog closes it, and it has no Close button.
+    const dialog = screen.getByRole('dialog', { name: 'Token created' });
+    await user.keyboard('{Escape}');
+    fireEvent.mouseDown(dialog.parentElement!);
+    fireEvent.click(dialog.parentElement!);
+    expect(screen.getByTestId('audit-token-secret')).toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: 'Close' })).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-token-secret')).not.toBeInTheDocument());
   });
 
   // P2-FEP-04: the two places for searching the history are taken (an export, another administrator).

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
@@ -195,6 +195,30 @@ describe('integrations page', () => {
     await userEvent.keyboard('{Escape}');
     expect(screen.getByTestId('integration-secret')).toBeInTheDocument();
     expect(within(screen.getByRole('dialog', { name: 'Signing secret' })).queryByRole('button', { name: 'Close' })).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole('button', { name: 'Done' }));
+    await waitFor(() => expect(screen.queryByTestId('integration-secret')).not.toBeInTheDocument());
+  });
+});
+
+/*
+ * P2-FEP-14: a secret shown once was handed to the tab that asked for it. A tab left before the
+ * answer came never got it: the token existed and nobody had seen its value.
+ */
+describe('a secret whose tab was left before the answer came', () => {
+  it('is still shown', async () => {
+    let answer!: (r: Response) => void;
+    mockApi({
+      '/api/admin/api-tokens': ((_u: URL, init?: RequestInit) =>
+        init?.method === 'POST' ? new Promise<Response>((r) => (answer = r)) : new Response('[]', { status: 200 })) as unknown as Handler,
+      '/api/admin/webhooks': [],
+    });
+    renderAt('/admin/integrations');
+    await userEvent.type(await screen.findByLabelText(/^Name/), 'CRM');
+    await userEvent.click(screen.getByRole('button', { name: /Create token/ }));
+    await userEvent.click(screen.getByRole('tab', { name: 'Webhooks' }));
+    await act(async () => answer(new Response(JSON.stringify({ token: { ...token, id: 't2', name: 'CRM' }, secret: 'dspat_SECRETVALUE' }), { status: 201 })));
+    expect(await screen.findByTestId('integration-secret')).toHaveTextContent('dspat_SECRETVALUE');
+    expect(screen.getByRole('dialog', { name: 'Token created' })).toHaveTextContent('Copy this token now.');
     await userEvent.click(screen.getByRole('button', { name: 'Done' }));
     await waitFor(() => expect(screen.queryByTestId('integration-secret')).not.toBeInTheDocument());
   });

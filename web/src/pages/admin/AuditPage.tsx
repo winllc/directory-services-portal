@@ -705,29 +705,62 @@ function DeliveryTab() {
 // API tokens tab
 // ---------------------------------------------------------------------------
 
-function TokensTab() {
+type CreatedToken = { token: AuditToken; secret: string };
+
+/**
+ * The new token's value, shown once. It belongs to the page, not to the tab that asked for it: the
+ * value was handed to the tab when the answer came, and a tab left meanwhile never got it, so the
+ * token existed and nobody had seen it (P2-FEP-14).
+ */
+function TokenCreated({ created, onClose }: { created: CreatedToken | null; onClose: () => void }) {
+  const toast = useToast();
+  const [copied, setCopied] = useState(false);
+  return (
+    // Closed only with Done, as the secrets of the integrations page: an Escape or a stray click
+    // must not lose a token shown once (it would have to be revoked and created again).
+    <Modal open={!!created} onClose={onClose} title="Token created" footer={<Button onClick={onClose}>Done</Button>} dismissible={false}>
+      <Alert tone="warning">Copy this token now. It is not shown again; only a hash of it is kept.</Alert>
+      <div className="audit-secret">
+        <code data-testid="audit-token-secret">{created?.secret}</code>
+        <Button
+          size="sm"
+          icon={copied ? <Check size={14} /> : <Copy size={14} />}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(created?.secret ?? '');
+              setCopied(true);
+            } catch {
+              toast.error('Copy failed: select the token and copy it by hand.');
+            }
+          }}
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+function TokensTab({ onCreated }: { onCreated: (created: CreatedToken) => void }) {
   const tokens = useAuditTokens();
   const settings = useAuditTokenSettings();
   const create = useCreateAuditToken();
   const revoke = useRevokeAuditToken();
-  const toast = useToast();
   const [name, setName] = useState('');
   const [days, setDays] = useState(90);
   const maxDays = settings.data?.maxTokenDays ?? 365;
-  const [created, setCreated] = useState<{ token: AuditToken; secret: string } | null>(null);
-  const [copied, setCopied] = useState(false);
   const [revoking, setRevoking] = useState<AuditToken | null>(null);
 
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    create.mutate({ name: name.trim(), expiresInDays: days }, {
-      onSuccess: (r) => {
-        setCreated(r);
-        setCopied(false);
-        setName('');
-        create.reset();
-      },
-    });
+    try {
+      // Awaited rather than given a callback: a callback is not called once this tab is gone.
+      onCreated(await create.mutateAsync({ name: name.trim(), expiresInDays: days }));
+      setName('');
+      create.reset();
+    } catch {
+      // Shown with the tab's other errors.
+    }
   };
 
   return (
@@ -811,32 +844,6 @@ function TokensTab() {
         )}
       </div>
 
-      <Modal
-        open={!!created}
-        onClose={() => setCreated(null)}
-        title="Token created"
-        footer={<Button onClick={() => setCreated(null)}>Done</Button>}
-      >
-        <Alert tone="warning">Copy this token now. It is not shown again; only a hash of it is kept.</Alert>
-        <div className="audit-secret">
-          <code data-testid="audit-token-secret">{created?.secret}</code>
-          <Button
-            size="sm"
-            icon={copied ? <Check size={14} /> : <Copy size={14} />}
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(created?.secret ?? '');
-                setCopied(true);
-              } catch {
-                toast.error('Copy failed: select the token and copy it by hand.');
-              }
-            }}
-          >
-            {copied ? 'Copied' : 'Copy'}
-          </Button>
-        </div>
-      </Modal>
-
       <ConfirmDialog
         open={!!revoking}
         title="Revoke token"
@@ -866,6 +873,7 @@ type Tab = 'events' | 'delivery' | 'tokens';
 export function AuditPage() {
   const [tab, setTab] = useState<Tab>('events');
   const verify = useVerifyAudit();
+  const [created, setCreated] = useState<CreatedToken | null>(null);
   return (
     <div className="page">
       <PageHeader
@@ -891,7 +899,9 @@ export function AuditPage() {
       />
       {tab === 'events' && <EventsTab />}
       {tab === 'delivery' && <DeliveryTab />}
-      {tab === 'tokens' && <TokensTab />}
+      {tab === 'tokens' && <TokensTab onCreated={setCreated} />}
+      {/* A new dialog per token: "Copied" is about the token shown. */}
+      <TokenCreated key={created?.token.id ?? 'none'} created={created} onClose={() => setCreated(null)} />
     </div>
   );
 }
