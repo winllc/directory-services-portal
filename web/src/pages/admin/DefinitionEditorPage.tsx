@@ -52,7 +52,8 @@ export function DefinitionEditorPage() {
   const schema = useAdminSchema();
   if (defs.isLoading || forms.isLoading || schema.isLoading) return <Spinner />;
   const existing = defs.data?.find((d) => d.id === id);
-  if (!isNew && !existing) return <div className="page"><ErrorAlert error={new Error('Definition not found')} /></div>;
+  // "Not found" only when the list was read and does not have it (P2-FEP-09): a list that could not be read says why.
+  if (!isNew && !existing) return <div className="page"><ErrorAlert error={(!defs.data && defs.error) || new Error('Definition not found')} /></div>;
   return <DefinitionEditor key={id ?? 'new'} existing={existing} index={schema.data ? new SchemaIndex(schema.data.merged) : undefined} />;
 }
 

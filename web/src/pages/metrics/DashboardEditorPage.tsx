@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowDown, ArrowLeft, ArrowUp, Copy, LayoutDashboard, Pencil, Plus, Trash2 } from 'lucide-react';
 import type { Dashboard, MetricWidget } from '@dsp/shared';
+import { isNotFound } from '../../api/client';
 import { useDashboard, useDashboardMutations, useEvaluate, useMetricSources } from '../../api/hooks';
 import { Button, Card, ConfirmDialog, EmptyState, ErrorAlert, FormRow, Modal, PageHeader, Spinner, Toggle, useDebounced, useToast } from '../../components/ui';
 import { MetricCard } from '../../components/metrics/MetricCard';
@@ -60,7 +61,11 @@ export function DashboardEditorPage() {
   const isNew = id === 'new';
   const existing = useDashboard(isNew ? undefined : id);
   if (isNew) return <DashboardEditor key="new" />;
-  if (!existing.data) return existing.isLoading ? <Spinner label="Loading…" /> : <EmptyState title="Dashboard not found" />;
+  if (!existing.data) {
+    if (existing.isLoading) return <Spinner label="Loading…" />;
+    // "Not found" is for a dashboard the server does not have; any other failure says what it was (P2-FEP-09).
+    return existing.error && !isNotFound(existing.error) ? <div className="page page-wide"><ErrorAlert error={existing.error} /></div> : <EmptyState title="Dashboard not found" />;
+  }
   return <DashboardEditor key={id} id={id} existing={existing.data} />;
 }
 

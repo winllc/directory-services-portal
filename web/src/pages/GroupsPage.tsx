@@ -31,7 +31,16 @@ export function GroupsPage() {
   const setTab = (t: Tab) => setParams(t === 'find' ? {} : { tab: t }, { replace: true });
 
   if (dirs.isLoading) return <Spinner label="Loading…" />;
-  if (!dirs.data?.length) {
+  // P2-FEP-09: a list that could not be read is not an empty list. Here and below, a failed request
+  // used to read "No groups to join", "No requests", "Nothing to review".
+  if (!dirs.data) {
+    return (
+      <div className="page">
+        <ErrorAlert error={dirs.error} />
+      </div>
+    );
+  }
+  if (!dirs.data.length) {
     return (
       <EmptyState icon={<Users size={28} />} title="No groups to join">
         Your administrator hasn't opened any group directory to requests.
@@ -207,7 +216,7 @@ function MyGroups({ directories }: { directories: GroupDirectory[] }) {
   return (
     <div className="stack">
       <ErrorAlert error={mine.error} />
-      {groups.length === 0 ? (
+      {!mine.data ? null : groups.length === 0 ? (
         <EmptyState icon={<Users size={28} />} title="You aren't in any group yet">
           Find a group and ask to join it.
         </EmptyState>
@@ -258,7 +267,8 @@ function MyRequests() {
   const { cancel } = useGroupMutations();
   const toast = useToast();
   if (requests.isLoading) return <Spinner label="Loading…" />;
-  const list = requests.data ?? [];
+  if (!requests.data) return <ErrorAlert error={requests.error} />;
+  const list = requests.data;
   if (!list.length) {
     return (
       <EmptyState icon={<UserPlus size={28} />} title="No requests">
@@ -488,11 +498,14 @@ function Review() {
       <RequestQueue
         requests={pending}
         empty={
-          <EmptyState icon={<Check size={28} />} title="Nothing to review">
-            Requests to join groups you own appear here.
-          </EmptyState>
+          open.data && (
+            <EmptyState icon={<Check size={28} />} title="Nothing to review">
+              Requests to join groups you own appear here.
+            </EmptyState>
+          )
         }
       />
+      <ErrorAlert error={decided.error} />
       {history.length > 0 && (
         <section className="stack">
           <h2 className="section-title">Recently decided</h2>

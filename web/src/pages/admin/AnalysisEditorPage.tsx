@@ -13,6 +13,7 @@ import type {
   RuleFormat,
   RuleType,
 } from '@dsp/shared';
+import { isNotFound } from '../../api/client';
 import { runFindings, savedFindings, useAnalysis, useAnalysisMutations, useAnalysisResult, useDefinitionNames, useMetricSources } from '../../api/hooks';
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { useAnalysisRun } from '../../components/analysis/useAnalysisRun';
@@ -177,7 +178,11 @@ export function AnalysisEditorPage() {
       />
     );
   }
-  if (!existing.data) return existing.isError ? <EmptyState title="Analysis not found" /> : <Spinner label="Loading…" />;
+  if (!existing.data) {
+    if (!existing.isError) return <Spinner label="Loading…" />;
+    // "Not found" is for an analysis the server does not have; any other failure says what it was (P2-FEP-09).
+    return isNotFound(existing.error) ? <EmptyState title="Analysis not found" /> : <div className="page page-wide"><ErrorAlert error={existing.error} /></div>;
+  }
   return (
     <AnalysisEditor
       key={editor}

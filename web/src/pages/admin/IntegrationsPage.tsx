@@ -341,7 +341,9 @@ function WebhookDialog({ editing, onClose, onCreated }: { editing: Webhook | 'ne
 function Deliveries({ webhook }: { webhook: Webhook }) {
   const deliveries = useWebhookDeliveries(webhook.id);
   if (deliveries.isLoading) return <Spinner label="Loading deliveries…" />;
-  if (!deliveries.data?.length) return <p className="muted small">No deliveries yet. Send a test event to try the webhook.</p>;
+  // Deliveries that could not be read are not "no deliveries" (P2-FEP-09).
+  if (!deliveries.data) return <ErrorAlert error={deliveries.error} />;
+  if (!deliveries.data.length) return <p className="muted small">No deliveries yet. Send a test event to try the webhook.</p>;
   return (
     <div className="table-wrap">
       <table className="table" aria-label={`Deliveries of ${webhook.name}`}>

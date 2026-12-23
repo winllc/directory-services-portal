@@ -11,6 +11,12 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The server says that what was asked for does not exist, as opposed to a request that failed
+ * (P2-FEP-09): only then does a page say "not found".
+ */
+export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 404;
+
 type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
 
 /** The code of the error for a 2xx answer that is not the API's (see request). */

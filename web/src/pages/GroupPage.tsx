@@ -1,4 +1,4 @@
-import { useId, useState } from 'react';
+import { useEffect, useId, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, CalendarClock, ChevronLeft, ChevronRight, Download, ListPlus, LogOut, Search, Trash2, UserMinus, UserPlus, Users } from 'lucide-react';
 import type { AccessRequest, GroupDetail, GroupMember, GroupPeopleResolved, GroupPerson, GroupSummary } from '@dsp/shared';
@@ -382,6 +382,12 @@ function Members({ detail }: { detail: GroupDetail }) {
   const max = detail.maxMembershipDays;
   const data = members.data;
   const pages = data ? Math.max(1, Math.ceil(data.total / data.pageSize)) : 1;
+  // The list got shorter under this page (its last member was removed): go to the page that is
+  // now the last. The card read "This group has no members." above "Page 3 of 2" (P2-FEP-09).
+  const pastEnd = !!data && !members.isPlaceholderData && page > pages;
+  useEffect(() => {
+    if (pastEnd) setPage(pages);
+  }, [pastEnd, pages]);
   const apply = (add: string[], remove: string[], done: string) =>
     change.mutate(
       { definitionId: g.definitionId, dn: g.dn, add, remove, until: add.length ? until : undefined },
@@ -459,7 +465,7 @@ function Members({ detail }: { detail: GroupDetail }) {
         </div>
         {data?.partial && <Alert tone="info">This group is large: the directory returned only part of its members.</Alert>}
         <ErrorAlert error={members.error} />
-        {data && data.items.length === 0 ? (
+        {data && data.items.length === 0 && data.total === 0 ? (
           <p className="muted">{q ? `No member matches “${q}”.` : 'This group has no members.'}</p>
         ) : (
           <ul className={`plain-list person-list${members.isFetching ? ' is-refreshing' : ''}`}>
