@@ -682,3 +682,24 @@ Critical execution paths traced end to end in this pass: chart request → job �
 | JFR, async-profiler, a load tool such as k6 or Gatling, Lighthouse | The first pass's JFR and browser measurements stand; the load here came from small scripts, described in TESTING_AND_BENCHMARK_PLAN §7.18 | TESTING_AND_BENCHMARK_PLAN §3 and §4 |
 
 **Left on the audit machine.** Everything the audit started was stopped and removed (test servers, the local database and its data, worktrees, the tests' temporary files), except one small directory in the machine's root (`/parent-chart`, a copy of the chart left by a chart step of Batch P2-F), which the environment does not allow to be removed (REMEDIATION_PLAN, Batch P2-F). Nothing of it is in the repository.
+
+### 10.20 First CI run of the pull request (2026-12-23)
+
+Run on commit `a65d81f` (pull request #84). Recorded here because Stage 9 could not run CI.
+
+| Workflow and job | Result | Steps run for the first time |
+|---|---|---|
+| CI, `api-test` | Passed | The suite with the PostgreSQL tests required ("Check that the PostgreSQL tests ran") |
+| CI, `web-test` | Passed | Audit of the runtime dependencies, typecheck, tests |
+| CI, `accessibility` | Passed | The third, 320-pixel project |
+| CI, `demo-directory` | Passed | The image and its data check |
+| CI, `bundle` | Passed | Compose files validated with Docker and Podman; log bounds and stop times; backup, restore and upgrade order; the native installer's way back; the web tier's IPv6 limits and its refusals in the API's format |
+| CI, `helm` | Passed | Lint, the rendered manifests checked with kubeconform, and nine checks of what the chart's values produce or refuse |
+| CI, `image` | **Failed at the scan** | Passed before it: both builds, the version label, the heap check, the start through the web tier, the deployment package with Podman. Skipped after it: the release-tagging rehearsal, the chart package, the release bundle |
+| CI, `release` | Skipped | Runs for a version tag only |
+| Dependencies, `api-libraries` | **Failed** | The same two advisories as the image scan (P2-BUILD-02) |
+| CodeQL | Analysis passed; the check on new alerts **failed** | Five alerts on changed code (P2-SEC-08 and four others; REMEDIATION_PLAN) |
+
+Tools run for the fixes: the backend suite (1,210 tests, with a new throwaway PostgreSQL 16 cluster on this machine), the web typecheck and tests, a timing probe of the old and new lookbehind test, Maven's dependency resolution for Spring Boot 4.1.4, and the two advisories' published descriptions. Not available here: Trivy and CodeQL themselves, so whether the scans pass on the fixes is shown by the pull request's next run, not by this machine.
+
+Still not run anywhere: the three steps after the image scan, the release job, and everything Stage 9 lists under real systems (§10.19).

@@ -1229,6 +1229,8 @@ Code commit `b79a20a`, follow-up `67678ed` after the independent review. Backend
 | P2-SEC-05 | `RevocationFailureMemoTest` (2) | Old code: the next check of the same responder fails with "it did not answer a moment ago" |
 | P2-SEC-06 | `IntegrationApiTest.invalidTokensFromOneIpv6NetworkShareOneLimitAndTheRefusalsAreAudited` | Old code: "expected: 10 but was: 100" (every address of the /64 had its own limit) |
 | P2-SEC-07 | `scripts/test-nginx-client-network.sh` | Previous templates: "the template has no $dsp_client_network map". One rule removed: 1,446 of 20,034 addresses keyed wrongly |
+| P2-SEC-08 | `SafeRegexTest.aLookbehindBehindWhiteSpaceAndCommentsIsFoundAsJavaReadsIt`, `aLongStoredPatternIsReadForALookbehindInLinearTime` | Old code: `(?xd)(?<#c\u2028\n=a)b` is overlooked; the long patterns run into the 5 s limit (133 s for one of them alone) |
+| P2-BUILD-02 | CI's `api-libraries` scan and the image scan | First CI run of the pull request: both fail on CVE-2026-59414 and CVE-2026-118028 |
 | P2-ENT-06 | `CsvGuardTest` (4) | Fix off: 3 of 4 fail (`x;=1+1;` unguarded; `a;'=b` does not come back; a random value) |
 | P2-ENT-09 | `DirectoryOptionsTest.passwordAttributesCantBeTestedByAStoredFilter` | Fix off: the first filter, `(userPassword=x)`, is accepted |
 | P2-GRP-11 | `SharedAccessRequestsTest.withdrawnRequestsDoNotPushDecisionsOutOfTheKeptHistory` | Fix off, either store: the approved request is no longer in the history |
@@ -1455,3 +1457,28 @@ The second pass's frontend changes added 13.24 kB (2.7 %) to what every visit lo
 The other High findings were not re-run by hand: each has its regression test in the suite above (P2-JOB-02, P2-SEC-03, P2-GRP-01, P2-AUD-02), and the audit search's speed is in M-8.
 
 **To repeat.** Build each revision in a worktree of its own (`git worktree add --detach <dir> <revision>`, then `./mvnw -B -o test-compile dependency:build-classpath -Dmdep.outputFile=<file>` in its `backend`). Start each as `DATA_DIR=<empty dir> java -Xmx1152m -XX:+ExitOnOutOfMemoryError -Dserver.port=<port> -cp target/test-classes:target/classes:<classpath> com.winllc.dsp.A11yDemoServer` (the first audit's code writes into `backend/data` of its worktree unless `DATA_DIR` is set). Import the same people into each through `POST /api/directories/def-staff/import?format=csv&mode=create`, 5,000 a request. Load: threads that sign in once and repeat one `GET` for 12 s, one server after the other for each request, the whole list twice. The reproductions: §7.8 (P2-JOB-01, P2-SEC-01, P2-AUD-01, P2-SEC-02), with `"refresh": true` in the chart request so that a stored result is not returned.
+
+### 7.19 After the first CI run of the pull request (2026-12-23)
+
+On the three commits `f98b9c0`, `3dd902d` and `73de367` (Spring Boot 4.1.4, the lookbehind test of P2-SEC-08, four small changes for the code scan).
+
+| Check | Result |
+|---|---|
+| Backend suite, local PostgreSQL 16 (a new throwaway cluster, 100 connections) | 1,210 tests, 0 failures, 0 errors, 1 skipped by design; no test database left behind |
+| The Splunk output's tests after its change (`AuditOutputsTest`, 8, with the insecure setting; `SplunkStallTest`, 8) | Pass |
+| Web typecheck and tests | Pass; 413 tests in 44 files |
+| Libraries resolved | `tomcat-embed-core` 11.0.30, `spring-boot-security` 4.1.4, `spring-security-web` 7.1.4, `spring-webmvc` 7.0.12, `jackson-databind` 3.1.9 and 2.21.9 |
+
+*The lookbehind test, before and after (Java 21, one call, after a warm-up round for the new code).*
+
+| Stored pattern | Regular expression (before) | Linear scan (after) |
+|---|---|---|
+| `?<` and 100,000 `#` | 133,439 ms | 0.41 ms |
+| `?<#` 20,000 times (60,000 characters) | 24,832 ms | 0.29 ms |
+| `?<` and 2,000 times `#` and a line feed | `StackOverflowError` after 2 ms | 0.03 ms |
+| `?<`, 500,000 times `#` and a line feed, then `=` (a million characters) | not measured | 1.99 ms |
+| `?<` and up to 26 `#`, or 22 times `# ` | 0 ms (no exponential growth on Java 21) | not measured |
+
+**To repeat:** `./mvnw -B -o test -Dtest=SafeRegexTest` for the two tests; the timings come from a small probe that calls the old expression and `SafeRegex.hasLookbehind` on the patterns in the first column.
+
+**Not run here:** Trivy and CodeQL. The scans' results on these commits are in the pull request's checks.

@@ -1479,3 +1479,26 @@ Both plans have been worked through. The first pass's five phases (Batches A to 
 - Self service that matches by an attribute a non-administrator can write is refused until the definition is changed or the opt-out is set.
 
 Everything else needs no action and is listed in the README's "Upgrade notes" sections, one per batch, and in each batch's entry above. Most likely to be noticed: denied-access audit events collapsed per user, audit exports marked partial when cut short, API and audit pull tokens refused after five minutes without the database, sign-in answered 503 while the directory has trouble, G1 with 60 % of the memory limit as the heap, and the web tier's own 413 and 429 refusals in the API's JSON error format.
+
+### After the first CI run of pull request #84 (2026-12-23)
+
+Pull request #84 (this branch into `main`) was opened after Stage 9, and CI ran on the second pass's work for the first time, on commit `a65d81f`.
+
+**What passed, on its first run.** The API tests with the PostgreSQL tests required; the web typecheck, tests and audit of what ships; the accessibility job with its third, narrow run; the demo directory image; the `bundle` job (the package scripts' lint, the compose files validated with Docker and Podman, the installer's and the web tier's checks); the `helm` job with all its checks; and, in the `image` job, both image builds, the version label, the heap check (G1 with 60 % of the limit), the start through the web tier and the deployment package with Podman. These are most of the steps that Stage 9 lists as written and never run.
+
+**What failed, and what was done.**
+
+| Check | Why it failed | Change | Commit |
+|---|---|---|---|
+| `api-libraries` and `image` (the scans) | Two advisories rated Critical, in Spring Boot 4.1.1 and Tomcat 11.0.27, which `main` uses too. The portal uses neither affected feature (P2-BUILD-02) | Spring Boot 4.1.4; the three version pins removed | `3dd902d` |
+| Code scan, alert 1 | A regular expression in `SafeRegex` that can backtrack. Reproduced, with a second defect beside it (P2-SEC-08) | A linear scan in its place, with tests | `f98b9c0` |
+| Code scan, alerts 2 to 4 | A statement joined from constants; a webhook id logged without `LogSafe`; a pattern built from a text in a web test | Two fixed statements; `LogSafe`; a text comparison. No behaviour changes | `73de367` |
+| Code scan, alert 5 | The Splunk output's "trust any certificate" option (`ENS_AUDIT_SPLUNK_INSECURE`, on `main` too, off by default) | The context is built only with the setting and refuses without it; the setting is unchanged. If the scanner still reports it, it is for a maintainer to dismiss as intended | `73de367` |
+
+**Still not run.** The steps after the image scan were skipped when it failed: the rehearsal of the release tagging against a registry on the runner, the packaging of the chart and the release bundle. They run once the scan passes. The release job itself runs only for a version tag, so the advice of Stage 9 stands: a pre-release tag before the first real release.
+
+**For `main` as it is.** The two advisories are in `main`'s libraries too, so the next scheduled scan of `main` fails, and a release from `main` stops at the image scan, until this change (or the same update on its own) is merged.
+
+**Verification of the changes** (locally, before the push): backend suite 1,210 tests, 0 failures, 0 errors, 1 skipped by design, on Spring Boot 4.1.4 with a local PostgreSQL 16, no test database left behind; web typecheck and 413 tests pass. The two new tests of P2-SEC-08 fail on the previous code.
+
+**Findings.** Two more, both fixed: P2-SEC-08 and P2-BUILD-02 (SECURITY_REPORT). The second pass now has 145 findings: 140 from the review, 3 made during remediation and 2 after the first CI run; 131 fixed, 9 fixed in part, 3 left as they are by a recorded decision, 1 with nothing to change, and P2-INF-20 taken note by note.

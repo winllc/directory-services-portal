@@ -367,6 +367,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Final verification (Stage 9, 2026-12-23).** Every finding of this report is recorded as fixed. The two Critical findings (P2-JOB-01 in PERFORMANCE_REPORT, P2-SEC-01) and two High ones (P2-AUD-01, P2-SEC-02) were repeated on the final code and on the released code side by side: the released code ends its process on one chart request, keeps every chart thread busy for minutes on four hostile patterns, writes 1,000 audit events for 1,000 denied requests and lets a cross-site request with an encoded address past the header check; the final code answers, refuses in milliseconds, writes 9 events and answers 403 (TESTING_AND_BENCHMARK_PLAN §7.18). No JavaScript package that ships has a known advisory (`npm audit --omit=dev`); the scan of the Java packages runs in CI and was not repeated here. **Open, and the owner's to decide:** self service that finds a person's entry by DN is warned about and not refused where someone with a write grant elsewhere can name themselves in such an entry; the krb5 exceptions are still in `.trivyignore` (their removal was proposed and not approved); the release pipeline's repository settings (a tag ruleset, required reviewers on the release environment, the release role's rights) can only be changed by an administrator. **Not verified:** the image scan, the signing and verification steps of the release job, and every check that needs a real directory, identity provider or proxy (REMEDIATION_PLAN, "Final verification and remaining risks").
 
+**After the first CI run of pull request #84 (2026-12-23, commits `f98b9c0` to `73de367`).** CI ran on this work for the first time. Its tests, builds and deployment checks passed; three checks failed, all on security scans, and they led to two new findings, both fixed. (1) The code scan reported five alerts on changed code. One pointed at a real defect: P2-SEC-08 below, in the test that keeps a stored pattern with a lookbehind from being run (added by Batch P2-A). Three were answered with small changes that alter no behaviour: cancelling a webhook's deliveries uses one of two fixed statements instead of one put together from constants; the webhook id in two log lines goes through `LogSafe` (the id is checked to exist before it gets there); a web test compares a text instead of building a pattern from it. The fifth is the Splunk output's `ENS_AUDIT_SPLUNK_INSECURE` setting, which exists on `main` too, is off by default and is warned about at startup: the context that trusts any certificate is now built only with that setting and refuses without it; the setting itself is unchanged. Whether the scanner accepts that form is shown by the pull request's checks; if it does not, the alert is one for a maintainer to dismiss as an intended, documented option. (2) The two library scans failed on advisories in versions that `main` uses too: P2-BUILD-02 in P2.4. With these two, the second pass has 145 findings, of which 131 are fixed; the other counts are unchanged.
+
 ### P2.1 Summary
 
 | ID | Finding | Severity | Confidence | Against the first audit | Effort |
@@ -397,6 +399,7 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 | P2-SEC-05 | A revocation fetch is not held to its deadline during the TLS handshake or name resolution, and a fetch that fails for lack of time marks a healthy responder as down for everyone | Low | Confirmed (reviewer's probe) for the handshake | Fix incomplete (SEC-07) | S |
 | P2-SEC-06 | The failed-token limiter of the integration API counts per full address, so one IPv6 /64 is never limited, and each new address adds a bucket (and a database row with the shared database) | Low | Confirmed (reviewer's probe) for the key | Fix incomplete (SEC-03) | S |
 | P2-SEC-07 | The "this looks like a proxy" warning never fires for an IPv6 proxy, and the web tier's sign-in limit counts per full IPv6 address | Informational | Confirmed (reviewer's probe) | New (Batch B) | S |
+| P2-SEC-08 | The test that keeps a stored pattern with a lookbehind from being run takes minutes on a long pattern, and overlooks a lookbehind behind a comment that the UNIX_LINES flag ends later | Low | Confirmed (reproduced) | New (Batch P2-A) | S |
 
 Also in this report: P2-BUILD-01 (Low), development-only npm advisories, under "Dependency review" below.
 
@@ -438,6 +441,7 @@ Also in this report: P2-BUILD-01 (Low), development-only npm advisories, under "
 - `npm audit --omit=dev --audit-level=high` (what CI gates on): 0 vulnerabilities. CI's image scan and the Maven dependency scan passed on `v0.0.15`.
 - Full `npm audit`: 3 advisories, all in development-only packages. See P2-BUILD-01.
 - The krb5 exceptions in `.trivyignore` are unchanged; removing them is still open from the first pass and needs a CI image scan to confirm.
+- 2026-12-23, the first CI run of the pull request: the scan of the API's libraries and the image scan fail on two advisories rated Critical, in library versions that `main` and `v0.0.15` use too. See P2-BUILD-02.
 
 #### P2-BUILD-01: Development-only npm packages have known advisories (Vite dev server, parse5 through jsdom)
 
@@ -456,6 +460,24 @@ Also in this report: P2-BUILD-01 (Low), development-only npm advisories, under "
 - **Regression risk:** low for the Vite patch (build output should be compared: chunk names and sizes); medium for a `jsdom` major (test environment behaviour).
 - **Validation:** `npm audit` shows no Vite advisory; typecheck, 219 web tests and the build pass; bundle sizes within a few bytes of the baseline in the testing plan.
 - **Evidence:** `npm audit` output of 2026-12-22; `web/vite.config.ts`.
+
+#### P2-BUILD-02: Two advisories rated Critical in the API's libraries (Spring Boot 4.1.1, Tomcat 11.0.27); the portal uses neither affected feature
+
+- **Classification (lead):** severity **Low** for this application (the scanner rates both advisories Critical), confidence **Confirmed** (tool output; the affected features were looked for in the code), effort S. New: the scheduled scan of `main` passed on 2026-12-21, and the same library versions fail the pull request's scans on 2026-12-23.
+- **Remediation:** **Fixed in `3dd902d`** (after the first CI run of pull request #84): Spring Boot 4.1.4, the first release of the 4.1 line that manages a fixed Tomcat (11.0.30). The three version pins in the POM (Tomcat, Jackson 3, Jackson 2) are removed, because 4.1.4 manages each at or past the pinned version (Jackson 3.1.9 and 2.21.9). Spring Security 7.1.4 and Spring Framework 7.0.12 come with it. The full backend suite passes on it (1,210 tests, 0 failures, PostgreSQL tests included). The result of CI's two scans on this change is in the pull request's checks.
+- **Category:** Dependencies, shipped libraries.
+- **Location:** `backend/pom.xml` (the Spring Boot parent, 4.1.1; `tomcat.version`, 11.0.27).
+- **What happens:** Trivy (`--severity HIGH,CRITICAL --ignore-unfixed`, the gate of `dependencies.yml` and of the image job in `ci.yml`) reports CVE-2026-59414 against `spring-boot-security` 4.1.1 (fixed in 4.1.3) and CVE-2026-118028 against `tomcat-embed-core` 11.0.27 (fixed in 11.0.29). The first, in Spring's own words, is that request matchers created by `EndpointRequest` and `PathRequest` may not handle a path with a trailing slash correctly, which can leave a path unsecured. The second is in Tomcat's rewrite valve, for rules with the flags `[F]`, `[G]` or `[R]`.
+- **Root cause:** versions that were current when they were chosen; the advisories reached the scanner's database afterwards.
+- **Conditions:** none exist in the portal. Its security rules are written with plain path patterns (`SecurityConfig`: `requestMatchers("/api/admin/**")` and the like); `EndpointRequest` and `PathRequest` appear nowhere in the main code. No valve is configured, and Tomcat's rewrite valve is not used.
+- **Affected path:** none at run time. The build is affected: the image job fails at its scan, and the release job runs only after the image job, so **a release from `main` as it stands would stop at the same scan**, with or without this pull request.
+- **Impact, and under load:** no exposure found. Operationally, releases are blocked until the libraries are updated or the two advisories are accepted as exceptions.
+- **Existing code:** `<version>4.1.1</version>` (the parent) and `<tomcat.version>11.0.27</tomcat.version>`.
+- **Recommended remediation:** update within the 4.1 line. Do not add the two advisories to `.trivyignore`: its own header asks for an update whenever one exists. Do not take the 4.2 minor here (the open dependency-update pull request proposes 4.2.0 together with seven other updates; that is a separate, larger change).
+- **Proposed change:** the parent at 4.1.4, the three pins removed.
+- **Regression risk:** low: three patch releases of Spring Boot, Spring Security and Spring Framework, and Tomcat 11.0.27 to 11.0.30. Mitigated by the full suite; the images and the packaged start are checked by CI.
+- **Validation:** `dependency:build-classpath` lists `tomcat-embed-core-11.0.30`, `spring-boot-security-4.1.4`, `spring-security-web-7.1.4`, `jackson-databind-3.1.9` and `-2.21.9`; the backend suite passes; CI's `api-libraries` and image scans pass.
+- **Evidence:** the two scan logs of the pull request's first CI run (2026-12-23); Spring's advisory for CVE-2026-59414 and the vulnerability database entry for CVE-2026-118028; a search of `backend/src/main` for the two matcher classes and for valves (none).
 
 ### P2.5 Findings (full format)
 
@@ -1483,3 +1505,25 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Regression test:** `privateAddress("[fd00::7]")` is true; a sign-in flood from `[fd00::7]` logs the warning once.
 - **Evidence:** read `SignInLimiter`, the nginx entrypoint; ran `PrivProbe` and `StoreProbe`.
 - **Lead verification:** Not re-run by the lead.
+
+#### P2-SEC-08: The test that keeps a stored pattern with a lookbehind from being run takes minutes on a long pattern, and overlooks a lookbehind behind a comment that the UNIX_LINES flag ends later
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed** (reproduced), effort S. New (code added by Batch P2-A for P2-SEC-01).
+- **Status:** new. Found on 2026-12-23 through the code scan of the pull request's first CI run, which flagged the regular expression for backtracking; the second defect was found while reproducing the first.
+- **Remediation:** **Fixed in `f98b9c0`** (after the first CI run of pull request #84): `SafeRegex.hasLookbehind` reads the pattern once from its end, without a regular expression, and counts both readings of where a comment ends (any line terminator, or only a line feed), so more is taken for a lookbehind and never less. On the inputs below it takes 0.41 ms, 0.29 ms and 0.03 ms; a pattern of a million characters takes 2 ms.
+- **Category / Severity / Confidence:** Denial of service and an incomplete fix, both through stored configuration / **Low** / **Confirmed**.
+- **Location:** `backend/src/main/java/com/winllc/dsp/util/SafeRegex.java` (`LOOKBEHIND`, used by `notRun`, which `compileStored` and `storedProblem` call); callers `service/FormValidator.java` (`fieldPattern`) and `config/StoredPatternNotices.java` (`notices`).
+- **What happens:** a stored pattern that the checks of `RegexCheck` refuse is used as written, unless it has a lookbehind; then it is not run (P2-SEC-01). "Has a lookbehind" was decided by the regular expression `\?<(?:\s|#[^\n\r\u0085\u2028\u2029]*)*[=!]`. Three defects:
+  1. *Time.* Its comment part can match a run of `#` in many ways. Java 21 remembers failed positions, so the growth measured is quadratic, not exponential as the scan's message says: `a?<` and 100,000 `#` (a valid pattern with no lookbehind) took **133 s**; `?<#` 20,000 times took 25 s.
+  2. *Stack.* `?<` and 2,000 times `#` and a line feed ended in a `StackOverflowError`, which is not one of the errors the callers handle.
+  3. *An overlooked lookbehind.* With the UNIX_LINES flag a comment ends only at a line feed, not at the other line terminators. `(?xd)(?<#c\u2028\n=a)b` is a lookbehind to Java (it finds `b` in `ab` and not in `b`), and the expression did not match it, so that pattern was run as written.
+- **Root cause:** a regular expression with two ways to match the same text, written for the default line mode only.
+- **Conditions:** a *stored* pattern that the checks refuse: one saved before the checks existed, or written into the stored configuration directly. A pattern saved through the form editor is checked first and refused (more than 500 characters, the `x` flag, a refused lookbehind), so it never reaches this test. The first two defects need a pattern far longer than 500 characters. In short: an administrator, or someone who can write the configuration store.
+- **Affected path:** form validation (`FormValidator.fieldPattern`, at each save of an entry through a form with such a field: the result is kept, but not when an error is thrown), and the stored-pattern notices at startup and in the form editor.
+- **Impact, and under load:** with such a stored pattern, each save through that form holds a request thread for the time above, or fails with a server error; with the third, a pattern whose lookbehind no time limit stops is run. Low, because it needs rights that already allow more.
+- **Existing code:** `private static final Pattern LOOKBEHIND = Pattern.compile("\\?<(?:\\s|#[^\\n\\r\\u0085\\u2028\\u2029]*)*[=!]");`
+- **Recommended fix:** no regular expression: one pass over the pattern that follows Java's own rules for white space and comments after `?<`, for both line modes.
+- **Effort / regression risk:** S / low. A stored pattern that was refused for a lookbehind still is; the only patterns treated differently are those the old test overlooked.
+- **Regression test:** `SafeRegexTest.aLookbehindBehindWhiteSpaceAndCommentsIsFoundAsJavaReadsIt` (every filling of up to five characters, from ten, between `?<` and `=`, under `(?x)`, `(?xd)` and `(?dx)`: wherever Java reads a lookbehind, the pattern is not run; more than 1,000 such cases) and `aLongStoredPatternIsReadForALookbehindInLinearTime`. On the previous code the first fails (the pattern above is overlooked) and the second runs into its 5 s limit.
+- **Evidence:** the code scan's alert on `SafeRegex.java:83`; a probe with the three inputs on Java 21 (times above); Java's own compilation of the patterns in the test.
+- **Lead verification:** reproduced and fixed by the lead; the tests were run on the previous code and on the fix.

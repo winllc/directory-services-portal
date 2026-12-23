@@ -409,3 +409,5 @@ sequenceDiagram
 - **Deployment.** The API runs with G1 and 60 % of the memory limit as its heap; with Helm, metrics are on a headless Service of their own; the web tier answers its own refusals (413, 429) in the API's error format and its image no longer carries the base image's sample pages (the image was not built here).
 
 **Unchanged by design:** one process per replica with the embedded job pools, the file stores without a database, the shared database as the only coordination between replicas, and the entry list's sorted pages (the trade-off measured in PERFORMANCE_REPORT M-1 and M-8).
+
+**Library versions since the first CI run of the pull request (2026-12-23).** Spring Boot 4.1.4 (4.1.1 before), with Spring Security 7.1.4, Spring Framework 7.0.12, embedded Tomcat 11.0.30 and Jackson 3.1.9 and 2.21.9 as the parent manages them: the POM pins none of them any more (P2-BUILD-02 in SECURITY_REPORT).
