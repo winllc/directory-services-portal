@@ -18,6 +18,8 @@
 
 {{- define "dsp.apiName" -}}{{ include "dsp.fullname" . | trunc 59 | trimSuffix "-" }}-api{{- end -}}
 {{- define "dsp.webName" -}}{{ include "dsp.fullname" . | trunc 59 | trimSuffix "-" }}-web{{- end -}}
+{{- /* The API's metrics Service: "<api name>-metrics", cut so that a long release name still gives a valid (63 character) name. */ -}}
+{{- define "dsp.metricsName" -}}{{ include "dsp.fullname" . | trunc 51 | trimSuffix "-" }}-api-metrics{{- end -}}
 
 {{- define "dsp.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}
@@ -87,12 +89,36 @@ The API's health probe target for a group (liveness or readiness): the managemen
 metrics.enabled, else the main port's /livez and /readyz. Call with (dict "group" "readiness" "root" $).
 */}}
 {{- define "dsp.apiProbe" -}}
-{{- if .root.Values.metrics.enabled -}}
+{{- if eq .group "readiness" -}}
+{{- /* Readiness asks the port that serves users: a pod whose request threads are all busy must
+       leave the Service, and the management port (its own connector and threads) would not show it. */ -}}
+path: /readyz
+port: http
+{{- else if .root.Values.metrics.enabled -}}
 path: /actuator/health/{{ .group }}
 port: metrics
 {{- else -}}
-path: {{ ternary "/livez" "/readyz" (eq .group "liveness") }}
+path: /livez
 port: http
+{{- end -}}
+{{- end -}}
+
+{{/*
+topologySpreadConstraints of a workload: its own value, else, with more than one replica, a soft
+spread over nodes (ScheduleAnyway: never keeps a pod from starting). Call with a dict: "root",
+"component" (api or web) and "values" (.Values.api or .Values.web).
+*/}}
+{{- define "dsp.spread" -}}
+{{- if .values.topologySpreadConstraints -}}
+{{- toYaml .values.topologySpreadConstraints -}}
+{{- else if gt (int .values.replicaCount) 1 -}}
+- maxSkew: 1
+  topologyKey: kubernetes.io/hostname
+  whenUnsatisfiable: ScheduleAnyway
+  labelSelector:
+    matchLabels:
+      {{- include "dsp.selectorLabels" .root | nindent 6 }}
+      app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 {{- end -}}
 
@@ -189,8 +215,10 @@ secretKeyRef:
 {{- end -}}
 
 {{/*
-The X.509 proxy secret, which the web pods send to the API with every request: the Secret and
-key holding it. Mounted into both pods at /etc/dsp/x509-proxy/proxy-secret.
+The proxy secret, which the web pods send to the API with every request: the Secret and key
+holding it. Mounted into both pods at /etc/dsp/x509-proxy/proxy-secret. The API honours
+X-Forwarded-* (the client's address) and, with x509.enabled, the certificate header only from a
+request that carries it.
 */}}
 {{- define "dsp.x509ProxySecretName" -}}
 {{- .Values.x509.proxySecret.existingSecret | default (printf "%s-x509-proxy" (include "dsp.fullname" .)) -}}
@@ -203,18 +231,43 @@ key holding it. Mounted into both pods at /etc/dsp/x509-proxy/proxy-secret.
 {{- end -}}
 
 {{/*
+What this render has generated, kept for the rest of the render. A helper that draws a random
+value is run again at every include, so without this the Secret would get one value and each
+checksum annotation would be computed over another: the annotations would not describe the
+stored Secret, and the first upgrade would restart the pods for nothing.
+*/}}
+{{- define "dsp.generatedOnce" -}}
+{{- if not (hasKey .Values "generatedOnce") -}}{{- $_ := set .Values "generatedOnce" dict -}}{{- end -}}
+{{- end -}}
+
+{{/*
 The generated proxy secret (base64): the value already in the cluster, so that upgrades keep it,
-else a new random one. Without access to the cluster (helm template) it is new on every render.
+else a new random one, the same wherever this render uses it. Without access to the cluster
+(helm template) it is new on every render.
 */}}
 {{- define "dsp.x509ProxySecretValue" -}}
+{{- include "dsp.generatedOnce" . -}}
+{{- if not (hasKey .Values.generatedOnce "proxySecret") -}}
 {{- $existing := lookup "v1" "Secret" .Release.Namespace (printf "%s-x509-proxy" (include "dsp.fullname" .)) -}}
 {{- $data := dict -}}
 {{- if $existing -}}{{- $data = $existing.data | default dict -}}{{- end -}}
 {{- if index $data "proxy-secret" -}}
-{{- index $data "proxy-secret" -}}
+{{- $_ := set .Values.generatedOnce "proxySecret" (index $data "proxy-secret") -}}
 {{- else -}}
-{{- randAlphaNum 64 | b64enc -}}
+{{- $_ := set .Values.generatedOnce "proxySecret" (randAlphaNum 64 | b64enc) -}}
 {{- end -}}
+{{- end -}}
+{{- index .Values.generatedOnce "proxySecret" -}}
+{{- end -}}
+
+{{/*
+"true" when both pods get the proxy secret: always with x509.enabled or an existing Secret;
+otherwise when this render can see the cluster, so that a generated secret is kept by the next
+upgrade. Rendered without the cluster (helm template, Argo CD) a new one would be generated on
+every render and restart the pods each time: there the secret needs x509.proxySecret.existingSecret.
+*/}}
+{{- define "dsp.proxySecretEnabled" -}}
+{{- if or .Values.x509.enabled .Values.x509.proxySecret.existingSecret (include "dsp.clusterVisible" .) }}true{{ end }}
 {{- end -}}
 
 {{/*
@@ -242,7 +295,10 @@ stored secrets. Empty with existingSecret (that Secret holds it) or when there i
 {{- if and $existing $existing.data (hasKey $existing.data "secrets-key") -}}
 {{- index $existing.data "secrets-key" | b64dec -}}
 {{- else if and .Release.IsInstall (include "dsp.clusterVisible" .) -}}
-{{- randBytes 32 -}}
+{{- /* Generated once for the whole render (see dsp.generatedOnce). */ -}}
+{{- include "dsp.generatedOnce" . -}}
+{{- if not (hasKey .Values.generatedOnce "secretsKey") -}}{{- $_ := set .Values.generatedOnce "secretsKey" (randBytes 32) -}}{{- end -}}
+{{- index .Values.generatedOnce "secretsKey" -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -368,13 +424,14 @@ true
 
 {{/*
 JAVA_OPTS: api.javaOpts plus the LDAP trust store (its password through $(DSP_TRUSTSTORE_PASSWORD)),
-and -XX:+ExitOnOutOfMemoryError unless api.javaOpts already says what to do on an OutOfMemoryError
-(e.g. -XX:-ExitOnOutOfMemoryError): a JVM out of heap then stops and the pod restarts.
+and -XX:+ExitOnOutOfMemoryError unless api.javaOpts sets that flag itself (-XX:-ExitOnOutOfMemoryError
+turns it off) or asks for a crash (CrashOnOutOfMemoryError): a JVM out of heap then stops and the pod
+restarts. Other OutOfMemoryError options (a heap dump, OnOutOfMemoryError) keep the flag.
 */}}
 {{- define "dsp.javaOpts" -}}
 {{- $opts := list -}}
 {{- with .Values.api.javaOpts -}}{{- $opts = append $opts . -}}{{- end -}}
-{{- if not (contains "OutOfMemoryError" (toString .Values.api.javaOpts)) -}}
+{{- if not (regexMatch "(Exit|Crash)OnOutOfMemoryError" (toString .Values.api.javaOpts)) -}}
 {{- $opts = append $opts "-XX:+ExitOnOutOfMemoryError" -}}
 {{- end -}}
 {{- $ts := .Values.ldap.truststore -}}

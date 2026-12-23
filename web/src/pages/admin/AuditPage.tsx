@@ -17,6 +17,7 @@ import {
 import type { AuditEvent, AuditOutcome, AuditSeverity, AuditToken, AuditVerification } from '@dsp/shared';
 import {
   downloadAuditExport,
+  auditBusy,
   useAudit,
   useAuditActions,
   useAuditStatus,
@@ -25,6 +26,7 @@ import {
   useCreateAuditToken,
   useRevokeAuditToken,
   useVerifyAudit,
+  type AuditExportResult,
   type AuditFilters,
 } from '../../api/hooks';
 import {
@@ -276,9 +278,11 @@ function EventsTab() {
   const [params, setParams] = useSearchParams();
   const toast = useToast();
   const [text, setText] = useState(() => Object.fromEntries(TEXT_FILTERS.map((k) => [k, params.get(k) ?? ''])) as Record<(typeof TEXT_FILTERS)[number], string>);
-  const debounced = useDebounced(text, 300);
+  // Each settled change is a search of the history, so typing waits a little longer than a list filter does (P2-FEP-04).
+  const debounced = useDebounced(text, 500);
   const [open, setOpen] = useState<AuditEvent | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
+  const [partialExport, setPartialExport] = useState<AuditExportResult | null>(null);
   const actions = useAuditActions();
 
   const category = params.get('category') ?? '';
@@ -288,6 +292,8 @@ function EventsTab() {
   const from = params.get('from') ?? '';
   const to = params.get('to') ?? '';
   const page = Math.max(Number(params.get('page')) || 1, 1);
+  // Set by "Search further back": only events below this seq are searched (P2-AUD-02).
+  const before = Number(params.get('before')) > 0 ? Math.floor(Number(params.get('before'))) : undefined;
 
   const setParam = (next: Record<string, string>) => {
     const p = new URLSearchParams(params);
@@ -296,6 +302,8 @@ function EventsTab() {
       else p.delete(k);
     }
     if (!('page' in next)) p.delete('page');
+    // A changed filter starts again at the newest events; paging stays where the search has got to.
+    if (!('before' in next) && !('page' in next)) p.delete('before');
     setParams(p, { replace: true });
   };
 
@@ -333,8 +341,25 @@ function EventsTab() {
     from: toApiTime(from),
     to: toApiTime(to),
   };
-  const audit = useAudit({ ...filters, page, pageSize: PAGE_SIZE });
+  const audit = useAudit({ ...filters, page, pageSize: PAGE_SIZE, beforeSeq: before });
   const data = audit.data;
+  // "Try again" on the notice that the search places are taken. The notice stays while the search
+  // it started runs: a search with no earlier results has no error while it runs, which took the
+  // notice and the button the person had just pressed away, and brought them back seconds later
+  // when the places were still taken, with the keyboard focus gone.
+  const [retrying, setRetrying] = useState(false);
+  const retry = (button: HTMLButtonElement) => {
+    if (retrying) return;
+    setRetrying(true);
+    void audit.refetch().then((r) => {
+      setRetrying(false);
+      if (r.error) return;
+      // The search ran and the notice goes: the focus it held goes to the page's content, not to the top of the document.
+      setTimeout(() => {
+        if (!button.isConnected && (!document.activeElement || document.activeElement === document.body)) document.getElementById('main')?.focus();
+      }, 0);
+    });
+  };
   const pages = data ? Math.max(Math.ceil(data.total / data.pageSize), 1) : 1;
   // The server stopped counting a few pages ahead: there are at least this many.
   const more = data?.totalExact === false ? '+' : '';
@@ -343,9 +368,17 @@ function EventsTab() {
 
   const exportAs = async (format: 'csv' | 'ndjson') => {
     setExporting(format);
+    setPartialExport(null);
     try {
-      const count = await downloadAuditExport(format, filters);
-      toast.success(`Exported ${count.toLocaleString()} event${count === 1 ? '' : 's'} as ${format.toUpperCase()}.`);
+      const done = await downloadAuditExport(format, filters);
+      const what = `${done.count.toLocaleString()} event${done.count === 1 ? '' : 's'} as ${format.toUpperCase()}`;
+      if (done.limited || done.truncated) {
+        // Stays on the page until the next export: a toast would be gone before the file is opened.
+        setPartialExport(done);
+        toast.info(`Exported ${what}, but the file is not complete: see the note on this page.`);
+      } else {
+        toast.success(`Exported ${what}.`);
+      }
     } catch (e) {
       toast.error(e);
     } finally {
@@ -423,16 +456,41 @@ function EventsTab() {
           </Button>
         )}
         <div className="toolbar-right">
-          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'csv'} onClick={() => exportAs('csv')}>
+          {/* One export at a time (P2-FEP-16): each reads the whole history and holds one of the two places for searching it. */}
+          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'csv'} disabled={exporting !== null} onClick={() => exportAs('csv')}>
             Export CSV
           </Button>
-          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'ndjson'} onClick={() => exportAs('ndjson')}>
+          <Button size="sm" icon={<Download size={14} />} loading={exporting === 'ndjson'} disabled={exporting !== null} onClick={() => exportAs('ndjson')}>
             Export NDJSON
           </Button>
         </div>
       </div>
 
-      <ErrorAlert error={audit.error} />
+      {auditBusy(audit.error) || retrying ? (
+        <Alert tone="warning" title="Other audit searches are running">
+          This search was not run: an export or another administrator's searches are using the places for searching the history.{' '}
+          {/* Busy, not disabled: a disabled button gives the keyboard focus up. */}
+          <Button
+            size="sm"
+            aria-busy={retrying}
+            aria-disabled={retrying}
+            icon={retrying ? <span className="spinner spinner-sm" /> : undefined}
+            onClick={(e) => retry(e.currentTarget)}
+          >
+            Try again
+          </Button>
+        </Alert>
+      ) : (
+        <ErrorAlert error={audit.error} />
+      )}
+      {partialExport && (
+        <Alert tone="warning" title="The exported file is not complete">
+          {partialExport.truncated
+            ? `The search stopped before it reached the oldest events, so the file (named "…-partial") holds the ${partialExport.count.toLocaleString()} newest matches it found and may miss older ones. `
+            : `More than ${partialExport.count.toLocaleString()} events match, so the file (named "…-partial") holds only the newest ${partialExport.count.toLocaleString()}. `}
+          Narrow the search with a start and end time, or more filters, and export each part.
+        </Alert>
+      )}
 
       <div className="table-wrap">
         <table className="table">
@@ -502,9 +560,35 @@ function EventsTab() {
         </div>
       )}
 
+      {before !== undefined && (
+        <Alert tone="info">
+          Showing matches among the events before event {before.toLocaleString()}.{' '}
+          <Button size="sm" variant="ghost" onClick={() => setParam({ before: '' })}>
+            Back to the newest events
+          </Button>
+        </Alert>
+      )}
+
       {data?.truncated && (
         <Alert tone="info">
-          This search stopped after reading the newest {data.scanned.toLocaleString()} events. Narrow it with a start time to search further back.
+          This search stopped after reading {before === undefined ? 'the newest' : 'the next'} {data.scanned.toLocaleString()} events
+          {data.continueBefore ? '; older events have not been searched yet. ' : '. Narrow it with a start time to search further back. '}
+          {/* Searching further back starts below everything read so far: offered once the matches found there have all been shown. */}
+          {data.continueBefore &&
+            (page >= pages ? (
+              <Button size="sm" onClick={() => setParam({ before: String(data.continueBefore) })}>
+                Search further back
+              </Button>
+            ) : (
+              <span>The matches found so far go on to page {pages}; from there the search can be continued further back.</span>
+            ))}
+        </Alert>
+      )}
+
+      {data?.renamesIncomplete && (
+        <Alert tone="warning">
+          The entry&rsquo;s earlier and later names could not all be read in time, so events recorded under another name may be missing. Search again
+          in a moment.
         </Alert>
       )}
 
@@ -622,29 +706,62 @@ function DeliveryTab() {
 // API tokens tab
 // ---------------------------------------------------------------------------
 
-function TokensTab() {
+type CreatedToken = { token: AuditToken; secret: string };
+
+/**
+ * The new token's value, shown once. It belongs to the page, not to the tab that asked for it: the
+ * value was handed to the tab when the answer came, and a tab left meanwhile never got it, so the
+ * token existed and nobody had seen it (P2-FEP-14).
+ */
+function TokenCreated({ created, onClose }: { created: CreatedToken | null; onClose: () => void }) {
+  const toast = useToast();
+  const [copied, setCopied] = useState(false);
+  return (
+    // Closed only with Done, as the secrets of the integrations page: an Escape or a stray click
+    // must not lose a token shown once (it would have to be revoked and created again).
+    <Modal open={!!created} onClose={onClose} title="Token created" footer={<Button onClick={onClose}>Done</Button>} dismissible={false}>
+      <Alert tone="warning">Copy this token now. It is not shown again; only a hash of it is kept.</Alert>
+      <div className="audit-secret">
+        <code data-testid="audit-token-secret">{created?.secret}</code>
+        <Button
+          size="sm"
+          icon={copied ? <Check size={14} /> : <Copy size={14} />}
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(created?.secret ?? '');
+              setCopied(true);
+            } catch {
+              toast.error('Copy failed: select the token and copy it by hand.');
+            }
+          }}
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </Button>
+      </div>
+    </Modal>
+  );
+}
+
+function TokensTab({ onCreated }: { onCreated: (created: CreatedToken) => void }) {
   const tokens = useAuditTokens();
   const settings = useAuditTokenSettings();
   const create = useCreateAuditToken();
   const revoke = useRevokeAuditToken();
-  const toast = useToast();
   const [name, setName] = useState('');
   const [days, setDays] = useState(90);
   const maxDays = settings.data?.maxTokenDays ?? 365;
-  const [created, setCreated] = useState<{ token: AuditToken; secret: string } | null>(null);
-  const [copied, setCopied] = useState(false);
   const [revoking, setRevoking] = useState<AuditToken | null>(null);
 
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    create.mutate({ name: name.trim(), expiresInDays: days }, {
-      onSuccess: (r) => {
-        setCreated(r);
-        setCopied(false);
-        setName('');
-        create.reset();
-      },
-    });
+    try {
+      // Awaited rather than given a callback: a callback is not called once this tab is gone.
+      onCreated(await create.mutateAsync({ name: name.trim(), expiresInDays: days }));
+      setName('');
+      create.reset();
+    } catch {
+      // Shown with the tab's other errors.
+    }
   };
 
   return (
@@ -728,32 +845,6 @@ function TokensTab() {
         )}
       </div>
 
-      <Modal
-        open={!!created}
-        onClose={() => setCreated(null)}
-        title="Token created"
-        footer={<Button onClick={() => setCreated(null)}>Done</Button>}
-      >
-        <Alert tone="warning">Copy this token now. It is not shown again; only a hash of it is kept.</Alert>
-        <div className="audit-secret">
-          <code data-testid="audit-token-secret">{created?.secret}</code>
-          <Button
-            size="sm"
-            icon={copied ? <Check size={14} /> : <Copy size={14} />}
-            onClick={async () => {
-              try {
-                await navigator.clipboard.writeText(created?.secret ?? '');
-                setCopied(true);
-              } catch {
-                toast.error('Copy failed: select the token and copy it by hand.');
-              }
-            }}
-          >
-            {copied ? 'Copied' : 'Copy'}
-          </Button>
-        </div>
-      </Modal>
-
       <ConfirmDialog
         open={!!revoking}
         title="Revoke token"
@@ -783,6 +874,7 @@ type Tab = 'events' | 'delivery' | 'tokens';
 export function AuditPage() {
   const [tab, setTab] = useState<Tab>('events');
   const verify = useVerifyAudit();
+  const [created, setCreated] = useState<CreatedToken | null>(null);
   return (
     <div className="page">
       <PageHeader
@@ -808,7 +900,9 @@ export function AuditPage() {
       />
       {tab === 'events' && <EventsTab />}
       {tab === 'delivery' && <DeliveryTab />}
-      {tab === 'tokens' && <TokensTab />}
+      {tab === 'tokens' && <TokensTab onCreated={setCreated} />}
+      {/* A new dialog per token: "Copied" is about the token shown. */}
+      <TokenCreated key={created?.token.id ?? 'none'} created={created} onClose={() => setCreated(null)} />
     </div>
   );
 }

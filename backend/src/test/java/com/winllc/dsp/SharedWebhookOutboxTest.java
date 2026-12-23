@@ -72,6 +72,7 @@ class SharedWebhookOutboxTest extends ApiTestSupport {
 
   @AfterEach
   void tearDown() throws Exception {
+    service.useConfigured();
     jdbc.execute("DROP TRIGGER IF EXISTS dsp_test_fail_now ON dsp_webhook_delivery");
     jdbc.execute("DROP TRIGGER IF EXISTS dsp_test_fail_at_commit ON dsp_webhook_delivery");
     for (Webhooks.Webhook w : webhooks.all()) webhooks.delete(w.id());

@@ -1,0 +1,36 @@
+{
+  "about": "A group the console has no entitlement for: answered with 200 and known false, not with 404.",
+  "recorded": null,
+  "call": {
+    "method": "lookup",
+    "system": "sys-1",
+    "dn": "cn=Lunch Club,ou=groups,dc=example,dc=com"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/governance/entitlements/lookup",
+    "query": {
+      "system": "sys-1",
+      "native_id": "cn=Lunch Club,ou=groups,dc=example,dc=com"
+    },
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": null,
+      "known": false,
+      "requestable": false,
+      "managed_by": ""
+    }
+  },
+  "portal": {
+    "id": null,
+    "known": false,
+    "requestable": false,
+    "managedBy": ""
+  }
+}

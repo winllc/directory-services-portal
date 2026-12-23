@@ -5,13 +5,16 @@ with each release:
 
 | Workload | Image | |
 |---|---|---|
-| `<release>-directory-services-portal-api` | `ghcr.io/winllc/directory-services-portal-api` | the Spring Boot API on port 3001, one replica, `Recreate`; never exposed outside the cluster |
+| `<release>-directory-services-portal-api` | `ghcr.io/winllc/directory-services-portal-api` | the Spring Boot API on port 3001; by default one replica, replaced with `Recreate`, or several with rolling updates once `database.url` is set (see [Several API replicas](#several-api-replicas-high-availability)); never exposed outside the cluster |
 | `<release>-directory-services-portal-web` | `ghcr.io/winllc/directory-services-portal-web` | nginx serving the web client on 8080 (and HTTPS on 8443 with `tls.enabled`), proxying `/api` to the API |
 
 The Service `<release>-directory-services-portal` (the web tier) is what users, the Ingress and
 the Route reach. The API keeps two volumes: the **license volume** (`/var/lib/ens`: the ENS
 license and this installation's id) and the **data volume** (`/data`: forms, definitions,
-grants, dashboards, analyses and the audit store). Both are PVCs. There is no database.
+grants, dashboards, analyses and the audit store). Both are PVCs. By default there is no
+database; with `database.url` (PostgreSQL) the configuration, sessions, jobs and the audit store
+live there, which is what several API replicas need (see
+[Several API replicas](#several-api-replicas-high-availability)).
 
 Full installation guide: <https://winllc.github.io/ens-apps-documentation/directory-services-portal/install/>.
 
@@ -237,7 +240,8 @@ instead. An OpenShift Route cannot forward client certificates: use passthrough 
 
 ### Several API replicas (high availability)
 
-More than one API pod needs the shared PostgreSQL database (13 or later). It holds sessions, the
+More than one API pod needs the shared PostgreSQL database (15 or later, a version the PostgreSQL
+project still supports; the portal's tests run on 16). It holds sessions, the
 sign-in lockout, configuration, the audit store, background jobs and cluster locks; the API
 creates its tables (Flyway). Upgrade in two steps so the first start can import the data volume:
 
@@ -256,9 +260,11 @@ database; the files are left as they were but are not read again. Check the API 
 `Imported ...` lines, then:
 
 ```yaml
-# Step 2: drop the data volume and scale out.
+# Step 2: drop the data volume and scale out, the web tier too (every request passes through it).
 api:
   replicaCount: 3
+web:
+  replicaCount: 2
 persistence:
   data:
     enabled: false
@@ -286,11 +292,19 @@ to one replica mounts it again, but the API reads the database, not the volume; 
 database off (`database.url` empty) would bring back the volume's old license, so don't, or
 upload the current license again if you must.
 
-With more than one replica the chart renders a PodDisruptionBudget (`api.podDisruptionBudget`)
+With more than one API replica the chart renders a PodDisruptionBudget (`api.podDisruptionBudget`)
 and, with the database and no ReadWriteOnce volume mounted, a `RollingUpdate` strategy
 (`maxUnavailable: 0`; without the database it is always `Recreate`, and `RollingUpdate` is
-refused), so
-upgrades and node drains don't interrupt the portal. It refuses `replicaCount > 1` without
+refused), so upgrades and node drains don't interrupt the API. **The web tier needs the same**:
+every request passes through it, and with `web.replicaCount: 1` a drain or failure of the node
+that runs its pod takes the portal down while the API replicas run (the install notes warn about
+that combination). With `web.replicaCount` of 2 or more the chart renders a PodDisruptionBudget
+for the web tier too (`web.podDisruptionBudget`). For both workloads, more than one replica gets a
+soft spread over nodes (`maxSkew: 1` on `kubernetes.io/hostname`, `ScheduleAnyway`) unless you set
+`topologySpreadConstraints` yourself; a budget covers drains, the spread is what keeps one node's
+failure from taking every pod. The web tier's sign-in limit (`web.signInLimitPerMinute`) is counted
+per web pod, so two web pods pass up to twice that on to the API, whose own limits are unchanged.
+The chart refuses `api.replicaCount > 1` without
 `database.url`, or with a ReadWriteOnce data or audit-file volume. Audit forwarding to Splunk and syslog runs on one elected
 replica at a time; retention runs on one replica. With an audit-file volume (`audit.file.persistence`)
 that several API pods share, including the old and new pod during a rolling update, it refuses
@@ -464,8 +478,9 @@ Existing claims (`existingClaim`) are never touched.
 | `api.image.pullPolicy` | `IfNotPresent` | |
 | `api.replicaCount` | `1` | more than 1 needs `database.url` and no ReadWriteOnce data volume (see Several API replicas) |
 | `api.updateStrategy` | `""` | `""`: `RollingUpdate` with `database.url` and no ReadWriteOnce volume, else `Recreate`; `RollingUpdate` needs `database.url` |
-| `api.podDisruptionBudget.minAvailable` | `1` | rendered while `replicaCount > 1` |
-| `api.javaOpts` | `-XX:MaxRAMPercentage=75.0` | `JAVA_OPTS`; the chart adds `-XX:+ExitOnOutOfMemoryError` (a JVM out of heap stops and the pod restarts) unless the options mention `OutOfMemoryError` themselves (`-XX:-ExitOnOutOfMemoryError` turns it off) |
+| `api.podDisruptionBudget.minAvailable` / `web.podDisruptionBudget.minAvailable` | `1` / `1` | each rendered while its `replicaCount > 1` |
+| `api.topologySpreadConstraints` / `web.topologySpreadConstraints` | `[]` | empty with more than one replica: a soft spread over nodes (`ScheduleAnyway`); your own constraints replace it |
+| `api.javaOpts` | `-XX:+UseG1GC -XX:MaxRAMPercentage=60.0` | `JAVA_OPTS`: the collector and the heap's share of `api.resources.limits.memory` (G1 needs 350 to 460 MB outside the heap; from a 2560Mi limit up, 75% leaves the same room). Options set here replace the default, so repeat what you keep; the chart adds `-XX:+ExitOnOutOfMemoryError` (a JVM out of heap stops and the pod restarts) unless the options set that flag themselves (`-XX:-ExitOnOutOfMemoryError` turns it off) or ask for `CrashOnOutOfMemoryError`; a heap dump option (`-XX:+HeapDumpOnOutOfMemoryError -XX:HeapDumpPath=...`) keeps it. Point a dump at a volume with room for the whole heap: the root filesystem is read-only |
 | `api.javaToolOptions` | `""` | `JAVA_TOOL_OPTIONS` (printed at startup: no passwords) |
 | `api.resources` | requests 250m / 768Mi, limit 1536Mi | |
 | `api.podSecurityContext` | non-root 185/185, fsGroup 185, RuntimeDefault seccomp | |
@@ -473,19 +488,21 @@ Existing claims (`existingClaim`) are never touched.
 | `api.startupProbe` | liveness, 10s + 36 × 5s | generous for the first start; converting original audit files and the first import of the audit files into the database run after it, while readiness is down |
 | `api.preStopDelaySeconds` / `web.preStopDelaySeconds` | `5` / `5` | a stopping pod serves this long first, while endpoints catch up; `0`: none |
 | `api.terminationGracePeriodSeconds` / `web.terminationGracePeriodSeconds` | `45` / `40` | must be longer than the pre-stop delay |
-| `api.livenessProbe`, `api.readinessProbe` | `/actuator/health/liveness` / `/readiness` on the metrics port (`/livez` / `/readyz` on 3001 without `metrics.enabled`) | `enabled`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`. Readiness needs the directory, a writable audit log and room on the data disk |
+| `api.livenessProbe`, `api.readinessProbe` | liveness: `/actuator/health/liveness` on the metrics port (`/livez` on 3001 without `metrics.enabled`); readiness: always `/readyz` on 3001, the port that serves users | `enabled`, `periodSeconds`, `timeoutSeconds`, `failureThreshold`. Readiness needs the directory, a writable audit log and room on the data disk; asked on the serving port, it also fails while every request thread is busy, so such a pod leaves the Service until it answers again (it is not restarted: liveness has its own port) |
 | `api.service.port` / `.annotations` | `3001` / `{}` | the API's ClusterIP Service |
 | `web.image.repository` | `ghcr.io/winllc/directory-services-portal-web` | |
 | `web.image.tag` / `.pullPolicy` | `""` / `IfNotPresent` | |
-| `web.replicaCount` | `1` | stateless; may be raised |
+| `web.replicaCount` | `1` | stateless; use 2 or more with several API replicas (every request passes through the web tier) |
+| `web.tmpSizeLimit` | `1Gi` | the most node disk nginx's temporary files may take (a pod over it is evicted and replaced); `""`: no limit |
 | `web.resources` | requests 50m / 64Mi, limit 256Mi | |
 | `web.podSecurityContext` | non-root 1001/1001, fsGroup 1001, RuntimeDefault seccomp | |
 | `web.securityContext` | no privilege escalation, drop ALL, read-only root filesystem | rendered config, `/tmp` and `/var/log/nginx` are emptyDirs |
 | `web.livenessProbe`, `web.readinessProbe` | `GET /` on 8080 (HTTPS 8443 with `tls.enabled`) | |
 | `web.trustedProxies` | `[]` | addresses or CIDRs of the proxies in front of the web pods (the ingress controller's pod CIDR, a load balancer) whose `X-Forwarded-For` names the client (`WEB_TRUSTED_PROXIES`, for the web tier and the API); see [Notes](#notes) |
 | `web.signInLimitPerMinute` | `60` | sign-in requests (login, certificate, consent) per client address a minute that the web tier passes on (`WEB_SIGN_IN_LIMIT_PER_MINUTE`); `0` = no limit there. Keep it at least twice `server.login.rateLimitPerMinute` |
+| `web.ssoLimitPerMinute` | `1200` | single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute that the web tier passes on (`WEB_SSO_LIMIT_PER_MINUTE`); over it the browser is sent to the login page; `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` |
 | `api.*` / `web.*`: `podAnnotations`, `podLabels`, `nodeSelector`, `tolerations`, `affinity`, `topologySpreadConstraints`, `priorityClassName` | empty | scheduling and metadata |
-| `api.*` / `web.*`: `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | anything else |
+| `api.*` / `web.*`: `extraEnv`, `extraEnvFrom`, `extraVolumes`, `extraVolumeMounts` | `[]` | anything else. Settings the chart has no value for go through `api.extraEnv`, by the names in the main README: mail (`SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `MAIL_FROM`; `SMTP_PASSWORD` from a Secret, through `api.extraEnvFrom` or a `valueFrom` entry), `API_FAILED_TOKEN_LIMIT_PER_MINUTE`, `SSO_START_LIMIT_PER_MINUTE`, the job timeouts (`JOBS_*_TIMEOUT_MINUTES`) and the webhook timeouts (`WEBHOOK_*_TIMEOUT`) |
 
 ### Persistence and license
 
@@ -595,6 +612,7 @@ Fixed by the chart: `DATA_DIR=/data`, `PORT=3001`, `SERVER_FORWARD_HEADERS_STRAT
 | `integrations.webhooks.allowedHosts` | `WEBHOOK_ALLOWED_HOSTS` | `[]` (public addresses only; metadata addresses never) |
 | `integrations.webhooks.maxAttempts` | `WEBHOOK_MAX_ATTEMPTS` | `8` |
 | `integrations.webhooks.runBudget` | `WEBHOOK_RUN_BUDGET` | `40s` (no attempt starts later in a delivery run) |
+| `integrations.webhooks.maxAge` | `WEBHOOK_MAX_AGE` | `72h` (a delivery that waited longer is failed; `0s`: no limit) |
 | `integrations.webhooks.secretsKey.value` / `.existingSecret` / `.existingSecretKey` / `.generate` | `DSP_SECRETS_KEY_FILE` | `""` / `""` / `secrets-key` / `true`: the key webhook signing secrets are stored encrypted with (32 bytes, base64), mounted at `/etc/dsp/secrets/key`; with neither value nor existingSecret, generated by a new installation only and kept by upgrades |
 | `integrations.governance.url` | `GOVERNANCE_URL` | `""` (governed mode off); must be https |
 | `integrations.governance.allowHttp` | `GOVERNANCE_ALLOW_HTTP` | `false`: an http `url` (other than loopback) is refused at start-up |

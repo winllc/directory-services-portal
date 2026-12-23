@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef } from 'react';
-import { useMutation, useQueries, useQuery, useQueryClient, type QueryKey } from '@tanstack/react-query';
+import { useMutation, useQueries, useQuery, useQueryClient, type QueryClient, type QueryKey } from '@tanstack/react-query';
 import type {
   AnalysisDefinition,
   AnalysisInput,
@@ -47,6 +47,7 @@ import type {
   WebhookSettings,
   CustomSchema,
   DefinitionSummary,
+  DefinitionName,
   DirectoryDefinition,
   DirectoryEntry,
   EntryListResponse,
@@ -67,7 +68,7 @@ import type {
 } from '@dsp/shared';
 import { isPending, jobActive } from '@dsp/shared';
 import { ApiError, api, dnParam, qs, responseError } from './client';
-import { watchJob } from '../lib/jobWatch';
+import { wantedInAnotherTab, watchJob } from '../lib/jobWatch';
 import { saveBlob } from '../lib/csv';
 
 /**
@@ -134,6 +135,11 @@ export const useLicense = () =>
     queryFn: () => api.get<LicenseStatus>('/api/license', { background: true }),
     staleTime: 60_000,
     refetchInterval: 5 * 60_000,
+    // A status that could not be read is not asked for again by every part of the page that
+    // appears (P2-FEP-13): the application appears when the request has failed, each of its parts
+    // asked again, and while that ran the application was taken away for a spinner. That went
+    // round for as long as the request failed. It is asked again at the interval, or by "Try again".
+    retryOnMount: false,
   });
 
 /** License screen upload: installs the file, or fails with the server's reason. */
@@ -184,8 +190,9 @@ export interface EntryQuery {
 export const useEntries = (id: string | undefined, params: EntryQuery) =>
   useQuery({
     queryKey: keys.entries(id ?? '', params),
-    queryFn: () =>
-      api.get<EntryListResponse>(`/api/directories/${encodeURIComponent(id!)}/entries${qs({ ...params })}`),
+    // The signal ends a list request the page has moved on from (another sort, page or search).
+    queryFn: ({ signal }) =>
+      api.get<EntryListResponse>(`/api/directories/${encodeURIComponent(id!)}/entries${qs({ ...params })}`, { signal }),
     placeholderData: (prev) => prev,
     enabled: !!id,
   });
@@ -229,7 +236,8 @@ export const useOptionSearch = (definitionId: string, fieldId: string, q: string
   const source = useContext(OptionsSourceContext);
   return useQuery({
     queryKey: [...optionsKey(source, definitionId, fieldId), 'q', q],
-    queryFn: () => api.get<OptionPage>(`${optionsUrl(source, definitionId, fieldId)}${qs({ q })}`),
+    // Each keystroke group is a request: the ones typed past are ended (P2-FEC-07).
+    queryFn: ({ signal }) => api.get<OptionPage>(`${optionsUrl(source, definitionId, fieldId)}${qs({ q })}`, { signal }),
     enabled,
     staleTime: 30_000,
     placeholderData: (prev) => prev,
@@ -247,13 +255,39 @@ const optionLabelsQuery = (source: OptionsSource, definitionId: string, fieldId:
   staleTime: 60_000,
 });
 
-export const useOptionLabels = (definitionId: string, fieldId: string, values: string[], enabled: boolean) => {
-  const source = useContext(OptionsSourceContext);
-  return useQuery({ ...optionLabelsQuery(source, definitionId, fieldId, values), enabled: enabled && values.length > 0 });
+/** Values per label request (keeps the query string short; the server refuses more than 200). */
+const LABELS_PER_REQUEST = 50;
+
+const inRequests = (values: string[]) => {
+  const out: string[][] = [];
+  for (let i = 0; i < values.length; i += LABELS_PER_REQUEST) out.push(values.slice(i, i + LABELS_PER_REQUEST));
+  return out;
 };
 
-/** Values per label request in useFieldLabels (keeps the query string short). */
-const LABELS_PER_REQUEST = 50;
+/**
+ * Labels of one field's stored values (entry details, the edit form), asked for 50 values at a
+ * time (P2-FEC-08). One request for all of them was refused by the server above 200 values, so a
+ * large group showed its members' raw values. The requests made so far are remembered: a value
+ * added in the edit form asks for that value's label only and a removed one for nothing, where
+ * each change used to ask for every label again.
+ */
+export const useOptionLabels = (definitionId: string, fieldId: string, values: string[], enabled: boolean) => {
+  const source = useContext(OptionsSourceContext);
+  const field = `${source}|${definitionId}|${fieldId}`;
+  const asked = useRef<{ field: string; requests: string[][] }>({ field, requests: [] });
+  if (asked.current.field !== field) asked.current = { field, requests: [] };
+  const wanted = new Set(enabled ? values : []);
+  if (wanted.size) {
+    const known = new Set(asked.current.requests.flat());
+    const fresh = [...wanted].filter((v) => !known.has(v)).sort();
+    if (fresh.length) asked.current.requests = [...asked.current.requests, ...inRequests(fresh)];
+  }
+  return useQueries({
+    // Only the requests that hold a value still shown.
+    queries: asked.current.requests.filter((r) => r.some((v) => wanted.has(v))).map((r) => optionLabelsQuery(source, definitionId, fieldId, r)),
+    combine: (results) => ({ data: results.some((r) => r.data) ? { options: results.flatMap((r) => r.data?.options ?? []) } : undefined }),
+  });
+};
 
 /**
  * Labels of several directory-search drop-down fields' values at once, e.g. a list page's columns:
@@ -261,12 +295,7 @@ const LABELS_PER_REQUEST = 50;
  * Returns the labels found per field id (undefined while loading).
  */
 export function useFieldLabels(definitionId: string, wanted: { fieldId: string; values: string[] }[]): Record<string, OptionItem[] | undefined> {
-  const chunks = wanted.flatMap(({ fieldId, values }) => {
-    const distinct = [...new Set(values)].sort();
-    const out: { fieldId: string; values: string[] }[] = [];
-    for (let i = 0; i < distinct.length; i += LABELS_PER_REQUEST) out.push({ fieldId, values: distinct.slice(i, i + LABELS_PER_REQUEST) });
-    return out;
-  });
+  const chunks = wanted.flatMap(({ fieldId, values }) => inRequests([...new Set(values)].sort()).map((part) => ({ fieldId, values: part })));
   const results = useQueries({
     queries: chunks.map((c) => ({ ...optionLabelsQuery('directory', definitionId, c.fieldId, c.values), enabled: !!definitionId })),
   });
@@ -389,6 +418,17 @@ export function useSchemaMutations() {
   };
 }
 
+/**
+ * Downloads the custom schema. Asked for here, as the other downloads are: as a plain link, a
+ * session that had ended or a license without schema transfer made the browser save or show the
+ * server's refusal as if it were the file (P2-FEP-18).
+ */
+export async function downloadCustomSchema() {
+  const res = await fetch('/api/admin/schema/export', { headers: { 'X-DSP-Request': '1' }, credentials: 'same-origin' });
+  if (!res.ok) throw await responseError(res, 'Export failed');
+  saveBlob(await res.blob(), 'custom.schema');
+}
+
 export const useForms = () => useQuery({ queryKey: keys.forms, queryFn: () => api.get<FormDefinition[]>('/api/admin/forms') });
 
 export type FormInput = Omit<FormDefinition, 'id' | 'createdAt' | 'updatedAt'>;
@@ -426,6 +466,15 @@ export function useFormMutations() {
 
 export const useAdminDefinitions = () =>
   useQuery({ queryKey: keys.adminDefinitions, queryFn: () => api.get<DirectoryDefinition[]>('/api/admin/definitions') });
+
+/**
+ * Every definition by name, for the pages that are about definitions without editing them
+ * (permissions, data analysis). The full list above is the form builder's, a licensed feature:
+ * with a license that leaves it out, those pages could not name a single directory (P2-FEP-02).
+ * Its key is under the full list's, so a saved or deleted definition refreshes both.
+ */
+export const useDefinitionNames = () =>
+  useQuery({ queryKey: [...keys.adminDefinitions, 'names'] as const, queryFn: () => api.get<DefinitionName[]>('/api/admin/definition-names') });
 
 export type DefinitionInput = Omit<DirectoryDefinition, 'id' | 'createdAt' | 'updatedAt'>;
 
@@ -470,17 +519,24 @@ export function useGrantMutations() {
 }
 
 /** Users and groups of one LDAP directory (none: the first). */
-export const useSubjects = (q: string, type?: 'user' | 'group', directory?: string) =>
+/**
+ * People or groups of one directory matching typed text. While the text changes the previous list
+ * stays on screen; when the directory or the kind changes it does not (P2-FEP-05): the list shown
+ * under the newly chosen directory was the other directory's, and picking from it stored a grant
+ * for whoever has that login in the chosen one.
+ */
+export const useSubjects = (q: string, type?: 'user' | 'group', directory?: string, enabled = true) =>
   useQuery({
     queryKey: keys.subjects(q, type, directory),
-    queryFn: () => api.get<SubjectSearchResult[]>(`/api/admin/subjects${qs({ q, type, directory })}`),
-    placeholderData: (prev) => prev,
+    enabled,
+    queryFn: ({ signal }) => api.get<SubjectSearchResult[]>(`/api/admin/subjects${qs({ q, type, directory })}`, { signal }),
+    placeholderData: (prev, previous) => {
+      // The key is [..., text, kind, directory]: only another text of the same kind and directory.
+      const was = previous?.queryKey;
+      return was && was[3] === type && was[4] === directory ? prev : undefined;
+    },
   });
 
-/**
- * The configured LDAP directories (administrators). `health`: also check that each answers (slower);
- * without it, for pickers.
- */
 export const useLdapDirectories = (health = false) =>
   useQuery({
     queryKey: keys.ldapDirectories(health),
@@ -527,15 +583,46 @@ export interface AuditFilters {
 export interface AuditQuery extends AuditFilters {
   page?: number;
   pageSize?: number;
+  /** Search only the events below this seq (continuing a search the server cut short). */
+  beforeSeq?: number;
 }
+
+/**
+ * This tab's id for the audit page's searches (P2-FEP-04): the server lets a newer search with the
+ * same id replace the one before, which then stops reading and frees its place. Two tabs have two
+ * ids, so they don't replace each other's searches.
+ */
+const AUDIT_SEARCH_SCOPE = (() => {
+  try {
+    return crypto.randomUUID().replace(/-/g, '');
+  } catch {
+    return `t${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`;
+  }
+})();
+
+const AUDIT_BUSY_RETRIES = 2;
+/** The wait before the first retry of a busy audit search (the second waits twice as long); tests shorten it. */
+export const auditBusyDelay = { ms: 1_500 };
+
+/** "Other audit searches are running": worth asking again shortly, unlike other 4xx answers. */
+export const auditBusy = (err: unknown) => err instanceof ApiError && err.status === 429 && err.code === 'busy';
 
 export const useAudit = (params: AuditQuery) =>
   useQuery({
     queryKey: keys.audit(params),
     // The page needs only to know there are more pages, so the server may stop counting a few
     // pages ahead instead of reading the whole history for an exact total (AUD-02).
-    queryFn: () => api.get<AuditPage>(`/api/admin/audit${qs({ ...params, exactTotal: 'false' })}`),
+    // A search the page has moved on from is ended here (signal) and on the server (the scope).
+    queryFn: ({ signal }) =>
+      api.get<AuditPage>(`/api/admin/audit${qs({ ...params, exactTotal: 'false' })}`, {
+        signal,
+        headers: { 'X-DSP-Search-Scope': AUDIT_SEARCH_SCOPE },
+      }),
     placeholderData: (prev) => prev,
+    // Both search places taken (another administrator, an export): asked again twice, 1.5 s and
+    // 3 s later, before the page shows the refusal (4xx answers are otherwise never retried).
+    retry: (count, err) => (auditBusy(err) ? count < AUDIT_BUSY_RETRIES : !(err instanceof ApiError && err.status >= 400 && err.status < 500) && count < 2),
+    retryDelay: (count, err) => (auditBusy(err) ? auditBusyDelay.ms * (count + 1) : Math.min(1_000 * 2 ** count, 30_000)),
   });
 
 export const useAuditActions = () =>
@@ -580,12 +667,26 @@ export function useRevokeAuditToken() {
   });
 }
 
-/** Download the events matching the filters (up to 100,000) as CSV or NDJSON. The server records the export. */
-export async function downloadAuditExport(format: 'csv' | 'ndjson', filters: AuditFilters) {
+/** What an audit export held, and the two ways it can be incomplete (P2-AUD-03, P2-FEP-03). */
+export interface AuditExportResult {
+  count: number;
+  /** More than 100,000 events matched: the file holds the newest 100,000. */
+  limited: boolean;
+  /** The search stopped (its time or scan limit) before the oldest event: older matches may be missing. */
+  truncated: boolean;
+}
+
+/**
+ * Download the events matching the filters (up to 100,000) as CSV or NDJSON. The server records the
+ * export. A file that does not hold every match is named "…-partial" and reported as such.
+ */
+export async function downloadAuditExport(format: 'csv' | 'ndjson', filters: AuditFilters): Promise<AuditExportResult> {
   const res = await fetch(`/api/admin/audit/export${qs({ ...filters, format })}`, { credentials: 'same-origin' });
   if (!res.ok) throw await responseError(res, 'Export failed');
-  saveBlob(await res.blob(), `audit-${new Date().toISOString().slice(0, 10)}.${format}`);
-  return Number(res.headers.get('X-Audit-Count') ?? 0);
+  const limited = res.headers.get('X-Audit-Limited') === 'true';
+  const truncated = res.headers.get('X-Audit-Truncated') === 'true';
+  saveBlob(await res.blob(), `audit-${new Date().toISOString().slice(0, 10)}${limited || truncated ? '-partial' : ''}.${format}`);
+  return { count: Number(res.headers.get('X-Audit-Count') ?? 0), limited, truncated };
 }
 
 // ---------------------------------------------------------------------------
@@ -630,11 +731,25 @@ export const useJobResult = <T,>(id: string | undefined, enabled = true) =>
     staleTime: Infinity,
   });
 
+/**
+ * Has the list of jobs asked for again. The list only: its key is also the start of every job's
+ * and every result's key, and without `exact` each cancel, "seen" and dismiss asked again for
+ * every job and result a page showed as well (P2-FEC-16).
+ */
+const refreshJobs = (qc: QueryClient) => qc.invalidateQueries({ queryKey: keys.jobs, exact: true });
+
 export function useJobMutations() {
   const qc = useQueryClient();
-  const refresh = () => qc.invalidateQueries({ queryKey: keys.jobs });
+  const refresh = () => refreshJobs(qc);
   return {
-    cancel: useMutation({ mutationFn: (id: string) => api.post<Job>(`/api/jobs/${encodeURIComponent(id)}/cancel`), onSuccess: refresh }),
+    cancel: useMutation({
+      mutationFn: (id: string) => api.post<Job>(`/api/jobs/${encodeURIComponent(id)}/cancel`),
+      onSuccess: (_job, id) => {
+        // The page that shows this job learns of it now, not at its next poll.
+        qc.invalidateQueries({ queryKey: keys.job(id), exact: true });
+        return refresh();
+      },
+    }),
     seen: useMutation({ mutationFn: (ids: string[]) => api.post('/api/jobs/seen', { ids }), onSuccess: refresh }),
     dismiss: useMutation({ mutationFn: (id: string) => api.del(`/api/jobs/${encodeURIComponent(id)}`), onSuccess: refresh }),
   };
@@ -651,16 +766,63 @@ export function useJobMutations() {
  * once more. For the pages with a Refresh button and a bounded number of keys (not the explorer's
  * ad-hoc requests). A pending answer is never kept: the page asks again and joins the job, or
  * starts over if the job is gone.
+ *
+ * <p>With {@code cancelAbandoned}, a job the page started and no longer waits for is cancelled
+ * (P2-FEC-07). For ad-hoc requests (the explorer, the chart dialog), where each change is a new job
+ * and the old one would otherwise scan the directory to the end, count against the user's running
+ * computations and then announce a result nobody asked for. {@code 'replaced'}: the user changed
+ * the request while it was computing; a job still running when the user leaves the page goes on,
+ * and its "ready" notification leads back. {@code 'left'}: also when the page (a dialog) is left,
+ * for requests no notification can lead back to. Not for dashboards and saved analyses: their jobs
+ * are meant to go on while the user is elsewhere.
  */
+/**
+ * Cancels a job nobody waits for any more and marks it seen, so it isn't announced either
+ * (P2-FEC-07). Nobody includes the browser's other tabs: the server gives equal requests of one
+ * person the same job, so a tab that shows the same chart is asked first and keeps it running.
+ */
+function abandonJob(qc: QueryClient, id: string) {
+  wantedInAnotherTab(id)
+    .then((wanted) => {
+      if (wanted) return undefined;
+      return api
+        .post(`/api/jobs/${encodeURIComponent(id)}/cancel`, {}, { background: true })
+        .catch(() => undefined)
+        .then(() => api.post('/api/jobs/seen', { ids: [id] }, { background: true }))
+        .then(() => refreshJobs(qc));
+    })
+    .catch(() => undefined);
+}
+
 export function useBackgroundQuery<T>(
   queryKey: QueryKey,
   fetcher: () => Promise<T | PendingResponse>,
-  opts: { enabled?: boolean; staleTime?: number; keep?: boolean } = {},
+  opts: { enabled?: boolean; staleTime?: number; keep?: boolean; cancelAbandoned?: 'replaced' | 'left' } = {},
 ) {
   const qc = useQueryClient();
+  const cancelAbandoned = opts.cancelAbandoned;
+  // Whether the page is still shown: set before the effects below clean up.
+  const shown = useRef(true);
+  useEffect(() => {
+    shown.current = true;
+    return () => {
+      shown.current = false;
+    };
+  }, []);
   const query = useQuery<T | PendingResponse>({
     queryKey,
-    queryFn: fetcher,
+    // Reading the signal lets TanStack end the query when the page moves on; the request itself
+    // is left to answer, so that a job it started can be cancelled by its id.
+    queryFn: cancelAbandoned
+      ? async ({ signal, queryKey: asked }) => {
+          const answer = await fetcher();
+          if (!signal.aborted || !isPending(answer)) return answer;
+          // Asked for again meanwhile (the user came back to it): the new request joins this job.
+          const wanted = (qc.getQueryCache().find({ queryKey: asked, exact: true })?.getObserversCount() ?? 0) > 0;
+          if (!wanted && (cancelAbandoned === 'left' || shown.current)) abandonJob(qc, answer.job.id);
+          return answer;
+        }
+      : fetcher,
     enabled: opts.enabled ?? true,
     staleTime: opts.keep ? (q) => (q.state.data === undefined || isPending(q.state.data) ? 0 : Infinity) : (opts.staleTime ?? 30_000),
     ...(opts.keep ? { gcTime: Infinity } : {}),
@@ -684,6 +846,32 @@ export function useBackgroundQuery<T>(
   }, [pending?.id, job.error, qc]);
 
   useEffect(() => (pending ? watchJob(pending.id) : undefined), [pending]);
+  // The last status seen of each job shown here: a job is abandoned only while it is still computing.
+  const stillActive = useRef(new Map<string, boolean>());
+  if (current) stillActive.current.set(current.id, jobActive(current));
+  useEffect(() => {
+    if (!cancelAbandoned || !pending) return;
+    const id = pending.id;
+    const key = jobKeys.current.get(id) ?? queryKey;
+    const seen = stillActive.current;
+    return () => {
+      // After this render's subscriptions have settled: a job another part of the page still
+      // shows (the same request, twice on screen) is not abandoned.
+      setTimeout(() => {
+        const active = seen.get(id) !== false;
+        seen.delete(id);
+        if (!active) return;
+        const q = qc.getQueryCache().find({ queryKey: key, exact: true });
+        if (q && q.getObserversCount() > 0 && isPending(q.state.data) && q.state.data.job.id === id) return;
+        // The page was left with the job running: it goes on, and says when it is ready.
+        if (!shown.current && cancelAbandoned !== 'left') return;
+        // Coming back to this request asks again instead of showing a cancelled job.
+        if (q && isPending(q.state.data) && q.state.data.job.id === id) qc.removeQueries({ queryKey: key, exact: true });
+        abandonJob(qc, id);
+      }, 0);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pending?.id, cancelAbandoned, qc]);
   useEffect(() => {
     if (!current || current.status !== 'succeeded') return;
     let alive = true;
@@ -695,7 +883,7 @@ export function useBackgroundQuery<T>(
         const key = jobKeys.current.get(current.id);
         jobKeys.current.delete(current.id);
         if (key) qc.setQueryData(key, r.result);
-        api.post('/api/jobs/seen', { ids: [current.id] }, { background: true }).then(() => qc.invalidateQueries({ queryKey: keys.jobs }));
+        api.post('/api/jobs/seen', { ids: [current.id] }, { background: true }).then(() => refreshJobs(qc));
       })
       .catch(() => undefined);
     return () => {
@@ -774,7 +962,9 @@ export const useEvaluate = (widgets: MetricWidget[], enabled = true, returnTo?: 
   useBackgroundQuery<Record<string, MetricOutcome>>(
     keys.evaluate(widgets),
     () => api.post('/api/metrics/evaluate', { widgets, returnTo }),
-    { enabled: enabled && widgets.length > 0 },
+    // Ad-hoc charts (the explorer, the chart dialog): a computation the user changed is cancelled;
+    // one that nothing leads back to (no returnTo) also when its page is left.
+    { enabled: enabled && widgets.length > 0, cancelAbandoned: returnTo ? 'replaced' : 'left' },
   );
 
 export interface DashboardInput {
@@ -865,12 +1055,22 @@ export function useAnalysisMutations() {
   const qc = useQueryClient();
   const invalidate = () => qc.invalidateQueries({ queryKey: keys.analyses });
   return {
-    create: useMutation({ mutationFn: (a: AnalysisInput) => api.post<AnalysisDefinition>('/api/admin/analysis', a), onSuccess: invalidate }),
+    create: useMutation({
+      mutationFn: (a: AnalysisInput) => api.post<AnalysisDefinition>('/api/admin/analysis', a),
+      // Its page opens next: what was saved is what it shows, without asking again.
+      onSuccess: (a) => {
+        invalidate();
+        qc.setQueryData(keys.analysis(a.id), a);
+      },
+    }),
     update: useMutation({
       mutationFn: ({ id, ...a }: AnalysisInput & { id: string }) => api.put<AnalysisDefinition>(`/api/admin/analysis/${encodeURIComponent(id)}`, a),
       onSuccess: (a) => {
         invalidate();
         qc.setQueryData(keys.analysis(a.id), a);
+        // The stored result now belongs to an older version of the analysis: asked for again, so
+        // that the page says so at once and not only after a reload (P2-FEP-18).
+        qc.invalidateQueries({ queryKey: keys.analysisResult(a.id) });
       },
     }),
     remove: useMutation({ mutationFn: (id: string) => api.del(`/api/admin/analysis/${encodeURIComponent(id)}`), onSuccess: invalidate }),
@@ -880,7 +1080,7 @@ export function useAnalysisMutations() {
         'id' in target
           ? api.post<PendingResponse>(`/api/admin/analysis/${encodeURIComponent(target.id)}/run`)
           : api.post<PendingResponse>('/api/admin/analysis/run', target.draft),
-      onSuccess: () => qc.invalidateQueries({ queryKey: keys.jobs }),
+      onSuccess: () => refreshJobs(qc),
     }),
   };
 }
@@ -1169,10 +1369,14 @@ export const useGroupRequestSummary = (enabled: boolean) =>
 
 export function useGroupMutations() {
   const qc = useQueryClient();
+  const refreshed = () =>
+    Promise.all([
+      qc.invalidateQueries({ queryKey: keys.groups }),
+      // Entry pages of the group show its members too.
+      qc.invalidateQueries({ queryKey: ['entry'] }),
+    ]);
   const refresh = () => {
-    qc.invalidateQueries({ queryKey: keys.groups });
-    // Entry pages of the group show its members too.
-    qc.invalidateQueries({ queryKey: ['entry'] });
+    void refreshed();
   };
   // A group that is new or gone: the directory's own lists show it too.
   const listsChanged = () => {
@@ -1196,7 +1400,10 @@ export function useGroupMutations() {
         api.post<AccessRequest>(groupUrl(v.definitionId, 'requests', v.dn), { reason: v.reason || undefined, until: v.until || undefined }),
       onSuccess: refresh,
     }),
-    cancel: useMutation({ mutationFn: (id: string) => api.post<AccessRequest>(`/api/groups/requests/${encodeURIComponent(id)}/cancel`), onSuccess: refresh }),
+    // Withdrawing and joining stay pending until the lists are read again (P2-FEP-16): their
+    // buttons are in those lists, and came back for a moment with the request or the group as it
+    // was; a second click then withdrew a request already withdrawn, or joined twice.
+    cancel: useMutation({ mutationFn: (id: string) => api.post<AccessRequest>(`/api/groups/requests/${encodeURIComponent(id)}/cancel`), onSuccess: refreshed }),
     decide: useMutation({
       mutationFn: (v: { id: string; approve: boolean; note?: string; until?: string }) =>
         api.post<AccessRequest>(`/api/groups/requests/${encodeURIComponent(v.id)}/${v.approve ? 'approve' : 'reject'}`, {
@@ -1207,7 +1414,7 @@ export function useGroupMutations() {
     }),
     join: useMutation({
       mutationFn: (v: { definitionId: string; dn: string }) => api.post<MembershipChangeResult>(groupUrl(v.definitionId, 'join', v.dn)),
-      onSuccess: refresh,
+      onSuccess: refreshed,
     }),
     /** Approves or rejects several requests with one note; the answer says what was decided and what was not. */
     decideMany: useMutation({

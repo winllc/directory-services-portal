@@ -4,6 +4,8 @@ Audit date: 2026-12-12. Revision reviewed: `5792c26` (merge of PR #78, 2026-11-2
 
 Finding IDs (for example `ENT-01`) refer to entries in [BUG_REPORT.md](BUG_REPORT.md), [PERFORMANCE_REPORT.md](PERFORMANCE_REPORT.md), [SECURITY_REPORT.md](SECURITY_REPORT.md) and [FRONTEND_PLUGIN_AUDIT.md](FRONTEND_PLUGIN_AUDIT.md).
 
+**Second pass (2026-12-22):** the audit was run again on revision `2d1cf59` (release `v0.0.15`), after all the batches below were merged. Its results are in the "Second pass" section of this document; several first-pass fixes were found incomplete (see REMEDIATION_PLAN.md, "First-pass items re-opened by the second pass").
+
 ## 1. What the application is
 
 The Directory Services Portal is a web front end to one or more LDAP directories: OpenLDAP, 389-DS, Active Directory, or the embedded UnboundID in-memory server used for demos and tests.
@@ -266,3 +268,146 @@ The following were verified during the audit; details are in the respective repo
 - **Tests and operations:**
   - A good test base: 476 backend tests (436 executed, 40 skipped in this environment), 111 frontend unit tests, and accessibility e2e tests in CI.
   - Additive-only migrations, Flyway's lock for concurrent startup, and ShedLock on retention and license checks.
+
+## 10. Second pass (2026-12-22, revision `2d1cf59`, release `v0.0.15`)
+
+Sections 1 to 9 describe revision `5792c26`. The technology stack is unchanged in kind (Spring Boot 4.1.1, Spring Security 7.1.1, Java 21, Jackson 3, UnboundID LDAP SDK, optional PostgreSQL 16 with Flyway and HikariCP; React 19.3.1, Vite 8.3.4, TanStack Query 5, react-router 7; nginx web tier; Docker, Helm and native packages). This section records what the remediation changed in the architecture and the architectural risks the second pass found.
+
+### 10.1 Inventory at `2d1cf59`
+
+| Part | First pass (`5792c26`) | Second pass (`2d1cf59`) |
+|---|---|---|
+| Backend main code | 206 Java files, about 30.5k lines | 222 Java files, 39,789 lines |
+| Backend tests | 476 tests | 158 files, 27,596 lines, 879 tests |
+| Frontend (`web/src`) | 89 TS/TSX files, 111 tests | 104 files, 23,378 lines, 219 tests |
+| Shared TypeScript (`shared/src`) | | 5 files, 2,313 lines |
+| Flyway migrations | V1–V4, V12, V13 | plus V14–V16 (SSO request owner, access requests, job indexes) |
+| CI workflows | `ci.yml`, `codeql.yml` | plus `dependencies.yml` (Maven and npm advisory scans: on pull requests, on pushes to `main` and weekly) |
+
+### 10.2 What the remediation changed structurally
+
+| Area | Before | Now | Second-pass findings in the new part |
+|---|---|---|---|
+| Entry list | first 1,000 entries, sorted and paged in the portal | one sorted window per page from the directory where it offers sort and virtual list view; otherwise a scan of up to 10,000 sort keys kept in `EntryListCache` | P2-ENT-03, P2-ENT-08, P2-ENT-13 |
+| Directory scans | unbounded concurrency on the pool | scans take one of `LDAP_POOL_SIZE − 2` permits | P2-ENT-03 |
+| User-supplied patterns | `SafeRegex` time limit only | `RegexCheck` refuses shapes that loop without reading input, plus budgets per chart and per job | P2-SEC-01, P2-FEC-03 (the browser's copy has no guard) |
+| Metrics aggregation | unbounded maps | 20,000 distinct values per aggregator, per-user job cap, shared job pool of 4 | P2-JOB-01, P2-JOB-02, P2-JOB-03 |
+| Audit denials | one event per rejected request | windows that collapse repeats per network block (anonymous) or per path (signed in), at most 10,000 open | P2-AUD-01, P2-SEC-03 |
+| Audit write path | open, append, sync per event | persistent channel, group commit, separate emitter thread for stdout and file outputs | P2-AUD-07, P2-AUD-10, P2-AUD-11 |
+| Audit search | whole store per page | early stop for the unfiltered page, 20 s budget, two search slots | P2-AUD-02, P2-AUD-03, P2-AUD-04, P2-FEP-04 |
+| Access requests, membership end dates | one shared JSON document | tables with indexes on the shared database, indexed maps in file mode, one-time import at start | P2-GRP-01, P2-GRP-03, P2-GRP-07 |
+| Webhook outbox | sequential delivery | leases, 4 parallel senders, batched inserts | P2-CLU-01, P2-CLU-02 |
+| Shared database access | no timeouts, work under global locks | socket, statement and lock timeouts; I/O moved out of locks; configuration refreshed every 2 s | P2-CLU-03, P2-CLU-04, P2-CLU-08, P2-JOB-09 |
+| Frontend loading | one 674 kB bundle | entry, vendor and hooks chunks; admin and metrics pages on demand; reload when a chunk of an old release is gone | P2-FEC-17 (note only) |
+| Process lifetime | ran on after `OutOfMemoryError` | exits, so the orchestrator restarts it | makes P2-JOB-01 and P2-JOB-02 an outage instead of a degraded process; P2-INF-07 |
+
+### 10.3 Critical paths traced in this pass
+
+**Request path and the three raw-path filters (P2-SEC-02).**
+
+```mermaid
+flowchart LR
+  B[Browser or script] --> N[nginx web tier<br/>location /api/ on the decoded path]
+  N --> T[Tomcat]
+  T --> F1{SessionControlFilter<br/>raw URI starts with /api/ ?}
+  F1 -->|yes| F2{RequestHeaderCsrfFilter<br/>raw URI starts with /api/ ?}
+  F1 -.->|no: skipped| F2
+  F2 -->|yes: header required| F3{SSO ConsentGate<br/>raw URI is a start path ?}
+  F2 -.->|no: skipped| F3
+  F3 --> A[Authorization rules<br/>decoded path: /api/admin/** role, /api/** session]
+  A --> C[Controller<br/>mapped by decoded path]
+```
+
+A request for `/%61pi/…` answers "no" at all three filters and "yes" at the authorization rules and the controller mapping, because the filters compare the raw request line and the rest compares the decoded path.
+
+**Chart request to process exit (P2-JOB-01, P2-JOB-02) and to pinned threads (P2-SEC-01).**
+
+```mermaid
+sequenceDiagram
+  participant U as Signed-in user
+  participant M as MetricsController.evaluate
+  participant J as JobService (metrics pool, 4 threads, 2 per user)
+  participant E as MetricEngine
+  participant L as LdapDirectory.scan
+  participant A as Aggregator / ValueTransform
+  U->>M: POST /api/metrics/evaluate (up to 48 charts)
+  M->>J: run, wait up to 2 s, else 202 with a job
+  J->>E: evaluate charts of one definition together
+  E->>L: paged scan (one scan permit)
+  L-->>E: entry
+  E->>A: add(entry)
+  Note over A: breakdown with split: values × split values cells for this entry,<br/>no budget or cancellation check inside the entry (P2-JOB-01)
+  Note over A: regex transform: the deadline is sampled only when the<br/>engine reads a character; nested lookbehinds read none (P2-SEC-01)
+  A-->>J: OutOfMemoryError: the JVM exits (ExitOnOutOfMemoryError)
+```
+
+**Request counter in the navigation (P2-GRP-01).**
+
+```mermaid
+sequenceDiagram
+  participant W as Layout (every signed-in user)
+  participant G as GroupService.summary
+  participant R as AccessRequests (table or file)
+  participant D as Directory
+  loop every 60 s
+    W->>G: GET /api/groups/requests/summary
+    G->>R: load every open request
+    loop each open request of another user
+      G->>D: read the group, check owner
+    end
+    G-->>W: counts
+  end
+```
+
+### 10.4 Architectural risks found in the second pass
+
+| # | Risk | Findings |
+|---|---|---|
+| A-1 | **Limits are set per structure, not per job or per process.** Each aggregator has a cap, but nothing bounds their sum, one entry's contribution, or the jobs running at once; the denial map's global cap is itself the flood rate; one webhook can fill the shared outbox. | P2-JOB-01, P2-JOB-02, P2-AUD-01, P2-CLU-02 |
+| A-2 | **A fix was applied at the call sites that were reported, not at a choke point.** The same weakness then survived on a neighbouring path: denial collapsing and the sign-in limiter missed the SSO endpoints; the write deadline was added to syslog and not to the HEC forwarder; server patterns were bounded and the browser's copy and a built-in label pattern were not; the IPv6 /64 grouping missed the token limiter. *Batch P2-G: every per-client limit is one call (`SignInLimiter.admit`) that takes the recording of the refusal as an argument, and `RequestRulesTest` fails the build when another class reads the client address or the path itself, or takes a limiter permit directly. The test reads source lines, so it stops the plain mistake, not every route around it.* | P2-SEC-03, P2-AUD-05, P2-FEC-03, P2-ENT-04, P2-SEC-06 |
+| A-3 | **The identity of a request is derived in more than one way.** Filters use the raw path while routing uses the decoded one; the client address comes from `X-Forwarded-For` whoever the peer is. Limits, CSRF protection and the audit's source address all rest on these. *Batch P2-G: `RequestClient` (address, limit key, private or not) and `ApiPaths` (decoded for decisions, as sent for the record) are the only readers; the web tier counts by the same /64 key.* | P2-SEC-02, P2-INF-01 |
+| A-4 | **Time limits that depend on the guarded code making progress.** The regex deadline is sampled when a character is read; job cancellation is checked between entries; the HEC forwarder has read and connect timeouts but none for writing. | P2-SEC-01, P2-JOB-01, P2-JOB-08, P2-AUD-05, P2-GRP-02 |
+| A-5 | **No cancellation contract between the browser and server computations.** A superseded search or chart keeps its server slot until it ends. | P2-FEC-07, P2-FEP-04 |
+| A-6 | **The directory pool retries every operation type after a late answer**, including writes that are not idempotent. | P2-ENT-01 |
+| A-7 | **"Not read" is reported as "not there".** A comparison beyond the scan limit, an export cut by the search budget and a history cut by its budget are presented as complete results. | P2-JOB-04, P2-AUD-03, P2-FEP-03, P2-AUD-04 |
+| A-8 | **Release trust chain.** Images are published before the approval gate, signatures follow a mutable tag, a re-run replaces a released version, every build reports version 0.1.0, and the tagger is outside the repository. *Batch P2-F: the workflow now publishes after the gate, by digest, and refuses to replace a release, and a build reports its version; not yet run on a tag, and the tagger and the repository settings are unchanged.* | P2-INF-05, P2-INF-06 |
+| A-9 | **High availability stops at the API.** The chart's HA values leave one web replica without a disruption budget; without the database a replica that cannot check it keeps honouring revoked tokens. *Batch P2-C fixed the token part; Batch P2-F gives the web tier replicas, a budget and a spread in the HA values (rendered, not run on a cluster).* | P2-INF-02, P2-CLU-03 |
+| A-10 | **Verification can report success without having run.** PostgreSQL tests skip silently without Docker, and some regression tests cannot fail. *Batch P2-F: CI requires the PostgreSQL tests and counts them from the reports, and the three tests can fail.* | P2-TEST-01, P2-TEST-02, P2-TEST-04 |
+
+### 10.5 Strengths confirmed
+
+- The defensive baseline of §9 held under a second, independent reading: no injection, no authorization bypass by path, no session fixation, no open redirect, digests only for tokens.
+- 154 of 205 first-pass fix verdicts were "holds", most with a probe.
+- The data migrations of the fix batches (audit import, access requests, membership end dates) survived the review with one defect (P2-GRP-03).
+- The process now fails fast on memory exhaustion and restarts, which is the right behaviour once the causes (A-1) are bounded.
+
+### 10.6 State after the second-pass remediation (Stage 9, 2026-12-23, `f86ead6`)
+
+**The risks of §10.4, as they stand.**
+
+| # | State | What changed |
+|---|---|---|
+| A-1 | Closed for the findings listed | Charts: one memory budget for the charts of a scan, a cap on one entry's combinations and on a breakdown's cells (P2-A). Denials: a window per path for a user's first paths and one shared window after that (P2-A). Webhooks: the outbox limits are shared among the enabled webhooks, so one dead receiver fills only its share (P2-E) |
+| A-2 | Closed, and guarded by a test | One call for every per-client limit; `RequestRulesTest` fails the build when another class reads the client address or the path itself (P2-G) |
+| A-3 | Closed | `RequestClient` and `ApiPaths` are the only readers of the address and the path; forwarded headers count only from a proxy that sends the proxy secret or is listed as trusted (P2-C, P2-G) |
+| A-4 | Closed for the findings listed | Pattern shapes that make no progress are refused before they run (P2-A); analysis jobs have a time limit and check for cancellation while matching (P2-D); the HEC forwarder has one deadline for the whole request (P2-D); the governance client reads the answer's body under the call's deadline (P2-E) |
+| A-5 | Closed | An abandoned chart job is cancelled, a superseded audit search is ended on the server, and list and type-ahead requests carry the abort signal (P2-E) |
+| A-6 | Closed | The directory pool retries only searches and compares; a write is sent once and, when no answer comes back, read back before anything else is done (P2-D) |
+| A-7 | Closed | A comparison beyond the scan limit says "not checked", an export cut short is named and marked partial, and an entry's history says when its renames could not all be read (P2-B, P2-D) |
+| A-8 | **Changed, not run** | The workflow publishes after the approval, by digest, and refuses to replace a release (P2-F). It has not run on a tag; the tagger and the repository settings are outside the repository |
+| A-9 | Changed; the cluster part not run | Tokens are refused after five minutes without the database (P2-C); the HA values give the web tier replicas, a disruption budget and a spread (P2-F, rendered only) |
+| A-10 | Closed locally; CI not run | The PostgreSQL tests are required and counted; the suite has tests for two changes and two replicas at the same moment, ended database sessions, every endpoint's access rule, a governance contract and mail (P2-F, P2-J) |
+
+**What the second-pass batches changed structurally.**
+
+- **Database.** Two migrations, V17 (the member's id beside a group membership's end date) and V18 (a held webhook). The membership-expiry job takes a lock per record, so two replicas whose runs overlap end a membership once (P2-J).
+- **Trust boundary of the API.** Who a request comes from is decided in one place; a proxy other than the portal's web tier must send the proxy secret or be listed in `API_TRUSTED_PROXIES`.
+- **Self service.** A definition that finds a person's entry by an attribute a non-administrator can write is refused unless the installation opts out (the owner's decision for P2-ENT-02).
+- **Directory writes.** One path for every write, without a blind retry.
+- **Background work.** Budgets for memory (charts) and time (analyses, pattern checks), and cancellation from the browser.
+- **Audit.** The file store is read backwards in blocks; rename pairs are kept between requests; the output thread ends at shutdown after what is queued has been written.
+- **Deployment.** The API runs with G1 and 60 % of the memory limit as its heap; with Helm, metrics are on a headless Service of their own; the web tier answers its own refusals (413, 429) in the API's error format and its image no longer carries the base image's sample pages (the image was not built here).
+
+**Unchanged by design:** one process per replica with the embedded job pools, the file stores without a database, the shared database as the only coordination between replicas, and the entry list's sorted pages (the trade-off measured in PERFORMANCE_REPORT M-1 and M-8).
+
+**Library versions since the first CI run of the pull request (2026-12-23).** Spring Boot 4.1.4 (4.1.1 before), with Spring Security 7.1.4, Spring Framework 7.0.12, embedded Tomcat 11.0.30 and Jackson 3.1.9 and 2.21.9 as the parent manages them: the POM pins none of them any more (P2-BUILD-02 in SECURITY_REPORT).

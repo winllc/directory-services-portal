@@ -39,7 +39,9 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   `/etc/directory-services-portal/` (root and `dsp` only) rather than a password in `portal.env`.
 - The unit runs the API without capabilities or devices, with `SystemCallFilter=@system-service`,
   `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `ProtectSystem=strict` and `UMask=0077`.
-- Memory: the API's heap is 75% of the memory the JVM sees (`-XX:MaxRAMPercentage=75.0`) and the
+- Memory: the API runs the G1 collector (`-XX:+UseG1GC`, named so that a small host doesn't get
+  the serial one and its long pauses), its heap is 60% of the memory the JVM sees
+  (`-XX:MaxRAMPercentage=60.0`; the JVM uses another 350 to 460 MB outside the heap) and the
   unit caps the whole service at 90% of the host's memory (`MemoryMax=90%`). Out of heap, the JVM
   stops (`-XX:+ExitOnOutOfMemoryError`, exit code 3) and systemd starts it again after 5 s, rather
   than going on with some of its threads dead. To change these, use a drop-in
@@ -75,6 +77,15 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   127.0.0.1:3001 too, which is why the address alone is not trusted. To change the secret, write a
   new value to `proxy-secret` and run `install.sh` again (it rewrites nginx's copy), then restart
   the API.
+- Client addresses: the API takes the client's address (for the per-address sign-in limit, the
+  lockout and the audit trail) from `X-Forwarded-For` only when the request carries the proxy
+  secret, which the packaged nginx site sends
+  (`include /etc/directory-services-portal/nginx-proxy-secret.conf;` in the location that proxies
+  `/api`). Other processes on the host can reach 127.0.0.1:3001 too; without the secret their
+  `X-Forwarded-For` is ignored. A web server of your own in front of the API must send the secret
+  as `X-DSP-Proxy-Secret` as well, or every user counts as 127.0.0.1 (the API log says so). If it
+  cannot, set `API_TRUSTED_PROXIES=127.0.0.1/32;::1/128` in `portal.env`: that trusts every
+  process on the host again, as releases before this check did.
 - Single sign-on: set `PORTAL_PUBLIC_URL` (e.g. `https://portal.example.com`) and `PUBLIC_HOST`
   (its host[:port]) in `portal.env` and run `install.sh` again: it writes `PUBLIC_HOST` into the
   nginx site as `X-Forwarded-Host`, so a client's `Host` header can't change the redirect URI or
@@ -86,6 +97,46 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   Otherwise every user has the proxy's address, and sign-in throttling, the single sign-on start
   limit and the audit trail count them as one.
 - With SELinux enforcing, nginx needs `setsebool -P httpd_can_network_connect 1` to reach the API.
-- Upgrade: run the new package's `install.sh`; settings and data are kept. It generates the X.509
-  proxy secret if there is none yet; restart the API afterwards
-  (`systemctl restart directory-services-portal`).
+- The nginx site is written anew by every run of `install.sh`, from the packaged site and these
+  settings in `portal.env`: `NGINX_LISTEN`, `PUBLIC_HOST`, `WEB_TRUSTED_PROXIES`, `MAX_BODY_SIZE`
+  (the largest upload nginx passes on; raise it together with `IMPORT_MAX_BYTES`),
+  `ENS_CSP_REPORT_ONLY`, `WEB_SIGN_IN_LIMIT_PER_MINUTE` and `WEB_SSO_LIMIT_PER_MINUTE` (0 = no
+  limit in nginx). Change one, then run `install.sh` again. The settings are read as the API
+  reads them (`ENS_CSP_REPORT_ONLY=TRUE` is true; a file with Windows line ends is fine) and are
+  checked **before anything is changed**: a value the installer refuses ends the run with the
+  installed version untouched and running. A change made in the installed site file itself does
+  not survive the next run. The site that was installed is kept as
+  `/etc/directory-services-portal/nginx-site.previous`, which every run that changes the site
+  overwrites; a site the installer did not write as it stood (changed by hand, or from a release
+  before 0.0.16) is also kept as `nginx-site.edited-<time>`, which later runs leave alone. For
+  anything the settings do not cover (TLS in nginx, another location), use a site of your own
+  that includes or copies the packaged one.
+- When `NGINX_LISTEN` changes, `install.sh` restarts nginx; for any other change it reloads it.
+  A reload cannot move a listening address: nginx fails to bind the new one while the old is
+  open, goes on with the old configuration and still reports success.
+- If nginx refuses its configuration with the new site, `install.sh` puts the site that was
+  installed back (or installs none), does not reload nginx, keeps the refused site as
+  `/etc/directory-services-portal/nginx-site.rejected`, prints what nginx reported and ends with
+  an error. A site nginx cannot load is never left in place for the next restart of nginx to fail
+  on.
+- The site accepts request headers up to 32 KB (`large_client_header_buffers 4 32k`), as the API
+  and the container's nginx do; a stock nginx refuses a `Cookie` header over 8 KB with 400.
+- Upgrade: run the new package's `install.sh`; settings and data are kept, and it generates the
+  X.509 proxy secret if there is none yet. The new version runs from the next restart of the API:
+  - `sudo ./install.sh --start` stops the API, archives its data, the license directory and
+    `/etc/directory-services-portal` to
+    `/var/backups/directory-services-portal/before-<version>-<time>.tar.gz` (root only), installs
+    and starts the new version. `--no-backup` skips the archive. If the archive cannot be written,
+    nothing is changed and the API is started again. The archive also takes the directories
+    `portal.env` moves things to (`DATA_DIR`, `AUDIT_DIR`, `ENS_LICENSE_STATE_DIR`, the directory
+    of `ENS_LICENSE_FILE`), and where one of these directories is a link to another volume, what
+    the link points to; the run prints the list. A link further down inside them is stored as a
+    link: back such a volume up yourself.
+  - Without `--start`, nothing is stopped or restarted: take the backup yourself with the API
+    stopped (the installer prints the commands), then `systemctl restart directory-services-portal`.
+  - With `DSP_DATABASE_URL` the shared database is not in the archive: back it up with `pg_dump`
+    first, since the new version may update its tables as it starts.
+  - The API that was installed is kept as
+    `/opt/directory-services-portal/api/directory-services-portal.jar.previous`. To go back: stop
+    the API, move that file back over the jar, restore the archive (`tar -C / -xzf <archive>`; a
+    newer version may have changed the data) and start the API.

@@ -129,10 +129,15 @@ export function RequestAccessDialog({
     <Modal
       open={open}
       onClose={close}
+      // P2-FEC-09: not closed while the request is sent. Closing let go of the running request, so
+      // neither its confirmation nor the server's refusal was shown.
+      dismissible={!request.isPending}
       title={`Ask to join ${group.name}`}
       footer={
         <>
-          <Button onClick={close}>Cancel</Button>
+          <Button onClick={close} disabled={request.isPending}>
+            Cancel
+          </Button>
           <Button variant="primary" loading={request.isPending} disabled={requireReason && !reason.trim()} onClick={submit}>
             Send request
           </Button>
@@ -189,10 +194,14 @@ export function DecisionDialog({ request, approve, onClose }: { request: AccessR
     <Modal
       open
       onClose={close}
+      // Not closed while the decision is sent: its outcome would not be shown (P2-FEC-09).
+      dismissible={!decide.isPending}
       title={approve ? `Add ${who} to ${request.groupName}?` : `Reject ${who}'s request?`}
       footer={
         <>
-          <Button onClick={close}>Cancel</Button>
+          <Button onClick={close} disabled={decide.isPending}>
+            Cancel
+          </Button>
           <Button
             variant={approve ? 'primary' : 'danger'}
             loading={decide.isPending}
@@ -251,7 +260,7 @@ export const MAX_DECISIONS = 50;
  * Approves or rejects several requests with one note. Each is decided on its own: afterwards the
  * dialog says how many were decided and lists those that were not, with the reason.
  */
-export function BulkDecisionDialog({ requests, approve, onClose }: { requests: AccessRequest[]; approve: boolean; onClose: () => void }) {
+export function BulkDecisionDialog({ requests, approve, onClose: close }: { requests: AccessRequest[]; approve: boolean; onClose: (decided: boolean) => void }) {
   const id = useId();
   const { decideMany } = useGroupMutations();
   const [note, setNote] = useState('');
@@ -259,10 +268,15 @@ export function BulkDecisionDialog({ requests, approve, onClose }: { requests: A
   const n = requests.length;
   const label = (r: AccessRequest) => `${r.requesterName ?? r.requester} · ${r.groupName}`;
   const failures = result?.results.filter((x) => !x.ok) ?? [];
+  // Whether the requests were decided or the question was only put away (P2-FEP-18: the page
+  // cleared what was ticked in both cases, so a Cancel meant ticking everything again).
+  const onClose = () => close(result !== null);
   return (
     <Modal
       open
       onClose={onClose}
+      // Not closed while the decisions are made: the list of what was and was not decided would be lost (P2-FEC-09).
+      dismissible={!decideMany.isPending}
       title={result ? (approve ? 'Requests approved' : 'Requests rejected') : approve ? `Approve ${n} requests?` : `Reject ${n} requests?`}
       footer={
         result ? (
@@ -271,7 +285,9 @@ export function BulkDecisionDialog({ requests, approve, onClose }: { requests: A
           </Button>
         ) : (
           <>
-            <Button onClick={onClose}>Cancel</Button>
+            <Button onClick={onClose} disabled={decideMany.isPending}>
+              Cancel
+            </Button>
             <Button
               variant={approve ? 'primary' : 'danger'}
               loading={decideMany.isPending}
@@ -354,6 +370,12 @@ export function PersonSearch({
       {who.length >= 2 && (
         <ul className="plain-list person-results" aria-live="polite">
           {people.isFetching && <li className="muted small">Searching…</li>}
+          {/* A search that failed says so (P2-FEC-12): the list was simply empty, as if nobody matched. */}
+          {people.isError && !people.isFetching && (
+            <li>
+              <ErrorAlert error={people.error} />
+            </li>
+          )}
           {!people.isFetching && people.data?.length === 0 && <li className="muted small">No one matches “{who}”.</li>}
           {people.data?.map((p) => (
             <li key={p.value} className="person-result">

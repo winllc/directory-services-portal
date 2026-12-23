@@ -109,7 +109,7 @@ class AnalysisTest extends ApiTestSupport {
     // Filtering and paging happen on the server.
     JsonNode missing = body(admin.get(findings + "?status=missing"));
     assertThat(missing.get("total").asInt()).isEqualTo(5);
-    missing.get("items").forEach(x -> assertThat(x.get("status").asString()).isEqualTo("missing"));
+    assertThat(missing.get("items")).hasSize(5).allSatisfy(x -> assertThat(x.get("status").asString()).isEqualTo("missing"));
     JsonNode second = body(admin.get(findings + "?pageSize=2&page=2"));
     assertThat(second.get("items")).hasSize(2);
     assertThat(second.get("page").asInt()).isEqualTo(2);
@@ -232,11 +232,18 @@ class AnalysisTest extends ApiTestSupport {
     assertThat(latest.get("result").get("quality").get("summary")).isEqualTo(q.get("summary"));
     assertThat(latest.get("result").get("quality").has("issues")).isFalse();
     // The stored findings filter by rule, severity and source, and export as CSV.
+    // A page past the end has no items, also one whose start overflows an int (P2-JOB-11: it
+    // came back as the first page).
+    for (String far : List.of("99999", "2147483647")) {
+      JsonNode past = body(admin.get("/api/admin/analysis/an-people-quality/findings?page=" + far + "&pageSize=200"));
+      assertThat(past.get("items")).as("page " + far).isEmpty();
+      assertThat(past.get("total").asInt()).isEqualTo(issues.get("total").asInt());
+    }
     JsonNode uid = body(admin.get("/api/admin/analysis/an-people-quality/findings?rule=r-uid"));
     assertThat(uid.get("total").asInt()).isEqualTo(2);
-    uid.get("items").forEach(i -> assertThat(i.get("ruleId").asString()).isEqualTo("r-uid"));
+    assertThat(uid.get("items")).hasSize(2).allSatisfy(i -> assertThat(i.get("ruleId").asString()).isEqualTo("r-uid"));
     JsonNode partners = body(admin.get("/api/admin/analysis/an-people-quality/findings?source=1"));
-    partners.get("items").forEach(i -> assertThat(i.get("source").asInt()).isEqualTo(1));
+    assertThat(partners.get("items")).isNotEmpty().allSatisfy(i -> assertThat(i.get("source").asInt()).isEqualTo(1));
     assertThat(partners.get("total").asInt()).isLessThan(issues.get("total").asInt());
     String csv = admin.get("/api/admin/analysis/an-people-quality/findings.csv?rule=r-uid").getResponse()
         .getContentAsString(java.nio.charset.StandardCharsets.UTF_8);

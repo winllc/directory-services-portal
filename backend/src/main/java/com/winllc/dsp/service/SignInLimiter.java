@@ -2,16 +2,16 @@ package com.winllc.dsp.service;
 
 import com.winllc.dsp.audit.AccessDenials;
 import com.winllc.dsp.config.PortalProperties;
+import com.winllc.dsp.config.RequestClient;
 import com.winllc.dsp.integration.ApiRateLimiter;
-import com.winllc.dsp.util.AddressBlocks;
 import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.web.ApiException;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.servlet.http.HttpServletResponse;
-import java.net.InetAddress;
-import java.net.UnknownHostException;
 import java.time.Duration;
 import java.time.Instant;
+import java.util.Objects;
+import java.util.function.Consumer;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
@@ -44,28 +44,37 @@ public class SignInLimiter {
   }
 
   /**
-   * Whom per-client limits count a request against: the address for IPv4, the /64 for IPv6 (where
-   * one client can usually pick any address in its /64).
-   */
-  public static String clientKey(String address) {
-    if (address == null || address.indexOf(':') < 0) return address == null ? "unknown" : address;
-    return AddressBlocks.of(address);
-  }
-
-  /**
    * Takes one attempt from the client's bucket: 0 when it may go ahead, otherwise the seconds to
    * wait (the refusal is audited). {@code method}: password or x509, or consent.
    */
   public long admit(HttpServletRequest request, String method) {
     int perMinute = props.getLogin().getRateLimitPerMinute();
     if (perMinute <= 0) return 0;
-    String client = clientKey(request.getRemoteAddr());
-    String bucket = ("consent".equals(method) ? "consent:" : "sign-in:") + client;
-    long wait = limiter.acquireShared(bucket, perMinute);
+    boolean consent = "consent".equals(method);
+    return admit(request, consent ? "consent" : "sign-in", perMinute, r -> {
+      if (consent) denials.denied(r, "rate_limited", MESSAGE);
+      else denials.signInRefused(r, method, MESSAGE);
+    });
+  }
+
+  /**
+   * The one way a request is counted against its client ({@link RequestClient#limitKey}): takes one
+   * of {@code perMinute} a minute from the client's bucket of {@code kind}, across replicas with the
+   * shared database. 0 when the request may go ahead; otherwise the seconds to wait, after
+   * {@code refused} has put the refusal in the audit trail.
+   *
+   * <p>Every limit on what a client can send without signing in goes through here, so that none
+   * counts by a different key or refuses without a record, as the single sign-on endpoints and the
+   * invalid-token limit once did (P2-SEC-03, P2-SEC-06). {@code refused} is required for that
+   * reason: record through {@link AccessDenials}, which collapses a flood into a bounded number of
+   * events.
+   */
+  public long admit(HttpServletRequest request, String kind, int perMinute, Consumer<HttpServletRequest> refused) {
+    Objects.requireNonNull(refused, "how the refusal is audited");
+    long wait = limiter.acquireShared(kind + ":" + RequestClient.limitKey(request), perMinute);
     if (wait > 0) {
-      if ("consent".equals(method)) denials.denied(request, "rate_limited", MESSAGE);
-      else denials.signInRefused(request, method, MESSAGE);
-      warnIfProxy(request.getRemoteAddr(), perMinute);
+      refused.accept(request);
+      warnIfProxy(RequestClient.address(request), kind, perMinute);
     }
     return wait;
   }
@@ -85,30 +94,26 @@ public class SignInLimiter {
   }
 
   /**
-   * A private or loopback address reaching the limit is most likely a proxy in front of the web
+   * A private or loopback address reaching a limit is most likely a proxy in front of the web
    * tier that it doesn't see past: then every user shares that proxy's bucket. Warned about at most
    * once an hour.
    */
-  private void warnIfProxy(String address, int perMinute) {
+  private void warnIfProxy(String address, String kind, int perMinute) {
     Instant now = Instant.now();
-    if (Duration.between(lastProxyWarning, now).compareTo(Duration.ofHours(1)) < 0 || !privateAddress(address)) return;
+    if (Duration.between(lastProxyWarning, now).compareTo(Duration.ofHours(1)) < 0 || !RequestClient.privateAddress(address)) return;
     lastProxyWarning = now;
-    log.warn("Sign-in attempts from {} reached the limit of {} a minute (LOGIN_RATE_LIMIT_PER_MINUTE). That is a private"
+    log.warn("Requests from {} reached the per-address limit of {} a minute ({}: {}). That is a private"
         + " address: if it is a proxy in front of the web tier (an ingress controller, a load balancer), every user behind it"
         + " shares the limit. Set WEB_TRUSTED_PROXIES (Helm: web.trustedProxies) to its address so the web tier takes the"
-        + " client's address from X-Forwarded-For.", LogSafe.of(address), perMinute);
+        + " client's address from X-Forwarded-For.", LogSafe.of(address), perMinute, kind, setting(kind));
   }
 
-  /** Loopback, IPv4 private ranges or IPv6 unique-local; only literals are parsed (no lookup). */
-  static boolean privateAddress(String address) {
-    if (address == null || address.isEmpty() || !address.matches("[0-9A-Fa-f:.]+")) return false;
-    try {
-      InetAddress a = InetAddress.getByName(address);
-      byte[] b = a.getAddress();
-      boolean uniqueLocal = b.length == 16 && (b[0] & 0xfe) == 0xfc;
-      return a.isLoopbackAddress() || a.isSiteLocalAddress() || uniqueLocal;
-    } catch (UnknownHostException e) {
-      return false;
-    }
+  /** The setting that holds the limit of a kind, for the warning. */
+  private static String setting(String kind) {
+    return switch (kind) {
+      case "bad-token" -> "API_FAILED_TOKEN_LIMIT_PER_MINUTE";
+      case "sso-start", "sso-return" -> "SSO_START_LIMIT_PER_MINUTE";
+      default -> "LOGIN_RATE_LIMIT_PER_MINUTE";
+    };
   }
 }

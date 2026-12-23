@@ -107,6 +107,27 @@ class TransferTest extends ApiTestSupport {
     assertThat(count).isEqualTo(Integer.parseInt(r.getResponse().getHeader("X-DSP-Export-Count"))).isPositive();
   }
 
+  /**
+   * The export writes the dn through the formula guard like every cell, so a DN that holds ";="
+   * carries an apostrophe in the file. The import took the dn cell as it stood and looked for an
+   * entry of that name: an export could not be imported again (P2-ENT-06, found in review).
+   */
+  @Test
+  void anExportedDnThatNeededAGuardIsFoundAgainOnImport() throws Exception {
+    Client admin = login("admin");
+    String dn = "cn=LT\\;=77,ou=devices," + B;
+    assertThat(status(admin.post("/api/directories/devices/entries", Map.of("values",
+        Map.of("cn", "LT;=77", "acmeDeviceSerial", "SN-GUARD", "acmeDeviceType", "Laptop", "acmeDeviceStatus", "In stock"))))).isEqualTo(201);
+    String csv = admin.post("/api/directories/devices/export", null).getResponse().getContentAsString(StandardCharsets.UTF_8);
+    assertThat(csv).contains("cn=LT\\;'=77,ou=devices");
+
+    JsonNode run = imported(admin, "/api/directories/devices/import", "text/csv", csv);
+    assertThat(run.get("failed").asInt()).as(run.toString()).isZero();
+    assertThat(run.get("created").asInt()).isZero();
+    assertThat(run.get("unchanged").asInt()).isEqualTo(run.get("rows").size());
+    assertThat(status(admin.del("/api/directories/devices/entry" + q(dn)))).isIn(200, 204);
+  }
+
   @Test
   void importsCsvWithADryRunFirst() throws Exception {
     Client admin = login("admin");
@@ -224,6 +245,112 @@ class TransferTest extends ApiTestSupport {
     assertThat(status(noHeader)).isEqualTo(403);
   }
 
+  /**
+   * P2-ENT-07: of two values for a field that takes one, the first was imported and the other
+   * dropped; neither the dry run nor the import said so.
+   */
+  @Test
+  void anLdifRecordWithTwoValuesForASingleValuedFieldIsRefused() throws Exception {
+    Client admin = login("admin");
+    String dn = "cn=LT-7001,ou=devices," + B;
+    String ldif = "dn: " + dn + "\ncn: LT-7001\nacmeDeviceSerial: SN-7001\nacmeDeviceSerial: SN-7001-B\nacmeDeviceType: Laptop\n"
+        + "acmeDeviceStatus: In stock\n";
+    JsonNode dry = imported(admin, "/api/directories/devices/import?format=ldif&dryRun=true", "text/plain", ldif);
+    assertThat(dry.get("failed").asInt()).isEqualTo(1);
+    assertThat(dry.get("rows").get(0).toString()).contains("accepts a single value");
+    JsonNode run = imported(admin, "/api/directories/devices/import?format=ldif", "text/plain", ldif);
+    assertThat(run.get("created").asInt()).isZero();
+    assertThat(run.get("failed").asInt()).isEqualTo(1);
+    assertThat(status(admin.get("/api/directories/devices/entry" + q(dn)))).isEqualTo(404);
+  }
+
+  /** A file of {@code n} new devices, LT-{@code from+1} onward. */
+  private static String devices(int from, int n) {
+    StringBuilder file = new StringBuilder("cn,acmeDeviceSerial,acmeDeviceType,acmeDeviceStatus\r\n");
+    for (int i = 1; i <= n; i++) file.append("LT-").append(from + i).append(",SN-").append(from + i).append(",Laptop,In stock\r\n");
+    return file.toString();
+  }
+
+  /**
+   * P2-ENT-07: the import's own event was written after the last row only, so an import that was
+   * cancelled left entries behind, each with its event, and no record of the import itself.
+   */
+  @Test
+  void anImportThatIsCancelledIsStillOnRecord() throws Exception {
+    Client admin = login("admin");
+    java.util.concurrent.atomic.AtomicReference<String> job = new java.util.concurrent.atomic.AtomicReference<>();
+    java.util.concurrent.CountDownLatch known = new java.util.concurrent.CountDownLatch(1);
+    java.util.concurrent.atomic.AtomicInteger adds = new java.util.concurrent.atomic.AtomicInteger();
+    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+      @Override
+      public void processAddResult(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedAddResult result) {
+        if (!result.getRequest().getDN().toLowerCase(java.util.Locale.ROOT).startsWith("cn=lt-91") || adds.incrementAndGet() != 3) return;
+        try {
+          // Cancelled while the third row is being written: the fourth is not tried.
+          if (known.await(10, java.util.concurrent.TimeUnit.SECONDS)) admin.post("/api/jobs/" + job.get() + "/cancel", null);
+        } catch (Exception e) {
+          throw new IllegalStateException(e);
+        }
+      }
+    });
+    try {
+      MvcResult started = importFile(admin, "/api/directories/devices/import", "text/csv", devices(9100, 40));
+      assertThat(status(started)).isEqualTo(202);
+      job.set(body(started).get("job").get("id").asString());
+      known.countDown();
+      String status = "";
+      for (int i = 0; i < 400 && !status.equals("cancelled") && !status.equals("succeeded") && !status.equals("failed"); i++) {
+        Thread.sleep(50);
+        status = body(admin.get("/api/jobs/" + job.get())).get("status").asString();
+      }
+      assertThat(status).isEqualTo("cancelled");
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(status(admin.get("/api/directories/devices/entry" + q("cn=LT-9103,ou=devices," + B)))).isEqualTo(200);
+    assertThat(status(admin.get("/api/directories/devices/entry" + q("cn=LT-9104,ou=devices," + B)))).isEqualTo(404);
+    JsonNode event = body(admin.get("/api/admin/audit?action=data.imported&pageSize=1")).get("events").get(0);
+    assertThat(event.get("details").get("stopped").asString()).isEqualTo("cancelled");
+    assertThat(event.get("details").get("rows").asInt()).isEqualTo(40);
+    assertThat(event.get("details").get("tried").asInt()).isEqualTo(3);
+    assertThat(event.get("details").get("created").asInt()).isEqualTo(3);
+    assertThat(event.get("severity").asString()).isEqualTo("warning");
+    assertThat(event.get("reason").asString()).isEqualTo("Stopped (cancelled) after 3 of 40 rows");
+  }
+
+  /**
+   * P2-ENT-07: with the directory not answering, every remaining row was still tried, each waiting
+   * for the directory in turn, up to the import's limit of rows.
+   */
+  @Test
+  void anImportGivesUpOnADirectoryThatDoesNotAnswer() throws Exception {
+    Client admin = login("admin");
+    java.util.Set<String> asked = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request)
+          throws com.unboundid.ldap.sdk.LDAPException {
+        String base = request.getRequest().getBaseDN().toLowerCase(java.util.Locale.ROOT);
+        if (!base.startsWith("cn=lt-93")) return;
+        asked.add(base);
+        throw new com.unboundid.ldap.sdk.LDAPException(com.unboundid.ldap.sdk.ResultCode.UNAVAILABLE, "shutting down");
+      }
+    });
+    JsonNode run;
+    try {
+      run = imported(admin, "/api/directories/devices/import", "text/csv", devices(9300, 12));
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(asked).hasSize(5);
+    assertThat(run.get("failed").asInt()).isEqualTo(12);
+    assertThat(run.get("rows").get(4).get("error").asString()).doesNotContain("Not tried");
+    for (int i = 5; i < 12; i++) assertThat(run.get("rows").get(i).get("error").asString()).startsWith("Not tried: the directory did not answer");
+    JsonNode event = body(admin.get("/api/admin/audit?action=data.imported&pageSize=1")).get("events").get(0);
+    assertThat(event.get("details").get("failed").asInt()).isEqualTo(12);
+    assertThat(event.get("details").has("stopped")).isFalse();
+  }
+
   @Test
   void importsLdifEntriesAndRefusesChangeRecords() throws Exception {
     Client admin = login("admin");
@@ -276,7 +403,7 @@ class TransferTest extends ApiTestSupport {
   void refusesLdifValuesGivenAsUrls() throws Exception {
     Client admin = login("admin");
     int importsBefore = actions(admin, "data.imported").size();
-    java.nio.file.Path secret = java.nio.file.Files.createTempFile("dsp-secret", ".txt");
+    java.nio.file.Path secret = TestDirs.file("dsp-secret", ".txt");
     java.nio.file.Files.writeString(secret, "TOP-SECRET-CONTENT");
     for (String value : List.of("description:< " + secret.toUri(), "description:\n < " + secret.toUri(), "description:< https://example.com/x")) {
       String ldif = "dn: cn=LT-6666,ou=devices,dc=example,dc=com\ncn: LT-6666\nacmeDeviceSerial: SN-6666\nacmeDeviceType: Laptop\n"
@@ -490,6 +617,47 @@ class TransferTest extends ApiTestSupport {
     assertThat(body(bulk).get("partial").asBoolean()).isTrue();
     embedded.intercept(null);
     assertThat(directory.get(ENGINEERING, List.of("member")).values("member")).containsAll(before).contains(bob).hasSize(before.size() + 1);
+  }
+
+  /**
+   * P2-ENT-11: only the three member attributes were guarded. Any other attribute the directory
+   * returns in ranges looked empty, and a value added in the form replaced them all.
+   */
+  @Test
+  void anyAttributeReadInRangesIsNeverReplacedByTheForm() throws Exception {
+    Client admin = login("admin");
+    String dn = "cn=engineering,ou=groups," + B;
+    try (var c = new com.unboundid.ldap.sdk.LDAPConnection(java.net.URI.create(embedded.url()).getHost(), java.net.URI.create(embedded.url()).getPort(),
+        com.winllc.dsp.ldap.EmbeddedDirectory.SERVICE_DN, com.winllc.dsp.ldap.EmbeddedDirectory.SERVICE_PASSWORD)) {
+      c.modify(dn, new com.unboundid.ldap.sdk.Modification(com.unboundid.ldap.sdk.ModificationType.REPLACE, "description", "One", "Two", "Three"));
+    }
+    try {
+      embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+        @Override
+        public void processSearchEntry(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry entry) {
+          var e = entry.getSearchEntry();
+          if (!com.winllc.dsp.ldap.Dns.equal(e.getDN(), ENGINEERING) || !e.hasAttribute("description")) return;
+          com.unboundid.ldap.sdk.Entry copy = e.duplicate();
+          copy.removeAttribute("description");
+          copy.addAttribute("description;range=0-1", "One", "Two");
+          entry.setSearchEntry(copy);
+        }
+      });
+      MvcResult form = admin.put("/api/directories/groups/entry" + q(ENGINEERING), Map.of("values", Map.of("description", List.of("Four"))));
+      assertThat(status(form)).as(form.getResponse().getContentAsString()).isEqualTo(409);
+      assertThat(body(form).get("code").asString()).isEqualTo("ranged_values");
+      // Sent back as the form showed it (empty) with nothing else changed: not a change, and no error.
+      MvcResult same = admin.put("/api/directories/groups/entry" + q(ENGINEERING), Map.of("values", Map.of("description", List.of())));
+      assertThat(status(same)).as(same.getResponse().getContentAsString()).isEqualTo(200);
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(directory.get(ENGINEERING, List.of("description")).values("description")).containsExactlyInAnyOrder("One", "Two", "Three");
+    // Left as other tests expect it.
+    try (var c = new com.unboundid.ldap.sdk.LDAPConnection(java.net.URI.create(embedded.url()).getHost(), java.net.URI.create(embedded.url()).getPort(),
+        com.winllc.dsp.ldap.EmbeddedDirectory.SERVICE_DN, com.winllc.dsp.ldap.EmbeddedDirectory.SERVICE_PASSWORD)) {
+      c.modify(dn, new com.unboundid.ldap.sdk.Modification(com.unboundid.ldap.sdk.ModificationType.REPLACE, "description", "Engineering department"));
+    }
   }
 
   @Test

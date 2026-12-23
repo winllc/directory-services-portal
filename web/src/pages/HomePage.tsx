@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import { ArrowRight, Eye, FolderOpen, Pencil, UserCircle2 } from 'lucide-react';
 import { useDefinitions } from '../api/hooks';
 import { useUser } from '../lib/auth';
-import { useFeature } from '../lib/license';
+import { LicenseUnknown, useFeature } from '../lib/license';
 import { DefinitionIcon } from '../components/Layout';
 import { Badge, EmptyState, ErrorAlert, PageHeader, Spinner } from '../components/ui';
 
@@ -32,10 +32,16 @@ export function HomePage() {
         </Link>
       )}
 
-      {!editor.loading && !editor.enabled && (
-        <EmptyState icon={<FolderOpen size={32} />} title="Directories are not licensed">
-          This portal's license doesn't include the directory editor.
-        </EmptyState>
+      {editor.unknown ? (
+        // Not known is not "not licensed": say why, and offer to ask again.
+        <LicenseUnknown />
+      ) : (
+        !editor.loading &&
+        !editor.enabled && (
+          <EmptyState icon={<FolderOpen size={32} />} title="Directories are not licensed">
+            This portal's license doesn't include the directory editor.
+          </EmptyState>
+        )
       )}
       {editor.enabled && <h2 className="section-title">Directories</h2>}
       {defs.isLoading && <Spinner />}

@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Download, Search } from 'lucide-react';
-import type { AnalysisResult, DirectoryDefinition, QualityIssue, Severity } from '@dsp/shared';
+import type { AnalysisResult, DefinitionName, QualityIssue, Severity } from '@dsp/shared';
 import { Alert, Button, Card, ErrorAlert, cx } from '../ui';
 import { exact, pct } from '../charts';
 import { dnParam } from '../../api/client';
@@ -15,7 +15,7 @@ export function QualityResults({
   name = 'data-quality',
 }: {
   result: AnalysisResult;
-  definitions?: DirectoryDefinition[];
+  definitions?: DefinitionName[];
   findings: FindingsSource;
   name?: string;
 }) {
@@ -70,7 +70,8 @@ export function QualityResults({
           )
         }
       >
-        <div className="table-wrap">
+        {/* Wider than a narrow screen: focusable, so keyboard users can scroll it. */}
+        <div className="table-wrap" tabIndex={0} role="region" aria-label="Rules">
           <table className="table table-compact">
             <thead>
               <tr>

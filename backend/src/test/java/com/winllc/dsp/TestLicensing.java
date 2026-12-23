@@ -28,7 +28,7 @@ final class TestLicensing {
 
   static {
     try {
-      DIR = Files.createTempDirectory("dsp-license");
+      DIR = TestDirs.dir("dsp-license");
       FILE = DIR.resolve("license.lic");
       STATE = DIR.resolve("state");
     } catch (IOException e) {

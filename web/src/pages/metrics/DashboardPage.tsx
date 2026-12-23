@@ -1,6 +1,7 @@
 import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft, Compass, LayoutDashboard, Pencil, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
+import { isNotFound } from '../../api/client';
 import { fetchDashboardResults, useDashboard, useDashboardResults, useMetricSources } from '../../api/hooks';
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { useUser } from '../../lib/auth';
@@ -29,6 +30,17 @@ export function DashboardPage() {
   };
 
   if (dashboard.isLoading) return <Spinner label="Loading…" />;
+  if (!dashboard.data && dashboard.error && !isNotFound(dashboard.error)) {
+    // The request failed, not the dashboard (P2-FEP-09): every failure used to read "Dashboard not found".
+    return (
+      <div className="page page-wide">
+        <Link to="/metrics" className="back-link">
+          <ArrowLeft size={14} /> Metrics
+        </Link>
+        <ErrorAlert error={dashboard.error} />
+      </div>
+    );
+  }
   if (!dashboard.data) {
     return (
       <EmptyState title="Dashboard not found" action={<Link to="/metrics">Back to metrics</Link>}>

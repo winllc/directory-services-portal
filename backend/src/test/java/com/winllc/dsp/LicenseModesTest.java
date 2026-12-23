@@ -26,6 +26,40 @@ class LicenseModesTest extends ApiTestSupport {
     return c.send(post("/api/admin/license").header("X-DSP-Request", "1").contentType(MediaType.TEXT_PLAIN).content(text));
   }
 
+  /**
+   * P2-CLU-06: the library stores an uploaded license and then records its revision; when that
+   * second step failed, the upload ended in the generic 500 and no audit event, with the license
+   * in force already replaced.
+   */
+  @Nested
+  class UploadFailsPartWay extends ApiTestSupport {
+    @Test
+    void theFailureIsAnsweredAndAudited() throws Exception {
+      Client admin = login("admin");
+      java.nio.file.Path revisions = TestLicensing.STATE.resolve("revisions.properties");
+      java.nio.file.Path aside = TestLicensing.STATE.resolve("revisions.aside");
+      boolean had = java.nio.file.Files.exists(revisions);
+      if (had) java.nio.file.Files.move(revisions, aside, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+      // A directory where the file belongs: it can be neither read nor replaced.
+      java.nio.file.Files.createDirectories(revisions.resolve("in-the-way"));
+      try {
+        MvcResult r = upload(admin, TestLicenses.license().revision(41).sign());
+        assertThat(status(r)).as(r.getResponse().getContentAsString()).isEqualTo(500);
+        assertThat(body(r).get("error").asString()).contains("installing it failed part-way").contains("may already be the new one");
+        String audit = auditOutputOfThisTest();
+        assertThat(audit).contains("\"action\":\"license.installed\"").contains("\"outcome\":\"failure\"").contains("installing it failed part-way");
+      } finally {
+        java.nio.file.Files.deleteIfExists(revisions.resolve("in-the-way"));
+        java.nio.file.Files.deleteIfExists(revisions);
+        if (had) java.nio.file.Files.move(aside, revisions);
+        TestLicensing.use(TestLicenses.full());
+      }
+      // Usable again once the store is.
+      MvcResult again = upload(admin, TestLicenses.full());
+      assertThat(status(again)).as(again.getResponse().getContentAsString()).isEqualTo(200);
+    }
+  }
+
   List<String> definitionIds(Client c) throws Exception {
     List<String> ids = new ArrayList<>();
     body(c.get("/api/definitions")).forEach(d -> ids.add(d.get("id").asString()));
@@ -55,7 +89,8 @@ class LicenseModesTest extends ApiTestSupport {
       JsonNode status = body(admin.get("/api/license"));
       assertThat(status.get("mode").asString()).isEqualTo("UNLICENSED");
       assertThat(status.get("details").get("installationId").asString()).matches("DP-[0-9A-Z]{4}-[0-9A-Z]{4}");
-      status.get("features").forEach(f -> assertThat(f.get("enabled").asBoolean()).isFalse());
+      // Every feature is listed, each one off.
+      assertThat(status.get("features")).isNotEmpty().allSatisfy(f -> assertThat(f.get("enabled").asBoolean()).isFalse());
       assertThat(status(admin.post("/api/auth/logout", null))).isEqualTo(200);
     }
 
@@ -165,6 +200,34 @@ class LicenseModesTest extends ApiTestSupport {
       assertThat(status(admin.get("/api/admin/grants"))).isEqualTo(200);
       assertThat(status(admin.get("/api/admin/audit"))).isEqualTo(200);
       assertThat(status(admin.get(STAFF))).isEqualTo(200);
+    }
+
+    /**
+     * P2-FEP-02: grants are core administration, and the page that manages them lists them under
+     * the directories they are for. Without the form builder it could not name one: the only list
+     * of definitions was the form builder's. The names come from a list of their own.
+     */
+    @Test
+    void namesTheDirectoriesForThePermissionsPageWithoutTheFormBuilder() throws Exception {
+      TestLicensing.use(TestLicenses.license().features("directory-editor", "white-pages").sign());
+      Client admin = login("admin");
+      assertThat(body(admin.get("/api/admin/definitions")).get("feature").asString()).isEqualTo("form-builder");
+      MvcResult r = admin.get("/api/admin/definition-names");
+      assertThat(status(r)).isEqualTo(200);
+      JsonNode names = body(r);
+      assertThat(names.size()).isEqualTo(store.snapshot().definitions.size()).isPositive();
+      for (JsonNode n : names) {
+        var def = store.snapshot().definitions.stream().filter(d -> d.id().equals(n.get("id").asString())).findFirst().orElseThrow();
+        assertThat(n.get("name").asString()).isEqualTo(def.name());
+        assertThat(n.get("slug").asString()).isEqualTo(def.slug());
+        assertThat(n.get("mode").asString()).isEqualTo(def.mode());
+        assertThat(n.get("everyoneCanRead").asBoolean()).isEqualTo(def.everyoneCanRead());
+        assertThat(n.get("baseDn").asString()).isEqualTo(def.baseDn());
+        // What the page shows and no more: the form, the filter, the lists and the rest stay with the form builder.
+        assertThat(n.propertyNames()).isSubsetOf("id", "slug", "name", "icon", "directory", "baseDn", "mode", "everyoneCanRead");
+      }
+      // For administrators only, like the grants themselves.
+      assertThat(status(login("bob").get("/api/admin/definition-names"))).isEqualTo(403);
     }
 
     @Test

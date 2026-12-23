@@ -423,8 +423,10 @@ class ApiIntegrationTest extends ApiTestSupport {
         assertThat(status(alice.put("/api/me/" + created.get(0) + "/entry" + q(ALICE), Map.of("values", Map.of("mobile", List.of("+1 555 1234"))))))
             .isEqualTo(200);
 
-        // A value several entries share identifies nobody: no entry, and no edit.
-        created.add(matchingDefinition(admin, "by-dept", "departmentNumber", "departmentNumber"));
+        // A value several entries share identifies nobody: no entry, and no edit. (employeeType is in no form, so
+        // nobody can change it through the portal; departmentNumber, which the help desk can change on the Staff
+        // Directory, is refused before the directory is asked: P2-ENT-02, SelfMatchTakeoverTest.)
+        created.add(matchingDefinition(admin, "by-dept", "employeeType", "employeeType"));
         JsonNode dept = selfResult(alice, "by-dept");
         assertThat(dept.get("entries")).isEmpty();
         assertThat(dept.get("error").asString()).contains("more than one entry");

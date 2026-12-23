@@ -199,9 +199,96 @@ class DatabaseTimeoutsTest {
     } finally {
       leader.stop();
     }
-    // Stopped: the session, and the lock with it, is gone.
-    Integer locks = new JdbcTemplate(ds).queryForObject("SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND " + THIS_DATABASE, Integer.class);
+    // Stopped: the session, and the lock with it, is gone. The server ends a session a moment
+    // after its client closed the connection, so this asks until it has (asked once, at once, the
+    // lock was still listed on a busy machine).
+    String left = "SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND " + THIS_DATABASE;
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+    Integer locks = new JdbcTemplate(ds).queryForObject(left, Integer.class);
+    while (locks != null && locks != 0 && System.nanoTime() < deadline) {
+      Thread.sleep(20);
+      locks = new JdbcTemplate(ds).queryForObject(left, Integer.class);
+    }
     assertThat(locks).isZero();
+  }
+
+  /**
+   * P2-CLU-08: a migration waited without limit for a lock on its table, and while it waited
+   * every other statement on the table queued behind it.
+   */
+  @Test
+  void aMigrationThatCantGetItsLockFailsTheStartInsteadOfWaiting() throws Exception {
+    String url = SharedDatabaseSupport.newDatabase();
+    DatabaseProperties p = props(url, null);
+    DatabaseConnections connections = DatabaseConnections.of(p);
+    // The schema as the release before V16 left it; V16 builds two indexes on dsp_job.
+    org.flywaydb.core.Flyway.configure().dataSource(url, SharedDatabaseSupport.username(), SharedDatabaseSupport.password())
+        .locations("classpath:db/migration").target("15").load().migrate();
+    try (Connection holder = connections.open()) {
+      holder.setAutoCommit(false);
+      try (Statement st = holder.createStatement()) {
+        st.execute("LOCK TABLE dsp_job IN ACCESS EXCLUSIVE MODE");
+      }
+      long start = System.nanoTime();
+      assertThatThrownBy(() -> SharedDatabase.migrate(connections, Duration.ofSeconds(2)))
+          .hasStackTraceContaining("lock timeout");
+      assertThat(Duration.ofNanos(System.nanoTime() - start)).isLessThan(Duration.ofSeconds(20));
+      holder.rollback();
+    }
+    // The lock gone, the same start succeeds, with the limits the migration connection is given.
+    assertThat(SharedDatabase.migrate(connections, SharedDatabase.MIGRATION_LOCK_TIMEOUT).success).isTrue();
+    assertThat(new JdbcTemplate(pool(p)).queryForObject("SELECT count(*) FROM pg_indexes WHERE tablename = 'dsp_job'", Integer.class)).isGreaterThan(1);
+  }
+
+  /**
+   * P2-CLU-04: the leader asked only whether its connection was alive. A session that lost the
+   * lock while it lived (behind a pooler in transaction mode: the lock is on another session, or
+   * that session was closed) went on leading beside the replica that took the lock.
+   */
+  @Test
+  void aLeaderWhoseSessionLostTheLockStepsDown() throws Exception {
+    String url = SharedDatabaseSupport.newDatabase();
+    DatabaseProperties p = props(url, null);
+    pool(p); // migrates the new database
+    DatabaseConnections connections = DatabaseConnections.of(p);
+    StaticListableBeanFactory beans = new StaticListableBeanFactory();
+    beans.addBean("connections", connections);
+    ClusterLeader leader = new ClusterLeader(beans.getBeanProvider(DatabaseConnections.class), Cluster.standalone());
+    java.util.List<Boolean> told = new java.util.concurrent.CopyOnWriteArrayList<>();
+    leader.watch(told::add);
+    try {
+      leader.check();
+      assertThat(leader.isLeader()).isTrue();
+      // Still held: nothing changes at the next check.
+      leader.check();
+      assertThat(leader.isLeader()).isTrue();
+      assertThat(told).containsExactly(true);
+      // The session lets go of the lock and lives on; another session takes it.
+      java.lang.reflect.Field held = ClusterLeader.class.getDeclaredField("connection");
+      held.setAccessible(true);
+      Connection session = (Connection) held.get(leader);
+      try (java.sql.Statement st = session.createStatement()) {
+        st.execute("SELECT pg_advisory_unlock_all()");
+      }
+      assertThat(session.isValid(3)).isTrue();
+      try (Connection other = connections.open(); java.sql.Statement st = other.createStatement()) {
+        try (java.sql.ResultSet rs = st.executeQuery("SELECT pg_try_advisory_lock(hashtextextended('dsp-leader', 0))")) {
+          assertThat(rs.next() && rs.getBoolean(1)).isTrue();
+        }
+        leader.check();
+        assertThat(leader.isLeader()).isFalse();
+        assertThat(told).containsExactly(true, false);
+        // While the other session leads, this replica does not.
+        leader.check();
+        assertThat(leader.isLeader()).isFalse();
+      }
+      // The other session is gone: this replica leads again.
+      leader.check();
+      assertThat(leader.isLeader()).isTrue();
+      assertThat(told).containsExactly(true, false, true);
+    } finally {
+      leader.stop();
+    }
   }
 
   @Test

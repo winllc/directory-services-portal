@@ -71,8 +71,16 @@ api:
 
   # JVM options for the API (the image's entrypoint passes JAVA_OPTS to java). The chart adds
   # -XX:+ExitOnOutOfMemoryError (a JVM out of heap stops and the pod restarts) unless these options
-  # mention OutOfMemoryError themselves, e.g. -XX:-ExitOnOutOfMemoryError to turn it off.
-  javaOpts: "-XX:MaxRAMPercentage=75.0"
+  # set that flag themselves (-XX:-ExitOnOutOfMemoryError turns it off) or ask for a crash
+  # (-XX:+CrashOnOutOfMemoryError). A heap dump (-XX:+HeapDumpOnOutOfMemoryError
+  # -XX:HeapDumpPath=...) keeps the flag; point the dump at a volume with room for the whole heap
+  # (the root filesystem is read-only, and /tmp is not kept when the pod is replaced).
+  # The collector and the heap's share of the memory limit go together: G1 keeps pauses short
+  # (the JVM alone picks the serial collector under about 1792Mi) and needs 350 to 460 MB outside
+  # the heap, which 40% of the default 1536Mi limit gives it. With a limit of 2560Mi or more,
+  # -XX:MaxRAMPercentage=75.0 leaves the same room. Options set here replace these: repeat what
+  # you keep.
+  javaOpts: "-XX:+UseG1GC -XX:MaxRAMPercentage=60.0"
   # JAVA_TOOL_OPTIONS (env.template: extra JVM options). Printed by the JVM at startup, so never
   # put a password here; use ldap.truststore for an LDAPS trust store.
   javaToolOptions: ""
@@ -89,6 +97,9 @@ api:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # Empty with more than one replica: the chart spreads the pods over nodes where it can
+  # (maxSkew 1 on kubernetes.io/hostname, ScheduleAnyway, so it never keeps a pod from starting).
+  # Set your own constraints (for example DoNotSchedule, or a zone key) to replace that.
   topologySpreadConstraints: []
   priorityClassName: ""
 
@@ -119,8 +130,10 @@ api:
 
   # Spring Boot's probes, no license or sign-in needed: liveness (the API itself) for the startup
   # and liveness probes, readiness (the directory answers, the audit log is writable, the data disk
-  # has room) for the readiness probe. On the management port with metrics.enabled
-  # (/actuator/health/liveness, /readiness), else on 3001 (/livez, /readyz). The startup probe
+  # has room) for the readiness probe. Readiness is always asked on the port that serves users
+  # (3001, /readyz), so a pod whose request threads are all busy leaves the Service until it
+  # answers again. Startup and liveness are asked on the management port with metrics.enabled
+  # (/actuator/health/liveness), else on 3001 (/livez): a busy pod is not restarted. The startup probe
   # allows 3 minutes for the first start (configuration seeding, audit store check). Converting
   # original audit files and the first import of the audit files into the database run after it
   # has passed, while readiness is down, so they may take longer.
@@ -142,6 +155,13 @@ api:
     failureThreshold: 3
 
   # The API's own Service (ClusterIP, used by the web tier only).
+  # Proxies of your own in front of the API, other than the web tier, whose X-Forwarded-For names
+  # the client (API_TRUSTED_PROXIES): addresses or CIDR ranges. Normally empty: only the web tier
+  # reaches the API, and it proves itself with the proxy secret (x509.proxySecret) on every
+  # request. X-Forwarded-* from anyone else is ignored, so another pod that reaches the API port
+  # cannot choose the address the sign-in limits and the audit trail see.
+  trustedProxies: []
+
   service:
     port: 3001
     annotations: {}
@@ -162,8 +182,14 @@ web:
     tag: ""
     pullPolicy: IfNotPresent
 
-  # The web tier is stateless and may run more than one replica.
+  # The web tier is stateless and may run more than one replica. Every request passes through
+  # it: with several API replicas (high availability) run at least two web replicas as well, or a
+  # drained or failed node still takes the portal down. The web tier's sign-in limit
+  # (web.signInLimitPerMinute) is counted per web pod; the API's own limits are not affected.
   replicaCount: 1
+  # A PodDisruptionBudget for the web tier, rendered while replicaCount > 1.
+  podDisruptionBudget:
+    minAvailable: 1
 
   resources:
     requests:
@@ -177,8 +203,12 @@ web:
   nodeSelector: {}
   tolerations: []
   affinity: {}
+  # As api.topologySpreadConstraints: empty with more than one replica spreads the pods over nodes.
   topologySpreadConstraints: []
   priorityClassName: ""
+  # The most node disk nginx's temporary files (/tmp: request bodies above 16 kB and the buffered
+  # part of large downloads) may take; a pod over it is evicted and replaced. "": no limit.
+  tmpSizeLimit: 1Gi
 
   podSecurityContext:
     runAsNonRoot: true
@@ -222,6 +252,11 @@ web:
   # a minute that the web tier passes to the API; 0 = no limit here. Keep it at least twice
   # server.login.rateLimitPerMinute, so the API (which audits refusals) normally answers first.
   signInLimitPerMinute: 60
+  # WEB_SSO_LIMIT_PER_MINUTE: single sign-on requests (/api/auth/sso/: starts, returns from the
+  # provider, the SAML endpoints) per client address a minute that the web tier passes to the API;
+  # 0 = no limit here. Keep it at least twice SSO_START_LIMIT_PER_MINUTE (600 unless set through
+  # server.env), so the API (which audits refusals) normally answers first.
+  ssoLimitPerMinute: 1200
 
   extraEnv: []
   extraEnvFrom: []
@@ -256,7 +291,8 @@ persistence:
     annotations: {}
 
 # --- Shared database (several API replicas) ----------------------------------------------------
-# PostgreSQL 13 or later (DSP_DATABASE_*). Optional with one replica, required for more: it holds
+# PostgreSQL 15 or later, a version its project still supports (DSP_DATABASE_*; tested on 16).
+# Optional with one replica, required for more: it holds
 # sessions (Spring Session), the sign-in lockout, configuration, the audit store, jobs and cluster
 # locks; the schema is created and upgraded by the API (Flyway). On the first start with it, the
 # API imports portal-config.json, the audit files and analysis results from the data volume, so
@@ -504,8 +540,10 @@ server:
 # --- Metrics, analysis and background tasks ---------------------------------------------------
 metrics:
   # Prometheus metrics (ens_* and the JVM's) at /actuator/prometheus, and the health probes, on a
-  # management port of their own (MANAGEMENT_SERVER_PORT), named "metrics" on the API's Service.
-  # The ingress and route never publish it. false: no Prometheus endpoint, probes on port 3001.
+  # management port of their own (MANAGEMENT_SERVER_PORT). The port is named "metrics" on the
+  # headless Service <release>-directory-services-portal-api-metrics, not on the API Service the
+  # web tier uses: it is open without sign-in. The ingress and route never publish it.
+  # false: no Prometheus endpoint, probes on port 3001.
   enabled: true
   port: 9090
   # A Prometheus Operator ServiceMonitor (monitoring.coreos.com/v1) for the API's metrics port.
@@ -599,13 +637,15 @@ x509:
   header: ""
   # Peers allowed to send the header: the web pods' addresses (the pod network).
   trustedProxies: "10.0.0.0/8;172.16.0.0/12;192.168.0.0/16"
-  # The secret the web pods send to the API with every request (X509_PROXY_SECRET_FILE in both):
-  # the API accepts the certificate header only with it, so other pods that share the web pods'
-  # address range cannot sign in as anyone. Empty: generated into the Secret
+  # The secret the web pods send to the API with every request (X509_PROXY_SECRET_FILE in both),
+  # also without x509.enabled: the API takes the client's address from X-Forwarded-For, and the
+  # certificate header, only with it, so other pods that reach the API cannot choose the address
+  # the sign-in limits see, or sign in as anyone. Empty: generated into the Secret
   # <release>-directory-services-portal-x509-proxy and kept across upgrades. Or an existing Secret
   # (at least 32 letters and digits, e.g. openssl rand -hex 32); use one when the chart is
   # rendered without access to the cluster (helm template, Argo CD), where a new secret would be
-  # generated on every render.
+  # generated on every render: there, without x509.enabled, none is generated, and the API
+  # believes X-Forwarded-For from every pod that reaches it (it says so when it starts).
   proxySecret:
     existingSecret: ""
     existingSecretKey: proxy-secret
@@ -743,6 +783,9 @@ integrations:
     # a run ends within this plus one send timeout (20 s). A receiver that gives no answer is backed
     # off as a whole, and one webhook gets at most 10 attempts and 20 s of a run.
     runBudget: 40s
+    # WEBHOOK_MAX_AGE: a delivery that waited longer is failed (audited as webhook.delivery-expired),
+    # so a receiver that stays down leaves a bounded backlog. "0s": no limit.
+    maxAge: 72h
     # DSP_SECRETS_KEY(_FILE): the key webhook signing secrets are stored encrypted with (32 random
     # bytes, base64: openssl rand -base64 32), inline (value) or from a Secret of your own. With
     # neither and generate: true, a new installation that can see the cluster gets a random key
@@ -785,6 +828,10 @@ integrations:
     importMaxRows: 5000
     bulkMaxMembers: 5000
 
+# Off by default: turning it on can cut traffic an installation relies on (see egress below).
+# While it is off, any pod in the cluster can reach the API and its metrics port directly, past
+# the web tier's limits; the proxy secret (x509.proxySecret) keeps such a pod from choosing its
+# client address, and the release notes say so after every install or upgrade.
 networkPolicy:
   enabled: false
   # Who may reach the web tier (NetworkPolicy peers). Empty: anyone. With edge-terminated X.509

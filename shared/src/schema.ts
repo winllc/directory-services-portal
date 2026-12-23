@@ -4,7 +4,10 @@ import type {
   ObjectClassDef,
   SchemaSnapshot,
 } from './types';
-import { browserPattern } from './validation';
+import { browserPattern, browserPatternLimit } from './validation';
+
+/** A pattern the browser checks only on values shorter than this gets a note in the form editor. */
+const SHORT_PATTERN_LIMIT = 256;
 
 /** Fast, case-insensitive lookups over a schema snapshot. */
 export class SchemaIndex {
@@ -128,8 +131,9 @@ export function lintForm(form: Pick<FormDefinition, 'fields' | 'objectClasses' |
       else if (f.dropdown.type === 'static' && !f.dropdown.options.length && !f.allowCustomValues) {
         errors.push(`Drop down "${f.label}" has no options`);
       } else if (f.dropdown.type === 'ldap') {
-        if (!f.dropdown.baseDn.trim()) errors.push(`Drop down "${f.label}" needs a search base`);
-        if (!f.dropdown.valueAttribute.trim()) errors.push(`Drop down "${f.label}" needs a value attribute`);
+        // A stored or imported form may lack either: reported, not thrown on (P2-FEC-01).
+        if (!f.dropdown.baseDn?.trim()) errors.push(`Drop down "${f.label}" needs a search base`);
+        if (!f.dropdown.valueAttribute?.trim()) errors.push(`Drop down "${f.label}" needs a value attribute`);
         for (const m of (f.dropdown.labelTemplate ?? '').matchAll(/\{([^{}]*)\}/g)) {
           if (!/^(dn|[A-Za-z][A-Za-z0-9-]*|\d+(\.\d+)+)(;[A-Za-z0-9-]+)*$/.test(m[1].trim())) {
             errors.push(`Drop down "${f.label}": "{${m[1]}}" in the label template is not an attribute name`);
@@ -144,6 +148,10 @@ export function lintForm(form: Pick<FormDefinition, 'fields' | 'objectClasses' |
     // whether the browser can check it as values are typed (FE-04).
     if (f.pattern && !browserPattern(f.pattern)) {
       warnings.push(`Field "${f.label}": its pattern is checked when the entry is saved, not as it is typed`);
+    } else if (f.pattern && browserPatternLimit(f.pattern) < SHORT_PATTERN_LIMIT) {
+      warnings.push(
+        `Field "${f.label}": its pattern is checked as it is typed on values of up to ${browserPatternLimit(f.pattern)} characters; a longer value is checked when the entry is saved`,
+      );
     }
     if (index) {
       const at = index.attribute(f.attribute);

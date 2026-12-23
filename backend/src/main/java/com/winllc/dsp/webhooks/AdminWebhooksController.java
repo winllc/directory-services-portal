@@ -71,14 +71,22 @@ public class AdminWebhooksController {
 
   private record Valid(String name, String url, List<String> events, List<String> definitionIds, boolean enabled) {}
 
-  private Valid validate(WebhookRequest body) {
+  /**
+   * {@code before}: the webhook as stored when this is an update. Its host is looked up when the
+   * address is new or the webhook is to deliver; a webhook that is switched off, or edited while
+   * off, with the address it has is saved without one. A receiver whose name no longer resolves
+   * (or now resolves to a refused address) could otherwise not be disabled, only deleted
+   * (P2-CLU-05). Every delivery checks the address again.
+   */
+  private Valid validate(WebhookRequest body, Webhooks.Webhook before) {
     String name = body.name() == null ? "" : body.name().trim();
     if (name.isEmpty() || name.length() > 100) throw ApiException.badRequest("Invalid request", Map.of("name", "Give the webhook a name of at most 100 characters"));
     String url = body.url() == null ? "" : body.url().trim();
     try {
       URI uri = UrlGuard.parse(url);
+      boolean delivers = body.enabled() == null || body.enabled();
       // Bounded, so a name server that never answers doesn't hold the request (HOOK-05).
-      service.guard().resolve(uri, SAVE_LOOKUP_TIMEOUT);
+      if (before == null || delivers || !before.url().equals(url)) service.guard().resolve(uri, SAVE_LOOKUP_TIMEOUT);
     } catch (UrlGuard.Refused e) {
       throw ApiException.badRequest("Invalid request", Map.of("url", e.getMessage()));
     }
@@ -113,7 +121,7 @@ public class AdminWebhooksController {
   @PostMapping
   public ResponseEntity<Webhooks.Created> create(@AuthenticationPrincipal SessionUser user, @RequestBody WebhookRequest body) throws IOException {
     if (!props.getWebhooks().isEnabled()) throw ApiException.badRequest("Webhooks are turned off (WEBHOOKS_ENABLED=false)");
-    Valid v = validate(body);
+    Valid v = validate(body, null);
     Webhooks.Created created = webhooks.create(v.name(), v.url(), v.events(), v.definitionIds(), v.enabled(), user.username());
     AuditLog.Draft event = audit.event("webhook.created").target("webhook", created.webhook().id(), v.name());
     settingsOf(v.url(), v.events(), v.definitionIds(), v.enabled()).forEach(event::detail);
@@ -124,10 +132,12 @@ public class AdminWebhooksController {
   @PutMapping("/{id}")
   public Webhooks.View update(@PathVariable String id, @RequestBody WebhookRequest body) throws IOException {
     Webhooks.Webhook before = find(id);
-    Valid v = validate(body);
+    Valid v = validate(body, before);
     Webhooks.Webhook after = webhooks.update(id, v.name(), v.url(), v.events(), v.definitionIds(), v.enabled());
     if (after == null) throw ApiException.notFound("No such webhook");
-    if (!after.enabled()) service.deliveries().cancel(id, "The webhook is disabled");
+    if (!after.enabled()) service.cancel(id, "The webhook is disabled");
+    // Another address: whatever back-off the old one earned is over.
+    else if (!before.url().equals(after.url())) service.release(id);
     List<AuditEvent.Change> changes = new ArrayList<>();
     if (!before.name().equals(after.name())) changes.add(new AuditEvent.Change("name", List.of(before.name()), List.of(after.name())));
     if (!WebhookService.host(before.url()).equals(WebhookService.host(after.url())) || !before.url().equals(after.url())) {
@@ -149,6 +159,8 @@ public class AdminWebhooksController {
     Webhooks.Webhook w = find(id);
     Webhooks.Created created = webhooks.rotate(id);
     if (created == null) throw ApiException.notFound("No such webhook");
+    // A secret that could not be read held the webhook back like a receiver that gives no answer: the new one is tried at once.
+    service.release(id);
     audit.event("webhook.secret-rotated").target("webhook", id, w.name()).success();
     return created;
   }
@@ -157,12 +169,17 @@ public class AdminWebhooksController {
   public ResponseEntity<Void> delete(@PathVariable String id) throws IOException {
     Webhooks.Webhook w = find(id);
     webhooks.delete(id);
-    service.deliveries().cancel(id, "The webhook was deleted");
+    service.cancel(id, "The webhook was deleted");
     audit.event("webhook.deleted").target("webhook", id, w.name()).detail("host", WebhookService.host(w.url())).success();
     return ResponseEntity.noContent().build();
   }
 
-  /** Queues a {@code ping} event for this webhook (sent within seconds; see the delivery log). */
+  /**
+   * Queues a {@code ping} event for this webhook and ends its hold, if any (see the delivery log).
+   * Sent within seconds when nothing else waits for the webhook; behind what does otherwise, oldest
+   * first, so with a receiver that still gives no answer the oldest waiting delivery is what is
+   * tried (one more of its attempts) and the hold starts again.
+   */
   @PostMapping("/{id}/test")
   public Map<String, String> test(@AuthenticationPrincipal SessionUser user, @PathVariable String id) {
     Webhooks.Webhook w = find(id);
@@ -173,9 +190,12 @@ public class AdminWebhooksController {
   @GetMapping("/{id}/deliveries")
   public List<DeliveryView> deliveries(@PathVariable String id) {
     find(id);
+    // A webhook whose receiver gave no answer is held as a whole: none of its deliveries goes out before then.
+    java.time.Instant held = service.deliveries().heldUntil(id);
     return service.deliveries().recent(id, 100).stream().map(d -> new DeliveryView(d.id(), d.eventId(), d.eventType(), d.status(), d.attempts(),
         str(d.createdAt()), str(d.lastAttemptAt()), d.lastStatus(), d.lastError(), str(d.deliveredAt()),
-        Deliveries.PENDING.equals(d.status()) ? str(d.nextAttemptAt()) : null, d.payload())).toList();
+        Deliveries.PENDING.equals(d.status()) ? str(held != null && held.isAfter(d.nextAttemptAt()) ? held : d.nextAttemptAt()) : null,
+        d.payload())).toList();
   }
 
   private static String str(java.time.Instant i) {

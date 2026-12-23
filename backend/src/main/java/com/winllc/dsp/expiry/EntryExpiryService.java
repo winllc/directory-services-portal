@@ -222,12 +222,14 @@ public class EntryExpiryService {
       // Only entries that end: a sponsor attribute alone (a manager) is not a sponsorship.
       Filter mine = Filter.createANDFilter(Filter.createEqualityFilter(x.sponsorAttribute(), user.dn()),
           Filter.createPresenceFilter(x.dateAttribute()));
-      // In pages, as the daily run reads them, so a directory's size limit doesn't hide some.
-      entries.scanInNamespace(def, mine, SCAN_LIMIT, List.of(def.titleAttribute(), x.dateAttribute()), e -> {
+      // One search for the few entries a person sponsors, and in pages (as the daily run reads
+      // them) only when the directory's size limit cut it short: every signed-in page asks for
+      // these, and a paged scan waited behind metrics, analysis and export reads (P2-ENT-03).
+      for (DirectoryEntry e : entries.fewInNamespace(def, mine, SCAN_LIMIT, List.of(def.titleAttribute(), x.dateAttribute()))) {
         LocalDate end = Dates.parse(e.first(x.dateAttribute()));
         out.add(new Sponsored(def.id(), def.name(), e.dn(), title(def, e), end == null ? null : end.toString(),
             end == null ? 0 : ChronoUnit.DAYS.between(today, end), today.plusDays(x.maxExtensionDaysOrDefault()).toString()));
-      });
+      }
     }
     out.sort(java.util.Comparator.comparing(Sponsored::daysLeft));
     return out;
@@ -260,7 +262,9 @@ public class EntryExpiryService {
     // In the form the attribute holds: a generalized time where the schema says so, even without a
     // current value (yyyy-mm-dd would be refused there, ENT-22).
     String value = Dates.format(want, old, entries.isGeneralizedTime(def, x.dateAttribute()));
-    entries.changeValues(user, def, e.dn(), field, List.of(value), old == null ? List.of() : List.of(old), false, VIA_SPONSOR);
+    // The new date in place of what is there, while it is still what was read above: of two
+    // renewals at once the second is refused (409), where both used to leave their date (P2-ENT-10).
+    entries.replaceValues(user, def, e.dn(), field, List.of(value), VIA_SPONSOR);
     return new Sponsored(def.id(), def.name(), e.dn(), title(def, e), want.toString(), ChronoUnit.DAYS.between(today, want), latest.toString());
   }
 }

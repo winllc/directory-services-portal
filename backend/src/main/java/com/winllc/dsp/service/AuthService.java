@@ -8,9 +8,11 @@ import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.config.PortalProperties;
 import com.winllc.dsp.config.DirectoryProperties;
 import com.winllc.dsp.ldap.Directories;
+import com.winllc.dsp.ldap.DirectoryException;
 import com.winllc.dsp.ldap.Dns;
 import com.winllc.dsp.model.DirectoryEntry;
 import com.winllc.dsp.model.SessionUser;
+import com.winllc.dsp.util.LogSafe;
 import com.winllc.dsp.web.ApiException;
 import java.text.Normalizer;
 import java.util.LinkedHashSet;
@@ -123,22 +125,47 @@ public class AuthService {
     }
     String dn;
     boolean ok;
+    DirectoryException refusedBind = null;
     try {
       dn = findUserDn(dir, username);
-      if (dn != null) {
-        ok = dir.ldap().authenticate(dn, password);
-      } else {
-        // An unknown name costs what a wrong password does, a bind on a new connection (SEC-17):
-        // otherwise the time of the answer tells which names exist. No entry has this DN.
-        dir.ldap().authenticate(decoyDn(dir), password);
+      try {
+        if (dn != null) {
+          ok = dir.ldap().authenticate(dn, password);
+        } else {
+          // An unknown name costs what a wrong password does, a bind on a new connection (SEC-17):
+          // otherwise the time of the answer tells which names exist. No entry has this DN.
+          dir.ldap().authenticate(decoyDn(dir), password);
+          ok = false;
+        }
+      } catch (DirectoryException e) {
+        if (e.code() == DirectoryException.Code.UNAVAILABLE) throw e;
+        // The directory answered the bind, with something other than "wrong password": an account
+        // it locked or inactivated, an expired password, a policy. For whoever is signing in that
+        // is a failed sign-in like any other: counted, audited, and answered in the same words
+        // (P2-SEC-04). What the directory said is kept in the audit event, not sent to the caller.
         ok = false;
+        refusedBind = e;
       }
+    } catch (DirectoryException e) {
+      // The directory could not be asked (down, unreachable, or the lookup itself failed): not the
+      // caller's doing, so not counted. Its own words name hosts, ports and the LDAP library, and
+      // this endpoint answers anyone: they go to the log, the caller gets a fixed sentence.
+      throttle.undo(throttleKey);
+      log.warn("Sign-in could not ask directory {}: {} ({})", LogSafe.of(dir.id()), LogSafe.of(e.getMessage()), e.code());
+      event.anonymous(attempted).failed("The directory could not be asked");
+      throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, SIGN_IN_UNAVAILABLE, "directory_unavailable");
     } catch (RuntimeException e) {
       throttle.undo(throttleKey);
       throw e;
     }
     if (!ok) {
-      event.anonymous(attempted).failed(dn == null ? "Unknown user" : "Wrong password");
+      if (refusedBind != null && dn != null) {
+        String said = refusedBind.getMessage() == null ? "" : refusedBind.getMessage();
+        event.anonymous(attempted).detail("directoryAnswer", said.length() > 300 ? said.substring(0, 300) : said)
+            .failed("Bind refused by the directory (" + refusedBind.code() + ")");
+      } else {
+        event.anonymous(attempted).failed(dn == null ? "Unknown user" : "Wrong password");
+      }
       if (count == maxFailures) {
         long minutes = Math.max(1, windowMs() / 60_000);
         audit.event("auth.lockout").anonymous(attempted).target("user", attempted, null).severity(AuditEvent.ALERT)
@@ -152,6 +179,9 @@ public class AuthService {
     event.by(user).target("user", user.dn(), user.displayName()).success();
     return user;
   }
+
+  /** What a caller is told when the directory could not be asked; nothing of the directory's own answer. */
+  public static final String SIGN_IN_UNAVAILABLE = "Sign-in is unavailable at the moment. Try again shortly.";
 
   /** The RDN of the DN an unknown user's password is tried against; random per process, so no entry has it. */
   private static final String DECOY_RDN = "cn=dsp-no-such-user-" + java.util.UUID.randomUUID();

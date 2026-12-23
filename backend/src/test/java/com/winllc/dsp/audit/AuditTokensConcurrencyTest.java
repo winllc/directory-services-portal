@@ -67,6 +67,60 @@ class AuditTokensConcurrencyTest {
     checking.get(5, TimeUnit.SECONDS);
   }
 
+  /** Found in review: while one pull recorded a token's use on a slow database, every other pull with that token waited for it. */
+  @Test
+  void aPullIsNotHeldUpByAnotherPullsRecordOfUse() throws Exception {
+    docs = new GatedDocuments(Duration.ofHours(1));
+    AuditTokens tokens = new AuditTokens(dir.resolve(AuditTokens.FILE), MAPPER, docs);
+    String secret = tokens.create("siem", ADMIN, Duration.ofDays(30)).secret();
+    // Never used yet: the first pull records the use, and the database is slow to take it.
+    docs.close(Call.UPDATE);
+    CompletableFuture<?> first = CompletableFuture.supplyAsync(() -> tokens.authenticate(secret));
+    docs.awaitStalled(Call.UPDATE);
+    assertThat(assertTimeoutPreemptively(QUICK, () -> tokens.authenticate(secret))).isNotNull();
+    assertThat(assertTimeoutPreemptively(QUICK, () -> tokens.authenticate(secret))).isNotNull();
+    docs.open(Call.UPDATE);
+    assertThat(first.get(5, TimeUnit.SECONDS)).isNotNull();
+    assertThat(tokens.list().get(0).lastUsedAt()).isNotNull();
+  }
+
+  /**
+   * Found in review: the copy counted as checked when the check ended. A check that takes longer
+   * than the limit says what the database held when it began: older than the limit allows.
+   */
+  @Test
+  void aCheckThatTookLongerThanTheLimitDoesNotMakeTheCopyFresh() throws Exception {
+    docs = new GatedDocuments(Duration.ofMillis(20));
+    docs.outageLimit(Duration.ofMillis(400));
+    AuditTokens tokens = new AuditTokens(dir.resolve(AuditTokens.FILE), MAPPER, docs);
+    String secret = tokens.create("siem", ADMIN, Duration.ofDays(30)).secret();
+    assertThat(tokens.authenticate(secret)).isNotNull();
+    Thread.sleep(40);
+    docs.close(Call.VERSION);
+    CompletableFuture<Object> slow = CompletableFuture.supplyAsync(() -> {
+      try {
+        return tokens.authenticate(secret);
+      } catch (AuditTokens.Unavailable e) {
+        return e;
+      }
+    });
+    docs.awaitStalled(Call.VERSION);
+    Thread.sleep(600);
+    docs.open(Call.VERSION);
+    assertThat(slow.get(5, TimeUnit.SECONDS)).isInstanceOf(AuditTokens.Unavailable.class);
+    // The next check is quick again: the token works.
+    long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+    boolean accepted = false;
+    while (!accepted && System.nanoTime() < deadline) {
+      try {
+        accepted = tokens.authenticate(secret) != null;
+      } catch (AuditTokens.Unavailable e) {
+        Thread.sleep(10);
+      }
+    }
+    assertThat(accepted).isTrue();
+  }
+
   @Test
   void wrongTokensAndRepeatedPullsDoNotWriteOrQueryOnEveryAttempt() throws Exception {
     docs = new GatedDocuments(Duration.ofHours(1));
@@ -80,6 +134,51 @@ class AuditTokensConcurrencyTest {
     // The last use is recorded once (then at most once a minute), not on every pull.
     assertThat(docs.updates.get() - updates).as("writes").isEqualTo(1);
     assertThat(tokens.list().get(0).lastUsedAt()).isNotNull();
+  }
+
+  /** P2-CLU-03: a pull token is not accepted from a copy that could not be checked against the database for longer than the limit. */
+  @Test
+  void aTokenIsNotAcceptedFromACopyThatCouldNotBeCheckedForTooLong() throws Exception {
+    docs = new GatedDocuments(Duration.ofMillis(20));
+    docs.outageLimit(Duration.ofMillis(600));
+    AuditTokens here = new AuditTokens(dir.resolve(AuditTokens.FILE), MAPPER, docs);
+    String secret = here.create("siem", ADMIN, Duration.ofDays(30)).secret();
+    AuditTokens there = new AuditTokens(dir.resolve("other-" + AuditTokens.FILE), MAPPER, docs);
+    assertThat(here.authenticate(secret)).isNotNull();
+
+    docs.down();
+    Thread.sleep(40);
+    // Within the limit the copy is used.
+    assertThat(here.authenticate(secret)).isNotNull();
+    docs.up();
+    there.revoke(there.list().get(0).id(), "admin");
+    docs.down();
+    // Before: accepted for as long as the database was away.
+    long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+    boolean refused = false;
+    while (!refused && System.nanoTime() < deadline) {
+      try {
+        here.authenticate(secret);
+        Thread.sleep(10);
+      } catch (AuditTokens.Unavailable e) {
+        refused = true;
+      }
+    }
+    assertThat(refused).isTrue();
+    // A wrong token is still just wrong.
+    assertThat(here.authenticate(AuditTokens.PREFIX + "x".repeat(43))).isNull();
+
+    docs.up();
+    deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+    while (System.nanoTime() < deadline) {
+      try {
+        if (here.authenticate(secret) == null) break;
+      } catch (AuditTokens.Unavailable e) {
+        // not yet checked again
+      }
+      Thread.sleep(10);
+    }
+    assertThat(here.authenticate(secret)).isNull();
   }
 
   @Test

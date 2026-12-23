@@ -47,6 +47,7 @@ import tools.jackson.core.type.TypeReference;
 class SharedAccessRequestsTest extends ApiTestSupport {
   static final String DOCUMENT = "group-access-requests";
   static final String IMPORTED = "group-access-requests-imported";
+  static final String NOT_IMPORTED = "group-access-requests-not-imported";
   static final String ENGINEERING = "cn=engineering,ou=groups," + B;
   static final String SALES = "cn=sales,ou=groups," + B;
   static final String SALES_EMEA = "cn=sales-emea,ou=groups," + B;
@@ -65,7 +66,8 @@ class SharedAccessRequestsTest extends ApiTestSupport {
   @BeforeEach
   void noRequests() {
     requests.clear();
-    jdbc.update("DELETE FROM dsp_document WHERE name IN (?, ?)", DOCUMENT, IMPORTED);
+    jdbc.update("DELETE FROM dsp_document WHERE name IN (?, ?, ?)", DOCUMENT, IMPORTED, NOT_IMPORTED);
+    requests.importAtNextRead();
   }
 
   /** Another replica: the same database, its own id. */
@@ -196,6 +198,92 @@ class SharedAccessRequestsTest extends ApiTestSupport {
     assertThat(documents.get(DOCUMENT).exists()).isFalse();
   }
 
+  /**
+   * P2-GRP-03: an older release took a reason with U+0000 in it (legal in the JSON document);
+   * PostgreSQL takes it in no text column. Before: the import failed and the portal did not start.
+   */
+  @Test
+  void aStoredRequestWithACharacterTheDatabaseRefusesIsImportedWithoutIt() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Request good = stored("req-good", "dave", ENGINEERING, AccessRequests.PENDING, now.minusSeconds(60), null);
+    Request poisoned = new Request("req-nul", "def-groups", SALES, "sales", "default:erin", person("erin"), "Erin\u0000 Evans", person("erin"),
+        "please\u0000 now", AccessRequests.REJECTED, now.minusSeconds(30).toString(), now.toString(), "default:carol", "Carol Chen",
+        "no\u0000 budget", null, null, null, null, null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(good, poisoned)));
+    assertThat(documents.get(DOCUMENT).content()).contains("\\u0000");
+
+    AccessRequests started = onOtherReplica();
+    assertThat(started.list()).extracting(Request::id).containsExactly("req-nul", "req-good");
+    Request imported = started.find("req-nul");
+    assertThat(imported.reason()).isEqualTo("please now");
+    assertThat(imported.note()).isEqualTo("no budget");
+    assertThat(imported.requesterName()).isEqualTo("Erin Evans");
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+    assertThat(documents.get(NOT_IMPORTED).exists()).isFalse();
+
+    // The same in what this release writes: a console's id or state, a directory's name.
+    Request mine = ask(requests, "frank", SALES, 10);
+    assertThat(requests.mirror(mine.id(), "in\u0000review").governanceState()).isEqualTo("inreview");
+    assertThat(requests.close(mine.id(), AccessRequests.REJECTED, "default:carol", "Carol\u0000 Chen", "not\u0000 now").note())
+        .isEqualTo("not\u0000 now");
+    assertThat(requests.find(mine.id()).note()).isEqualTo("not now");
+    assertThat(requests.find(mine.id()).decidedByName()).isEqualTo("Carol Chen");
+    // No request has such an id: not found, where the database refused the question.
+    assertThat(requests.find("req\u0000-good")).isNull();
+  }
+
+  /** One request the table cannot take (too long an id, a date nobody can read) is left out and kept; the others are imported. */
+  @Test
+  void aRequestTheTableCannotTakeIsLeftOutAndKeptAndTheOthersAreImported() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Request first = stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now.minusSeconds(120), null);
+    Request tooLong = stored("x".repeat(150), "erin", SALES, AccessRequests.PENDING, now.minusSeconds(90), null);
+    Request noDate = new Request("req-3", "def-groups", SALES, "sales", "default:frank", person("frank"), "frank", person("frank"), null,
+        AccessRequests.PENDING, "yesterday", null, null, null, null, null, null, null, null, null);
+    Request last = stored("req-4", "george", SALES, AccessRequests.PENDING, now, null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(first, tooLong, noDate, last)));
+
+    AccessRequests started = onOtherReplica();
+    assertThat(started.list()).containsExactly(last, first);
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+    assertThat(mapper.readValue(documents.get(NOT_IMPORTED).content(), new TypeReference<List<Request>>() {}))
+        .containsExactlyInAnyOrder(tooLong, noDate);
+
+    // Written again by a replica on the older release: still one copy of each is kept, and the rest is imported.
+    Request later = stored("req-5", "dave", SALES, AccessRequests.PENDING, now.plusSeconds(1), null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(tooLong, later)));
+    assertThat(requests.pending()).containsExactly(later, last, first);
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+    assertThat(mapper.readValue(documents.get(NOT_IMPORTED).content(), new TypeReference<List<Request>>() {}))
+        .containsExactlyInAnyOrder(tooLong, noDate);
+  }
+
+  /** An import that fails as a whole (the database, not a row) leaves the document, and the portal starts; it is tried again later. */
+  @Test
+  void anImportThatFailsDoesNotStopTheStartAndIsTriedAgain() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    Request waiting = stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now, null);
+    documents.put(DOCUMENT, mapper.writeValueAsString(List.of(waiting)));
+    jdbc.execute("CREATE FUNCTION dsp_test_refuse() RETURNS trigger AS $$ BEGIN RAISE EXCEPTION 'not now'; END $$ LANGUAGE plpgsql");
+    jdbc.execute("CREATE TRIGGER dsp_test_refuse BEFORE INSERT ON dsp_access_request FOR EACH ROW EXECUTE FUNCTION dsp_test_refuse()");
+    AccessRequests started;
+    try {
+      started = onOtherReplica();
+      assertThat(started.list()).isEmpty();
+      assertThat(documents.get(DOCUMENT).exists()).isTrue();
+      assertThat(documents.get(NOT_IMPORTED).exists()).isFalse();
+    } finally {
+      jdbc.execute("DROP TRIGGER dsp_test_refuse ON dsp_access_request");
+      jdbc.execute("DROP FUNCTION dsp_test_refuse()");
+    }
+    // Not at every read: a document that can't be imported is tried again a minute later.
+    assertThat(started.list()).isEmpty();
+    assertThat(documents.get(DOCUMENT).exists()).isTrue();
+    started.importAtNextRead();
+    assertThat(started.list()).containsExactly(waiting);
+    assertThat(documents.get(DOCUMENT).exists()).isFalse();
+  }
+
   @Test
   void aFileFromBeforeTheDatabaseIsImportedOnceAndPutAside() throws Exception {
     Path data = dir.resolve("data");
@@ -215,6 +303,171 @@ class SharedAccessRequestsTest extends ApiTestSupport {
     new AccessRequests(dataIn(data), mapper, otherReplica());
     assertThat(requests.find("req-3")).isNull();
     assertThat(file).doesNotExist();
+  }
+
+  /**
+   * P2-GRP-07: of the replicas of an installation that ran alone before, only one has the file. A
+   * replica without it that starts first has nothing to say about the import; it used to record
+   * "0 requests imported", and the replica with the file then skipped it and set it aside.
+   */
+  @Test
+  void aReplicaWithoutTheFileDoesNotKeepTheReplicaWithItFromImporting() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    new AccessRequests(dataIn(dir.resolve("no-file")), mapper, otherReplica());
+    assertThat(documents.get(IMPORTED).exists()).as("nothing was imported, so nothing is recorded").isFalse();
+
+    Path data = dir.resolve("with-file");
+    Files.createDirectories(data);
+    Path file = data.resolve("group-access-requests.json");
+    Files.writeString(file, mapper.writeValueAsString(List.of(stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now, null),
+        stored("req-2", "erin", SALES, AccessRequests.REJECTED, now.minusSeconds(60), now))));
+    AccessRequests started = new AccessRequests(dataIn(data), mapper, otherReplica());
+    assertThat(started.list()).extracting(Request::id).containsExactly("req-2", "req-1");
+    assertThat(file).doesNotExist();
+  }
+
+  /** P2-GRP-07, where it already happened: the marker of the earlier releases says 0, and the file was set aside unread. */
+  @Test
+  void aFileSetAsideBecauseOfAnEmptyImportIsImportedAfterAll() throws Exception {
+    Instant now = Instant.now().truncatedTo(ChronoUnit.MILLIS);
+    documents.put(IMPORTED, "{\"from\":\"group-access-requests.json\",\"requests\":0}");
+    Path data = dir.resolve("set-aside");
+    Files.createDirectories(data);
+    Path aside = data.resolve("group-access-requests.json.imported");
+    Files.writeString(aside, mapper.writeValueAsString(List.of(stored("req-1", "dave", ENGINEERING, AccessRequests.PENDING, now, null))));
+
+    AccessRequests started = new AccessRequests(dataIn(data), mapper, otherReplica());
+    assertThat(started.list()).extracting(Request::id).containsExactly("req-1");
+    assertThat(documents.get(IMPORTED).content()).contains("\"requests\":1");
+
+    // Once: the request is withdrawn and pruned by hand; the next start does not bring it back.
+    jdbc.update("DELETE FROM dsp_access_request WHERE id = 'req-1'");
+    new AccessRequests(dataIn(data), mapper, otherReplica());
+    assertThat(requests.find("req-1")).isNull();
+
+    // A marker that says requests were imported, or one of the shared document's import, stays final.
+    documents.put(IMPORTED, "{\"from\":\"group-access-requests\"}");
+    Path other = dir.resolve("other-aside");
+    Files.createDirectories(other);
+    Files.writeString(other.resolve("group-access-requests.json.imported"),
+        mapper.writeValueAsString(List.of(stored("req-9", "frank", SALES, AccessRequests.PENDING, now, null))));
+    new AccessRequests(dataIn(other), mapper, otherReplica());
+    assertThat(requests.find("req-9")).isNull();
+  }
+
+  /**
+   * P2-GRP-11: asking and withdrawing needs nobody's decision, so withdrawn requests have a count
+   * of their own (a few for each requester, and a total) and never push decisions out of the kept
+   * history. Decisions keep their limit. Both stores alike; the limits lowered, the rule the same.
+   */
+  @Test
+  void withdrawnRequestsDoNotPushDecisionsOutOfTheKeptHistory() throws Exception {
+    for (AccessRequests store : List.of(requests, alone())) {
+      store.limits(30, 3, 8);
+      try {
+        Request approved = ask(store, "erin", SALES, 5);
+        store.close(approved.id(), AccessRequests.APPROVED, "default:carol", "Carol Chen", null);
+        // Dave asks and withdraws more often than the whole history has room for.
+        List<String> daves = new ArrayList<>();
+        for (int i = 0; i < 40; i++) {
+          Request r = ask(store, "dave", ENGINEERING, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:dave", "dave", null);
+          daves.add(r.id());
+        }
+        // Before: the approved request was the oldest of 41 closed ones and was dropped.
+        assertThat(store.history("def-groups", SALES, 0, 10).items()).extracting(Request::id).containsExactly(approved.id());
+        // His newest few are kept, so his own list and the group's history still show what he did.
+        assertThat(store.list(Request::withdrawn)).extracting(Request::id).containsExactly(daves.get(39), daves.get(38), daves.get(37));
+
+        // Many requesters: the withdrawn ones have a total of their own.
+        for (int i = 0; i < 10; i++) {
+          Request r = ask(store, "user" + i, SALES_EMEA, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:user" + i, "user" + i, null);
+        }
+        assertThat(store.list(Request::withdrawn)).hasSize(8).allMatch(r -> r.requester().startsWith("default:user"));
+        assertThat(store.find(approved.id())).isNotNull();
+
+        // A request someone else cancelled (the governance console) is a decision, not a withdrawal.
+        Request governed = ask(store, "dave", SALES, 5);
+        store.close(governed.id(), AccessRequests.CANCELLED, "governance", "Governance", null);
+        assertThat(store.find(governed.id()).withdrawn()).isFalse();
+
+        // Decisions keep their own limit: the oldest go first.
+        for (int i = 0; i < 33; i++) {
+          Request r = ask(store, "asker" + i, SALES, 5);
+          store.close(r.id(), AccessRequests.REJECTED, "default:carol", "Carol Chen", "No");
+        }
+        assertThat(store.list(r -> !r.pending() && !r.withdrawn())).hasSize(30);
+        assertThat(store.find(approved.id())).isNull();
+        assertThat(store.list(Request::withdrawn)).hasSize(8);
+      } finally {
+        store.defaultLimits();
+      }
+    }
+  }
+
+  /**
+   * One requester's withdrawals beyond the few kept for them take nobody else's place: the total
+   * counts what the requester's own limit keeps. The table counted every withdrawn row, so one
+   * person asking and withdrawing a thousand times removed everyone else's withdrawn requests from
+   * their lists; the file store never did. Both stores alike.
+   */
+  @Test
+  void oneRequestersManyWithdrawalsDoNotRemoveTheOthers() throws Exception {
+    for (AccessRequests store : List.of(requests, alone())) {
+      store.limits(30, 2, 4);
+      try {
+        List<String> others = new ArrayList<>();
+        for (String uid : List.of("erin", "bob", "carol")) {
+          Request r = ask(store, uid, SALES, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:" + uid, uid, null);
+          others.add(r.id());
+        }
+        List<String> daves = new ArrayList<>();
+        for (int i = 0; i < 12; i++) {
+          Request r = ask(store, "dave", ENGINEERING, 5);
+          store.close(r.id(), AccessRequests.CANCELLED, "default:dave", "dave", null);
+          daves.add(r.id());
+        }
+        // Dave's newest two, and the two newest of the others: four in all.
+        assertThat(store.list(Request::withdrawn)).extracting(Request::id)
+            .containsExactly(daves.get(11), daves.get(10), others.get(2), others.get(1));
+      } finally {
+        store.defaultLimits();
+      }
+    }
+  }
+
+  /**
+   * P2-GRP-12: what the portal closed is nobody's decision, whatever a user's login is, in either
+   * store; so is a row an earlier release wrote, which has the same key and name.
+   */
+  @Test
+  void whatThePortalClosedIsNoUsersDecisionInEitherStore() throws Exception {
+    for (AccessRequests store : List.of(requests, alone())) {
+      Request byPortal = ask(store, "dave", SALES, 5);
+      store.closeByPortal(byPortal.id(), AccessRequests.REJECTED, "The group was deleted.");
+      // What an earlier release wrote has the same key and name.
+      Request earlierRelease = ask(store, "erin", SALES, 5);
+      store.closeByPortal(earlierRelease.id(), AccessRequests.REJECTED, "The group was deleted.");
+      // A user whose login is "system" decided this one, under their own name.
+      Request own = ask(store, "dave", ENGINEERING, 5);
+      store.close(own.id(), AccessRequests.APPROVED, "system", "Sy Stem", null);
+      // And one whose name was not recorded.
+      Request unnamed = ask(store, "erin", ENGINEERING, 5);
+      store.close(unnamed.id(), AccessRequests.REJECTED, "system", null, null);
+      // And a user who has the portal's name too: the pair is the portal's alone, so theirs is
+      // recorded under the login.
+      Request namesake = ask(store, "bob", ENGINEERING, 5);
+      store.close(namesake.id(), AccessRequests.REJECTED, "system", "Directory Services Portal", null);
+
+      assertThat(store.decided("system")).extracting(Request::id).containsExactlyInAnyOrder(own.id(), unnamed.id(), namesake.id());
+      assertThat(store.decided(null)).extracting(Request::id)
+          .containsExactlyInAnyOrder(byPortal.id(), earlierRelease.id(), own.id(), unnamed.id(), namesake.id());
+      assertThat(store.find(byPortal.id()).byPortal()).isTrue();
+      assertThat(store.find(own.id()).byPortal()).isFalse();
+      assertThat(store.find(namesake.id()).byPortal()).isFalse();
+    }
   }
 
   @Test

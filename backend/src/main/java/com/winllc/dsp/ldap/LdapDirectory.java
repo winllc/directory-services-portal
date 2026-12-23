@@ -41,8 +41,10 @@ import com.winllc.dsp.model.SchemaSnapshot;
 import io.micrometer.core.instrument.Gauge;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import com.winllc.dsp.util.LogSafe;
 import java.security.GeneralSecurityException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -136,6 +138,8 @@ public class LdapDirectory implements AutoCloseable {
    * page views and saves still get one. The others wait their turn.
    */
   private final java.util.concurrent.Semaphore scanPermits;
+  /** Permits only {@link #scanNow} takes: see {@link #promptPermits}. */
+  private final java.util.concurrent.Semaphore promptPermits;
 
   private record Failure(long at, DirectoryException error) {
     boolean recent() {
@@ -155,6 +159,7 @@ public class LdapDirectory implements AutoCloseable {
     this.settings = settings;
     this.meters = meters;
     this.scanPermits = new java.util.concurrent.Semaphore(scanPermits(settings.poolSize()), true);
+    this.promptPermits = new java.util.concurrent.Semaphore(promptPermits(settings.poolSize()), true);
     if (meters != null) {
       Gauge.builder("ens.dsp.ldap.pool.available", this, d -> d.pool == null ? 0 : Math.max(0, d.pool.getCurrentAvailableConnections()))
           .description("Idle connections in the LDAP connection pool").tag("directory", settings.id()).register(meters);
@@ -235,6 +240,16 @@ public class LdapDirectory implements AutoCloseable {
     return size <= 2 ? 1 : size - 2;
   }
 
+  /**
+   * Scans a person is waiting for ({@link #scanNow}) that may run while every permit of
+   * {@link #scanPermits} is held by long reads: one of the connections those keep back, so that one
+   * is still left for reads and saves of single entries. None with a pool of one or two, where
+   * nothing is kept back to give.
+   */
+  static int promptPermits(int poolSize) {
+    return Math.max(0, Math.max(1, poolSize) - scanPermits(poolSize) - 1);
+  }
+
   private void poolCounter(MeterRegistry registry, String name, String description,
       java.util.function.ToLongFunction<com.unboundid.ldap.sdk.LDAPConnectionPoolStatistics> value) {
     io.micrometer.core.instrument.FunctionCounter.builder(name, this, d -> {
@@ -305,7 +320,12 @@ public class LdapDirectory implements AutoCloseable {
           }
         };
         LDAPConnectionPool created = new LDAPConnectionPool(serverSet, bind, 1, Math.max(1, settings.poolSize()), track);
-        created.setRetryFailedOperationsDueToInvalidConnections(true);
+        // Only reads are sent again when their connection turns out to be dead. A write whose
+        // answer was late used to be sent a second time, and the refusal of the second ("already
+        // exists", "no such entry", "changed by someone else") was reported, audited and acted on
+        // as the outcome of a change the directory had made (P2-ENT-01). Writes: see write().
+        created.setRetryFailedOperationsDueToInvalidConnections(
+            java.util.EnumSet.of(com.unboundid.ldap.sdk.OperationType.SEARCH, com.unboundid.ldap.sdk.OperationType.COMPARE));
         created.setConnectionPoolName("portal-" + settings.id());
         // The pool size is a real limit: with every connection in use a caller waits (at most the
         // timeout) for one to come back, instead of opening, binding and closing an extra one.
@@ -370,6 +390,195 @@ public class LdapDirectory implements AutoCloseable {
   }
 
   // ---------------------------------------------------------------------------
+  // Writes whose answer never came (P2-ENT-01)
+  // ---------------------------------------------------------------------------
+
+  /** What the directory holds after a write that got no answer. */
+  enum Applied {
+    /** The change is there. */
+    YES,
+    /** It was not there when the portal looked. */
+    NO,
+    /** The portal could not tell (the read failed too, or the change cannot be read back, such as a password). */
+    UNKNOWN
+  }
+
+  @FunctionalInterface
+  private interface WriteCall {
+    void on(LDAPConnection connection) throws LDAPException;
+  }
+
+  /**
+   * Failures after which the directory may or may not have made the change: the request went out
+   * (or may have) and no answer came back. A connection that could not be opened is not one.
+   */
+  private static boolean outcomeUnknown(LDAPException e) {
+    ResultCode rc = e.getResultCode();
+    return rc == ResultCode.TIMEOUT || rc == ResultCode.SERVER_DOWN || rc == ResultCode.DECODING_ERROR;
+  }
+
+  /** Sends one write on one connection. A connection that gave no answer is closed, not put back. */
+  private void sendOnce(WriteCall send) throws LDAPException {
+    LDAPConnectionPool p = pool();
+    LDAPConnection connection = p.getConnection();
+    try {
+      send.on(connection);
+    } catch (LDAPException e) {
+      if (outcomeUnknown(e)) p.releaseDefunctConnection(connection);
+      else p.releaseConnectionAfterException(connection, e);
+      throw e;
+    } catch (RuntimeException e) {
+      p.releaseDefunctConnection(connection);
+      throw e;
+    }
+    p.releaseConnection(connection);
+  }
+
+  /**
+   * Makes a change once. When no answer comes back (a time-out, a dropped connection), the
+   * directory is read to see what happened, instead of sending the change again and taking the
+   * refusal of the second for the outcome:
+   * <ul>
+   *   <li>the change is there: done, as if the answer had arrived;</li>
+   *   <li>it is not, and the connection was found dead (the usual case is a pooled connection the
+   *       server or a load balancer closed while idle, so nothing was sent): it is sent once more,
+   *       and if that is refused the directory is read again, because the first may have arrived
+   *       after all;</li>
+   *   <li>anything else: {@link DirectoryException#unconfirmed()}, which says what was seen.</li>
+   * </ul>
+   * A refusal by the directory itself comes back as the {@link LDAPException} it is.
+   */
+  private void write(String what, String dn, WriteCall send, Supplier<Applied> readBack) throws LDAPException {
+    try {
+      sendOnce(send);
+      return;
+    } catch (LDAPException e) {
+      if (!outcomeUnknown(e)) throw e;
+      Applied seen = look(readBack);
+      if (seen == Applied.YES) {
+        log.warn("The directory {} gave no answer to a {} of {} ({}); reading the entry shows the change was made",
+            settings.id(), what, LogSafe.of(dn), e.getResultCode());
+        return;
+      }
+      if (seen == Applied.NO && e.getResultCode() == ResultCode.SERVER_DOWN) {
+        try {
+          sendOnce(send);
+          return;
+        } catch (LDAPException again) {
+          if (look(readBack) == Applied.YES) {
+            log.warn("The directory {} refused the second {} of {} ({}) because the first had arrived; the change was made",
+                settings.id(), what, LogSafe.of(dn), again.getResultCode());
+            return;
+          }
+          if (!outcomeUnknown(again)) throw again;
+          throw unconfirmed(what, dn, again, Applied.UNKNOWN);
+        }
+      }
+      throw unconfirmed(what, dn, e, seen);
+    }
+  }
+
+  private static Applied look(Supplier<Applied> readBack) {
+    try {
+      return readBack.get();
+    } catch (RuntimeException e) {
+      return Applied.UNKNOWN;
+    }
+  }
+
+  private DirectoryException unconfirmed(String what, String dn, LDAPException e, Applied seen) {
+    log.warn("The directory {} gave no answer to a {} of {} ({}); {}", settings.id(), what, LogSafe.of(dn), e.getResultCode(),
+        seen == Applied.NO ? "the change was not there when the entry was read" : "whether the change was made could not be read");
+    return DirectoryException.unconfirmed(seen == Applied.NO
+        ? "The directory did not answer in time. The change had not been made when the portal looked, but it may still arrive: "
+            + "look at the entry before making it again."
+        : "The directory did not answer in time, and the portal could not find out whether the change was made. "
+            + "Look at the entry before making it again.");
+  }
+
+  /** Whether an entry is there: {@code UNKNOWN} when the directory cannot be asked. */
+  private Applied present(String dn) {
+    try {
+      return pool().getEntry(dn, "1.1") != null ? Applied.YES : Applied.NO;
+    } catch (LDAPException e) {
+      return e.getResultCode() == ResultCode.NO_SUCH_OBJECT ? Applied.NO : Applied.UNKNOWN;
+    }
+  }
+
+  /** Whether the entry found by {@code dn} is stored under exactly the values of {@code rdn}, in their spelling. */
+  private Applied storedAs(String dn, RDN rdn) {
+    try {
+      SearchResultEntry entry = pool().getEntry(dn, "1.1");
+      if (entry == null) return Applied.NO;
+      String[] stored = entry.getParsedDN().getRDN().getAttributeValues().clone();
+      String[] wanted = rdn.getAttributeValues().clone();
+      Arrays.sort(stored);
+      Arrays.sort(wanted);
+      return Arrays.equals(stored, wanted) ? Applied.YES : Applied.NO;
+    } catch (LDAPException e) {
+      return e.getResultCode() == ResultCode.NO_SUCH_OBJECT ? Applied.NO : Applied.UNKNOWN;
+    }
+  }
+
+  private static Applied not(Applied a) {
+    return a == Applied.YES ? Applied.NO : a == Applied.NO ? Applied.YES : Applied.UNKNOWN;
+  }
+
+  /** Attributes whose stored value is not the value sent (the directory hashes it), so they cannot be read back. */
+  private static boolean writeOnly(String attribute) {
+    String base = attribute.toLowerCase(Locale.ROOT);
+    int option = base.indexOf(';');
+    if (option >= 0) base = base.substring(0, option);
+    return base.equals("userpassword") || base.equals("unicodepwd") || base.equals("authpassword");
+  }
+
+  /**
+   * Whether the entry holds what {@code changes} ask for. The directory compares the values itself
+   * (one base search with a filter), so its matching rules decide and a long member list is not
+   * read. A change that cannot be put as a filter (binary values, passwords, an increment) is
+   * {@code UNKNOWN}.
+   */
+  private Applied reflected(String dn, List<Modification> changes) {
+    List<Filter> all = new ArrayList<>();
+    Map<String, Integer> replaced = new LinkedHashMap<>();
+    for (Modification m : changes) {
+      String a = m.getAttributeName();
+      if (isBinary(a) || writeOnly(a)) return Applied.UNKNOWN;
+      ModificationType type = m.getModificationType();
+      byte[][] values = m.getValueByteArrays();
+      if (type == ModificationType.ADD) {
+        for (byte[] v : values) all.add(Filter.createEqualityFilter(a, v));
+      } else if (type == ModificationType.DELETE) {
+        if (values.length == 0) all.add(Filter.createNOTFilter(Filter.createPresenceFilter(a)));
+        for (byte[] v : values) all.add(Filter.createNOTFilter(Filter.createEqualityFilter(a, v)));
+      } else if (type == ModificationType.REPLACE) {
+        if (values.length == 0) all.add(Filter.createNOTFilter(Filter.createPresenceFilter(a)));
+        for (byte[] v : values) all.add(Filter.createEqualityFilter(a, v));
+        if (values.length > 0) replaced.merge(a, values.length, (x, y) -> y);
+      } else {
+        return Applied.UNKNOWN;
+      }
+    }
+    try {
+      SearchRequest request = new SearchRequest(dn, SearchScope.BASE, all.isEmpty() ? Filter.createPresenceFilter("objectClass") : Filter.createANDFilter(all),
+          replaced.isEmpty() ? new String[] {"1.1"} : replaced.keySet().toArray(String[]::new));
+      request.setSizeLimit(1);
+      SearchResult result = pool().search(request);
+      if (result.getEntryCount() == 0) return Applied.NO;
+      SearchResultEntry entry = result.getSearchEntries().get(0);
+      for (Map.Entry<String, Integer> r : replaced.entrySet()) {
+        Attribute now = entry.getAttribute(r.getKey());
+        // A replace leaves exactly its values. Too many to come back in one read (Active Directory's ranges): can't tell.
+        if (now == null) return Applied.UNKNOWN;
+        if (now.size() != r.getValue()) return Applied.NO;
+      }
+      return Applied.YES;
+    } catch (LDAPException e) {
+      return e.getResultCode() == ResultCode.NO_SUCH_OBJECT ? Applied.NO : Applied.UNKNOWN;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Operations
   // ---------------------------------------------------------------------------
 
@@ -410,6 +619,39 @@ public class LdapDirectory implements AutoCloseable {
    * ignore it (it is sent as non-critical) and answer in one response.
    */
   public ScanResult scan(String base, SearchScope scope, Filter filter, List<String> attributes, int max, Consumer<DirectoryEntry> consumer) {
+    return scan(base, scope, filter, attributes, max, consumer, false);
+  }
+
+  /**
+   * As {@link #scan}, for a scan a person is waiting for (the first page of a list the portal
+   * sorts, a user's sponsored entries). It takes a free permit of the long reads when there is one,
+   * else one of its own ({@link #promptPermits}), and waits for that no longer than the LDAP
+   * time-out: before, it queued behind metrics, analysis and export reads for six times as long and
+   * then failed (P2-ENT-03).
+   */
+  public ScanResult scanNow(String base, SearchScope scope, Filter filter, List<String> attributes, int max, Consumer<DirectoryEntry> consumer) {
+    return scan(base, scope, filter, attributes, max, consumer, true);
+  }
+
+  /** The permit a scan holds: of the long reads, or one kept for prompt scans. */
+  private java.util.concurrent.Semaphore permitFor(boolean prompt, int timeLimitSeconds) throws InterruptedException {
+    if (!prompt) return scanPermits.tryAcquire(timeLimitSeconds, TimeUnit.SECONDS) ? scanPermits : null;
+    // Not in line behind the long reads: a permit that is free now, else one of its own.
+    if (scanPermits.tryAcquire()) return scanPermits;
+    long wait = Math.max(1, settings.timeoutMs());
+    if (promptPermits(settings.poolSize()) == 0) return scanPermits.tryAcquire(wait, TimeUnit.MILLISECONDS) ? scanPermits : null;
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(wait);
+    while (true) {
+      long left = deadline - System.nanoTime();
+      if (left <= 0) return null;
+      if (promptPermits.tryAcquire(Math.min(left, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS)) return promptPermits;
+      // A long read may have finished meanwhile.
+      if (scanPermits.tryAcquire()) return scanPermits;
+    }
+  }
+
+  private ScanResult scan(String base, SearchScope scope, Filter filter, List<String> attributes, int max, Consumer<DirectoryEntry> consumer,
+      boolean prompt) {
     return timed("scan", () -> {
       String[] attrs = attributes == null || attributes.isEmpty() ? new String[0] : attributes.toArray(String[]::new);
       int[] seen = {0};
@@ -437,14 +679,14 @@ public class LdapDirectory implements AutoCloseable {
         public void searchReferenceReturned(SearchResultReference reference) {}
       };
       int timeLimit = Math.max(1, settings.timeoutMs() / 1000) * 6;
-      boolean permitted;
+      java.util.concurrent.Semaphore permit;
       try {
-        permitted = scanPermits.tryAcquire(timeLimit, TimeUnit.SECONDS);
+        permit = permitFor(prompt, timeLimit);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "Interrupted while waiting for the directory");
       }
-      if (!permitted) {
+      if (permit == null) {
         throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "The directory is busy with other long reads; try again shortly");
       }
       try {
@@ -462,7 +704,9 @@ public class LdapDirectory implements AutoCloseable {
             scanOnce(connection, base, scope, filter, attrs, listener, max, timeLimit, seen, over, failure);
             break;
           } catch (LDAPException e) {
-            if (attempt == 1 && seen[0] == 0 && !ResultCode.isConnectionUsable(e.getResultCode())) {
+            // Not after a time-out: the directory is slow, not the connection stale, and a second
+            // try would hold the permit for as long again (P2-ENT-03).
+            if (attempt == 1 && seen[0] == 0 && e.getResultCode() != ResultCode.TIMEOUT && !ResultCode.isConnectionUsable(e.getResultCode())) {
               log.debug("Scan of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
               continue;
             }
@@ -470,7 +714,7 @@ public class LdapDirectory implements AutoCloseable {
           }
         }
       } finally {
-        scanPermits.release();
+        permit.release();
       }
       if (failure[0] != null) throw failure[0];
       return new ScanResult(seen[0], over[0]);
@@ -599,11 +843,19 @@ public class LdapDirectory implements AutoCloseable {
           try {
             // An RDN's value can also be held by a sibling (a second cn): room for some of those.
             Result r = search(parent.toString(), SearchScope.ONE, f, chunk.size() * 2 + 10, attributes);
+            int claimed = 0;
             for (DirectoryEntry e : r.entries()) {
               String key = normalDn(e.dn());
-              if (key != null && left.remove(key)) out.put(key, e);
+              if (key != null && left.remove(key)) {
+                out.put(key, e);
+                claimed++;
+              }
             }
-            if (!r.truncated()) left.clear();
+            // Every entry found was asked for: the rest don't exist. An entry no asked DN claimed
+            // may be one of them under another spelling of its RDN (2.5.4.3=Ann for cn=Ann): the
+            // directory matches them, the text comparison here doesn't, so those still unmatched
+            // are read one by one below, as before the batching (P2-ENT-14).
+            if (!r.truncated() && claimed == r.entries().size()) left.clear();
           } catch (DirectoryException e) {
             if (e.code() == DirectoryException.Code.NO_SUCH_OBJECT) continue;
             if (e.code() == DirectoryException.Code.UNAVAILABLE) throw e;
@@ -683,11 +935,24 @@ public class LdapDirectory implements AutoCloseable {
         if (!v.isEmpty()) attrs.add(isBinary(k) ? new Attribute(k, decode(k, v)) : new Attribute(k, v));
       });
       try {
-        pool().add(new Entry(dn, attrs));
+        Entry entry = new Entry(dn, attrs);
+        write("create", dn, c -> c.add(entry), () -> added(dn, attrs));
       } catch (LDAPException e) {
         throw wrap(e);
       }
     });
+  }
+
+  /** After an add without an answer: the entry is there with the values sent (someone else's entry of that name is not it). */
+  private Applied added(String dn, List<Attribute> attrs) {
+    Applied there = present(dn);
+    if (there != Applied.YES) return there;
+    List<Modification> sent = new ArrayList<>();
+    for (Attribute a : attrs) {
+      if (isBinary(a.getName()) || writeOnly(a.getName())) continue;
+      sent.add(new Modification(ModificationType.ADD, a.getName(), a.getValueByteArrays()));
+    }
+    return sent.isEmpty() ? Applied.YES : reflected(dn, sent);
   }
 
   /** Values as given: build binary ones with {@link #modification} from the base64 an entry is read with. */
@@ -695,7 +960,7 @@ public class LdapDirectory implements AutoCloseable {
     timed("modify", () -> {
       if (changes.isEmpty()) return;
       try {
-        pool().modify(dn, changes);
+        write("change", dn, c -> c.modify(dn, changes), () -> reflected(dn, changes));
       } catch (LDAPException e) {
         throw wrap(e);
       }
@@ -724,14 +989,14 @@ public class LdapDirectory implements AutoCloseable {
       if (changes.isEmpty()) return;
       boolean asserted = assertion != null && supportsAssertions();
       try {
-        pool().modify(modifyRequest(dn, changes, asserted ? assertion : null));
+        write("change", dn, c -> c.modify(modifyRequest(dn, changes, asserted ? assertion : null)), () -> reflected(dn, changes));
       } catch (LDAPException e) {
         if (!asserted || e.getResultCode() != ResultCode.UNAVAILABLE_CRITICAL_EXTENSION) throw wrap(e);
         // One server of a failover set that doesn't know the control after all: the change was
         // refused whole, so it is made again without it.
         assertionSupport = new Support(false, System.nanoTime());
         try {
-          pool().modify(modifyRequest(dn, changes, null));
+          write("change", dn, c -> c.modify(modifyRequest(dn, changes, null)), () -> reflected(dn, changes));
         } catch (LDAPException again) {
           throw wrap(again);
         }
@@ -897,6 +1162,14 @@ public class LdapDirectory implements AutoCloseable {
             log.debug("Sorted page of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
             continue;
           }
+          if (rc == ResultCode.OPERATIONS_ERROR || rc == ResultCode.PROTOCOL_ERROR || rc == ResultCode.OTHER) {
+            // Refused twice, on a new connection too, with a code that says nothing of why: some
+            // directories answer a sort or a window they can't serve this way. The portal sorts this
+            // search for a minute; before, every page view failed and gave up two connections
+            // (P2-ENT-13). A directory that is really failing fails the plain search as well.
+            refuseSort(refusal, rc + ": " + e.getMessage(), BUSY_REFUSAL_NANOS);
+            return null;
+          }
           if (!refusedView(rc)) throw wrap(e);
           // The attribute has no ordering rule (OpenLDAP's core schema gives none to cn, sn, uid,
           // mail, title...): no search will sort on it.
@@ -960,9 +1233,17 @@ public class LdapDirectory implements AutoCloseable {
   public String rename(String dn, RDN newRdn) {
     return timed("rename", () -> {
       try {
-        pool().modifyDN(dn, newRdn.toString(), true);
         DN parent = Dns.parse(dn).getParent();
-        return parent == null || parent.isNullDN() ? newRdn.toString() : new DN(newRdn, parent).toString();
+        String renamed = parent == null || parent.isNullDN() ? newRdn.toString() : new DN(newRdn, parent).toString();
+        write("rename", dn, c -> c.modifyDN(dn, newRdn.toString(), true), () -> {
+          // Renamed to another spelling of the same name ("Ann  Lee" to "Ann Lee"): both names find
+          // the entry whether it was renamed or not, so only the spelling it is stored under tells.
+          if (Dns.equal(dn, renamed)) return storedAs(renamed, newRdn);
+          Applied under = present(renamed);
+          if (under != Applied.YES) return under;
+          return not(present(dn));
+        });
+        return renamed;
       } catch (LDAPException e) {
         throw wrap(e);
       }
@@ -972,7 +1253,7 @@ public class LdapDirectory implements AutoCloseable {
   public void delete(String dn) {
     timed("delete", () -> {
       try {
-        pool().delete(dn);
+        write("delete", dn, c -> c.delete(dn), () -> not(present(dn)));
       } catch (LDAPException e) {
         throw wrap(e);
       }
@@ -994,9 +1275,26 @@ public class LdapDirectory implements AutoCloseable {
         return true;
       } catch (LDAPException e) {
         if (e.getResultCode() == ResultCode.INVALID_CREDENTIALS || e.getResultCode() == ResultCode.NO_SUCH_OBJECT) return false;
+        if (bindFault(e.getResultCode())) throw unavailable(e);
         throw wrap(e);
       }
     });
+  }
+
+  /**
+   * A bind that failed because the directory, or the exchange with it, did: not an answer about
+   * the account or its password. The result codes a server gives for its own trouble
+   * (operationsError, protocolError, a limit it ran into, busy, unavailable, other) and every code
+   * the LDAP library makes up itself when no usable answer came (connection lost, could not
+   * decode, out of memory). Sign-in must not count these as wrong passwords: a directory in
+   * trouble would otherwise lock its users out of the portal.
+   */
+  static boolean bindFault(ResultCode rc) {
+    if (rc.isClientSideResultCode()) return true;
+    return switch (rc.intValue()) {
+      case 1, 2, 3, 4, 11, 51, 52, 54, 80 -> true;
+      default -> false;
+    };
   }
 
   /** Read the subschema subentry advertised by the root DSE. */

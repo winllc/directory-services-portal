@@ -112,11 +112,18 @@ class AuditGroupCommitTest {
     // Written, not yet synced: not the head, not readable, not sent to the outputs.
     assertThat(store.headSeq()).isEqualTo(1);
     assertThat(store.readAfter(0, 10)).extracting(AuditStore.Stored::seq).containsExactly(1L);
+    // Nor found by a search, which reads the file from its end (P2-AUD-12: it was).
+    List<Long> found = new ArrayList<>();
+    store.scanNewestFirst(null, s -> found.add(s.seq()));
+    assertThat(found).containsExactly(1L);
     assertThat(emitted).isEmpty();
     release.countDown();
     assertThat(second.get(10, TimeUnit.SECONDS).seq()).isEqualTo(2);
     assertThat(store.headSeq()).isEqualTo(2);
     assertThat(emitted).containsExactly(2L);
+    found.clear();
+    store.scanNewestFirst(null, s -> found.add(s.seq()));
+    assertThat(found).containsExactly(2L, 1L);
     pool.shutdown();
   }
 
@@ -172,10 +179,12 @@ class AuditGroupCommitTest {
 
   @Test
   void aBlockedOutputHoldsNothingUp() throws Exception {
+    CountDownLatch taken = new CountDownLatch(1);
     CountDownLatch blocked = new CountDownLatch(1);
     List<String> written = new CopyOnWriteArrayList<>();
     AtomicInteger dropped = new AtomicInteger();
     AuditEmitter outputs = new AuditEmitter(line -> {
+      taken.countDown();
       try {
         blocked.await(30, TimeUnit.SECONDS);
       } catch (InterruptedException e) {
@@ -185,7 +194,12 @@ class AuditGroupCommitTest {
     }, dropped::incrementAndGet, 50);
     FileAuditStore store = new FileAuditStore(dir);
     long start = System.nanoTime();
-    for (int i = 1; i <= 60; i++) store.append(event(i), s -> outputs.submit(s.line()));
+    store.append(event(1), s -> outputs.submit(s.line()));
+    // The first line is with the blocked output before the rest arrive: the counts below are then
+    // exact, however fast the appends are (on a memory-backed temp directory the other 59 could
+    // be queued before the output's thread had taken the first, and 10 were dropped; P2-TEST-06).
+    assertThat(taken.await(10, TimeUnit.SECONDS)).as("the output took the first line").isTrue();
+    for (int i = 2; i <= 60; i++) store.append(event(i), s -> outputs.submit(s.line()));
     long millis = (System.nanoTime() - start) / 1_000_000;
     assertThat(millis).as("60 appends with stdout blocked").isLessThan(5_000);
     assertThat(store.headSeq()).isEqualTo(60);
@@ -199,5 +213,96 @@ class AuditGroupCommitTest {
     assertThat(written).hasSize(51);
     List<Long> seqs = written.stream().map(l -> AuditStore.parse(l).seq()).toList();
     assertThat(seqs).isSorted().startsWith(1L, 2L, 3L);
+  }
+
+  /** P2-AUD-11: what the status page shows for stdout and the file comes from these. */
+  @Test
+  void theOutputQueueSaysWhatWaitsAndWhatWasDropped() throws Exception {
+    CountDownLatch taken = new CountDownLatch(1);
+    CountDownLatch blocked = new CountDownLatch(1);
+    AuditEmitter outputs = new AuditEmitter(line -> {
+      taken.countDown();
+      try {
+        blocked.await(30, TimeUnit.SECONDS);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    }, () -> {}, 2);
+    assertThat(outputs.dropped()).isZero();
+    assertThat(outputs.lastDropAt()).isNull();
+    outputs.submit("1");
+    assertThat(taken.await(10, TimeUnit.SECONDS)).isTrue();
+    for (int i = 2; i <= 6; i++) outputs.submit(String.valueOf(i));
+    // One line is with the blocked output, two wait, three were dropped.
+    assertThat(outputs.queued()).isEqualTo(2);
+    assertThat(outputs.dropped()).isEqualTo(3);
+    assertThat(outputs.lastDropAt()).isNotNull();
+    blocked.countDown();
+    assertThat(outputs.flush(Duration.ofSeconds(10))).isTrue();
+    assertThat(outputs.queued()).isZero();
+    outputs.close(Duration.ofSeconds(5));
+  }
+
+  /** P2-AUD-11: an Error from an appender ended the writing thread; every later line was then dropped. */
+  @Test
+  void anErrorFromAnOutputDoesNotStopTheLinesAfterIt() throws Exception {
+    List<String> written = new CopyOnWriteArrayList<>();
+    AuditEmitter outputs = new AuditEmitter(line -> {
+      if (line.equals("2")) throw new AssertionError("appender failed");
+      written.add(line);
+    }, () -> {}, 10);
+    for (int i = 1; i <= 4; i++) outputs.submit(String.valueOf(i));
+    // Before: the thread ended at line 2, and the flush timed out.
+    assertThat(outputs.flush(Duration.ofSeconds(5))).isTrue();
+    assertThat(written).containsExactly("1", "3", "4");
+    assertThat(outputs.dropped()).isZero();
+    outputs.close(Duration.ofSeconds(5));
+  }
+
+  /**
+   * P2-TEST-14: an application that closes ends its output thread (each context closed in a JVM
+   * left one behind). What was queued is written first, and a line audited later in the shutdown
+   * is written by its caller, as before.
+   */
+  @Test
+  void closingEndsTheThreadAfterWhatIsQueuedAndLaterLinesAreStillWritten() throws Exception {
+    java.util.function.Supplier<Long> threads = () -> Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> t.getName().equals("ens-audit-output") && t.isAlive()).count();
+    long before = threads.get();
+    CountDownLatch taken = new CountDownLatch(1);
+    CountDownLatch slow = new CountDownLatch(1);
+    List<String> written = new CopyOnWriteArrayList<>();
+    List<String> writers = new CopyOnWriteArrayList<>();
+    AuditEmitter outputs = new AuditEmitter(line -> {
+      taken.countDown();
+      if (line.equals("1")) {
+        try {
+          slow.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      written.add(line);
+      writers.add(Thread.currentThread().getName());
+    }, () -> {}, 10);
+    assertThat(threads.get()).isEqualTo(before + 1);
+    outputs.submit("1");
+    assertThat(taken.await(10, TimeUnit.SECONDS)).isTrue();
+    outputs.submit("2");
+    outputs.submit("3");
+    // Closing while line 1 is being written and two wait: all three are written, then the thread ends.
+    Thread closer = new Thread(() -> outputs.close(Duration.ofSeconds(10)));
+    closer.start();
+    slow.countDown();
+    closer.join(15_000);
+    assertThat(closer.isAlive()).isFalse();
+    assertThat(written).containsExactly("1", "2", "3");
+    assertThat(threads.get()).isEqualTo(before);
+
+    outputs.submit("4");
+    assertThat(written).containsExactly("1", "2", "3", "4");
+    assertThat(writers.get(3)).isEqualTo(Thread.currentThread().getName());
+    assertThat(outputs.flush(Duration.ofSeconds(1))).isTrue();
+    assertThat(outputs.dropped()).isZero();
   }
 }

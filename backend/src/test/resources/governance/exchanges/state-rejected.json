@@ -1,0 +1,30 @@
+{
+  "about": "Turned down: the portal closes its request as rejected (as it does for the state failed; cancelled closes it as cancelled).",
+  "recorded": null,
+  "call": {
+    "method": "state",
+    "id": "g-1"
+  },
+  "request": {
+    "method": "GET",
+    "path": "/api/v1/governance/requests/g-1/state",
+    "query": {},
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json"
+    }
+  },
+  "response": {
+    "status": 200,
+    "body": {
+      "id": "g-1",
+      "state": "rejected",
+      "detail": "Not needed for this role"
+    }
+  },
+  "portal": {
+    "id": "g-1",
+    "state": "rejected",
+    "detail": "Not needed for this role"
+  }
+}

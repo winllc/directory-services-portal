@@ -33,11 +33,14 @@ import tools.jackson.databind.json.JsonMapper;
  * breaker), and a group list waits a bounded time for it.
  */
 class GovernanceClientTest {
-  static final String OK = "{\"id\":\"e-1\",\"known\":true,\"requestable\":true,\"managed_by\":\"grant\"}";
+  /** A lookup's answer, from the written contract (src/test/resources/governance). */
+  static final String OK = GovernanceContract.answer("lookup-requestable");
 
   HttpServer console;
   ExecutorService handlers;
   final AtomicInteger calls = new AtomicInteger();
+  /** The Authorization header of the last call that arrived. */
+  final AtomicReference<String> authorization = new AtomicReference<>();
   /** The status the console answers with. */
   volatile int status = 200;
   /** When set, answers every call instead of the default answers. */
@@ -55,6 +58,7 @@ class GovernanceClientTest {
     console.setExecutor(handlers);
     console.createContext("/api/v1/governance/", ex -> {
       calls.incrementAndGet();
+      authorization.set(ex.getRequestHeaders().getFirst("Authorization"));
       com.sun.net.httpserver.HttpHandler custom = answer;
       if (custom != null) {
         try {
@@ -103,6 +107,7 @@ class GovernanceClientTest {
 
   @AfterEach
   void stop() {
+    over.countDown();
     hold.countDown();
     console.stop(0);
     handlers.shutdownNow();
@@ -244,6 +249,183 @@ class GovernanceClientTest {
     };
   }
 
+  // P2-GRP-02: an answer that starts and then stalls.
+
+  /** Counted down when the test is over: answers stalled by {@link #stallHalfWay} stay stalled until then. */
+  final CountDownLatch over = new CountDownLatch(1);
+
+  /**
+   * Answers with headers and the start of a body, then nothing more, with the connection left
+   * open, for as long as the test runs (also once {@link #answer} is something else again).
+   */
+  void stallHalfWay() {
+    CountDownLatch until = over;
+    answer = ex -> {
+      byte[] b = OK.getBytes(StandardCharsets.UTF_8);
+      ex.getResponseHeaders().add("Content-Type", "application/json");
+      ex.sendResponseHeaders(200, b.length);
+      ex.getResponseBody().write(b, 0, 10);
+      ex.getResponseBody().flush();
+      try {
+        until.await(5, TimeUnit.MINUTES);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+    };
+  }
+
+  /**
+   * The request's timeout ends when the headers arrive; the body had no deadline, so a call whose
+   * answer stalled never returned (the page, the request form, "My requests" and the refresh job
+   * hung on it).
+   */
+  @Test
+  @org.junit.jupiter.api.Timeout(40)
+  void anAnswerThatStallsHalfWayFailsLikeAnyOther() {
+    stallHalfWay();
+    long t0 = System.nanoTime();
+    assertThat(failure(dn(1)).status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(GovernanceClient.LOOKUP_TIMEOUT.plusSeconds(2));
+    // Like a call that got no answer: remembered as a failure of this group for a minute.
+    assertThat(failure(dn(1)).getMessage()).isEqualTo(GovernanceClient.UNREACHABLE);
+    assertThat(calls.get()).isEqualTo(1);
+  }
+
+  /**
+   * Each stalled lookup of a list kept its permit for good: after sixteen, no list asked the
+   * console about anything until the process was restarted.
+   */
+  @Test
+  @org.junit.jupiter.api.Timeout(40)
+  void stalledLookupsOfAListGiveTheirPermitsBack() throws Exception {
+    stallHalfWay();
+    List<String> dns = new ArrayList<>();
+    for (int i = 0; i < GovernanceClient.MAX_IN_FLIGHT; i++) dns.add(dn(i));
+    assertThat(client.lookupAll("sys-1", dns, Duration.ofMillis(300))).isEmpty();
+    assertThat(calls.get()).isEqualTo(GovernanceClient.MAX_IN_FLIGHT);
+    // Every permit is out: nothing more is asked while they are.
+    assertThat(client.lookupAll("sys-1", List.of(dn(100)), Duration.ofMillis(100))).isEmpty();
+    assertThat(calls.get()).isEqualTo(GovernanceClient.MAX_IN_FLIGHT);
+
+    // The stalled answers run out of time (their connections are still open and silent), and
+    // the console answers new calls again (and the breaker's time has passed).
+    Thread.sleep(GovernanceClient.LOOKUP_TIMEOUT.plusMillis(1500).toMillis());
+    answer = null;
+    advance(GovernanceClient.BREAKER_OPEN.plusSeconds(1));
+    List<String> more = new ArrayList<>();
+    for (int i = 200; i < 200 + GovernanceClient.MAX_IN_FLIGHT; i++) more.add(dn(i));
+    // The first call after the breaker's time is its probe (one at a time); the list after it asks about all.
+    client.lookupAll("sys-1", more, Duration.ofSeconds(2));
+    assertThat(client.lookupAll("sys-1", more, Duration.ofSeconds(2))).hasSize(GovernanceClient.MAX_IN_FLIGHT);
+  }
+
+  /** A probe whose answer stalled kept the breaker's one probe for good: every call was refused, also once the console was back. */
+  @Test
+  @org.junit.jupiter.api.Timeout(40)
+  void aProbeWhoseAnswerStallsDoesNotKeepTheBreakerShut() throws Exception {
+    status = 503;
+    for (int i = 0; i < GovernanceClient.BREAKER_FAILURES; i++) failure(dn(i));
+    advance(GovernanceClient.BREAKER_OPEN.plusSeconds(1));
+    stallHalfWay();
+    assertThat(failure(dn(50)).status()).isEqualTo(HttpStatus.BAD_GATEWAY);
+    // The console is back, and the breaker's time has passed again: the next call is let through and answered.
+    status = 200;
+    answer = null;
+    advance(GovernanceClient.BREAKER_OPEN.plusSeconds(1));
+    assertThat(client.lookup("sys-1", dn(51)).requestable()).isTrue();
+  }
+
+  // P2-GRP-04: a list waits for its turn.
+
+  /**
+   * A list started at most sixteen lookups and gave the rest up at once, however fast the console
+   * was: 16 of 100 groups were offered on the first view, 32 on the second.
+   */
+  @Test
+  void aListOfAHundredGroupsAsksAboutThemAllWithinItsBudget() {
+    answer = ex -> {
+      try {
+        Thread.sleep(20);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      byte[] b = OK.getBytes(StandardCharsets.UTF_8);
+      ex.getResponseHeaders().add("Content-Type", "application/json");
+      ex.sendResponseHeaders(200, b.length);
+      ex.getResponseBody().write(b);
+    };
+    List<String> dns = new ArrayList<>();
+    for (int i = 0; i < 100; i++) dns.add(dn(i));
+    long t0 = System.nanoTime();
+    Map<String, GovernanceClient.Lookup> answered = client.lookupAll("sys-1", dns, Duration.ofMillis(1500));
+    Duration took = Duration.ofNanos(System.nanoTime() - t0);
+    System.out.println("100 lookups of a console answering in 20 ms: " + answered.size() + " answered in " + took.toMillis() + " ms");
+    assertThat(answered).hasSize(100);
+    assertThat(took).isLessThan(Duration.ofMillis(1500));
+    assertThat(calls.get()).isEqualTo(100);
+  }
+
+  /** A slow console still costs a list no more than its budget. */
+  @Test
+  void aListWaitingForItsTurnStillEndsWithinItsBudget() {
+    hold = new CountDownLatch(1);
+    List<String> dns = new ArrayList<>();
+    for (int i = 0; i < 100; i++) dns.add(dn(i));
+    long t0 = System.nanoTime();
+    assertThat(client.lookupAll("sys-1", dns, Duration.ofMillis(400))).isEmpty();
+    assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofMillis(1500));
+    assertThat(calls.get()).isLessThanOrEqualTo(GovernanceClient.MAX_IN_FLIGHT);
+  }
+
+  // P2-GRP-10: the states of several requests at once.
+
+  @Test
+  void theStatesOfSeveralRequestsAreAskedForTogether() {
+    answer = ex -> {
+      try {
+        Thread.sleep(300);
+      } catch (InterruptedException e) {
+        Thread.currentThread().interrupt();
+      }
+      String id = ex.getRequestURI().getPath().replaceAll(".*/requests/([^/]+)/state", "$1");
+      byte[] b = ("{\"id\":\"" + id + "\",\"state\":\"in_review\",\"detail\":\"with " + id + "\"}").getBytes(StandardCharsets.UTF_8);
+      ex.getResponseHeaders().add("Content-Type", "application/json");
+      ex.sendResponseHeaders("g-404".equals(id) ? 404 : 200, b.length);
+      ex.getResponseBody().write(b);
+    };
+    List<String> ids = new ArrayList<>();
+    for (int i = 0; i < 10; i++) ids.add("g-" + i);
+    ids.add("g-404");
+    long t0 = System.nanoTime();
+    Map<String, GovernanceClient.Remote> states = client.states(ids, Duration.ofMillis(1500));
+    Duration took = Duration.ofNanos(System.nanoTime() - t0);
+    System.out.println("The states of 10 requests of a console answering in 300 ms: " + took.toMillis() + " ms");
+    // One after another this took 3.3 s.
+    assertThat(took).isLessThan(Duration.ofMillis(1200));
+    assertThat(states).containsOnlyKeys(ids.subList(0, 10));
+    assertThat(states.get("g-3")).isEqualTo(new GovernanceClient.Remote("g-3", "in_review", "with g-3"));
+    assertThat(calls.get()).isEqualTo(11);
+
+    // An id given twice is asked about once.
+    assertThat(client.states(List.of("g-1", "g-1"), Duration.ofMillis(1500))).containsOnlyKeys("g-1");
+    assertThat(calls.get()).isEqualTo(12);
+  }
+
+  @Test
+  void statesTheConsoleDoesNotGiveInTimeAreLeftOut() {
+    hold = new CountDownLatch(1);
+    long t0 = System.nanoTime();
+    assertThat(client.states(List.of("g-1", "g-2"), Duration.ofMillis(300))).isEmpty();
+    assertThat(Duration.ofNanos(System.nanoTime() - t0)).isLessThan(Duration.ofMillis(1200));
+    // Asked about again the next time.
+    hold.countDown();
+    hold = new CountDownLatch(0);
+    answerWith(200, "{\"state\":\"completed\"}");
+    Map<String, GovernanceClient.Remote> states = Map.of();
+    for (int i = 0; i < 50 && states.size() < 2; i++) states = client.states(List.of("g-1", "g-2"), Duration.ofMillis(500));
+    assertThat(states).containsOnlyKeys("g-1", "g-2");
+  }
+
   // GRP-20: what the console sends is bounded and not shown to people as it is.
 
   @Test
@@ -332,11 +514,36 @@ class GovernanceClientTest {
     assertThat(r.detail()).isEmpty();
   }
 
+  /**
+   * A client whose requests all arrive at the console stub, whatever host the address names (the
+   * stub stands in as its HTTP proxy): what the client is willing to send to another host is then
+   * seen, where a name that doesn't resolve would fail the same way with or without the guard
+   * (P2-TEST-02).
+   */
+  GovernanceClient clientRoutedToTheStub() {
+    java.net.http.HttpClient routed = java.net.http.HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(5))
+        .followRedirects(java.net.http.HttpClient.Redirect.NEVER)
+        .proxy(java.net.ProxySelector.of(new java.net.InetSocketAddress("127.0.0.1", console.getAddress().getPort()))).build();
+    return new GovernanceClient(props, JsonMapper.builder().build(), Clock.systemUTC(), routed);
+  }
+
   @Test
   void theTokenIsNotSentOverHttpToAnotherHost() {
-    props.setUrl("http://governance.invalid:" + console.getAddress().getPort());
+    props.setUrl("http://governance.example:" + console.getAddress().getPort());
+    client = clientRoutedToTheStub();
     assertThat(failure(dn(1)).getMessage()).isEqualTo(GovernanceClient.UNREACHABLE);
     assertThatThrownBy(() -> client.submit("alice", "e-1", "why")).isInstanceOf(ApiException.class);
-    assertThat(calls.get()).isZero();
+    assertThat(calls.get()).as("requests that left for the other host").isZero();
+  }
+
+  @Test
+  void theRoutedClientDoesReachTheStubWhereHttpIsAllowed() {
+    // The check above means something only if a request to that host would have arrived.
+    props.setUrl("http://governance.example:" + console.getAddress().getPort());
+    props.setAllowHttp(true);
+    client = clientRoutedToTheStub();
+    client.lookup("sys-1", dn(1));
+    assertThat(calls.get()).isEqualTo(1);
+    assertThat(authorization.get()).isEqualTo("Bearer sdt_test");
   }
 }

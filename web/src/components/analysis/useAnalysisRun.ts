@@ -17,7 +17,13 @@ export function useAnalysisRun(savedId: string | undefined) {
   const { seen } = useJobMutations();
   const [startedId, setStartedId] = useState<string>();
   const running = savedId ? jobs.data?.find((j) => j.target?.type === 'analysis' && j.target.id === savedId && jobActive(j)) : undefined;
-  const trackedId = startedId ?? running?.id;
+  // A run found in progress is followed to its end, as one started here is. Taken from the list
+  // alone it was dropped as soon as the list said it had finished; when the list said so before
+  // the job's own poll did, this page stopped watching the run, never reloaded the result, and the
+  // run the user was looking at was announced as if they were elsewhere (P2-FEC-16).
+  const [joinedId, setJoinedId] = useState<string>();
+  if (running && running.id !== joinedId) setJoinedId(running.id);
+  const trackedId = startedId ?? running?.id ?? joinedId;
   const job = useJob(trackedId);
   const status = job.data?.status;
   const isDraft = job.data?.target?.type === 'analysis-draft';

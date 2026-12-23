@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { AuditEvent, AuditPage, AuditStatus, LicenseStatus } from '@dsp/shared';
 import { App } from '../../App';
 import { AuthProvider } from '../../lib/auth';
+import { auditBusyDelay } from '../../api/hooks';
 import { ToastProvider } from '../ui';
 
 const admin = { username: 'admin', dn: 'uid=admin,dc=x', displayName: 'Ada Admin', groups: [], isAdmin: true, authMethod: 'password' };
@@ -196,6 +197,74 @@ describe('audit log page', () => {
     expect(await screen.findByText('551+ events · page 2 of 12+')).toBeInTheDocument();
   });
 
+  it('continues a search the server cut short, below the last event it read', async () => {
+    const fetchMock = mockApi(admin, {
+      '/api/admin/audit': (url: URL) => {
+        const before = url.searchParams.get('beforeSeq');
+        // The first request stops at event 4,200; the continuation reaches the oldest event.
+        return new Response(
+          JSON.stringify(
+            before
+              ? { ...page([event(Number(before) - 5)], 1), scanned: 4_199, truncated: false, continueBefore: null }
+              : { ...page([event(9_000)], 1), scanned: 5_000, truncated: true, totalExact: false, continueBefore: 4_200 },
+          ),
+        );
+      },
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/audit?action=entry.delete&page=3');
+    expect(await screen.findByText(/stopped after reading the newest 5,000 events; older events have not been searched yet/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Search further back' }));
+
+    expect(await screen.findByText(/Showing matches among the events before event 4,200/)).toBeInTheDocument();
+    const continued = auditCalls(fetchMock).at(-1)!.searchParams;
+    expect(continued.get('beforeSeq')).toBe('4200');
+    expect(continued.get('action')).toBe('entry.delete');
+    expect(continued.get('page')).toBe('1');
+    expect(screen.queryByText(/stopped after reading/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Back to the newest events' }));
+    await waitFor(() => expect(screen.queryByText(/Showing matches among the events before/)).not.toBeInTheDocument());
+    expect(auditCalls(fetchMock).at(-1)!.searchParams.get('beforeSeq')).toBeNull();
+
+    // A changed filter starts again at the newest events.
+    await user.click(await screen.findByRole('button', { name: 'Search further back' }));
+    expect(await screen.findByText(/Showing matches among the events before event 4,200/)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Outcome'), 'failure');
+    await waitFor(() => expect(auditCalls(fetchMock).at(-1)!.searchParams.get('outcome')).toBe('failure'));
+    expect(auditCalls(fetchMock).at(-1)!.searchParams.get('beforeSeq')).toBeNull();
+  });
+
+  it('offers to search further back only once the matches found so far have been shown', async () => {
+    mockApi(admin, {
+      '/api/admin/audit': (url: URL) =>
+        new Response(
+          JSON.stringify({
+            ...page([event(9_000 - Number(url.searchParams.get('page') ?? 1))], 120),
+            scanned: 5_000,
+            truncated: true,
+            totalExact: true,
+            continueBefore: 4_200,
+          }),
+        ),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/audit?action=entry.delete');
+    // Three pages of matches among the events read so far: continuing from page 1 would skip two of them.
+    expect(await screen.findByText(/The matches found so far go on to page 3/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Search further back' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Next/ }));
+    await user.click(await screen.findByRole('button', { name: /Next/ }));
+    expect(await screen.findByRole('button', { name: 'Search further back' })).toBeInTheDocument();
+    expect(screen.queryByText(/The matches found so far go on/)).not.toBeInTheDocument();
+  });
+
+  it('says when the names of an entry could not all be read', async () => {
+    mockApi(admin, { '/api/admin/audit': { ...page([event(7)], 1), renamesIncomplete: true } });
+    renderAt('/admin/audit?target=uid%3Dbob%2Cdc%3Dx');
+    expect(await screen.findByText(/earlier and later names could not all be read in time/)).toBeInTheDocument();
+  });
+
   it('opens every field of an event, with its JSON, seq and hash', async () => {
     mockApi(admin, {
       '/api/admin/audit': page([event(7, { action: 'entry.update', category: 'data', details: { 'mail.old': 'a@x', 'mail.new': 'b@x', definitionId: 'def-staff' } })]),
@@ -228,6 +297,62 @@ describe('audit log page', () => {
     expect(call.searchParams.get('category')).toBe('authentication');
     expect(call.searchParams.get('outcome')).toBe('failure');
     expect(await screen.findByText('Exported 1 event as CSV.')).toBeInTheDocument();
+  });
+
+  // P2-AUD-03 / P2-FEP-03: only X-Audit-Count was read, so a file that stopped at the search's
+  // limits, or at 100,000 events, was announced like a complete one.
+  it.each([
+    ['X-Audit-Truncated', 'The search stopped before it reached the oldest events'],
+    ['X-Audit-Limited', 'More than 2 events match'],
+  ])('says so when the exported file is not complete (%s)', async (header, explanation) => {
+    mockApi(admin, {
+      '/api/admin/audit': page([event(1)]),
+      '/api/admin/audit/export': () => new Response('seq,time\r\n1,x\r\n2,y\r\n', { status: 200, headers: { 'X-Audit-Count': '2', [header]: 'true' } }),
+    });
+    const saved: string[] = [];
+    const createObjectURL = vi.fn(() => 'blob:x');
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL, revokeObjectURL: vi.fn() }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push(this.download);
+    });
+    try {
+      const user = userEvent.setup();
+      renderAt('/admin/audit');
+      await screen.findByText('Signed in');
+      await user.click(screen.getByRole('button', { name: 'Export CSV' }));
+      // It stays on the page, and the saved file's name carries it too.
+      const note = await screen.findByText('The exported file is not complete');
+      expect(note.closest('[role="alert"], .alert')?.textContent ?? document.body.textContent).toContain(explanation);
+      expect(document.body.textContent).toContain('Narrow the search with a start and end time');
+      expect(screen.queryByText('Exported 2 events as CSV.')).not.toBeInTheDocument();
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatch(/^audit-\d{4}-\d{2}-\d{2}-partial\.csv$/);
+    } finally {
+      click.mockRestore();
+    }
+  });
+
+  it('names a complete export without "partial"', async () => {
+    mockApi(admin, {
+      '/api/admin/audit': page([event(1)]),
+      '/api/admin/audit/export': () => new Response('seq,time\r\n1,x\r\n', { status: 200, headers: { 'X-Audit-Count': '1' } }),
+    });
+    const saved: string[] = [];
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: vi.fn() }));
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      saved.push(this.download);
+    });
+    try {
+      const user = userEvent.setup();
+      renderAt('/admin/audit');
+      await screen.findByText('Signed in');
+      await user.click(screen.getByRole('button', { name: 'Export NDJSON' }));
+      expect(await screen.findByText('Exported 1 event as NDJSON.')).toBeInTheDocument();
+      expect(screen.queryByText('The exported file is not complete')).not.toBeInTheDocument();
+      expect(saved[0]).toMatch(/^audit-\d{4}-\d{2}-\d{2}\.ndjson$/);
+    } finally {
+      click.mockRestore();
+    }
   });
 
   it('verifies the chain and shows the result', async () => {
@@ -295,6 +420,125 @@ describe('audit log page', () => {
     await waitFor(() =>
       expect(fetchMock.mock.calls.some((c) => (c[0] as string).endsWith('/api/admin/audit/tokens/t1') && c[1]?.method === 'DELETE')).toBe(true),
     );
+  });
+
+  /*
+   * P2-FEP-14: the new token is shown once. Its dialog closed on Escape and on a click beside it,
+   * and the value was handed to the tab that asked: a tab left before the answer came never got it.
+   */
+  it('keeps a new API token up until Done, also when its tab was left before the answer came', async () => {
+    let answer!: (r: Response) => void;
+    mockApi(admin, {
+      '/api/admin/audit': page([]),
+      '/api/admin/audit/tokens': ((_url: URL, init?: RequestInit) =>
+        init?.method === 'POST' ? new Promise<Response>((r) => (answer = r)) : new Response('[]')) as unknown as Handler,
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/audit');
+    await user.click(await screen.findByRole('tab', { name: 'API tokens' }));
+    await user.type(await screen.findByLabelText('New token'), 'SIEM');
+    await user.click(screen.getByRole('button', { name: 'Create token' }));
+    // The answer is slow, and the administrator looks at another tab meanwhile.
+    await user.click(screen.getByRole('tab', { name: 'Events' }));
+    await act(async () => answer(new Response(JSON.stringify({ token: { id: 't2', name: 'SIEM', prefix: 'ensat_abcdef' }, secret: 'ensat_SECRETVALUE' }), { status: 201 })));
+    expect(await screen.findByTestId('audit-token-secret')).toHaveTextContent('ensat_SECRETVALUE');
+
+    // Shown once: neither Escape nor a click beside the dialog closes it, and it has no Close button.
+    const dialog = screen.getByRole('dialog', { name: 'Token created' });
+    await user.keyboard('{Escape}');
+    fireEvent.mouseDown(dialog.parentElement!);
+    fireEvent.click(dialog.parentElement!);
+    expect(screen.getByTestId('audit-token-secret')).toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: 'Close' })).not.toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    await waitFor(() => expect(screen.queryByTestId('audit-token-secret')).not.toBeInTheDocument());
+  });
+
+  // P2-FEP-04: the two places for searching the history are taken (an export, another administrator).
+  it('says when the search places are taken and offers to try again', async () => {
+    auditBusyDelay.ms = 10;
+    let busy = false;
+    const fetchMock = mockApi(admin, {
+      '/api/admin/audit': (url: URL) =>
+        busy
+          ? new Response(JSON.stringify({ error: 'Other audit searches are running; try again in a moment', code: 'busy' }), { status: 429 })
+          : new Response(JSON.stringify(page([event(url.searchParams.get('category') ? 9 : 1)]))),
+    });
+    const user = userEvent.setup();
+    try {
+      renderAt('/admin/audit');
+      const table = await screen.findByRole('table');
+      expect(await within(table).findByText('Signed in')).toBeInTheDocument();
+
+      busy = true;
+      await user.selectOptions(screen.getByLabelText('Category'), 'authentication');
+      expect(await screen.findByText('Other audit searches are running')).toBeInTheDocument();
+      // Asked three times in all before saying so.
+      expect(auditCalls(fetchMock).filter((u) => u.searchParams.get('category') === 'authentication')).toHaveLength(3);
+
+      busy = false;
+      await user.click(screen.getByRole('button', { name: 'Try again' }));
+      await waitFor(() => expect(screen.queryByText('Other audit searches are running')).not.toBeInTheDocument());
+      expect(auditCalls(fetchMock).filter((u) => u.searchParams.get('category') === 'authentication')).toHaveLength(4);
+      expect(await within(table).findByText('Signed in')).toBeInTheDocument();
+    } finally {
+      auditBusyDelay.ms = 1_500;
+    }
+  });
+
+  // The notice and its button stay while the search it started runs (they went, and came back seconds later without the focus).
+  it('keeps the notice and the pressed button while trying again', async () => {
+    auditBusyDelay.ms = 10;
+    let answer: 'busy' | 'held' | 'ok' = 'ok';
+    let release: (r: Response) => void = () => undefined;
+    const busyAnswer = () => new Response(JSON.stringify({ error: 'Other audit searches are running; try again in a moment', code: 'busy' }), { status: 429 });
+    const fetchMock = mockApi(admin, {
+      '/api/admin/audit': ((url: URL) =>
+        answer === 'busy'
+          ? busyAnswer()
+          : answer === 'held'
+            ? new Promise<Response>((r) => (release = r))
+            : new Response(JSON.stringify(page([event(url.searchParams.get('category') ? 9 : 1)])))) as unknown as Handler,
+    });
+    const searches = () => auditCalls(fetchMock).filter((u) => u.searchParams.get('category') === 'authentication').length;
+    const user = userEvent.setup();
+    try {
+      renderAt('/admin/audit');
+      expect(await within(await screen.findByRole('table')).findByText('Signed in')).toBeInTheDocument();
+      answer = 'busy';
+      await user.selectOptions(screen.getByLabelText('Category'), 'authentication');
+      expect(await screen.findByText('Other audit searches are running')).toBeInTheDocument();
+      const before = searches();
+
+      // The retry is on its way: the notice is still there, the button says it is busy and keeps the focus.
+      answer = 'held';
+      const button = screen.getByRole('button', { name: 'Try again' });
+      await user.click(button);
+      await waitFor(() => expect(searches()).toBe(before + 1));
+      expect(screen.getByText('Other audit searches are running')).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: 'Try again' })).toBe(button);
+      expect(button).toHaveAttribute('aria-busy', 'true');
+      expect(button).toHaveFocus();
+      // Pressed again meanwhile: no second search.
+      await user.click(button);
+      expect(searches()).toBe(before + 1);
+
+      // Still taken (asked three times in all again): the same notice and button, ready, focus kept.
+      answer = 'busy';
+      release(busyAnswer());
+      await waitFor(() => expect(button).toHaveAttribute('aria-busy', 'false'));
+      expect(searches()).toBe(before + 3);
+      expect(screen.getByRole('button', { name: 'Try again' })).toBe(button);
+      expect(button).toHaveFocus();
+
+      // A place is free: the search runs, the notice goes, and the focus goes to the page's content.
+      answer = 'ok';
+      await user.click(button);
+      await waitFor(() => expect(screen.queryByText('Other audit searches are running')).not.toBeInTheDocument());
+      await waitFor(() => expect(document.getElementById('main')).toHaveFocus());
+    } finally {
+      auditBusyDelay.ms = 1_500;
+    }
   });
 
   it('is for administrators only', async () => {

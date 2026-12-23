@@ -36,7 +36,7 @@ const inputType = (field: FormField) => {
 export function optionLabel(options: OptionItem[] | undefined, value: string, field?: FormField): string {
   const found = options?.find((o) => o.value === value);
   if (found) return found.label ?? found.value;
-  if (field?.dropdown?.type === 'ldap' && field.dropdown.valueAttribute.toLowerCase() === 'dn') return rdnValue(value);
+  if (field?.dropdown?.type === 'ldap' && field.dropdown.valueAttribute?.toLowerCase() === 'dn') return rdnValue(value);
   return value;
 }
 
@@ -223,6 +223,8 @@ function MultiSelect({ field, values, onChange, options, optionsLoading, disable
   const canAddCustom =
     field.allowCustomValues && query.trim() !== '' && !values.includes(query.trim()) && !available.some((o) => o.value === query.trim());
 
+  const listShown = open && !disabled && (available.length > 0 || canAddCustom);
+
   const add = (v: string) => {
     if (!v || values.includes(v)) return;
     onChange([...values, v]);
@@ -246,6 +248,12 @@ function MultiSelect({ field, values, onChange, options, optionsLoading, disable
     } else if (e.key === 'Backspace' && query === '' && values.length) {
       onChange(values.slice(0, -1));
     } else if (e.key === 'Escape') {
+      // With the list shown, Escape closes the list and nothing else: in a dialog, the same key
+      // press went on to close the dialog and lose what was typed in it (P2-FEC-10).
+      if (listShown) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
       setOpen(false);
     }
   };
@@ -298,7 +306,7 @@ function MultiSelect({ field, values, onChange, options, optionsLoading, disable
           />
         )}
       </div>
-      {open && !disabled && (available.length > 0 || canAddCustom) && (
+      {listShown && (
         <ul className="combo-list" id={listId} role="listbox">
           {available.map((o, i) => (
             <li

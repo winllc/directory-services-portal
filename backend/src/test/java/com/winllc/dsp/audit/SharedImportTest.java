@@ -5,6 +5,7 @@ import com.winllc.dsp.SharedDatabaseTest;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.winllc.dsp.TestDirs;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.cluster.DatabaseProperties;
 import com.winllc.dsp.cluster.SharedDocuments;
@@ -55,7 +56,7 @@ class SharedImportTest {
 
       // Another instance with a different file of its own starts (with a warning): the database copy wins.
       PortalProperties otherProps = new PortalProperties();
-      Path otherData = Files.createTempDirectory("dsp-other-config");
+      Path otherData = TestDirs.dir("dsp-other-config");
       otherProps.setDataDir(otherData.toString());
       Files.writeString(otherData.resolve("portal-config.json"), "{\"forms\":[],\"definitions\":[],\"grants\":[{\"id\":\"g2\","
           + "\"definitionId\":\"d\",\"subjectType\":\"user\",\"subject\":\"bob\",\"access\":\"read\"}]}");
@@ -77,7 +78,7 @@ class SharedImportTest {
 
       // Another instance with audit files of its own that were never imported: it refuses to
       // start rather than drop them.
-      Path otherDir = Files.createTempDirectory("dsp-other");
+      Path otherDir = TestDirs.dir("dsp-other");
       var otherLog = AuditChainTest.newLog(otherDir.resolve("audit"));
       otherLog.event("test.other").system().success();
       FileAuditStore otherFiles = new FileAuditStore(otherDir.resolve("audit"));
@@ -87,7 +88,7 @@ class SharedImportTest {
       cluster.documents().delete("portal-config");
       cluster.documents().delete("import/portal-config");
       PortalProperties empty = new PortalProperties();
-      empty.setDataDir(Files.createTempDirectory("dsp-empty").toString());
+      empty.setDataDir(TestDirs.dir("dsp-empty").toString());
       new ConfigStore(MAPPER, empty, cluster, new DatabaseProperties());
       org.assertj.core.api.Assertions.assertThatThrownBy(() -> new ConfigStore(MAPPER, props, cluster, new DatabaseProperties()))
           .isInstanceOf(IllegalStateException.class).hasMessageContaining("without importing");

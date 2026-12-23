@@ -49,6 +49,14 @@ public final class SharedJsonList<T> {
   private final long refreshMillis;
   private final AtomicReference<Snapshot<T>> snapshot = new AtomicReference<>(new Snapshot<>(List.of(), 0, 0));
   private final ReentrantLock checking = new ReentrantLock();
+  /**
+   * When the copy was last read from the database or found to be its current version there
+   * (P2-CLU-03). A check that fails leaves it as it was: the copy is used on, but is no longer
+   * known to be what the database holds. On the steady clock (the wall clock can be set back),
+   * and the moment the read or check began: what it found may have changed since.
+   */
+  private final java.util.concurrent.atomic.AtomicLong confirmedNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+  private volatile boolean lastCheckFailed;
 
   public SharedJsonList(String document, Path file, JsonMapper mapper, Cluster cluster, TypeReference<List<T>> type) {
     this(document, file, mapper, cluster, type, UnknownFields.DEFAULT_KEYS);
@@ -70,6 +78,7 @@ public final class SharedJsonList<T> {
 
   private void load() {
     if (shared != null) {
+      long began = System.nanoTime();
       SharedDocuments.Doc doc = shared.get(document);
       if (!doc.exists() && Files.exists(file)) {
         try {
@@ -80,6 +89,7 @@ public final class SharedJsonList<T> {
         }
       }
       use(doc);
+      confirmed(began);
       return;
     }
     if (!Files.exists(file)) return;
@@ -108,6 +118,7 @@ public final class SharedJsonList<T> {
   private Snapshot<T> sync() {
     Snapshot<T> s = snapshot.get();
     if (System.currentTimeMillis() - s.checkedAt() < refreshMillis) return s;
+    long began = System.nanoTime();
     try {
       long current = shared.version(document);
       if (current < s.version()) {
@@ -121,12 +132,38 @@ public final class SharedJsonList<T> {
       } else {
         snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
       }
+      confirmed(began);
     } catch (RuntimeException e) {
       // The copy in hand is used; checked again after the refresh interval, not on every read.
+      // It is not confirmed: see unconfirmedTooLong.
       snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
+      lastCheckFailed = true;
       log.warn("Could not check the shared {} for changes: {}", document, LogSafe.of(e.getMessage()));
     }
     return snapshot.get();
+  }
+
+  /** The copy is what the database held at {@code began} (nanoTime) or later; a later confirmation is never replaced by an earlier one. */
+  private void confirmed(long began) {
+    confirmedNanos.accumulateAndGet(began, (kept, fresh) -> fresh - kept > 0 ? fresh : kept);
+    lastCheckFailed = false;
+  }
+
+  /**
+   * With the shared database: whether the copy has gone without a successful check against the
+   * database for longer than {@link SharedDocuments#outageLimit} (P2-CLU-03). What is decided from
+   * the list and can be undone on another replica (a token revoked there) must not be trusted then.
+   * Never without the shared database, or with the limit at zero.
+   */
+  public boolean unconfirmedTooLong() {
+    if (shared == null) return false;
+    long limit = shared.outageLimit().toMillis();
+    return limit > 0 && System.nanoTime() - confirmedNanos.get() > java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(limit);
+  }
+
+  /** Whether the latest check against the database failed (a write that can wait should). */
+  public boolean lastCheckFailed() {
+    return lastCheckFailed;
   }
 
   /** Where the list is kept, for messages: the file, or the shared database's document. */
@@ -150,12 +187,14 @@ public final class SharedJsonList<T> {
   /** Applies a change to the latest items and stores them; on failure nothing changes. */
   public synchronized void change(Consumer<List<T>> change) throws IOException {
     if (shared != null) {
+      long began = System.nanoTime();
       try {
         use(shared.update(document, current -> {
           List<T> list = current == null ? new ArrayList<>() : parse(current);
           change.accept(list);
           return UnknownFields.keep(mapper, javaType, keys, current, mapper.writeValueAsString(list));
         }));
+        confirmed(began);
       } catch (RuntimeException e) {
         throw new IOException("Could not store " + document + ": " + e.getMessage(), e);
       }

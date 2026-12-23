@@ -225,7 +225,16 @@ function translate(p: string): string {
         }
         if (d === '[' || (d === '&' && p[i + 1] === '&')) throw new NotPortable();
         if (d === '\\') {
+          // A shorthand that stands for several characters (\s, \v: written out; \d, \w, \p{..}).
+          const set = 'svdDwWpP'.includes(p[i + 1] ?? '');
           out += escape(true);
+          // In Java a hyphen right after one is a hyphen (P2-FEC-04). Written bare, it made a range
+          // from the last character \s or \v was written out to (a space) to whatever followed, so
+          // [A-Za-z\s-']+ refused "Mary-Jane"; after \d, \w or \p{..} u mode refuses the class.
+          if (set && p[i] === '-') {
+            out += '\\-';
+            i++;
+          }
         } else {
           out += d;
           i++;
@@ -269,23 +278,338 @@ function translate(p: string): string {
   return out;
 }
 
-const BROWSER_PATTERNS = new Map<string, RegExp | null>();
+/** The shape of a translated pattern, as far as the refusals below need it. */
+type Shape =
+  | { t: 'char' } // reads one character
+  | { t: 'anchor' } // reads nothing: ^, $, \b, \B
+  | { t: 'seq'; items: Shape[] }
+  | { t: 'alt'; branches: Shape[] }
+  | { t: 'group'; look: '' | 'ahead' | 'behind'; body: Shape }
+  | { t: 'rep'; min: number; max: number; atom: Shape };
+
+/** As the server's RegexCheck: the largest count, ways of matching nothing, and lookbehind lengths. */
+const MAX_REPEAT = 1000;
+const MAX_EMPTY_CHOICES = 16;
+const MAX_LOOKBEHIND_WINDOW = 32;
+const MAX_LOOKBEHIND_TOTAL = 64;
+/** The longest value the server matches against a pattern (SafeRegex.MAX_INPUT_LENGTH). */
+export const MAX_PATTERN_INPUT = 4096;
+/**
+ * The steps a pattern may take on one value here. The server stops a pattern after 50 ms; a
+ * browser cannot stop one, so it runs a pattern only on values short enough that every way of
+ * matching them can be tried within this many steps (some tens of milliseconds).
+ */
+const MAX_STEPS = 1e7;
+/** A pattern that stays within MAX_STEPS only on values shorter than this is left to the server. */
+const MIN_CHECKED_INPUT = 32;
+
+/** Reads the shape of a pattern `translate` wrote (so: JavaScript's syntax, classes not nested). */
+function shapeOf(s: string): Shape {
+  let i = 0;
+  const count = /\{(\d+)(?:(,)(\d*))?\}/y;
+  const atom = (): Shape => {
+    const c = s[i];
+    if (c === '(') {
+      i++;
+      let look: '' | 'ahead' | 'behind' = '';
+      if (s[i] === '?') {
+        if (s[i + 1] === ':') i += 2;
+        else if (s[i + 1] === '=' || s[i + 1] === '!') {
+          look = 'ahead';
+          i += 2;
+        } else if (s[i + 1] === '<' && (s[i + 2] === '=' || s[i + 2] === '!')) {
+          look = 'behind';
+          i += 3;
+        } else {
+          i = s.indexOf('>', i) + 1; // a named group
+          if (i === 0) throw new NotPortable();
+        }
+      }
+      const body = alternation();
+      if (s[i] !== ')') throw new NotPortable();
+      i++;
+      return { t: 'group', look, body };
+    }
+    if (c === '[') {
+      i++;
+      while (i < s.length && s[i] !== ']') i += s[i] === '\\' ? 2 : 1;
+      if (i >= s.length) throw new NotPortable();
+      i++;
+      return { t: 'char' };
+    }
+    if (c === '\\') {
+      const e = s[i + 1];
+      if (e === 'b' || e === 'B') {
+        i += 2;
+        return { t: 'anchor' };
+      }
+      if ((e === 'u' && s[i + 2] === '{') || e === 'p' || e === 'P') {
+        i = s.indexOf('}', i) + 1;
+        if (i === 0) throw new NotPortable();
+      } else {
+        i += e === 'u' ? 6 : e === 'x' ? 4 : e === 'c' ? 3 : 2;
+      }
+      return { t: 'char' };
+    }
+    i++;
+    return c === '^' || c === '$' ? { t: 'anchor' } : { t: 'char' };
+  };
+  const sequence = (): Shape => {
+    const items: Shape[] = [];
+    while (i < s.length && s[i] !== '|' && s[i] !== ')') {
+      let a = atom();
+      for (;;) {
+        const c = s[i];
+        let min: number;
+        let max: number;
+        if (c === '*' || c === '+' || c === '?') {
+          min = c === '+' ? 1 : 0;
+          max = c === '?' ? 1 : Infinity;
+          i++;
+        } else {
+          count.lastIndex = i;
+          const m = c === '{' ? count.exec(s) : null;
+          if (!m) break;
+          min = Number(m[1]);
+          max = m[2] === undefined ? min : m[3] === '' ? Infinity : Number(m[3]);
+          i += m[0].length;
+        }
+        if (s[i] === '?') i++; // lazy
+        a = { t: 'rep', min, max, atom: a };
+      }
+      items.push(a);
+    }
+    return items.length === 1 ? items[0] : { t: 'seq', items };
+  };
+  const alternation = (): Shape => {
+    const branches = [sequence()];
+    while (s[i] === '|') {
+      i++;
+      branches.push(sequence());
+    }
+    return branches.length === 1 ? branches[0] : { t: 'alt', branches };
+  };
+  const root = alternation();
+  if (i < s.length) throw new NotPortable();
+  return root;
+}
+
+/** Whether the shape can match without reading a character. */
+function nullable(n: Shape): boolean {
+  switch (n.t) {
+    case 'char':
+      return false;
+    case 'anchor':
+      return true;
+    case 'seq':
+      return n.items.every(nullable);
+    case 'alt':
+      return n.branches.some(nullable);
+    case 'group':
+      return n.look !== '' || nullable(n.body);
+    case 'rep':
+      return n.min === 0 || nullable(n.atom);
+  }
+}
+
+/** The shortest and the longest text the shape reads. */
+function width(n: Shape): [number, number] {
+  switch (n.t) {
+    case 'char':
+      return [1, 1];
+    case 'anchor':
+      return [0, 0];
+    case 'seq':
+      return n.items.map(width).reduce<[number, number]>((a, w) => [a[0] + w[0], a[1] + w[1]], [0, 0]);
+    case 'alt': {
+      const all = n.branches.map(width);
+      return [Math.min(...all.map((w) => w[0])), Math.max(...all.map((w) => w[1]))];
+    }
+    case 'group':
+      return n.look !== '' ? [0, 0] : width(n.body);
+    case 'rep': {
+      const w = width(n.atom);
+      return [w[0] * n.min, w[1] === 0 ? 0 : w[1] * n.max];
+    }
+  }
+}
+
+/** An upper bound on the ways of matching nothing (the server's RegexCheck.emptyChoices). */
+function emptyChoices(n: Shape): number {
+  const product = (nodes: Shape[]) => nodes.reduce((p, x) => Math.min(p * emptyChoices(x), 1e9), 1);
+  switch (n.t) {
+    case 'seq':
+      return product(n.items);
+    case 'alt':
+      return Math.min(Math.max(1, n.branches.filter(nullable).length) * product(n.branches), 1e9);
+    case 'group':
+      return emptyChoices(n.body);
+    case 'rep':
+      return Math.min((n.min === 0 && nullable(n.atom) ? 2 : 1) * emptyChoices(n.atom), 1e9);
+    default:
+      return 1;
+  }
+}
+
+/**
+ * An upper bound on the steps a backtracking matcher takes to try every way of matching the shape
+ * at one place in a text of `len` characters, and on the number of those ways: `[steps, ways]`.
+ * After each way a part can match, everything that follows is tried again, so in a sequence the
+ * steps of what follows are multiplied by the ways of what precedes. It knows nothing about which
+ * characters the parts read: two counts over classes that cannot overlap are bounded as if they
+ * could.
+ */
+function steps(n: Shape, len: number): [number, number] {
+  const cap = (x: number) => Math.min(x, 1e18);
+  switch (n.t) {
+    case 'char':
+    case 'anchor':
+      return [1, 1];
+    case 'seq': {
+      let t = 0;
+      let w = 1;
+      for (let i = n.items.length - 1; i >= 0; i--) {
+        const [ti, wi] = steps(n.items[i], len);
+        t = cap(ti + wi * t);
+        w = cap(wi * w);
+      }
+      return [Math.max(t, 1), w];
+    }
+    case 'alt': {
+      let t = 0;
+      let w = 0;
+      for (const b of n.branches) {
+        const [tb, wb] = steps(b, len);
+        t = cap(t + tb);
+        w = cap(w + wb);
+      }
+      return [Math.max(t, 1), Math.max(w, 1)];
+    }
+    case 'group': {
+      const [t, w] = steps(n.body, len);
+      return n.look === '' ? [t, w] : [t, 1]; // once a lookaround has matched it is not gone back into
+    }
+    case 'rep': {
+      const [ta, wa] = steps(n.atom, len);
+      const each = width(n.atom)[0];
+      // The rounds the text has room for (a round that reads nothing ends the repeat).
+      const room = each > 0 ? Math.floor(len / each) : len + 1;
+      const most = Math.min(n.max, room);
+      const tried = Math.max(1, Math.min(n.max, room + 1));
+      if (wa <= 1) return [cap(ta * tried), Math.max(1, most - n.min + 1)];
+      // Each round can go several ways: wa^k ways of doing k rounds.
+      let t = 0;
+      let w = 0;
+      let power = 1; // wa^k
+      for (let k = 0; k <= most && power < 1e18; k++) {
+        if (k < tried) t = cap(t + ta * power);
+        if (k >= n.min) w = cap(w + power);
+        power = cap(power * wa);
+      }
+      if (power >= 1e18) return [1e18, 1e18];
+      return [Math.max(t, 1), Math.max(w, 1)];
+    }
+  }
+}
+
+/**
+ * The longest value the browser may run the pattern on, or NotPortable when it should not run it
+ * at all (the server then checks the value when the entry is saved). The server runs a pattern
+ * with a time budget and an input limit; here it runs on the page's own thread and cannot be
+ * stopped, and a value that does not match a pattern such as `([A-Za-z]+ ?)+` froze the tab on
+ * Save, the time doubling with every character or two (P2-FEC-03). So:
+ *
+ * - a pattern is run only on values short enough that every way of matching them can be tried in
+ *   {@link MAX_STEPS} steps ({@link steps}): `[a-z]+` on any value, `\w+@\w+\.\w+` on some 170
+ *   characters, and `(a+)+`, `(\w+\s?)+` or `\d*\d*\d*\d*\d*x` on none;
+ * - refused outright: a part repeated more than once that can match nothing, and what the server's
+ *   RegexCheck refuses for every pattern: a count above 1000, too many ways of matching nothing,
+ *   and a lookbehind that is inside another lookaround, has no longest length or too many lengths
+ *   to try.
+ *
+ * The bound does not know which characters a part reads, so some harmless patterns are left to the
+ * server with the others (`[a-z0-9]+(-[a-z0-9]+)*`); their check only moves there.
+ */
+function checkedInput(translated: string): number {
+  const root = shapeOf(translated);
+  let starts = 0;
+  const check = (n: Shape, insideLook: boolean): void => {
+    switch (n.t) {
+      case 'seq':
+        n.items.forEach((x) => check(x, insideLook));
+        break;
+      case 'alt':
+        n.branches.forEach((x) => check(x, insideLook));
+        break;
+      case 'rep':
+        if (n.min > MAX_REPEAT || (n.max !== Infinity && n.max > MAX_REPEAT)) throw new NotPortable();
+        if (n.max > 1 && nullable(n.atom)) throw new NotPortable();
+        check(n.atom, insideLook);
+        break;
+      case 'group':
+        if (n.look === 'behind') {
+          if (insideLook) throw new NotPortable();
+          const [min, max] = width(n.body);
+          if (max === Infinity || max - min + 1 > MAX_LOOKBEHIND_WINDOW) throw new NotPortable();
+          starts += max - min + 1;
+          if (starts > MAX_LOOKBEHIND_TOTAL) throw new NotPortable();
+        }
+        check(n.body, insideLook || n.look !== '');
+        break;
+      default:
+        break;
+    }
+  };
+  check(root, false);
+  if (emptyChoices(root) > MAX_EMPTY_CHOICES) throw new NotPortable();
+  const within = (len: number) => steps(root, len)[0] <= MAX_STEPS;
+  let longest = MAX_PATTERN_INPUT;
+  if (!within(longest)) {
+    // More steps on a longer value, never fewer: the longest value that stays within them.
+    let low = 0;
+    let high = MAX_PATTERN_INPUT;
+    while (high - low > 1) {
+      const mid = (low + high) >> 1;
+      if (within(mid)) low = mid;
+      else high = mid;
+    }
+    longest = within(low) ? low : 0;
+  }
+  if (longest < MIN_CHECKED_INPUT) throw new NotPortable();
+  return longest;
+}
+
+const BROWSER_PATTERNS = new Map<string, { re: RegExp; longest: number } | null>();
+
+function browserCheck(pattern: string): { re: RegExp; longest: number } | null {
+  if (BROWSER_PATTERNS.has(pattern)) return BROWSER_PATTERNS.get(pattern)!;
+  let check: { re: RegExp; longest: number } | null;
+  try {
+    const translated = translate(pattern);
+    check = { re: new RegExp(`^(?:${translated})$`, 'u'), longest: checkedInput(translated) };
+  } catch {
+    check = null;
+  }
+  if (BROWSER_PATTERNS.size >= 256) BROWSER_PATTERNS.clear();
+  BROWSER_PATTERNS.set(pattern, check);
+  return check;
+}
 
 /**
  * The browser's version of a field pattern (anchored, as the server anchors it), or null when the
  * browser cannot check it the way the server does; such a pattern is checked only on save.
  */
 export function browserPattern(pattern: string): RegExp | null {
-  if (BROWSER_PATTERNS.has(pattern)) return BROWSER_PATTERNS.get(pattern)!;
-  let re: RegExp | null;
-  try {
-    re = new RegExp(`^(?:${translate(pattern)})$`, 'u');
-  } catch {
-    re = null;
-  }
-  if (BROWSER_PATTERNS.size >= 256) BROWSER_PATTERNS.clear();
-  BROWSER_PATTERNS.set(pattern, re);
-  return re;
+  return browserCheck(pattern)?.re ?? null;
+}
+
+/**
+ * The longest value the browser checks against the pattern (0 when it does not check it at all):
+ * {@link MAX_PATTERN_INPUT} for most patterns, less for one with several open counts, which could
+ * take long on a longer value. A longer value is checked when the entry is saved.
+ */
+export function browserPatternLimit(pattern: string): number {
+  return browserCheck(pattern)?.longest ?? 0;
 }
 
 /**
@@ -368,7 +692,15 @@ function isAuthority(a: string): boolean {
   }
 }
 
-const daysIn = (y: number, mo: number) => new Date(Date.UTC(y, mo, 0)).getUTCDate();
+/**
+ * The days of month `mo` of the year `y`. Not by Date.UTC, which reads the years 0 to 99 as 1900 to
+ * 1999: 29 February of the year 0000, which the server takes, was refused here (P2-FEC-15).
+ */
+const daysIn = (y: number, mo: number) => {
+  const d = new Date(0);
+  d.setUTCFullYear(y, mo, 0);
+  return d.getUTCDate();
+};
 const validDate = (y: number, mo: number, d: number) => mo >= 1 && mo <= 12 && d >= 1 && d <= daysIn(y, mo);
 
 /** Whether the server reads `v` as a date (Dates.parse): yyyy-mm-dd, yyyymmdd[hh[mm[ss]]], or a generalized time. */
@@ -380,6 +712,8 @@ export function isDateValue(v: string): boolean {
   m = /^(\d{4})(\d{2})(\d{2})(\d{2})(?:(\d{2})(\d{2})?)?(?:\.\d+)?(?:Z|[+-](\d{2})(\d{2})?)$/.exec(s);
   if (!m) return false;
   const [, y, mo, d, h, mi = '0', sec = '0', oh = '0', om = '0'] = m;
+  // An offset of nothing is written "Z", "+0000" or "-0000": the server refuses "+00" and "-00" (P2-FEC-15).
+  if (m[7] === '00' && m[8] === undefined) return false;
   return +y >= 1 && validDate(+y, +mo, +d) && +h <= 23 && +mi <= 59 && +sec <= 59 && +oh <= 23 && +om <= 59;
 }
 
@@ -387,10 +721,16 @@ export function normalizeValues(raw: unknown): string[] {
   if (raw === undefined || raw === null) return [];
   const list = Array.isArray(raw) ? raw : [raw];
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const v of list) {
     if (v === undefined || v === null) continue;
     const s = String(v).trim();
-    if (s !== '' && !out.includes(s)) out.push(s);
+    // A set, not out.includes: that searched the list for every value, which took seconds for a
+    // group's few thousand members and ran on every keystroke of its form (P2-FEC-02).
+    if (s !== '' && !seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
   }
   return out;
 }
@@ -450,8 +790,9 @@ export function validateFieldValues(
         break;
     }
     if (field.pattern) {
-      const re = browserPattern(field.pattern);
-      if (re && !re.test(v)) return `"${v}" does not match the required format for ${field.label}`;
+      const check = browserCheck(field.pattern);
+      // A longer value is left to the server (which refuses one over MAX_PATTERN_INPUT, and says so).
+      if (check && v.length <= check.longest && !check.re.test(v)) return `"${v}" does not match the required format for ${field.label}`;
     }
   }
   return undefined;

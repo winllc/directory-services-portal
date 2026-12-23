@@ -24,10 +24,21 @@
 #
 # The LDIF in deploy/openldap/ldif is only loaded into an empty directory. After changing it
 # (or to start over), run `docker compose down -v` first.
+# Container logs. The API writes its log and (by default) every audit event to its output and
+# the web tier one line per request; the file log driver keeps all of it unless it is given a
+# size. Each service below keeps one log file of at most LOG_MAX_SIZE (default 100m); older lines
+# are gone from "docker compose logs". Only the size is set: it is the one option Docker's
+# json-file driver and Podman's (where json-file is its k8s-file driver) both document.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "${LOG_MAX_SIZE:-100m}"
+
 services:
   openldap:
     # Built locally from deploy/openldap (Ubuntu's slapd), so it runs natively on amd64 and arm64.
     build: ./deploy/openldap
+    logging: *logging
     environment:
       LDAP_SUFFIX: dc=example,dc=com
       # Password of the LDAP administrator (cn=admin,dc=example,dc=com) that the API binds as.
@@ -76,6 +87,11 @@ services:
     tmpfs:
       - /tmp
     mem_limit: ${API_MEMORY_LIMIT:-1536m}
+    logging: *logging
+    # Time to stop before the engine kills the container (its default is 10 s): the API lets
+    # requests in progress finish for up to 30 s, then writes the system.stopped audit event and
+    # closes its connections.
+    stop_grace_period: 45s
     depends_on:
       openldap:
         condition: service_healthy
@@ -146,6 +162,9 @@ services:
       - /opt/app-root/etc/dsp.d
       - /var/log/nginx
     mem_limit: ${WEB_MEMORY_LIMIT:-256m}
+    logging: *logging
+    # nginx finishes the requests in progress when it is told to stop.
+    stop_grace_period: 40s
     depends_on:
       - api
     environment:

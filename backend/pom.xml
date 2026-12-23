@@ -7,7 +7,7 @@
   <parent>
     <groupId>org.springframework.boot</groupId>
     <artifactId>spring-boot-starter-parent</artifactId>
-    <version>4.1.1</version>
+    <version>4.1.4</version>
     <relativePath/>
   </parent>
 
@@ -27,20 +27,23 @@
   <properties>
     <java.version>21</java.version>
     <unboundid.version>7.0.5</unboundid.version>
-    <!-- Security fixes ahead of Spring Boot 4.1.1's managed versions (Trivy: CVE-2026-65182,
-         CVE-2026-65905, CVE-2026-68525 in Tomcat 11.0.24; CVE-2026-89407, CVE-2026-89425,
-         CVE-2026-68497, CVE-2026-91776, CVE-2026-91777 in Jackson 3.1.5 and 2.21.5). Remove once the Boot
-         parent manages these versions or newer. -->
-    <tomcat.version>11.0.27</tomcat.version>
-    <jackson-bom.version>3.1.7</jackson-bom.version>
-    <!-- Jackson 2, which OpenSAML pulls in for SAML sign-in: the same CVEs as above, fixed in 2.21.7.
-         Remove once the Boot parent manages it or newer. -->
-    <jackson-2-bom.version>2.21.8</jackson-2-bom.version>
+    <!-- Tomcat and Jackson (3, and 2 for OpenSAML) are the Boot parent's versions again: 4.1.4
+         manages Tomcat 11.0.30 and Jackson 3.1.9 and 2.21.9, at or past the versions that were
+         pinned here for security fixes. Pin one here only while the parent is behind a fix. -->
     <shedlock.version>7.10.1</shedlock.version>
     <springdoc.version>3.1.1</springdoc.version>
     <!-- Guava, which OpenSAML pulls in for SAML sign-in at 33.0.0-jre: Trivy CVE-2026-102554 (HIGH), fixed in
          33.7.2. Remove once OpenSAML depends on it or newer. -->
     <guava.version>33.7.2-jre</guava.version>
+    <!-- Test classes run in one fixed order on every machine, so that a failure that depends on
+         the order shows everywhere and reproduces (the default is the file system's order).
+         Another order: -Dsurefire.runOrder=random prints its seed; the weekly "Test order"
+         workflow runs that (P2-TEST-03). -->
+    <surefire.runOrder>alphabetical</surefire.runOrder>
+    <!-- What a build that is not a release calls itself (P2-INF-06). -->
+    <release.version>0.0.0-dev</release.version>
+    <!-- An ISO-8601 instant in UTC, as the build-info goal reads it. -->
+    <maven.build.timestamp.format>yyyy-MM-dd'T'HH:mm:ss'Z'</maven.build.timestamp.format>
   </properties>
 
   <dependencyManagement>
@@ -179,8 +182,22 @@
   </dependencies>
 
   <!-- OpenSAML, which Spring Security's SAML 2.0 support is built on, is published only to the
-       Shibboleth project's repository (as Spring Security's own documentation sets up). -->
+       Shibboleth project's repository (as Spring Security's own documentation sets up).
+       Maven Central is declared first on purpose: Maven asks repositories in this order, so the
+       Shibboleth host is asked only for what Central does not have, and cannot answer for any
+       other library. Where Maven can apply it (3.9.2 and later, which the wrapper is), that host
+       is further limited to its own groups by .mvn/repository-filters (see .mvn/maven.config). -->
   <repositories>
+    <repository>
+      <id>central</id>
+      <url>https://repo.maven.apache.org/maven2</url>
+      <releases>
+        <enabled>true</enabled>
+      </releases>
+      <snapshots>
+        <enabled>false</enabled>
+      </snapshots>
+    </repository>
     <repository>
       <id>shibboleth-releases</id>
       <url>https://build.shibboleth.net/maven/releases/</url>
@@ -206,6 +223,21 @@
             <goals>
               <goal>build-info</goal>
             </goals>
+            <configuration>
+              <!-- When the build ran, said outright: the goal's default is
+                   project.build.outputTimestamp, which newer Maven versions (the wrapper's 3.10
+                   among them) set to 1980-02-01 for reproducible archives. A jar built that way
+                   had a release date of 1980, and every perpetual license's maintenance covered
+                   it. -->
+              <time>${maven.build.timestamp}</time>
+              <!-- The version the running API reports (/api/info) and writes into every audit
+                   event: the release's, given by the build (-Drelease.version=1.2.3; the image
+                   and package builds pass the tag's version). The goal has no parameter for it;
+                   an additional property of the same name replaces the project's version. -->
+              <additionalProperties>
+                <version>${release.version}</version>
+              </additionalProperties>
+            </configuration>
           </execution>
         </executions>
       </plugin>

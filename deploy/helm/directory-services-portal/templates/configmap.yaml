@@ -11,8 +11,10 @@ data:
   # Fixed by the container layout.
   DATA_DIR: /data
   PORT: "3001"
-  # Only the web tier reaches the API, and it overwrites X-Forwarded-*.
+  # The web tier overwrites X-Forwarded-*; the API believes them only from a request that carries
+  # the proxy secret (X509_PROXY_SECRET_FILE below) or comes from api.trustedProxies.
   SERVER_FORWARD_HEADERS_STRATEGY: framework
+  API_TRUSTED_PROXIES: {{ join ";" $v.api.trustedProxies | quote }}
   {{- with $v.web.trustedProxies }}
   # The web tier sees past these proxies (web.trustedProxies); without it the API warns while
   # single sign-on is on.
@@ -91,6 +93,7 @@ data:
   WEBHOOK_ALLOWED_HOSTS: {{ include "dsp.joinSemi" $v.integrations.webhooks.allowedHosts | quote }}
   WEBHOOK_MAX_ATTEMPTS: {{ include "dsp.str" $v.integrations.webhooks.maxAttempts | quote }}
   WEBHOOK_RUN_BUDGET: {{ $v.integrations.webhooks.runBudget | quote }}
+  WEBHOOK_MAX_AGE: {{ $v.integrations.webhooks.maxAge | default "72h" | quote }}
   GOVERNANCE_URL: {{ $v.integrations.governance.url | quote }}
   GOVERNANCE_ALLOW_HTTP: {{ $v.integrations.governance.allowHttp | default false | toString | quote }}
   GOVERNANCE_PORTAL_URL: {{ $v.integrations.governance.portalUrl | quote }}
@@ -188,7 +191,7 @@ data:
   X509_SOURCE: header
   X509_HEADER: {{ include "dsp.x509Header" . | quote }}
   X509_TRUSTED_PROXIES: {{ $v.x509.trustedProxies | quote }}
-  X509_PROXY_SECRET_FILE: {{ ternary "/etc/dsp/x509-proxy/proxy-secret" "" (and $v.x509.enabled true) | quote }}
+  X509_PROXY_SECRET_FILE: {{ ternary "/etc/dsp/x509-proxy/proxy-secret" "" (eq (include "dsp.proxySecretEnabled" .) "true") | quote }}
   X509_TRUSTED_CA_FILE: {{ ternary "/etc/dsp/x509/ca.pem" "" (eq (include "dsp.x509CaConfigured" .) "true") | quote }}
   X509_CHECK_REVOCATION: {{ $v.x509.checkRevocation | quote }}
   {{- $rev := $v.x509.revocation }}

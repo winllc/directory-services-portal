@@ -267,6 +267,30 @@ class SortedPageTest {
     }
   }
 
+  /**
+   * P2-ENT-13: a refusal with a code that leaves the connection unusable (operationsError,
+   * protocolError, other) was tried once more and then failed the list, on every page view.
+   */
+  @Test
+  void aRefusalThatSaysNothingOfWhyLeavesTheSortToThePortal() {
+    for (ResultCode rc : List.of(ResultCode.OTHER, ResultCode.OPERATIONS_ERROR, ResultCode.PROTOCOL_ERROR)) {
+      try (LdapDirectory d = directory()) {
+        refuseAttribute = "sn";
+        refuseWith = rc;
+        int asked = sortedSearches.get();
+        // Tried on a second connection, then left to the caller.
+        assertThat(d.sortedPage(PEOPLE, SearchScope.ONE, PERSON, "sn", false, 0, 25, List.of("uid"))).as(rc.getName()).isNull();
+        assertThat(sortedSearches.get() - asked).as(rc.getName()).isEqualTo(2);
+        // Remembered: the next page view doesn't ask the directory again.
+        assertThat(d.sortedPage(PEOPLE, SearchScope.ONE, PERSON, "sn", false, 25, 25, List.of("uid"))).as(rc.getName()).isNull();
+        assertThat(sortedSearches.get() - asked).as(rc.getName()).isEqualTo(2);
+      } finally {
+        refuseAttribute = null;
+        refuseWith = null;
+      }
+    }
+  }
+
   @Test
   void aWindowPastTheEndIsAnEmptyPageEvenWhenTheDirectoryAnswersWithAnError() {
     pastEndAsError = true;

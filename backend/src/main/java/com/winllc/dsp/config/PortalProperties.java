@@ -35,6 +35,26 @@ public class PortalProperties {
   /** Memory mode: how many embedded demo directories to run (1, or 2 for a second one, "lab"). */
   private int demoDirectories = 1;
 
+  /**
+   * Proxies of the installation's own in front of the API, other than the portal's web tier, whose
+   * {@code Forwarded} / {@code X-Forwarded-*} headers are honoured: addresses or CIDR ranges,
+   * separated by ";" (API_TRUSTED_PROXIES). The web tier needs no entry: it sends the proxy secret.
+   */
+  private String trustedProxies = "";
+  /**
+   * Self service that finds a user's entry by an attribute is refused while people with a write
+   * grant on another definition can change that attribute on other people's entries (they could
+   * make someone else's entry count as their own). true accepts that for this installation: its
+   * writers are trusted not to (SELF_MATCH_TRUST_WRITERS).
+   */
+  private boolean selfMatchTrustWriters;
+  /**
+   * Group DNs (";" between them) group access treats as administrators' groups besides
+   * ADMIN_GROUPS and single sign-on administrator groups given as DNs: the directory groups behind
+   * a single sign-on administrator group named by claim value, for example (PROTECTED_GROUPS).
+   */
+  private String protectedGroups = "";
+
   private final Ldap ldap = new Ldap();
   private final X509 x509 = new X509();
   private final Audit audit = new Audit();
@@ -157,8 +177,16 @@ public class PortalProperties {
     private int cacheSeconds = 60;
     /** Most individual findings an analysis run keeps (counts always cover every entry); they are browsed a page at a time. */
     private int maxIssues = 50_000;
+    /** The time one check of an analysis may spend matching its pattern over a whole run; past it the check is skipped on the entries that follow. */
+    private int analysisPatternSeconds = 10;
     /** How long a request waits for metrics before they carry on in the background. */
     private int waitMillis = 2_000;
+    /**
+     * What the charts of one request may keep in memory together while a directory is read, in
+     * megabytes (an estimate, counted per distinct value and combination kept). 0 derives it from
+     * the heap: a quarter of it, shared by the chart jobs that can run at once.
+     */
+    private int jobMemoryMb = 0;
 
     public int getMaxEntries() { return maxEntries; }
     public void setMaxEntries(int maxEntries) { this.maxEntries = maxEntries; }
@@ -166,8 +194,12 @@ public class PortalProperties {
     public void setCacheSeconds(int cacheSeconds) { this.cacheSeconds = cacheSeconds; }
     public int getMaxIssues() { return maxIssues; }
     public void setMaxIssues(int maxIssues) { this.maxIssues = maxIssues; }
+    public int getAnalysisPatternSeconds() { return analysisPatternSeconds; }
+    public void setAnalysisPatternSeconds(int analysisPatternSeconds) { this.analysisPatternSeconds = analysisPatternSeconds; }
     public int getWaitMillis() { return waitMillis; }
     public void setWaitMillis(int waitMillis) { this.waitMillis = waitMillis; }
+    public int getJobMemoryMb() { return jobMemoryMb; }
+    public void setJobMemoryMb(int jobMemoryMb) { this.jobMemoryMb = jobMemoryMb; }
   }
 
   /** Background computations (analyses, expensive metrics). */
@@ -181,6 +213,8 @@ public class PortalProperties {
     private int maxJobs = 500;
     /** A metrics computation that runs longer than this is stopped (it fails). */
     private int metricsTimeoutMinutes = 10;
+    /** An analysis that has run this long stops at its next checkpoint (imports are never stopped half-way). */
+    private int analysisTimeoutMinutes = 60;
 
     public int getMetricsThreads() { return metricsThreads; }
     public void setMetricsThreads(int metricsThreads) { this.metricsThreads = metricsThreads; }
@@ -194,6 +228,8 @@ public class PortalProperties {
     public void setMaxJobs(int maxJobs) { this.maxJobs = maxJobs; }
     public int getMetricsTimeoutMinutes() { return metricsTimeoutMinutes; }
     public void setMetricsTimeoutMinutes(int metricsTimeoutMinutes) { this.metricsTimeoutMinutes = metricsTimeoutMinutes; }
+    public int getAnalysisTimeoutMinutes() { return analysisTimeoutMinutes; }
+    public void setAnalysisTimeoutMinutes(int analysisTimeoutMinutes) { this.analysisTimeoutMinutes = analysisTimeoutMinutes; }
   }
 
   /**
@@ -311,7 +347,11 @@ public class PortalProperties {
       if (proxySecretFile != null && !proxySecretFile.isBlank()) {
         try {
           String s = Files.readString(Path.of(proxySecretFile.trim())).trim();
-          return s.isEmpty() ? null : s;
+          // A file that is named but empty (an empty key of a Secret, a file read while it is being
+          // rewritten) is a secret that cannot be read, not "no secret configured": the second
+          // means every sender's forwarded headers are honoured.
+          if (s.isEmpty()) throw new IOException("the file is empty");
+          return s;
         } catch (IOException e) {
           throw new UncheckedIOException("Cannot read X509_PROXY_SECRET_FILE " + proxySecretFile + ": " + e.getMessage(), e);
         }
@@ -423,6 +463,24 @@ public class PortalProperties {
   public boolean isDemoMode() { return demoMode; }
   public void setDemoMode(boolean demoMode) { this.demoMode = demoMode; }
   public void setDirectoryMode(String directoryMode) { this.directoryMode = directoryMode; }
+  public String getTrustedProxies() { return trustedProxies; }
+  public void setTrustedProxies(String trustedProxies) { this.trustedProxies = trustedProxies; }
+
+  public String getProtectedGroups() { return protectedGroups; }
+  public void setProtectedGroups(String protectedGroups) { this.protectedGroups = protectedGroups == null ? "" : protectedGroups; }
+  /** {@link #protectedGroups} as a list (";" between entries: DNs hold commas). */
+  public List<String> protectedGroupList() {
+    return java.util.Arrays.stream(protectedGroups.split(";")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+  }
+  public boolean isSelfMatchTrustWriters() { return selfMatchTrustWriters; }
+  public void setSelfMatchTrustWriters(boolean selfMatchTrustWriters) { this.selfMatchTrustWriters = selfMatchTrustWriters; }
+
+  /** {@link #trustedProxies} as a list (";", "," or white space between entries). */
+  public List<String> trustedProxyList() {
+    return trustedProxies == null ? List.of()
+        : Arrays.stream(trustedProxies.split("[;,\\s]+")).map(String::trim).filter(v -> !v.isEmpty()).toList();
+  }
+
   public Ldap getLdap() { return ldap; }
   public List<DirectoryProperties> getDirectories() { return directories; }
   public void setDirectories(List<DirectoryProperties> directories) { this.directories = directories; }

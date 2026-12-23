@@ -121,6 +121,56 @@ class ConcurrentEditsTest extends ApiTestSupport {
     assertThat(read(ALICE).values("mobile")).doesNotContain("+1 555 0199");
   }
 
+  /**
+   * P2-TEST-13: the test above puts the two saves one after the other, and the tests below slip
+   * the second change in at the one point they chose. Here two saves made from the same read are
+   * sent at the same moment from two threads, twenty times over: each time one is saved and the
+   * other refused, and the entry holds what the saved one sent. Two that both answered 200 would
+   * be a change lost without a word.
+   */
+  @Test
+  void twoSavesFromTheSameReadSentAtTheSameMomentAreSavedOnceAndRefusedOnce() throws Exception {
+    Client erin = login("erin"); // hr: write on Staff
+    Client admin = login("admin");
+    String url = "/api/directories/staff/entry" + q(ALICE);
+    List<String> titleBefore = read(ALICE).values("title");
+    java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(2);
+    Map<Integer, Integer> refusals = new java.util.TreeMap<>();
+    try {
+      for (int round = 0; round < 20; round++) {
+        String version = body(admin.get(url)).get("version").asString();
+        String ifMatch = "\"" + version + "\"";
+        String erins = "Erin's title " + round;
+        String admins = "The administrator's title " + round;
+        java.util.concurrent.CyclicBarrier together = new java.util.concurrent.CyclicBarrier(2);
+        java.util.concurrent.Future<MvcResult> first = pool.submit(() -> {
+          together.await(10, java.util.concurrent.TimeUnit.SECONDS);
+          return put(erin, url, Map.of("values", Map.of("title", erins)), ifMatch);
+        });
+        java.util.concurrent.Future<MvcResult> second = pool.submit(() -> {
+          together.await(10, java.util.concurrent.TimeUnit.SECONDS);
+          return put(admin, url, Map.of("values", Map.of("title", admins)), ifMatch);
+        });
+        MvcResult erinsAnswer = first.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        MvcResult adminsAnswer = second.get(30, java.util.concurrent.TimeUnit.SECONDS);
+        assertThat(List.of(status(erinsAnswer), status(adminsAnswer))).as("round %d: %s / %s", round, error(erinsAnswer), error(adminsAnswer))
+            .containsOnlyOnce(200);
+        // The other is refused in one of the two ways there are: its version was already old when
+        // it was looked at (412), or the entry changed between that look and the write (409).
+        MvcResult refused = status(erinsAnswer) == 200 ? adminsAnswer : erinsAnswer;
+        assertThat(status(refused)).as("round %d: %s", round, error(refused)).isIn(409, 412);
+        assertThat(body(refused).get("code").asString()).isEqualTo(status(refused) == 412 ? "entry_changed" : "CHANGED");
+        refusals.merge(status(refused), 1, Integer::sum);
+        assertThat(read(ALICE).values("title")).as("round %d", round).containsExactly(status(erinsAnswer) == 200 ? erins : admins);
+      }
+      System.out.println("ConcurrentEditsTest: 20 pairs of saves sent at once, refusals by status: " + refusals);
+    } finally {
+      pool.shutdownNow();
+      directory.modify(ALICE, List.of(titleBefore.isEmpty() ? new Modification(ModificationType.REPLACE, "title")
+          : new Modification(ModificationType.REPLACE, "title", titleBefore.toArray(String[]::new))));
+    }
+  }
+
   /** An attribute's values in an entry as the API returned it (attribute names in any case). */
   private static List<String> values(JsonNode entry, String attribute) {
     for (var e : entry.get("attributes").properties()) {

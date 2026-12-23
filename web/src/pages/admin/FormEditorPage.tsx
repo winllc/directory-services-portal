@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   AlignLeft,
   ArrowDown,
@@ -21,6 +21,7 @@ import { EntryForm } from '../../components/EntryForm';
 import { TagSelect } from '../../components/TagSelect';
 import { DirectorySearchConfig } from '../../components/DirectorySearchConfig';
 import { Alert, Badge, Button, Card, ErrorAlert, FormRow, PageHeader, Spinner, Toggle, cx, useToast } from '../../components/ui';
+import { UnsavedGuard, useUnsaved } from '../../components/UnsavedGuard';
 
 let seq = 0;
 const newId = () => `f-${Date.now().toString(36)}-${(seq++).toString(36)}`;
@@ -376,6 +377,19 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
   });
   const [expanded, setExpanded] = useState<string | null>(null);
   const [showPreview, setShowPreview] = useState(false);
+  // What the server warned about on the last save (P2-FEP-06). It checks what this page cannot:
+  // the directory definitions that use the form, e.g. that a field made self-editable is the one
+  // a definition finds a user's own entry by, which turns self service off there. A new form's
+  // warnings come with the navigation to its own page, for the form as that save left it: the
+  // history entry keeps them through a reload and Back, when the form may have been saved again
+  // since (here or by someone else) and they would be about a form that no longer is.
+  const location = useLocation();
+  const [savedWarnings, setSavedWarnings] = useState<string[]>(() => {
+    const carried = location.state as { savedWarnings?: unknown; savedAt?: unknown } | null;
+    const w = carried?.savedWarnings;
+    if (!Array.isArray(w) || !existing || carried?.savedAt !== existing.updatedAt) return [];
+    return w.filter((x): x is string => typeof x === 'string');
+  });
 
   const set = <K extends keyof FormInput>(k: K, v: FormInput[K]) => setForm((s) => ({ ...s, [k]: v }));
   const lint = useMemo(() => lintForm(form, index), [form, index]);
@@ -410,20 +424,30 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
       return { ...s, fields };
     });
 
+  const unsaved = useUnsaved(form);
   const save = () => {
+    const sent = form;
     const payload: FormInput = { ...form, description: form.description || undefined };
     const onSuccess = (r: { form: FormDefinition; warnings: string[] }) => {
-      toast.success(`Form “${r.form.name}” saved`);
-      if (!existing) navigate(`/admin/forms/${r.form.id}`, { replace: true });
+      unsaved.saved(sent);
+      const warnings = r.warnings ?? [];
+      // Those this page doesn't show already (its own check finds the schema ones).
+      const fromServer = warnings.filter((w) => !lint.warnings.includes(w));
+      if (fromServer.length) toast.info(`Form “${r.form.name}” saved, with ${fromServer.length === 1 ? 'a warning' : `${fromServer.length} warnings`}: see the top of the page`);
+      else toast.success(`Form “${r.form.name}” saved`);
+      setSavedWarnings(warnings);
+      if (!existing) navigate(`/admin/forms/${r.form.id}`, { replace: true, state: { savedWarnings: warnings, savedAt: r.form.updatedAt } });
     };
     if (existing) update.mutate({ id: existing.id, form: payload }, { onSuccess });
     else create.mutate(payload, { onSuccess });
   };
   const saving = create.isPending || update.isPending;
+  const serverWarnings = savedWarnings.filter((w) => !lint.warnings.includes(w));
   const previewForm: FormDefinition = { ...form, id: 'preview', createdAt: '', updatedAt: '' };
 
   return (
     <div className="page page-wide">
+      <UnsavedGuard dirty={unsaved.dirty} />
       <Link to="/admin/forms" className="back-link">
         <ArrowLeft size={16} /> Forms
       </Link>
@@ -447,6 +471,11 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
       {lint.errors.length > 0 && (
         <Alert tone="danger" title="Fix before saving">
           <ul className="alert-list">{lint.errors.map((e) => <li key={e}>{e}</li>)}</ul>
+        </Alert>
+      )}
+      {serverWarnings.length > 0 && (
+        <Alert tone="warning" title="Warnings from the last save">
+          <ul className="alert-list">{serverWarnings.map((e) => <li key={e}>{e}</li>)}</ul>
         </Alert>
       )}
       {lint.warnings.length > 0 && (
@@ -539,7 +568,7 @@ function FormEditor({ existing, index }: { existing?: FormDefinition; index?: Sc
           <aside className="editor-preview">
             <Card title="Preview" subtitle="How the form renders when creating an entry. Directory-backed drop downs load when used in a directory.">
               {form.fields.length ? (
-                <EntryForm key={form.fields.map((f) => `${f.id}:${f.attribute}:${f.widget}:${f.multiValued}`).join('|')} definitionId="" form={previewForm} mode="create" submitLabel="Validate" onSubmit={() => toast.success('All values are valid')} />
+                <EntryForm key={form.fields.map((f) => `${f.id}:${f.attribute}:${f.widget}:${f.multiValued}`).join('|')} definitionId="" form={previewForm} mode="create" preview submitLabel="Validate" onSubmit={() => toast.success('All values are valid')} />
               ) : (
                 <p className="muted">Add fields to see a preview.</p>
               )}

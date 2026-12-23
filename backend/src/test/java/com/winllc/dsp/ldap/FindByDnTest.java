@@ -131,6 +131,29 @@ class FindByDnTest {
     }
   }
 
+  /**
+   * P2-ENT-14: the directory matches an RDN that names its attribute by OID with the entry; the
+   * text comparison of the batched look-up did not, and reported as missing an entry a single
+   * read finds.
+   */
+  @Test
+  void aDnThatNamesItsAttributeByOidIsFoundAsASingleReadFindsIt() {
+    List<String> dns = List.of("2.5.4.3=Bob," + STAFF, "cn=Robert," + STAFF, "cn=nobody," + STAFF);
+    try (LdapDirectory d = directory()) {
+      Map<String, DirectoryEntry> expected = oneByOne(d, dns, null);
+      assertThat(expected).hasSize(2);
+      searches.set(0);
+      Map<String, DirectoryEntry> found = d.findByDn(dns, null, List.of("cn"));
+      assertThat(found.keySet()).isEqualTo(expected.keySet());
+      // One search under the parent, then the two DNs no entry was matched to, each on its own.
+      assertThat(searches.get()).isEqualTo(3);
+      // With every entry found matched to a DN asked for, the missing ones cost nothing more.
+      searches.set(0);
+      assertThat(d.findByDn(List.of("uid=u1," + PEOPLE, "uid=u5000," + PEOPLE, "uid=u5001," + PEOPLE), null, List.of("cn"))).hasSize(1);
+      assertThat(searches.get()).isEqualTo(1);
+    }
+  }
+
   @Test
   void theFilterAppliesAsItDoesToOneRead() {
     List<String> dns = wanted();

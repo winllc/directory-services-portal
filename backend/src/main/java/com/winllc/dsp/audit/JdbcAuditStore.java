@@ -368,8 +368,8 @@ public class JdbcAuditStore extends AuditStore {
   }
 
   @Override
-  public void scanNewestFirst(Predicate<YearMonth> monthFilter, Visitor visitor) {
-    long before = Long.MAX_VALUE;
+  public void scanNewestFirst(Predicate<YearMonth> monthFilter, long beforeSeq, Visitor visitor) {
+    long before = beforeSeq;
     // Rows come newest seq first and their months only go back as seq falls (apart from a few
     // events written around a month boundary by replicas whose clocks differ). So once a whole
     // page of rows in a row has failed the month filter, everything older fails it too: stop
@@ -392,11 +392,14 @@ public class JdbcAuditStore extends AuditStore {
     }
   }
 
+  /** Rows per query when the chain is walked oldest first (smaller in tests). */
+  int walkPage = PAGE;
+
   @Override
   public void scanOldestFirst(Visitor visitor) {
     long after = Long.MIN_VALUE;
     while (true) {
-      List<Stored> rows = jdbc.query("SELECT seq, line FROM dsp_audit_event WHERE seq > ? ORDER BY seq LIMIT ?", ROW, after, PAGE);
+      List<Stored> rows = jdbc.query("SELECT seq, line FROM dsp_audit_event WHERE seq > ? ORDER BY seq LIMIT ?", ROW, after, walkPage);
       if (rows.isEmpty()) return;
       for (Stored row : rows) {
         after = row.seq();

@@ -2,6 +2,7 @@ package com.winllc.dsp.store;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.winllc.dsp.TestDirs;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.cluster.DatabaseProperties;
 import com.winllc.dsp.config.PortalProperties;
@@ -43,7 +44,7 @@ class ConfigMigrationTest {
   @Test
   void definitionsAndGrantsOfAnEarlierVersionBelongToTheDefaultDirectory() throws Exception {
     JsonMapper mapper = JsonMapper.builder().build();
-    Path dir = Files.createTempDirectory("dsp-migrate");
+    Path dir = TestDirs.dir("dsp-migrate");
     Path file = dir.resolve("portal-config.json");
     Files.writeString(file, V1);
 

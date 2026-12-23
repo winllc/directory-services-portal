@@ -29,4 +29,18 @@ class AddressBlocksTest {
     assertThat(AddressBlocks.of("not:an:address")).isEqualTo("not:an:address");
     assertThat(AddressBlocks.of("x".repeat(200))).hasSize(64);
   }
+
+  @Test
+  void anIpv6BlockWidensToItsSiteAndItsProvider() {
+    assertThat(AddressBlocks.widening("2001:db8:1:2:aaaa:bbbb:cccc:dddd"))
+        .containsExactly("2001:db8:1:2:0:0:0:0/64", "2001:db8:1:0:0:0:0:0/48", "2001:db8:0:0:0:0:0:0/32");
+    assertThat(AddressBlocks.widening("[2001:db8:ffff:ffff::1]"))
+        .containsExactly("2001:db8:ffff:ffff:0:0:0:0/64", "2001:db8:ffff:0:0:0:0:0/48", "2001:db8:0:0:0:0:0:0/32");
+    // Everything else is its block alone, and still nothing is looked up.
+    assertThat(AddressBlocks.widening("10.1.2.3")).containsExactly("10.1.2.0/24");
+    assertThat(AddressBlocks.widening("::ffff:10.1.2.3")).containsExactly("10.1.2.0/24");
+    assertThat(AddressBlocks.widening(null)).containsExactly("unknown");
+    assertThat(AddressBlocks.widening("proxy.example.invalid/64")).containsExactly("proxy.example.invalid/64");
+    assertThat(AddressBlocks.widening("not:an:address/64")).containsExactly("not:an:address/64");
+  }
 }

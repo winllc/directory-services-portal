@@ -25,6 +25,7 @@ public class SharedDocuments {
   private final JdbcTemplate jdbc;
   private final TransactionTemplate tx;
   private final Duration refresh;
+  private volatile Duration outageLimit = Duration.ofMinutes(5);
 
   /** Documents whose readers check for another replica's change on every read. */
   public SharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx) {
@@ -43,6 +44,19 @@ public class SharedDocuments {
     return refresh;
   }
 
+  /**
+   * How long a copy that could not be checked against the database is still trusted for accepting
+   * a token ({@code DSP_TOKEN_OUTAGE_LIMIT}, P2-CLU-03); zero: without limit.
+   */
+  public Duration outageLimit() {
+    return outageLimit;
+  }
+
+  public SharedDocuments outageLimit(Duration limit) {
+    this.outageLimit = limit == null || limit.isNegative() ? Duration.ZERO : limit;
+    return this;
+  }
+
   public Doc get(String name) {
     List<Doc> rows = jdbc.query("SELECT content, version FROM dsp_document WHERE name = ?",
         (rs, i) -> new Doc(rs.getString(1), rs.getLong(2)), name);
@@ -50,6 +64,12 @@ public class SharedDocuments {
   }
 
   /** The current version, 0 when the document doesn't exist (a cheap check before re-reading). */
+  /** The names of the documents starting with {@code prefix} (which holds no LIKE wildcard) not written for {@code olderThan}. */
+  public List<String> names(String prefix, Duration olderThan) {
+    return jdbc.queryForList("SELECT name FROM dsp_document WHERE name LIKE ? AND updated_at < now() - ? * interval '1 millisecond'",
+        String.class, prefix + "%", olderThan.toMillis());
+  }
+
   public long version(String name) {
     List<Long> rows = jdbc.query("SELECT version FROM dsp_document WHERE name = ?", (rs, i) -> rs.getLong(1), name);
     return rows.isEmpty() ? 0 : rows.get(0);
@@ -60,8 +80,13 @@ public class SharedDocuments {
    * nothing changes). Returns the document as it now is.
    */
   public Doc createIfAbsent(String name, String content) {
-    jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", name, content);
-    return get(name);
+    return tx.execute(status -> {
+      // Under the lock update() creates a document under: without it this insert could land
+      // between an update's read and its insert, which then failed on the duplicate (P2-CLU-09).
+      Cluster.advisoryXactLock(jdbc, "dsp_document:" + name);
+      jdbc.update("INSERT INTO dsp_document (name, version, content) VALUES (?, 1, ?) ON CONFLICT (name) DO NOTHING", name, content);
+      return get(name);
+    });
   }
 
   /**

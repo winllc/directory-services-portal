@@ -1,9 +1,11 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowDown, ArrowLeft, ArrowUp, Copy, LayoutDashboard, Pencil, Plus, Trash2 } from 'lucide-react';
-import type { MetricWidget } from '@dsp/shared';
+import type { Dashboard, MetricWidget } from '@dsp/shared';
+import { isNotFound } from '../../api/client';
 import { useDashboard, useDashboardMutations, useEvaluate, useMetricSources } from '../../api/hooks';
 import { Button, Card, ConfirmDialog, EmptyState, ErrorAlert, FormRow, Modal, PageHeader, Spinner, Toggle, useDebounced, useToast } from '../../components/ui';
+import { UnsavedGuard, useUnsaved } from '../../components/UnsavedGuard';
 import { MetricCard } from '../../components/metrics/MetricCard';
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { MetricGrid } from '../../components/metrics/MetricGrid';
@@ -48,39 +50,46 @@ function WidgetDialog({ initial, adding, onSave, onClose }: { initial: MetricWid
   );
 }
 
+/**
+ * Loads the dashboard the address names and shows its editor. There is one editor per dashboard
+ * (P2-FEP-01): the page stays mounted when only the id in the address changes (the notification of
+ * a finished preview leads from one dashboard's editor to another's), and the editor used to keep
+ * the first dashboard's name, sharing and charts under the second one's title, so Save put them
+ * over the second.
+ */
 export function DashboardEditorPage() {
   const { id } = useParams();
   const isNew = id === 'new';
+  const existing = useDashboard(isNew ? undefined : id);
+  if (isNew) return <DashboardEditor key="new" />;
+  if (!existing.data) {
+    if (existing.isLoading) return <Spinner label="Loading…" />;
+    // "Not found" is for a dashboard the server does not have; any other failure says what it was (P2-FEP-09).
+    return existing.error && !isNotFound(existing.error) ? <div className="page page-wide"><ErrorAlert error={existing.error} /></div> : <EmptyState title="Dashboard not found" />;
+  }
+  return <DashboardEditor key={id} id={id} existing={existing.data} />;
+}
+
+function DashboardEditor({ id, existing }: { id?: string; existing?: Dashboard }) {
+  const isNew = !id;
   const navigate = useNavigate();
   const toast = useToast();
-  const existing = useDashboard(isNew ? undefined : id);
   const sources = useMetricSources();
   const { create, update, remove } = useDashboardMutations();
-  const [name, setName] = useState('');
-  const [description, setDescription] = useState('');
-  const [shared, setShared] = useState(true);
-  const [widgets, setWidgets] = useState<MetricWidget[]>([]);
+  const [name, setName] = useState(existing?.name ?? '');
+  const [description, setDescription] = useState(existing?.description ?? '');
+  const [shared, setShared] = useState(existing?.shared ?? true);
+  // Each chart gets its id once: a chart without one got a new id at every change (and so a new
+  // preview request).
+  const [widgets, setWidgets] = useState<MetricWidget[]>(() => existing?.widgets.map((w) => (w.id ? w : { ...w, id: draftId() })) ?? []);
   const [editing, setEditing] = useState<{ index: number; widget: MetricWidget } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState(false);
-  const [loaded, setLoaded] = useState(isNew);
-
-  useEffect(() => {
-    if (existing.data && !loaded) {
-      setName(existing.data.name);
-      setDescription(existing.data.description ?? '');
-      setShared(existing.data.shared);
-      // Each chart gets its id once: a chart without one got a new id at every change (and so a new
-      // preview request).
-      setWidgets(existing.data.widgets.map((w) => (w.id ? w : { ...w, id: draftId() })));
-      setLoaded(true);
-    }
-  }, [existing.data, loaded]);
+  // Saving and deleting leave the page themselves: only what was typed and not saved is asked about.
+  const unsaved = useUnsaved({ name, description, shared, widgets });
 
   const keyed = useMemo(() => widgets.map((w) => ({ ...w, id: w.id ?? draftId() })), [widgets]);
   const debounced = useDebounced(keyed, 300);
   const preview = useEvaluate(debounced, debounced.length > 0, isNew ? '/metrics' : `/metrics/dashboards/${id}/edit`);
-
-  if (!loaded) return existing.isLoading ? <Spinner label="Loading…" /> : <EmptyState title="Dashboard not found" />;
 
   const move = (i: number, d: number) =>
     setWidgets((ws) => {
@@ -103,12 +112,13 @@ export function DashboardEditorPage() {
 
   return (
     <div className="page page-wide">
+      <UnsavedGuard dirty={unsaved.dirty} />
       <Link to={isNew ? '/metrics' : `/metrics/dashboards/${id}`} className="back-link">
         <ArrowLeft size={14} /> {isNew ? 'Metrics' : 'Dashboard'}
       </Link>
       <PageHeader
         icon={<LayoutDashboard size={22} />}
-        title={isNew ? 'New dashboard' : `Edit ${existing.data?.name ?? 'dashboard'}`}
+        title={isNew ? 'New dashboard' : `Edit ${existing?.name ?? 'dashboard'}`}
         actions={
           <>
             {!isNew && (
@@ -198,7 +208,7 @@ export function DashboardEditorPage() {
       <ConfirmDialog
         open={confirmDelete}
         title="Delete dashboard"
-        message={`Delete “${existing.data?.name}”? Its charts are removed for everyone.`}
+        message={`Delete “${existing?.name}”? Its charts are removed for everyone.`}
         loading={remove.isPending}
         onCancel={() => setConfirmDelete(false)}
         onConfirm={async () => {

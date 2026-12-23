@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, useRef } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import { ArrowLeft, BookOpen, FolderTree, Pencil, Play } from 'lucide-react';
 import type { DirectoryDefinition, DirectoryEntry, EntryExpiry, GroupAccess, SelfMatch } from '@dsp/shared';
@@ -17,6 +17,7 @@ import { DnBrowser } from '../../components/DnBrowser';
 import { DEFINITION_ICONS } from '../../components/Layout';
 import { TagSelect } from '../../components/TagSelect';
 import { Alert, Button, Card, ErrorAlert, FormRow, PageHeader, Spinner, Toggle, cx, useToast } from '../../components/ui';
+import { UnsavedGuard, useUnsaved } from '../../components/UnsavedGuard';
 
 /** A number-of-days setting as typed: a whole number from 1 to `max`, or none. */
 const wholeDays = (text: string, max: number) => {
@@ -52,7 +53,8 @@ export function DefinitionEditorPage() {
   const schema = useAdminSchema();
   if (defs.isLoading || forms.isLoading || schema.isLoading) return <Spinner />;
   const existing = defs.data?.find((d) => d.id === id);
-  if (!isNew && !existing) return <div className="page"><ErrorAlert error={new Error('Definition not found')} /></div>;
+  // "Not found" only when the list was read and does not have it (P2-FEP-09): a list that could not be read says why.
+  if (!isNew && !existing) return <div className="page"><ErrorAlert error={(!defs.data && defs.error) || new Error('Definition not found')} /></div>;
   return <DefinitionEditor key={id ?? 'new'} existing={existing} index={schema.data ? new SchemaIndex(schema.data.merged) : undefined} />;
 }
 
@@ -83,11 +85,20 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
     return def;
   });
 
+  // "Every signed-in user can read" as it was before the read-only card switched it on. Looking at
+  // that card and going back left a read/write directory open to every signed-in user (P2-FEP-15).
+  const readBefore = useRef<boolean | null>(null);
+
   const form = forms.data?.find((f) => f.id === d.formId);
   // Several LDAP directories: the definition names one ("default" stands for the first). One: nothing to choose.
   const directoryList = ldapDirectories.data?.directories ?? [];
-  const chooseDirectory = directoryList.length > 1;
-  const ldapDirectory = directoryList.find((x) => x.id === d.directory) ?? directoryList[0];
+  // The definition names a directory that is not configured (any more). It was shown, and saved,
+  // as the first directory: the next Save moved the definition to another LDAP server without a
+  // word; with a single directory there was no select, so nothing to put it right with (P2-FEP-15).
+  // It is now shown as what it is, and a directory has to be chosen.
+  const unknownDirectory = ldapDirectories.data && d.directory && d.directory !== 'default' && !directoryList.some((x) => x.id === d.directory) ? d.directory : undefined;
+  const chooseDirectory = directoryList.length > 1 || !!unknownDirectory;
+  const ldapDirectory = unknownDirectory ? undefined : (directoryList.find((x) => x.id === d.directory) ?? directoryList[0]);
   const formAttrs = form?.fields.map((f) => f.attribute) ?? [];
   const allAttrs = useMemo(() => index?.schema.attributeTypes.map((a) => a.names[0]).sort((a, b) => a.localeCompare(b)) ?? [], [index]);
   const set = <K extends keyof DefinitionInput>(k: K, v: DefinitionInput[K]) => setD((s) => ({ ...s, [k]: v }));
@@ -105,6 +116,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
   if (!d.slug) problems.push('Slug is required');
   if (!form) problems.push('Choose a form');
   if (!isValidDn(d.baseDn)) problems.push('Base DN is not a valid DN');
+  if (unknownDirectory) problems.push(`Choose an LDAP directory: "${unknownDirectory}" is not configured`);
   if (!d.listAttributes.length) problems.push('Choose at least one list column');
   for (const c of d.createContainers) {
     if (!isValidDn(c) || !isDnUnder(c, d.baseDn)) problems.push(`Container ${c} must be within the base DN`);
@@ -119,7 +131,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
   // Entry expiry: a date field (the end) and a DN field (the sponsor).
   const dateFields = form?.fields.filter((f) => f.format === 'date') ?? [];
   const sponsorFields =
-    form?.fields.filter((f) => f.format === 'dn' || (f.dropdown?.type === 'ldap' && f.dropdown.valueAttribute.toLowerCase() === 'dn')) ?? [];
+    form?.fields.filter((f) => f.format === 'dn' || (f.dropdown?.type === 'ldap' && f.dropdown.valueAttribute?.toLowerCase() === 'dn')) ?? [];
   const expiry: EntryExpiry = d.expiry ?? {};
   const setExpiry = (patch: Partial<EntryExpiry>) => set('expiry', { ...expiry, ...patch });
   const expiryOn = !!(expiry.dateAttribute || expiry.sponsorAttribute);
@@ -146,7 +158,9 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
     }
   };
 
+  const unsaved = useUnsaved(d);
   const save = () => {
+    const sent = d;
     const payload: DefinitionInput = {
       ...d,
       groups: d.groups
@@ -164,6 +178,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
       directory: chooseDirectory ? ldapDirectory?.id : d.directory,
     };
     const onSuccess = (r: DirectoryDefinition) => {
+      unsaved.saved(sent);
       toast.success(`“${r.name}” saved`);
       if (!existing) navigate(`/admin/definitions/${r.id}`, { replace: true });
     };
@@ -175,6 +190,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
 
   return (
     <div className="page">
+      <UnsavedGuard dirty={unsaved.dirty} />
       <Link to="/admin/definitions" className="back-link">
         <ArrowLeft size={16} /> Directory definitions
       </Link>
@@ -277,7 +293,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
                 <select
                   id="def-directory"
                   className="input select"
-                  value={ldapDirectory?.id ?? ''}
+                  value={unknownDirectory ?? ldapDirectory?.id ?? ''}
                   onChange={(e) => {
                     const next = directoryList.find((x) => x.id === e.target.value);
                     setD((s) => {
@@ -289,6 +305,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
                     });
                   }}
                 >
+                  {unknownDirectory && <option value={unknownDirectory}>(not configured: {unknownDirectory})</option>}
                   {directoryList.map((x) => (
                     <option key={x.id} value={x.id} disabled={!x.enabled && x.id !== ldapDirectory?.id}>
                       {x.name}
@@ -339,7 +356,7 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
           </div>
         </div>
         <div className="preview-row">
-          <Button icon={<Play size={14} />} size="sm" onClick={runPreview} loading={previewing} disabled={!isValidDn(d.baseDn)}>
+          <Button icon={<Play size={14} />} size="sm" onClick={runPreview} loading={previewing} disabled={!isValidDn(d.baseDn) || !!unknownDirectory}>
             Test namespace
           </Button>
           {preview && (
@@ -366,7 +383,12 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
           <button
             type="button"
             className={cx('mode-card', d.mode === 'readwrite' && 'active')}
-            onClick={() => set('mode', 'readwrite')}
+            onClick={() => {
+              // Back from the read-only card: what it switched on is put back as it was.
+              const before = readBefore.current;
+              readBefore.current = null;
+              setD((s) => ({ ...s, mode: 'readwrite', everyoneCanRead: s.mode === 'readonly' && before !== null ? before : s.everyoneCanRead }));
+            }}
             aria-pressed={d.mode === 'readwrite'}
           >
             <Pencil size={20} />
@@ -376,7 +398,10 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
           <button
             type="button"
             className={cx('mode-card', d.mode === 'readonly' && 'active')}
-            onClick={() => setD((s) => ({ ...s, mode: 'readonly', everyoneCanRead: true }))}
+            onClick={() => {
+              if (d.mode !== 'readonly') readBefore.current = d.everyoneCanRead;
+              setD((s) => ({ ...s, mode: 'readonly', everyoneCanRead: true }));
+            }}
             aria-pressed={d.mode === 'readonly'}
           >
             <BookOpen size={20} />
@@ -386,7 +411,11 @@ function DefinitionEditor({ existing, index }: { existing?: DirectoryDefinition;
         </div>
         <Toggle
           checked={d.everyoneCanRead}
-          onChange={(v) => set('everyoneCanRead', v)}
+          onChange={(v) => {
+            // Set by hand: that stands, whichever card is chosen next.
+            readBefore.current = null;
+            set('everyoneCanRead', v);
+          }}
           label="Every signed-in user can read"
           description="Otherwise only administrators and users/groups granted access on the Permissions page."
         />

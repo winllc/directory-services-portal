@@ -3,6 +3,7 @@ package com.winllc.dsp.service;
 import static org.assertj.core.api.Assertions.assertThat;
 
 import com.winllc.dsp.cluster.Cluster;
+import com.winllc.dsp.config.RequestClient;
 import java.util.Locale;
 import org.junit.jupiter.api.Test;
 
@@ -61,14 +62,21 @@ class LoginThrottleTest {
 
   @Test
   void privateAddressesAreRecognizedWithoutALookup() {
-    assertThat(SignInLimiter.privateAddress("10.1.2.3")).isTrue();
-    assertThat(SignInLimiter.privateAddress("192.168.0.9")).isTrue();
-    assertThat(SignInLimiter.privateAddress("127.0.0.1")).isTrue();
-    assertThat(SignInLimiter.privateAddress("fd00::1")).isTrue();
-    assertThat(SignInLimiter.privateAddress("203.0.113.5")).isFalse();
-    assertThat(SignInLimiter.privateAddress("2001:db8::1")).isFalse();
-    assertThat(SignInLimiter.privateAddress("localhost")).isFalse();
-    assertThat(SignInLimiter.clientKey("2001:db8:1:2:3:4:5:6")).isEqualTo(SignInLimiter.clientKey("2001:db8:1:2::9"));
-    assertThat(SignInLimiter.clientKey("10.1.2.3")).isEqualTo("10.1.2.3");
+    assertThat(RequestClient.privateAddress("10.1.2.3")).isTrue();
+    assertThat(RequestClient.privateAddress("192.168.0.9")).isTrue();
+    assertThat(RequestClient.privateAddress("127.0.0.1")).isTrue();
+    assertThat(RequestClient.privateAddress("fd00::1")).isTrue();
+    assertThat(RequestClient.privateAddress("203.0.113.5")).isFalse();
+    assertThat(RequestClient.privateAddress("2001:db8::1")).isFalse();
+    assertThat(RequestClient.privateAddress("localhost")).isFalse();
+    // A forwarded IPv6 address reaches the API in brackets (P2-SEC-07): still recognized.
+    assertThat(RequestClient.privateAddress("[fd00::7]")).isTrue();
+    assertThat(RequestClient.privateAddress("[::1]")).isTrue();
+    assertThat(RequestClient.privateAddress("[2001:db8::1]")).isFalse();
+    assertThat(RequestClient.privateAddress("[fe80::1%eth0]")).isFalse();
+    assertThat(RequestClient.privateAddress("[not an address]")).isFalse();
+    assertThat(RequestClient.limitKey("2001:db8:1:2:3:4:5:6")).isEqualTo(RequestClient.limitKey("2001:db8:1:2::9"));
+    assertThat(RequestClient.limitKey("[2001:db8:1:2:3:4:5:6]")).isEqualTo(RequestClient.limitKey("2001:db8:1:2::9"));
+    assertThat(RequestClient.limitKey("10.1.2.3")).isEqualTo("10.1.2.3");
   }
 }

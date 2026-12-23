@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, setLicenseRefusalHandler, setUnauthorizedHandler } from '../client';
 import { downloadEntries, downloadGroupMembers, downloadMembers } from '../hooks';
+import { saveBlob } from '../../lib/csv';
 
 interface Saved {
   name: string;
@@ -90,6 +91,29 @@ describe('exports', () => {
     } finally {
       setUnauthorizedHandler(() => undefined);
       setLicenseRefusalHandler(undefined);
+    }
+  });
+});
+
+/*
+ * P2-FEC-16: the file handed to the browser was given up a second after the click. Some browsers
+ * begin a large download later than that, and then had nothing left to save.
+ */
+describe('a file handed to the browser', () => {
+  it('is kept long enough for a download that begins late', () => {
+    vi.useFakeTimers();
+    try {
+      const revoke = vi.fn();
+      vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: vi.fn(() => 'blob:x'), revokeObjectURL: revoke }));
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => undefined);
+      saveBlob(new Blob(['a,b\r\n']), 'export.csv');
+      vi.advanceTimersByTime(30_000);
+      expect(revoke).not.toHaveBeenCalled();
+      // And given up in the end, so the memory is not held for as long as the page is open.
+      vi.advanceTimersByTime(30_000);
+      expect(revoke).toHaveBeenCalledWith('blob:x');
+    } finally {
+      vi.useRealTimers();
     }
   });
 });

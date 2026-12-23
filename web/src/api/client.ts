@@ -11,7 +11,16 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * The server says that what was asked for does not exist, as opposed to a request that failed
+ * (P2-FEP-09): only then does a page say "not found".
+ */
+export const isNotFound = (e: unknown) => e instanceof ApiError && e.status === 404;
+
 type Method = 'GET' | 'POST' | 'PUT' | 'DELETE';
+
+/** The code of the error for a 2xx answer that is not the API's (see request). */
+export const UNEXPECTED_ANSWER = 'unexpected_answer';
 
 /**
  * Called whenever the server reports the session is gone, with the server's explanation when the
@@ -28,6 +37,13 @@ interface RequestOptions {
    * X-DSP-Background, so it doesn't count as activity and an unattended session still times out.
    */
   background?: boolean;
+  /**
+   * Ends the request when the page no longer wants its answer (a query the user moved on from):
+   * TanStack Query's signal, passed on by the queries that search as the user types.
+   */
+  signal?: AbortSignal;
+  /** Extra request headers (e.g. the tab's id for searches a newer one replaces). */
+  headers?: Record<string, string>;
 }
 
 /**
@@ -47,10 +63,12 @@ async function request<T>(method: Method, url: string, body?: unknown, contentTy
   headers['X-DSP-Request'] = '1';
   if (options.background) headers['X-DSP-Background'] = '1';
   if (body !== undefined) headers['Content-Type'] = contentType;
+  if (options.headers) Object.assign(headers, options.headers);
   const res = await fetch(url, {
     method,
     headers,
     credentials: 'same-origin',
+    signal: options.signal,
     body: body === undefined ? undefined : contentType === 'application/json' ? JSON.stringify(body) : (body as string),
   });
   if (res.status === 204) return undefined as T;
@@ -60,6 +78,10 @@ async function request<T>(method: Method, url: string, body?: unknown, contentTy
     try {
       data = JSON.parse(text);
     } catch {
+      // P2-FEC-14: the API answers in JSON. A 2xx with anything else came from something in front
+      // of it (a gateway's sign-in page, a maintenance page, a captive portal). Handed on as data,
+      // that page's text ended up where a list was expected and the code using it failed.
+      if (res.ok) throw new ApiError(res.status, 'Unexpected answer from the server', undefined, UNEXPECTED_ANSWER);
       data = text;
     }
   }

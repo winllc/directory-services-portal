@@ -72,9 +72,27 @@ function UploadForm() {
   const upload = useLicenseUpload();
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
+  const toast = useToast();
+  const unlicensed = useLicense().data?.mode === 'UNLICENSED';
   const submit = async () => {
     if (!file) return;
-    upload.mutate(await readText(file));
+    let text: string;
+    try {
+      text = await readText(file);
+    } catch {
+      // The file was removed or may not be read: nothing happened, and nothing said so (P2-FEP-13).
+      toast.error('The license file could not be read. Choose it again.');
+      return;
+    }
+    try {
+      const result = await upload.mutateAsync(text);
+      // Without a license this form is on the bare license screen. A license that takes effect
+      // replaces that screen by the whole application, and this form, with the "License installed"
+      // notice below, by a new one: the answer is then given as a notification (P2-FEP-13).
+      if (unlicensed && result.license.mode !== 'UNLICENSED') (result.license.mode === 'FULL' ? toast.success : toast.info)(`License installed. ${result.message}`);
+    } catch {
+      // Shown below, with the reason.
+    }
   };
   return (
     <div className="license-upload">

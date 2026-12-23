@@ -186,6 +186,87 @@ class SharedGroupAccessTest extends ApiTestSupport {
   }
 
   /**
+   * The lock one replica holds while it acts on a record (P2-GRP-18): another replica is turned
+   * away without waiting, what the holder writes meanwhile commits as it goes, and the lock goes
+   * with the task, also when the task fails.
+   */
+  @Test
+  void workOnOneRecordIsDoneByOneReplicaAtATime() throws Exception {
+    Cluster here = context.getBean(Cluster.class);
+    Cluster other = otherReplica();
+    String key = "test-record-" + java.util.UUID.randomUUID();
+    String row = (key.replaceAll("[^a-z0-9]", "") + "0".repeat(64)).substring(0, 64);
+    java.util.concurrent.atomic.AtomicInteger ran = new java.util.concurrent.atomic.AtomicInteger();
+    assertThat(here.runExclusively(key, () -> {
+      // Held: the other replica does not run, and does not wait.
+      long started = System.nanoTime();
+      assertThat(other.runExclusively(key, ran::incrementAndGet)).isFalse();
+      assertThat(java.time.Duration.ofNanos(System.nanoTime() - started)).isLessThan(java.time.Duration.ofSeconds(5));
+      // Another key is free, and what the holder writes is there for others at once.
+      assertThat(other.runExclusively(key + "-other", ran::incrementAndGet)).isTrue();
+      jdbc.update("INSERT INTO dsp_login_failure (throttle_key, failures, first_at) VALUES (?, 1, now())", row);
+      assertThat(other.jdbc().queryForObject("SELECT count(*) FROM dsp_login_failure WHERE throttle_key = ?", Long.class, row)).isEqualTo(1);
+    })).isTrue();
+    assertThat(ran).hasValue(1);
+    // Released with the task, and what it wrote stays (the lock's transaction is not the task's).
+    assertThat(other.runExclusively(key, ran::incrementAndGet)).isTrue();
+    assertThat(jdbc.update("DELETE FROM dsp_login_failure WHERE throttle_key = ?", row)).isEqualTo(1);
+    // A task that fails gives the lock back too, and its failure is the caller's.
+    org.assertj.core.api.Assertions.assertThatThrownBy(() -> here.runExclusively(key, () -> {
+      throw new IllegalStateException("failed");
+    })).isInstanceOf(IllegalStateException.class).hasMessage("failed");
+    assertThat(other.runExclusively(key, ran::incrementAndGet)).isTrue();
+    assertThat(ran).hasValue(3);
+    // No transaction of the lock's is left open on the server.
+    assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database "
+        + "WHERE datname = current_database()) AND objsubid = 1 AND ((classid::bigint << 32) | objid::bigint) IN (hashtextextended(?, 0), "
+        + "hashtextextended(?, 0))", Long.class, key, key + "-other")).isZero();
+  }
+
+  /**
+   * P2-TEST-13: the test above runs the two replicas one after the other. Here both run the job at
+   * the same moment (as when the cluster lock was lost), ten times over: each time the member is
+   * removed once and the end of the membership is audited once, whichever replica got there.
+   */
+  @Test
+  void aMembershipEndsOnceWhenBothReplicasRunTheJobAtTheSameMoment() throws Exception {
+    setGroups(Map.of());
+    MembershipExpiries otherExpiries = new MembershipExpiries(props, mapper, otherReplica());
+    GroupService other = onOtherReplica(new AccessRequests(props, mapper, otherReplica()), otherExpiries);
+    LocalDate last = LocalDate.now(ZoneOffset.UTC).plusDays(5);
+    Instant due = last.plusDays(1).atTime(0, 30).toInstant(ZoneOffset.UTC);
+    long endedBefore = auditEvents("group.membership-expired", GEORGE);
+    long updatesBefore = auditEvents("entry.update", "\"via\":\"group-membership-expired\"");
+    int membersWithout = body(send(get(java.net.URI.create("/api/groups/def-groups/members" + q(ENGINEERING))))).get("total").asInt();
+    ExecutorService pool = Executors.newFixedThreadPool(2);
+    try {
+      for (int round = 1; round <= 10; round++) {
+        MvcResult added = send(json(post(java.net.URI.create("/api/groups/def-groups/members" + q(ENGINEERING))),
+            Map.of("add", List.of(GEORGE), "remove", List.of(), "until", last.toString())));
+        assertThat(status(added)).as(added.getResponse().getContentAsString()).isEqualTo(200);
+        java.util.concurrent.CyclicBarrier together = new java.util.concurrent.CyclicBarrier(2);
+        Future<Integer> here = pool.submit(() -> {
+          together.await(10, java.util.concurrent.TimeUnit.SECONDS);
+          return groups.expireMemberships(due);
+        });
+        Future<Integer> there = pool.submit(() -> {
+          together.await(10, java.util.concurrent.TimeUnit.SECONDS);
+          return other.expireMemberships(due);
+        });
+        assertThat(here.get(60, java.util.concurrent.TimeUnit.SECONDS) + there.get(60, java.util.concurrent.TimeUnit.SECONDS)).as("removed in round %d", round)
+            .isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_group_membership_expiry", Long.class)).as("end dates left in round %d", round).isZero();
+        assertThat(auditEvents("group.membership-expired", GEORGE) - endedBefore).as("audited in round %d", round).isEqualTo(round);
+        assertThat(auditEvents("entry.update", "\"via\":\"group-membership-expired\"") - updatesBefore).as("updates audited in round %d", round)
+            .isEqualTo(round);
+        assertThat(body(send(get(java.net.URI.create("/api/groups/def-groups/members" + q(ENGINEERING))))).get("total").asInt()).isEqualTo(membersWithout);
+      }
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  /**
    * What follows a change in the directory editor is done once the change's audit event has
    * committed, and commits itself (GRP-07, GRP-25): deleting a group there drops its end dates
    * and closes its open requests, as read back through other connections.
@@ -237,7 +318,7 @@ class SharedGroupAccessTest extends ApiTestSupport {
   @Test
   void endDatesKeptInAFileAreImportedOnce() throws Exception {
     // What an installation that ran alone wrote, found by the first start with the database.
-    Path dir = Files.createTempDirectory("dsp-expiries");
+    Path dir = TestDirs.dir("dsp-expiries");
     Files.writeString(dir.resolve("group-membership-expiries.json"), """
         [{"definitionId":"def-groups","groupDn":"cn=sales,ou=groups,dc=example,dc=com","groupName":"sales",
           "member":"uid=bob,ou=people,dc=example,dc=com","until":"2031-01-31","grantedBy":"admin","grantedAt":"2026-01-05T10:00:00.000Z"}]""");
@@ -252,6 +333,25 @@ class SharedGroupAccessTest extends ApiTestSupport {
     assertThat(expiries.all()).hasSize(1);
     expiries.clear("def-groups", SALES, "uid=bob,ou=people," + B);
     assertThat(new MembershipExpiries(moved, mapper, otherReplica()).all()).isEmpty();
+  }
+
+  /** P2-GRP-05: the member's stable id is a column of the table: kept through a change of the end date, set later by the hourly run. */
+  @Test
+  void theMembersStableIdIsKeptInTheTable() {
+    String at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();
+    MembershipExpiries.Expiry dave = new MembershipExpiries.Expiry("def-groups", SALES, "sales", DAVE, "2031-01-31", "admin", at, null);
+    expiries.set(List.of(dave.withMemberId("entryUUID=1b4e28ba-2fa1-11d2-883f-0016d3cca427")));
+    expiries.set(List.of(new MembershipExpiries.Expiry("def-groups", SALES, "sales", DAVE, "2031-02-28", "admin", at, null)));
+    MembershipExpiries.Expiry stored = expiries.find("def-groups", SALES, DAVE);
+    assertThat(stored.until()).isEqualTo("2031-02-28");
+    assertThat(stored.memberId()).isEqualTo("entryUUID=1b4e28ba-2fa1-11d2-883f-0016d3cca427");
+
+    MembershipExpiries.Expiry george = new MembershipExpiries.Expiry("def-groups", SALES, "sales", GEORGE, "2031-01-31", "admin", at, null);
+    expiries.set(List.of(george));
+    assertThat(expiries.find("def-groups", SALES, GEORGE).memberId()).isNull();
+    expiries.identify(Map.of(george, "objectGUID=3q2+7w=="));
+    assertThat(expiries.find("def-groups", SALES, GEORGE).memberId()).isEqualTo("objectGUID=3q2+7w==");
+    assertThat(expiries.ofGroup("def-groups", SALES)).extracting(MembershipExpiries.Expiry::memberId).doesNotContainNull();
   }
 
   @Test
@@ -278,7 +378,7 @@ class SharedGroupAccessTest extends ApiTestSupport {
 
   @Test
   void theTableHoldsTheEndDatesAFileWouldAfterTheSameChanges() throws Exception {
-    Path dir = Files.createTempDirectory("dsp-expiries-alone");
+    Path dir = TestDirs.dir("dsp-expiries-alone");
     PortalProperties alone = new PortalProperties();
     alone.setDataDir(dir.toString());
     MembershipExpiries file = new MembershipExpiries(alone, mapper, Cluster.standalone());

@@ -101,6 +101,19 @@ portal:
   # and the chart set DIRECTORY_MODE themselves.
   directory-mode: ${DIRECTORY_MODE:memory}
   demo-mode: ${DEMO_MODE:false}
+  # With SERVER_FORWARD_HEADERS_STRATEGY=framework, Forwarded / X-Forwarded-* are honoured only
+  # from the portal's web tier (it sends the proxy secret, X509_PROXY_SECRET_FILE / X509_PROXY_SECRET)
+  # and from these addresses or CIDR ranges (";" between them): another proxy of yours in front of
+  # the API that cannot send the secret. With neither a secret nor a list, from anyone (warned about).
+  trusted-proxies: ${API_TRUSTED_PROXIES:}
+  # Self service that finds a user's entry by an attribute (not the DN) is refused while people
+  # with a write grant on another definition can change that attribute through its form. true:
+  # this installation trusts them not to make another person's entry count as their own.
+  self-match-trust-writers: ${SELF_MATCH_TRUST_WRITERS:false}
+  # Group DNs (";" between them) that group access treats as administrators' groups besides
+  # ADMIN_GROUPS: owners, joining and approvals never change their members. For the directory
+  # groups behind a single sign-on administrators' group that is named by claim value.
+  protected-groups: ${PROTECTED_GROUPS:}
   # One directory (id "default") from the LDAP_* settings below; LDAP_URL may list several servers
   # of one replica set, separated by commas or spaces: they are tried in order (failover), or in turn
   # with LDAP_SERVER_SELECTION=round-robin. Several directories: PORTAL_DIRECTORIES_<n>_* instead
@@ -160,8 +173,15 @@ portal:
     max-entries: ${METRICS_MAX_ENTRIES:100000}
     cache-seconds: ${METRICS_CACHE_SECONDS:60}
     max-issues: ${ANALYSIS_MAX_ISSUES:50000}
+    # What one check of an analysis may spend matching its pattern over a whole run (each match has
+    # its own 50 ms). Past it the check is skipped on the entries that follow, and the result says so.
+    analysis-pattern-seconds: ${ANALYSIS_PATTERN_SECONDS:10}
     # Metrics that take longer than this continue in the background and notify when ready.
     wait-millis: ${METRICS_WAIT_MILLIS:2000}
+    # What one request's charts may keep in memory together while a directory is read (an
+    # estimate, in MB). 0: a quarter of the heap, shared by the chart jobs that can run at once
+    # (72 MB with the packaged 1,152 MB heap and 4 threads). A chart past it fails with a message.
+    job-memory-mb: ${METRICS_JOB_MEMORY_MB:0}
   # Background computations: analyses always, metrics when they outlast wait-millis.
   jobs:
     metrics-threads: ${JOBS_METRICS_THREADS:4}
@@ -170,6 +190,8 @@ portal:
     retain-minutes: ${JOBS_RETAIN_MINUTES:1440}
     # A metrics computation (dashboard, overview, explorer) running longer than this is stopped.
     metrics-timeout-minutes: ${JOBS_METRICS_TIMEOUT_MINUTES:10}
+    # The same for an analysis (saved or unsaved). An import is never stopped for taking long.
+    analysis-timeout-minutes: ${JOBS_ANALYSIS_TIMEOUT_MINUTES:60}
   # The optional shared database (PostgreSQL) that lets several API replicas run side by side:
   # sessions, the sign-in lockout, configuration, the audit store, jobs and cluster locks. Unset,
   # all of these stay in memory and DATA_DIR as before (a single instance). Prefer
@@ -181,6 +203,10 @@ portal:
     password-file: ${DSP_DATABASE_PASSWORD_FILE:}
     pool-size: ${DSP_DATABASE_POOL_SIZE:10}
     config-refresh: ${DSP_CONFIG_REFRESH:2s}
+    # A replica that has not been able to check the database for this long stops accepting API
+    # tokens and audit pull tokens from its own copy (503 until the database answers), so that one
+    # revoked on another replica is not honoured for as long as an outage lasts. 0: no limit.
+    token-outage-limit: ${DSP_TOKEN_OUTAGE_LIMIT:5m}
     # PostgreSQL cancels a statement running longer than this; a transaction left idle twice as
     # long is ended, and an answer awaited 15 s longer than this gives up the connection (a dead
     # or partitioned server no longer hangs requests). 0 turns these off. See README.
@@ -259,6 +285,9 @@ portal:
     # GOVERNANCE_URL must be https (the token is sent to it); http is accepted for a loopback
     # address, or with GOVERNANCE_ALLOW_HTTP=true where something else encrypts the traffic.
     allow-http: ${GOVERNANCE_ALLOW_HTTP:false}
+    # An open governed request is closed in the portal after this many days (0: never): the
+    # console may have ended it in a state the portal does not know as final.
+    request-open-days: ${GOVERNANCE_REQUEST_OPEN_DAYS:180}
   # The integration API (/api/v1, API tokens), outbound webhooks, and entry import and export
   # (see README, Integration API).
   integration:
@@ -282,6 +311,8 @@ portal:
       # How long one delivery run starts attempts for (none starts after it).
       run-budget: ${WEBHOOK_RUN_BUDGET:40s}
       log-retention: ${WEBHOOK_LOG_RETENTION:30d}
+      # A delivery that waited longer is failed, so a receiver that stays down leaves a bounded backlog (0: no limit).
+      max-age: ${WEBHOOK_MAX_AGE:72h}
     transfer:
       export-max-entries: ${EXPORT_MAX_ENTRIES:10000}
       import-max-bytes: ${IMPORT_MAX_BYTES:5242880}

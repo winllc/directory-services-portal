@@ -2,7 +2,7 @@ import { Link } from 'react-router-dom';
 import { GitCompareArrows, Play, Plus, ShieldCheck } from 'lucide-react';
 import type { AnalysisDefinition } from '@dsp/shared';
 import { jobActive } from '@dsp/shared';
-import { useAdminDefinitions, useAnalyses, useAnalysisMutations, useJobs } from '../../api/hooks';
+import { useDefinitionNames, useAnalyses, useAnalysisMutations, useJobs } from '../../api/hooks';
 import { Badge, Button, EmptyState, ErrorAlert, PageHeader, Spinner, useToast } from '../../components/ui';
 import { ProgressBar, jobDetail } from '../../components/jobs/JobProgress';
 
@@ -14,7 +14,7 @@ export function AnalysisTypeIcon({ type, size = 18 }: { type: AnalysisDefinition
 
 export function AnalysisListPage() {
   const analyses = useAnalyses();
-  const defs = useAdminDefinitions();
+  const defs = useDefinitionNames();
   const jobs = useJobs();
   const { run } = useAnalysisMutations();
   const toast = useToast();

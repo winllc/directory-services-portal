@@ -2,6 +2,7 @@ package com.winllc.dsp.web;
 
 import com.winllc.dsp.audit.AuditLog;
 import com.winllc.dsp.config.EnsProperties;
+import com.winllc.dsp.config.RequestClient;
 import com.winllc.dsp.model.SessionUser;
 import com.winllc.dsp.service.AuthService;
 import com.winllc.dsp.service.ConsentService;
@@ -77,7 +78,7 @@ public class AuthController {
     String attempted = body.username().trim();
     consent.requireAcknowledged(request, audit.event("auth.login").anonymous(attempted)
         .target("user", attempted.length() > 128 ? attempted.substring(0, 128) : attempted, null).detail("method", "password"));
-    SessionUser user = auth.login(body.directory(), attempted, body.password(), SignInLimiter.clientKey(request.getRemoteAddr()));
+    SessionUser user = auth.login(body.directory(), attempted, body.password(), RequestClient.limitKey(request));
     establishSession(user, request, response);
     return Map.of("user", user);
   }

@@ -2,7 +2,8 @@ import { Link, useParams } from 'react-router-dom';
 import { ArrowLeft } from 'lucide-react';
 import type { AnalysisResult } from '@dsp/shared';
 import { jobActive } from '@dsp/shared';
-import { runFindings, useAdminDefinitions, useJob, useJobResult } from '../../api/hooks';
+import { isNotFound } from '../../api/client';
+import { runFindings, useDefinitionNames, useJob, useJobResult } from '../../api/hooks';
 import { Alert, EmptyState, ErrorAlert, PageHeader, Spinner } from '../../components/ui';
 import { JobProgress } from '../../components/jobs/JobProgress';
 import { CompareResults } from '../../components/analysis/CompareResults';
@@ -14,9 +15,20 @@ export function AnalysisResultsPage() {
   const { jobId } = useParams();
   const job = useJob(jobId);
   const result = useJobResult<AnalysisResult>(jobId, job.data?.status === 'succeeded');
-  const defs = useAdminDefinitions();
+  const defs = useDefinitionNames();
 
   if (job.isLoading) return <Spinner label="Loading…" />;
+  if (!job.data && job.error && !isNotFound(job.error)) {
+    // The request failed (P2-FEP-09): that is not a result that was removed after its day.
+    return (
+      <div className="page page-wide">
+        <Link to="/admin/analysis" className="back-link">
+          <ArrowLeft size={14} /> Data analysis
+        </Link>
+        <ErrorAlert error={job.error} />
+      </div>
+    );
+  }
   if (!job.data) {
     return (
       <EmptyState title="Result not available" action={<Link to="/admin/analysis">Data analysis</Link>}>

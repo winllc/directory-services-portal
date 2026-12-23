@@ -40,6 +40,12 @@ final class JobMirror {
   /** The error of a job whose replica stopped before it finished. */
   static final String STOPPED = "The server running it stopped before it finished";
   private static final String STALE = "status IN ('QUEUED', 'RUNNING') AND updated_at < now() - ? * interval '1 millisecond'";
+  // The four statements every replica runs every two seconds (DB-02). They are named so that the
+  // test of their plans (JobMirrorPlansTest) explains the text that runs, not a copy of it.
+  static final String HEARTBEAT_SQL = "UPDATE dsp_job SET updated_at = now() WHERE replica = ? AND status IN ('QUEUED', 'RUNNING')";
+  static final String CANCEL_REQUESTS_SQL = "SELECT id FROM dsp_job WHERE replica = ? AND cancel_requested AND status IN ('QUEUED', 'RUNNING')";
+  static final String STOPPED_SQL = "SELECT id, view_json FROM dsp_job WHERE " + STALE;
+  static final String PAST_RETENTION_SQL = "DELETE FROM dsp_job WHERE finished_at IS NOT NULL AND finished_at < ?";
 
   JobMirror(Cluster cluster, JsonMapper mapper) {
     this.jdbc = cluster.jdbc();
@@ -89,6 +95,22 @@ final class JobMirror {
 
   void forget(String id) {
     published.remove(id);
+  }
+
+  /**
+   * Asks the replicas running an unfinished job about this target to stop it. The target is in
+   * the job's view, so the unfinished jobs (a handful) are read and compared here.
+   */
+  void requestCancelOf(String type, String targetId) {
+    for (Map<String, Object> row : jdbc.queryForList("SELECT id, view_json FROM dsp_job WHERE status IN ('QUEUED', 'RUNNING') AND NOT cancel_requested")) {
+      Job.Target target;
+      try {
+        target = mapper.readValue((String) row.get("view_json"), Job.View.class).target();
+      } catch (RuntimeException e) {
+        continue;
+      }
+      if (target != null && type.equals(target.type()) && java.util.Objects.equals(targetId, target.id())) requestCancel((String) row.get("id"));
+    }
   }
 
   private record Row(String owner, String view, String result, boolean background, boolean present) {}
@@ -146,12 +168,12 @@ final class JobMirror {
 
   /** The heartbeat: touches this replica's unfinished jobs. */
   void heartbeat() {
-    jdbc.update("UPDATE dsp_job SET updated_at = now() WHERE replica = ? AND status IN ('QUEUED', 'RUNNING')", replica);
+    jdbc.update(HEARTBEAT_SQL, replica);
   }
 
   /** Ids of this replica's jobs that another replica asked to cancel. */
   List<String> cancelRequests() {
-    return jdbc.queryForList("SELECT id FROM dsp_job WHERE replica = ? AND cancel_requested AND status IN ('QUEUED', 'RUNNING')", String.class, replica);
+    return jdbc.queryForList(CANCEL_REQUESTS_SQL, String.class, replica);
   }
 
   /**
@@ -159,18 +181,18 @@ final class JobMirror {
    * retention (any replica may run this).
    */
   void expire(Duration retain) {
-    List<Map<String, Object>> stale = jdbc.queryForList("SELECT id, view_json FROM dsp_job WHERE " + STALE, STOPPED_AFTER.toMillis());
+    List<Map<String, Object>> stale = jdbc.queryForList(STOPPED_SQL, STOPPED_AFTER.toMillis());
     for (Map<String, Object> row : stale) {
       String id = (String) row.get("id");
       Job.View v = mapper.readValue((String) row.get("view_json"), Job.View.class);
       Job.View failed = new Job.View(v.id(), v.kind(), v.title(), "failed", v.target(), v.link(), v.entries(), v.expectedEntries(), null,
-          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen(), v.reads());
+          v.createdAt(), v.startedAt(), Instant.now().toString(), STOPPED, v.seen(), v.reads(), v.asAdmin());
       // Conditional, so a replica that is still alive after all (its heartbeat came in meanwhile) keeps its job.
       int n = jdbc.update("UPDATE dsp_job SET status = 'FAILED', view_json = ?, finished_at = now() WHERE id = ? AND " + STALE,
           mapper.writeValueAsString(failed), id, STOPPED_AFTER.toMillis());
       if (n > 0) log.info("Job {} failed: the replica running it stopped", LogSafe.of(id));
     }
-    jdbc.update("DELETE FROM dsp_job WHERE finished_at IS NOT NULL AND finished_at < ?", Timestamp.from(Instant.now().minus(retain)));
+    jdbc.update(PAST_RETENTION_SQL, Timestamp.from(Instant.now().minus(retain)));
   }
 
   private Job toJob(Row r) {

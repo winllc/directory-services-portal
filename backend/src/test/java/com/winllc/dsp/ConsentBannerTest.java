@@ -88,7 +88,7 @@ class ConsentBannerTest extends ApiTestSupport {
 
   @Test
   void takesTheTextFromAFileOverTheSetting() throws Exception {
-    Path file = Files.createTempFile("banner", ".txt");
+    Path file = TestDirs.file("banner", ".txt");
     Files.writeString(file, "Site notice.\n\nSecond paragraph.\n");
     ens.getConsentBanner().setTitle("Notice");
     ens.getConsentBanner().setText("Ignored");
@@ -146,7 +146,7 @@ class ConsentBannerTest extends ApiTestSupport {
   @Test
   void refusesCertificateSignInAndAutoLoginUntilAcknowledged() throws Exception {
     TestCertificates.Ca ca = TestCertificates.ca("CN=Consent Test CA");
-    Path caFile = Files.createTempFile("ca", ".pem");
+    Path caFile = TestDirs.file("ca", ".pem");
     Files.writeString(caFile, TestCertificates.pem(ca.cert()));
     props.getX509().setEnabled(true);
     props.getX509().setAutoLogin(true);

@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import type { AccessRequest, FormDefinition, FormField, GroupContainer, GroupDetail, GroupMember, GroupPerson, GroupSummary } from '@dsp/shared';
 import { App } from '../../App';
 import { AuthProvider } from '../../lib/auth';
@@ -223,6 +223,16 @@ function server(overrides: Partial<GroupDetail> = {}, licensed = ['directory-edi
   return { sent, read, state };
 }
 
+/** Goes to another address as Back, Forward or a link would; `at`: the address now. */
+let go: (to: string) => void = () => undefined;
+let at = '';
+function Go() {
+  go = useNavigate();
+  const l = useLocation();
+  at = l.pathname + l.search;
+  return null;
+}
+
 function renderAt(path: string) {
   render(
     <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
@@ -230,6 +240,7 @@ function renderAt(path: string) {
         <ToastProvider>
           <AuthProvider>
             <App />
+            <Go />
           </AuthProvider>
         </ToastProvider>
       </MemoryRouter>
@@ -296,6 +307,32 @@ describe('my requests', () => {
     const rejected = screen.getByText('Rejected').closest('tr')!;
     expect(rejected).toHaveTextContent('Ada Admin');
     expect(rejected).toHaveTextContent('Not now');
+  });
+});
+
+/*
+ * P2-FEP-18: what was typed into "Search groups" was the page's own, not in the address: Back from
+ * a group's page returned to an empty search.
+ */
+describe('finding groups', () => {
+  it('keeps the search in the address, and searches for what the address holds', async () => {
+    server();
+    renderAt('/groups');
+    fireEvent.change(await screen.findByRole('searchbox', { name: 'Search groups' }), { target: { value: 'eng' } });
+    await waitFor(() => expect(at).toBe('/groups?q=eng'));
+    // A click on the tab that is open leaves it there.
+    fireEvent.click(screen.getByRole('tab', { name: 'Find groups' }));
+    expect(at).toBe('/groups?q=eng');
+    // Emptied again, the address is as it was.
+    fireEvent.change(screen.getByRole('searchbox', { name: 'Search groups' }), { target: { value: '' } });
+    await waitFor(() => expect(at).toBe('/groups'));
+    cleanup();
+
+    // Back from a group's page: the address still holds the search.
+    renderAt('/groups?q=sal');
+    expect(await screen.findByRole('searchbox', { name: 'Search groups' })).toHaveValue('sal');
+    await waitFor(() => expect(vi.mocked(fetch).mock.calls.map((c) => String(c[0]))).toContain('/api/groups?q=sal'));
+    expect(at).toBe('/groups?q=sal');
   });
 });
 
@@ -529,6 +566,28 @@ describe('to review: deciding several requests at once', () => {
     expect(screen.queryByRole('checkbox')).not.toBeInTheDocument();
   });
 
+  /*
+   * P2-FEP-18: putting the question away with Cancel unticked every request, as Done does after
+   * they were decided; whoever only wanted to look again had to tick them all once more.
+   */
+  it('keeps what is ticked when the question is cancelled', async () => {
+    const u = userEvent.setup();
+    const api = server();
+    api.state.review = three();
+    renderAt('/groups?tab=review');
+    await screen.findByText('Dave Diaz');
+    const dave = () => screen.getByRole('checkbox', { name: 'Select the request of Dave Diaz for engineering' });
+    await u.click(dave());
+    await u.click(screen.getByRole('checkbox', { name: 'Select the request of Bob Baker for sales' }));
+    await u.click(screen.getByRole('button', { name: 'Approve selected' }));
+    await u.click(within(await screen.findByRole('dialog', { name: 'Approve 2 requests?' })).getByRole('button', { name: 'Cancel' }));
+
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(dave()).toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'Select the request of Bob Baker for sales' })).toBeChecked();
+    expect(api.sent).toEqual([]);
+  });
+
   it('selects all shown and rejects them together', async () => {
     const u = userEvent.setup();
     const api = server();
@@ -729,6 +788,28 @@ describe('organizational unit owners: creating a group', () => {
 });
 
 describe('organizational unit owners: deleting a group', () => {
+  /*
+   * P2-FEP-18: from one group's page to another's the page stayed the same one, with what was open
+   * on the first: the question "Delete …?", the filter and the page of the members.
+   */
+  it('does not carry an open "Delete …?" over to another group', async () => {
+    const u = userEvent.setup();
+    const api = server({ canDelete: true });
+    // A group seen before is shown at once on the way back, with no "Loading…" in between
+    // (which, for a group not seen before, happened to clear the page).
+    const other = `/groups/def-groups/group?dn=${encodeURIComponent(`cn=sales,ou=groups,${B}`)}`;
+    renderAt(other);
+    await screen.findByRole('button', { name: 'Delete group' });
+    act(() => go(GROUP_PAGE));
+    await u.click(await screen.findByRole('button', { name: 'Delete group' }));
+    expect(await screen.findByRole('dialog', { name: 'Delete engineering?' })).toBeInTheDocument();
+
+    act(() => go(other));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(screen.getByRole('button', { name: 'Delete group' })).toBeInTheDocument();
+    expect(api.sent).toEqual([]);
+  });
+
   it('names the group before deleting it, deletes it and returns to the groups', async () => {
     const u = userEvent.setup();
     const api = server({ canDelete: true });

@@ -109,6 +109,60 @@ class JobsTest extends ApiTestSupport {
     for (JsonNode j : body(bob.get("/api/jobs"))) bob.del("/api/jobs/" + j.get("id").asString());
   }
 
+  /** P2-JOB-05: a chart may name its directory by slug; looked up by id only, it gave nothing to re-check. */
+  @Test
+  void aResultIsRecheckedWhenItsChartNamedTheDirectoryBySlug() throws Exception {
+    String slug = store.snapshot().definitions.stream().filter(d -> d.id().equals("def-partners")).findFirst().orElseThrow().slug();
+    assertThat(slug).isNotEqualTo("def-partners");
+    Client bob = login("bob");
+    Map<String, Object> body = Map.of("widgets", List.of(Map.of("id", "n", "title", "Partners", "definitionId", slug, "kind", "count",
+        "chart", "stat")));
+    try {
+      recheckedBySlug(bob, body);
+    } finally {
+      // Whatever the outcome, the next test starts without his jobs.
+      for (JsonNode j : body(bob.get("/api/jobs"))) bob.del("/api/jobs/" + j.get("id").asString());
+    }
+  }
+
+  private void recheckedBySlug(Client bob, Map<String, Object> body) throws Exception {
+    MvcResult started = bob.post("/api/metrics/evaluate", body);
+    assertThat(status(started)).isEqualTo(202);
+    String id = body(started).get("job").get("id").asString();
+    // Before: "reads" was missing, so nothing was checked again.
+    assertThat(body(started).get("job").get("reads").get(0).asString()).isEqualTo("def-partners");
+    assertThat(awaitResult(bob, started).get("n").get("result").get("total").asLong()).isPositive();
+
+    store.update(d -> {
+      d.grants.removeIf(g -> g.id().equals("g-bob-partners"));
+      return null;
+    });
+    // Before: 200, with the result computed while he could read the directory.
+    MvcResult fetched = bob.get("/api/jobs/" + id + "/result");
+    assertThat(status(fetched)).isEqualTo(403);
+    assertThat(body(fetched).get("error").asString()).contains("no longer have access");
+    JsonNode again = awaitResult(bob, bob.post("/api/metrics/evaluate", body));
+    assertThat(again.get("n").get("forbidden").asBoolean()).isTrue();
+  }
+
+  /** P2-JOB-05: an administrator may chart any attribute; what they computed is theirs only while they are one. */
+  @Test
+  void aMetricsResultComputedAsAnAdministratorIsForAdministratorsOnly() throws Exception {
+    SessionUser asAdmin = new SessionUser("alice", ALICE, "Alice", null, List.of(), true, "password", null);
+    Job theirs = jobs.submit(asAdmin, spec("as-admin"), () -> Map.of("total", 3));
+    Job mine = jobs.submit(ALICE_USER, spec("as-herself"), () -> Map.of("total", 2));
+    for (int i = 0; i < 200 && !(theirs.status().finished() && mine.status().finished()); i++) Thread.sleep(50);
+    // Alice signs in without the role.
+    Client alice = login("alice");
+    MvcResult refused = alice.get("/api/jobs/" + theirs.view().id() + "/result");
+    // Before: 200.
+    assertThat(status(refused)).isEqualTo(403);
+    assertThat(body(refused).get("error").asString()).contains("administrator rights");
+    assertThat(status(alice.get("/api/jobs/" + mine.view().id() + "/result"))).isEqualTo(200);
+    alice.del("/api/jobs/" + theirs.view().id());
+    alice.del("/api/jobs/" + mine.view().id());
+  }
+
   @Test
   void anAnalysisResultIsForAdministratorsOnly() throws Exception {
     SessionUser former = new SessionUser("alice", ALICE, "Alice", null, List.of(), false, "password", null);

@@ -2,6 +2,7 @@ package com.winllc.dsp.audit;
 
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.config.PortalProperties;
+import com.winllc.dsp.config.RequestClient;
 import com.winllc.dsp.license.Licensing;
 import com.winllc.dsp.model.SessionUser;
 import io.micrometer.core.instrument.Counter;
@@ -82,7 +83,7 @@ public class AuditLog {
   public static Origin origin() {
     HttpServletRequest request = currentRequest();
     if (request == null) return ORIGIN.get();
-    return new Origin(new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent"))), requestId(request),
+    return new Origin(new AuditEvent.Source(RequestClient.address(request), AuditDetails.truncate(request.getHeader("User-Agent"))), requestId(request),
         sessionHash(request), request.getAttribute(API_CLIENT) instanceof ApiClient c ? c : null);
   }
 
@@ -287,9 +288,19 @@ public class AuditLog {
     private AuditStore.Stored finished;
     private boolean done;
     private Runnable alongside;
+    private boolean apart;
 
     private Draft(String action) {
       this.action = action;
+    }
+
+    /**
+     * An event that is not about the request its thread is serving (a summary of earlier
+     * requests): it takes no request id, session, API client, source or user from that request.
+     */
+    public Draft apartFromTheRequest() {
+      this.apart = true;
+      return this;
     }
 
     /** The acting user. Defaults to the user signed in on the current request. */
@@ -403,13 +414,13 @@ public class AuditLog {
     AuditEvent build(String outcome, String reason) {
       String cat = category != null ? category : AuditCatalog.category(action);
       String sev = severity != null ? severity : AuditCatalog.severity(cat, action, outcome);
-      HttpServletRequest request = currentRequest();
+      HttpServletRequest request = apart ? null : currentRequest();
       // On a thread working for a request (a job), that request's origin.
-      Origin carried = request == null ? ORIGIN.get() : null;
+      Origin carried = request == null && !apart ? ORIGIN.get() : null;
       AuditEvent.Actor who = actor;
       Map<String, Object> d = new LinkedHashMap<>();
       if (who == null) {
-        SessionUser u = user != null ? user : currentUser();
+        SessionUser u = user != null ? user : apart ? null : currentUser();
         if (u != null) {
           who = new AuditEvent.Actor("user", u.username(), u.displayName(), u.isAdmin() ? List.of("ADMIN", "USER") : List.of("USER"));
           d.put("actorDn", AuditDetails.truncate(u.dn()));
@@ -428,7 +439,7 @@ public class AuditLog {
       }
       d.putAll(details);
       AuditEvent.Source src = sourceSet ? source
-          : request != null ? new AuditEvent.Source(request.getRemoteAddr(), AuditDetails.truncate(request.getHeader("User-Agent")))
+          : request != null ? new AuditEvent.Source(RequestClient.address(request), AuditDetails.truncate(request.getHeader("User-Agent")))
           : carried != null ? carried.source() : null;
       String requestId = request != null ? requestId(request) : carried != null ? carried.requestId() : null;
       String session = request != null ? sessionHash(request) : carried != null ? carried.session() : null;
@@ -490,7 +501,16 @@ public class AuditLog {
     if (!outputs.flush(java.time.Duration.ofSeconds(5))) {
       log.warn("Not every audit event was written to the outputs before shutdown; they are all stored");
     }
+    // The output thread ends here; an event audited later in the shutdown is written by its caller.
+    outputs.close(java.time.Duration.ofSeconds(1));
     files.close();
+  }
+
+  /** The queue in front of stdout and {@code ENS_AUDIT_FILE} on this server: lines dropped since it started, lines waiting. */
+  public record OutputQueue(long dropped, int queued, java.time.Instant lastDropAt) {}
+
+  public OutputQueue outputQueue() {
+    return new OutputQueue(outputs.dropped(), outputs.queued(), outputs.lastDropAt());
   }
 
   private void countDropped() {

@@ -36,7 +36,8 @@ public class SsoProperties {
   private java.time.Duration idpAdminLifetime = java.time.Duration.ofHours(1);
   /**
    * Sign-ons a client address may start per minute (across replicas with the shared database);
-   * more are sent back to the login page. Each start keeps a sign-in request for 5 minutes. High
+   * more are sent back to the login page. Each start keeps a sign-in request for 5 minutes. The
+   * address may return from the provider as often, counted apart. High
    * enough for everyone behind one proxy whose address the web tier cannot see past
    * (WEB_TRUSTED_PROXIES unset) to sign in at a morning peak.
    */

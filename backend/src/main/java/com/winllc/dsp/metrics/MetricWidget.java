@@ -67,6 +67,27 @@ public record MetricWidget(
         splitTransform, attributes, limit, includeMissing, sort, bucket, cumulative, measure, bins, chart, width);
   }
 
+  /**
+   * The parts that determine what a scan accumulates for this widget, as opposed to how the result
+   * is cut afterwards ({@code limit}, {@code sort}, {@code includeMissing}, {@code cumulative},
+   * {@code bins}): widgets with equal keys share one aggregator (P2-JOB-02). Options the kind
+   * doesn't read are left out.
+   */
+  public MetricWidget aggregationKey() {
+    boolean distribution = "distribution".equals(kind);
+    boolean completeness = "completeness".equals(kind);
+    boolean split = distribution && splitBy != null && !splitBy.isBlank();
+    String t = distribution ? transformOrNone() : null;
+    return new MetricWidget(null, "-", null, definitionId, filter == null || filter.isBlank() ? null : filter.trim(), kind,
+        completeness || "count".equals(kind) ? null : attribute,
+        t, "prefix".equals(t) || "regex".equals(t) ? transformArg : null,
+        split ? splitBy : null,
+        split ? (splitTransform == null || splitTransform.isBlank() ? "none" : splitTransform) : null,
+        completeness ? attributes : null, null, null, null,
+        "timeline".equals(kind) ? bucket : null, null,
+        "numeric".equals(kind) ? measure : null, null, "table", null);
+  }
+
   /** The parts that determine the result (not how it is titled or drawn), used as a cache key. */
   public MetricWidget computeKey() {
     return new MetricWidget(null, "-", null, definitionId, filter == null || filter.isBlank() ? null : filter.trim(), kind,

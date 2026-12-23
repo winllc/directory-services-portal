@@ -29,8 +29,13 @@ public class AuditDelivery implements AuditForwarder.Listener {
   private static final Logger log = LoggerFactory.getLogger(AuditDelivery.class);
 
   /** One row of the delivery status panel. */
+  /**
+   * {@code dropped}: for stdout and the file, the events not written to them since this server
+   * started because they were blocked (null for the background outputs, which deliver from the
+   * store and drop nothing).
+   */
   public record OutputStatus(String output, boolean enabled, boolean background, String destination, Long lastDeliveredSeq,
-      String lastDeliveredAt, Long backlog, String lastError, String lastErrorAt, String failingSince) {}
+      String lastDeliveredAt, Long backlog, String lastError, String lastErrorAt, String failingSince, Long dropped) {}
 
   private final AuditLog audit;
   private final AuditProperties props;
@@ -122,22 +127,34 @@ public class AuditDelivery implements AuditForwarder.Listener {
     return out;
   }
 
+  /** The row of an output written as events are stored (stdout, the file), from what its queue says. */
+  private static OutputStatus inline(String name, boolean enabled, String destination, long head, AuditLog.OutputQueue queue) {
+    if (!enabled) return new OutputStatus(name, false, false, destination, null, null, null, null, null, null, null);
+    String error = queue.dropped() == 0 ? null
+        : queue.dropped() + (queue.dropped() == 1 ? " event was" : " events were") + " not written to this output since this server started,"
+            + " because it was blocked. They are stored: the forwarders and the pull API deliver them from the store";
+    return new OutputStatus(name, true, false, destination, head, null, (long) queue.queued(), error,
+        queue.lastDropAt() == null ? null : queue.lastDropAt().toString(), null, queue.dropped());
+  }
+
   public List<OutputStatus> status() {
     if (cluster.shared() && !leader.isLeader()) state.refresh();
     long head = audit.store().headSeq();
     List<OutputStatus> out = new ArrayList<>();
-    out.add(new OutputStatus("stdout", outputs.stdoutEnabled(), false, "ens.audit logger", outputs.stdoutEnabled() ? head : null,
-        null, outputs.stdoutEnabled() ? 0L : null, null, null, null));
-    out.add(new OutputStatus("file", outputs.file() != null, false, outputs.file(), outputs.file() != null ? head : null,
-        null, outputs.file() != null ? 0L : null, null, null, null));
+    // P2-AUD-11: these two rows always said "up to the head, backlog 0". They are written from a
+    // queue that drops lines when the output is blocked: where stdout or the file is the way to
+    // the SIEM, the page showed a healthy output while events never reached it.
+    AuditLog.OutputQueue queue = audit.outputQueue();
+    out.add(inline("stdout", outputs.stdoutEnabled(), "ens.audit logger", head, queue));
+    out.add(inline("file", outputs.file() != null, outputs.file(), head, queue));
     for (String name : List.of("splunk", "syslog")) {
       AuditForwarder f = forwarders.stream().filter(x -> x.name().equals(name)).findFirst().orElse(null);
       if (f == null) {
-        out.add(new OutputStatus(name, false, true, null, null, null, null, null, null, null));
+        out.add(new OutputStatus(name, false, true, null, null, null, null, null, null, null, null));
       } else {
         AuditForwarder.Status s = f.status();
         out.add(new OutputStatus(name, true, true, s.destination(), s.lastDeliveredSeq(), s.lastDeliveredAt(), s.backlog(),
-            s.lastError(), s.lastErrorAt(), s.failingSince()));
+            s.lastError(), s.lastErrorAt(), s.failingSince(), null));
       }
     }
     return out;

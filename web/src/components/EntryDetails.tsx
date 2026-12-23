@@ -26,7 +26,9 @@ export function FieldValue({
 
   const render = (v: string) => {
     const label = optionLabel(options, v, field);
-    if (field.format === 'email') return <a href={`mailto:${v}`}>{v}</a>;
+    // Encoded: the value comes from the directory, and "a@b.c?cc=…&body=…" written as it is made a
+    // link that also filled in other recipients and a text (P2-FEC-16). "@" stays, as an address has it.
+    if (field.format === 'email') return <a href={`mailto:${encodeURIComponent(v).replace(/%40/g, '@')}`}>{v}</a>;
     if (field.format === 'phone') return <a href={`tel:${v.replace(/[^\d+]/g, '')}`}>{v}</a>;
     if (field.format === 'url' && /^https?:\/\//i.test(v)) {
       return (

@@ -55,6 +55,25 @@ describe('widgets', () => {
     expect(decodeWidget('not base64!')).toBeNull();
   });
 
+  /*
+   * P2-FEC-16: the address of the explorer can be written by hand. Only the directory and the kind
+   * of a chart read from it were looked at; a number as the filter made normalizeWidget throw, and
+   * the page showed its error screen.
+   */
+  it('does not take a chart from an address whose settings are not what they should be', () => {
+    // As written by hand: not by encodeWidget, which tidies a chart first.
+    const inAddress = (w: unknown) => decodeWidget(btoa(JSON.stringify(w)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, ''));
+    for (const wrong of [{ filter: 5 }, { kind: 'pie' }, { kind: 'constructor' }, { title: ['a'] }, { attributes: 'mail' }, { attributes: [1] }, { limit: '10' }, { cumulative: 'yes' }]) {
+      // Before: taken as a chart, on which the page then stopped ("w.filter?.trim is not a function").
+      expect(inAddress({ ...base, ...wrong }), JSON.stringify(wrong)).toBeNull();
+    }
+    // What the page writes itself is read back, and a setting that is null counts as not there.
+    expect(inAddress({ ...base, kind: 'completeness', attributes: ['mail', 'title'], limit: 10, cumulative: true })).toMatchObject({ attributes: ['mail', 'title'], limit: 10 });
+    const read = inAddress({ ...base, filter: null });
+    expect(read).not.toBeNull();
+    expect(() => normalizeWidget(read!)).not.toThrow();
+  });
+
   it('suggests titles from what is measured', () => {
     const source = { id: 'def-staff', name: 'Staff', slug: 'staff', attributes: [{ attribute: 'mail', label: 'E-mail', source: 'form' as const, multiValued: true }] };
     expect(suggestTitle({ ...base, attribute: 'mail', transform: 'emailDomain' }, source)).toBe('E-mail (e-mail domain)');

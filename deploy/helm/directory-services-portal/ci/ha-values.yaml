@@ -1,6 +1,7 @@
-# Several API replicas on the shared PostgreSQL database, with OIDC single sign-on: rolling updates,
-# a PodDisruptionBudget, the license state in the database (its ReadWriteOnce volume kept but no
-# longer mounted) and no data volume (both imported by the first start with the database).
+# Several API replicas on the shared PostgreSQL database and two web replicas, with OIDC single
+# sign-on: rolling updates, a PodDisruptionBudget and a spread over nodes for both workloads, the
+# license state in the database (its ReadWriteOnce volume kept but no longer mounted) and no data
+# volume (both imported by the first start with the database).
 ldap:
   url: ldaps://ldap.corp.example:636
   bindDn: cn=portal,ou=system,dc=corp,dc=example
@@ -10,6 +11,8 @@ ldap:
   baseDn: dc=corp,dc=example
 api:
   replicaCount: 3
+web:
+  replicaCount: 2
 persistence:
   data:
     enabled: false

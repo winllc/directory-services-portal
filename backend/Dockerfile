@@ -10,14 +10,20 @@ USER 0
 WORKDIR /src
 # Uses the image's Red Hat Maven build (the wrapper would download Maven, and the builder image
 # has no unzip/gzip to unpack it).
+# .mvn limits the Shibboleth repository to its own groups. The image's Maven is 3.9, which
+# applies that (a Maven older than 3.9 would read the two settings and do nothing with them;
+# the repository order in the POM, Central first, holds for every Maven).
+COPY .mvn .mvn
 COPY pom.xml ./
 RUN mvn -q -B dependency:go-offline
 COPY src src
-RUN mvn -q -B package -DskipTests
+# The release's version, stamped into the jar: /api/info and every audit event report it.
+ARG VERSION=0.0.0-dev
+RUN mvn -q -B package -DskipTests -Drelease.version="$VERSION"
 
 FROM registry.access.redhat.com/ubi9/openjdk-21-runtime:1.24@sha256:856ee6542b8fdf09a065fd5439309fc3f3c821fb8efac48aa6191c93635dd907
-# Set by scripts/package.sh; they replace the base image's own OCI labels.
-ARG VERSION=0.1.0
+# Set by scripts/package.sh and CI; they replace the base image's own OCI labels.
+ARG VERSION=0.0.0-dev
 ARG REVISION=unknown
 ARG BUILD_DATE=unknown
 LABEL org.opencontainers.image.title="Directory Services Portal API" \
@@ -52,7 +58,13 @@ COPY --from=build /src/target/directory-services-portal.jar /app/app.jar
 WORKDIR /app
 # ExitOnOutOfMemoryError: a JVM out of heap stops (exit code 3) and is restarted, rather than going on
 # with the threads that hit the error dead and the rest half working.
-ENV DATA_DIR=/data PORT=3001 JAVA_OPTS="-XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError"
+# The collector is named, not left to the JVM: under the packaged 1536m limit it picked the serial
+# one (it takes G1 only from about 1792m and two CPUs up), which under load spent a quarter of the
+# time in pauses of up to 0.4 s; G1 kept them under 25 ms. G1 needs more memory outside the heap
+# (350 to 460 MB measured in all), so the heap is 60% of the limit, not 75%: with 75% the process
+# came within 50 MB of the limit (docs/audit, P2-INF-04). With a limit of 2560m or more, 75% leaves
+# the same room.
+ENV DATA_DIR=/data PORT=3001 JAVA_OPTS="-XX:+UseG1GC -XX:MaxRAMPercentage=60.0 -XX:+ExitOnOutOfMemoryError"
 VOLUME /data /var/lib/ens
 EXPOSE 3001
 USER 185

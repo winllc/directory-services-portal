@@ -3,7 +3,6 @@ package com.winllc.dsp.groups;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
-import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -97,11 +96,39 @@ class GovernancePropertiesTest {
     Files.setLastModifiedTime(other, Files.getLastModifiedTime(file));
     Files.move(other, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING, java.nio.file.StandardCopyOption.ATOMIC_MOVE);
     assertThat(p.token()).isEqualTo("sdt_dddddddd");
-    // Gone: an error, as before.
+    // Gone (a Secret is briefly absent while it is replaced): the token read before stays in use (P2-GRP-14).
     Files.delete(file);
-    assertThatThrownBy(p::token).isInstanceOf(UncheckedIOException.class);
+    assertThat(p.token()).isEqualTo("sdt_dddddddd");
+    assertThat(p.configured()).isTrue();
+    // Back with another token: read again.
+    Files.writeString(file, "sdt_eeee\n", StandardCharsets.UTF_8);
+    assertThat(p.token()).isEqualTo("sdt_eeee");
     // GOVERNANCE_TOKEN wins over the file.
     p.setToken(" sdt_inline ");
     assertThat(p.token()).isEqualTo("sdt_inline");
+  }
+
+  /** P2-GRP-14: which directories are governed does not depend on whether the token can be read. */
+  @Test
+  void anUnreadableTokenFileIsNotTheSameAsNoToken() throws Exception {
+    GovernanceProperties p = new GovernanceProperties();
+    p.setUrl("https://syncd.example.com");
+    p.setSystems("hr=sys-hr");
+    p.setTokenFile(dir.resolve("never-there").toString());
+    assertThat(p.token()).isNull();
+    assertThat(p.configured()).isTrue();
+    assertThat(p.enabled()).isTrue();
+    assertThat(p.systemFor("hr")).isEqualTo("sys-hr");
+    assertThat(p.systemFor("sales")).isNull();
+
+    // An empty file, or no token at all, is governance switched off, as before.
+    Path empty = dir.resolve("empty");
+    Files.writeString(empty, "\n", StandardCharsets.UTF_8);
+    p.setTokenFile(empty.toString());
+    assertThat(p.configured()).isFalse();
+    assertThat(p.systemFor("hr")).isNull();
+    p.setTokenFile(null);
+    assertThat(p.enabled()).isFalse();
+    assertThat(p.systemFor("hr")).isNull();
   }
 }

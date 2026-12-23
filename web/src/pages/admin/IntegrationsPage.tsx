@@ -30,6 +30,11 @@ const EVENT_LABELS: Record<string, string> = {
   'form.submitted': 'An entry form is saved (including My profile)',
 };
 
+/** A secret to show once: a new token's value, or a webhook's signing secret. */
+type ShownOnce = { title: string; what: string; value: string };
+const tokenCreated = (value: string): ShownOnce => ({ title: 'Token created', what: 'token', value });
+const signingSecret = (value: string): ShownOnce => ({ title: 'Signing secret', what: 'secret', value });
+
 /** Shows a secret once, with a copy button. */
 function SecretModal({ title, secret, onClose, what }: { title: string; secret: string | null; onClose: () => void; what: string }) {
   const toast = useToast();
@@ -89,7 +94,7 @@ function tokenTone(t: ApiToken) {
   return t.status === 'active' ? 'success' : t.status === 'expired' ? 'warning' : 'neutral';
 }
 
-function TokensTab() {
+function TokensTab({ onSecret }: { onSecret: (secret: ShownOnce) => void }) {
   const tokens = useApiTokens();
   const settings = useApiTokenSettings();
   const create = useCreateApiToken();
@@ -99,22 +104,21 @@ function TokensTab() {
   const [definitionIds, setDefinitionIds] = useState<string[]>([]);
   const [days, setDays] = useState(90);
   const [rate, setRate] = useState('');
-  const [secret, setSecret] = useState<string | null>(null);
   const [revoking, setRevoking] = useState<ApiToken | null>(null);
 
-  const submit = (e: React.FormEvent) => {
+  const submit = async (e: React.FormEvent) => {
     e.preventDefault();
-    create.mutate(
-      { name: name.trim(), scopes, definitionIds, expiresInDays: days, rateLimitPerMinute: rate ? Number(rate) : undefined },
-      {
-        onSuccess: (r) => {
-          setSecret(r.secret);
-          setName('');
-          // Only the dialog holds the value from here on.
-          create.reset();
-        },
-      },
-    );
+    try {
+      // Awaited rather than given a callback (P2-FEP-14): a callback is not called once this tab is
+      // gone, and the token then existed without anybody having seen its value.
+      const r = await create.mutateAsync({ name: name.trim(), scopes, definitionIds, expiresInDays: days, rateLimitPerMinute: rate ? Number(rate) : undefined });
+      onSecret(tokenCreated(r.secret));
+      setName('');
+      // Only the dialog holds the value from here on.
+      create.reset();
+    } catch {
+      // Shown with the tab's other errors.
+    }
   };
 
   return (
@@ -230,7 +234,6 @@ function TokensTab() {
         </EmptyState>
       )}
 
-      <SecretModal title="Token created" what="token" secret={secret} onClose={() => setSecret(null)} />
       <ConfirmDialog
         open={!!revoking}
         title="Revoke token"
@@ -263,16 +266,17 @@ function WebhookDialog({ editing, onClose, onCreated }: { editing: Webhook | 'ne
   }
   const mutation = editing === 'new' ? m.create : m.update;
   const error = mutation.error as { details?: Record<string, string> } | null;
-  const save = (e: React.FormEvent) => {
+  const save = async (e: React.FormEvent) => {
     e.preventDefault();
     if (editing === 'new') {
-      m.create.mutate(form, {
-        onSuccess: (r) => {
-          onClose();
-          onCreated(r.secret);
-          m.create.reset();
-        },
-      });
+      try {
+        const r = await m.create.mutateAsync(form);
+        onClose();
+        onCreated(r.secret);
+        m.create.reset();
+      } catch {
+        // Shown in the dialog.
+      }
     } else if (editing) {
       m.update.mutate({ id: editing.id, body: form }, { onSuccess: onClose });
     }
@@ -341,7 +345,9 @@ function WebhookDialog({ editing, onClose, onCreated }: { editing: Webhook | 'ne
 function Deliveries({ webhook }: { webhook: Webhook }) {
   const deliveries = useWebhookDeliveries(webhook.id);
   if (deliveries.isLoading) return <Spinner label="Loading deliveries…" />;
-  if (!deliveries.data?.length) return <p className="muted small">No deliveries yet. Send a test event to try the webhook.</p>;
+  // Deliveries that could not be read are not "no deliveries" (P2-FEP-09).
+  if (!deliveries.data) return <ErrorAlert error={deliveries.error} />;
+  if (!deliveries.data.length) return <p className="muted small">No deliveries yet. Send a test event to try the webhook.</p>;
   return (
     <div className="table-wrap">
       <table className="table" aria-label={`Deliveries of ${webhook.name}`}>
@@ -388,13 +394,12 @@ function Deliveries({ webhook }: { webhook: Webhook }) {
   );
 }
 
-function WebhooksTab() {
+function WebhooksTab({ onSecret }: { onSecret: (secret: ShownOnce) => void }) {
   const hooks = useWebhooks();
   const settings = useWebhookSettings();
   const m = useWebhookMutations();
   const toast = useToast();
   const [editing, setEditing] = useState<Webhook | 'new' | null>(null);
-  const [secret, setSecret] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<Webhook | null>(null);
   const [rotating, setRotating] = useState<Webhook | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -429,7 +434,9 @@ function WebhooksTab() {
                 <Button
                   size="sm"
                   icon={<Send size={14} />}
-                  disabled={!w.enabled}
+                  // While one is being queued the button waits (P2-FEP-16): every click queued another delivery.
+                  loading={m.test.isPending && m.test.variables === w.id}
+                  disabled={!w.enabled || m.test.isPending}
                   onClick={() => m.test.mutate(w.id, { onSuccess: () => (setOpen(w.id), toast.success('Test event queued.')) })}
                 >
                   Send test event
@@ -465,8 +472,7 @@ function WebhooksTab() {
         </EmptyState>
       )}
 
-      <WebhookDialog editing={editing} onClose={() => setEditing(null)} onCreated={setSecret} />
-      <SecretModal title="Signing secret" what="secret" secret={secret} onClose={() => setSecret(null)} />
+      <WebhookDialog editing={editing} onClose={() => setEditing(null)} onCreated={(secret) => onSecret(signingSecret(secret))} />
       <ConfirmDialog
         open={!!deleting}
         title="Delete webhook"
@@ -482,18 +488,17 @@ function WebhooksTab() {
         confirmLabel="Replace secret"
         loading={m.rotate.isPending}
         onCancel={() => setRotating(null)}
-        onConfirm={() =>
-          rotating &&
-          m.rotate.mutate(rotating.id, {
-            onSuccess: (r) => {
-              setRotating(null);
-              setSecret(r.secret);
-              m.rotate.reset();
-            },
+        onConfirm={async () => {
+          if (!rotating) return;
+          try {
+            const r = await m.rotate.mutateAsync(rotating.id);
+            onSecret(signingSecret(r.secret));
+            m.rotate.reset();
+          } catch {
             // Shown with the page's other errors.
-            onError: () => setRotating(null),
-          })
-        }
+          }
+          setRotating(null);
+        }}
       />
     </>
   );
@@ -503,6 +508,9 @@ type Tab = 'tokens' | 'webhooks';
 
 export function IntegrationsPage() {
   const [tab, setTab] = useState<Tab>('tokens');
+  // The secret shown once belongs to the page, not to the tab that asked for it: it is shown also
+  // when its tab was left before the answer came (P2-FEP-14).
+  const [secret, setSecret] = useState<ShownOnce | null>(null);
   return (
     <div className="page">
       <PageHeader
@@ -518,7 +526,9 @@ export function IntegrationsPage() {
         value={tab}
         onChange={setTab}
       />
-      {tab === 'tokens' ? <TokensTab /> : <WebhooksTab />}
+      {tab === 'tokens' ? <TokensTab onSecret={setSecret} /> : <WebhooksTab onSecret={setSecret} />}
+      {/* A new dialog per secret: "Copied" is about the secret shown. */}
+      <SecretModal key={secret?.value ?? 'none'} title={secret?.title ?? ''} what={secret?.what ?? 'secret'} secret={secret?.value ?? null} onClose={() => setSecret(null)} />
     </div>
   );
 }

@@ -72,6 +72,7 @@ public class AnalysisService {
     this.schema = schema;
     this.maxEntries = Math.max(1, props.getMetrics().getMaxEntries());
     this.maxIssues = Math.max(1, props.getMetrics().getMaxIssues());
+    this.regexBudgetNanos = Math.max(1, props.getMetrics().getAnalysisPatternSeconds()) * 1_000_000_000L;
   }
 
   /** Reject definitions that can't run; field names match the editor ({@code sources[1].keyAttribute}, ...). */
@@ -141,7 +142,20 @@ public class AnalysisService {
     EntryValues values = new EntryValues(schema.mergedIndex(resolved.isEmpty() ? null : resolved.get(0).definition().directory()));
     if ("compare".equals(a.type())) {
       AnalysisResult.Compare c = compare(a, resolved, labels, values);
-      return new AnalysisResult("compare", Instant.now().toString(), System.currentTimeMillis() - started, c, null, null);
+      // P2-JOB-04: a comparison's result carried no warnings, whatever it left out.
+      List<String> cut = new ArrayList<>();
+      for (SourceStats st : c.sources()) {
+        if (st.truncated()) {
+          cut.add("Only the first " + st.entries() + " entries of " + st.label() + " were read (the scan limit): a key not found among them is not"
+              + " reported as missing from it");
+        }
+      }
+      long unchecked = c.summary().unchecked() == null ? 0 : c.summary().unchecked();
+      if (unchecked > 0) {
+        cut.add(unchecked + (unchecked == 1 ? " key was" : " keys were") + " not checked against every source, and "
+            + (unchecked == 1 ? "is" : "are") + " not listed");
+      }
+      return new AnalysisResult("compare", Instant.now().toString(), System.currentTimeMillis() - started, c, null, cut.isEmpty() ? null : cut);
     }
     List<String> warnings = new ArrayList<>();
     AnalysisResult.Quality q = quality(a, resolved, labels, values, warnings);
@@ -273,6 +287,8 @@ public class AnalysisService {
 
     List<Map<String, List<Projection>>> byKey = new ArrayList<>();
     List<SourceStats> stats = new ArrayList<>();
+    // Sources larger than the scan limit: what was not read of them cannot be called missing (P2-JOB-04).
+    boolean[] cutShort = new boolean[n];
     for (int s = 0; s < n; s++) {
       String keyAttr = a.sources().get(s).keyAttribute();
       Set<String> wanted = new LinkedHashSet<>();
@@ -296,6 +312,7 @@ public class AnalysisService {
         keyed.computeIfAbsent(key, k -> new ArrayList<>(1)).add(new Projection(e.dn(), vals));
       });
       long dup = keyed.values().stream().filter(l -> l.size() > 1).count();
+      cutShort[s] = scan.truncated();
       stats.add(new SourceStats(labels.get(s), resolved.get(s).definition().id(), resolved.get(s).definition().name(), scan.entries(),
           scan.truncated(), (long) keyed.size(), missingKey[0], dup));
       byKey.add(keyed);
@@ -309,6 +326,7 @@ public class AnalysisService {
     long identical = 0;
     long different = 0;
     long partial = 0;
+    long unchecked = 0;
     long duplicates = 0;
     long[] onlyIn = new long[n];
     long[] attrDiffs = new long[maps.size()];
@@ -322,22 +340,37 @@ public class AnalysisService {
       int count = 0;
       int last = -1;
       boolean dup = false;
+      // Not found in a source that was read completely: missing. Not found among the entries read of
+      // one that was cut short: not known.
+      boolean missing = false;
+      boolean unknown = false;
       for (int s = 0; s < n; s++) {
         List<Projection> p = byKey.get(s).get(key);
+        // false also where the source was cut short: readers tell "not checked" from the source's
+        // truncated flag, and a replica still on an earlier release reads these rows too.
         present.add(p != null);
         dns.add(p == null ? null : p.stream().map(Projection::dn).limit(MAX_VALUES_SHOWN).toList());
         if (p != null) {
           count++;
           last = s;
           if (p.size() > 1) dup = true;
+        } else if (cutShort[s]) {
+          unknown = true;
+        } else {
+          missing = true;
         }
       }
       if (dup) duplicates++;
       String status;
       List<Difference> diffs = null;
-      if (count < n) {
+      if (count < n && !missing) {
+        // Before: a finding "missing from a source", for every entry beyond that source's scan limit.
+        unchecked++;
+        if (!dup) continue;
+        status = "duplicate";
+      } else if (count < n) {
         partial++;
-        if (count == 1) onlyIn[last]++;
+        if (count == 1 && !unknown) onlyIn[last]++;
         status = "missing";
       } else {
         inAll++;
@@ -392,7 +425,8 @@ public class AnalysisService {
     }
     List<Long> only = new ArrayList<>();
     for (long v : onlyIn) only.add(v);
-    return new AnalysisResult.Compare(stats, new CompareSummary(allKeys.size(), inAll, identical, different, partial, only, duplicates),
+    return new AnalysisResult.Compare(stats,
+        new CompareSummary(allKeys.size(), inAll, identical, different, partial, only, duplicates, unchecked == 0 ? null : unchecked),
         attributeStats, rows, rowCount, rowCount > rows.size());
   }
 
@@ -521,9 +555,55 @@ public class AnalysisService {
     };
   }
 
+  /**
+   * The time one check may spend matching its pattern over a whole run (P2-JOB-08). Each match
+   * has its own limit of 50 ms, after which the value is reported as "could not be checked" and
+   * the run went on to the next: 100,000 such values kept one of the two analysis threads for 83
+   * minutes. Once a check has used this up it is not evaluated on the entries that follow, and the
+   * result says on how many. {@code ANALYSIS_PATTERN_SECONDS}, 10 by default.
+   */
+  private final long regexBudgetNanos;
+
+  /** What each check of one run has spent matching patterns, and the entries it was not evaluated on since. */
+  private static final class RegexBudget {
+    final long limit;
+    final long[] spent;
+    final long[] skipped;
+    /** The job, captured on its own thread: entries may be delivered on the directory connection's. */
+    final JobContext job;
+    long checkedAt = System.nanoTime();
+
+    RegexBudget(int checks, long limit, JobContext job) {
+      this.limit = limit;
+      this.spent = new long[checks];
+      this.skipped = new long[checks];
+      this.job = job;
+    }
+
+    boolean usedUp(int idx) {
+      return spent[idx] >= limit;
+    }
+
+    /**
+     * Counts the time since {@code since} against the check and returns now. Stops the run (by
+     * throwing) when it was cancelled or is past its time limit, looked at every 100 ms: before,
+     * only between entries, so one entry with thousands of slow values could not be interrupted.
+     */
+    long charge(int idx, long since) {
+      long now = System.nanoTime();
+      spent[idx] += now - since;
+      if (now - checkedAt > 100_000_000L) {
+        checkedAt = now;
+        job.checkCancelled();
+      }
+      return now;
+    }
+  }
+
   private AnalysisResult.Quality quality(AnalysisDefinition a, List<DataSources.Source> resolved, List<String> labels, EntryValues values,
       List<String> warnings) {
     List<Check> checks = checks(a, resolved, warnings);
+    RegexBudget budget = new RegexBudget(checks.size(), regexBudgetNanos, JobContext.current());
     long[] violations = new long[checks.size()];
     // The worst findings, not the first ones scanned (ANA-10).
     TopIssues kept = new TopIssues(maxIssues);
@@ -561,12 +641,20 @@ public class AnalysisService {
           Check c = checks.get(i);
           if (c.source() != null && c.source() != sIdx) continue;
           List<String> vals = values.get(e, c.attribute());
-          evaluate(c, i, sIdx, e, title, vals, sink, uniques, references);
+          evaluate(c, i, sIdx, e, title, vals, sink, uniques, references, budget);
         }
       });
       entriesTotal += scan.entries();
       stats.add(new SourceStats(labels.get(s), src.definition().id(), src.definition().name(), scan.entries(), scan.truncated(), null, null, null));
       if (scan.truncated()) warnings.add("Only the first " + scan.entries() + " entries of " + labels.get(s) + " were checked");
+    }
+    for (int i = 0; i < checks.size(); i++) {
+      long skipped = budget.skipped[i];
+      if (skipped == 0) continue;
+      long seconds = budget.limit / 1_000_000_000L;
+      warnings.add("\"" + checks.get(i).label() + "\" was not checked on " + skipped + (skipped == 1 ? " entry" : " entries")
+          + ": its pattern used up the time a check may spend matching (" + (seconds >= 1 ? seconds + " s" : budget.limit / 1_000_000L + " ms")
+          + " for the whole run). Simplify the pattern");
     }
 
     // unique: every holder of a value someone else also holds. The others are counted (per source
@@ -719,9 +807,20 @@ public class AnalysisService {
   }
 
   private void evaluate(Check c, int idx, int source, DirectoryEntry e, String title, List<String> vals, IssueSink sink,
-      Map<Integer, Map<String, List<Holder>>> uniques, References references) {
+      Map<Integer, Map<String, List<Holder>>> uniques, References references, RegexBudget budget) {
     if (c.field() != null) {
-      String message = FormValidator.validateAgainst(c.field(), FormValidator.normalize(vals), c.allowed());
+      // A form field's own pattern is matched for every value too.
+      boolean timed = c.field().pattern() != null && !c.field().pattern().isBlank();
+      List<String> normalized = FormValidator.normalize(vals);
+      // With the pattern's time used up, values are no longer checked (and counted as such). An
+      // entry without a value has nothing to match: it is still checked, for "is required".
+      if (timed && budget.usedUp(idx) && !normalized.isEmpty()) {
+        budget.skipped[idx]++;
+        return;
+      }
+      long since = timed ? System.nanoTime() : 0;
+      String message = FormValidator.validateAgainst(c.field(), normalized, c.allowed());
+      if (timed) budget.charge(idx, since);
       if (message != null) sink.add(c, idx, source, e.dn(), title, c.attribute(), vals, message);
       return;
     }
@@ -743,15 +842,28 @@ public class AnalysisService {
         }
       }
       case "pattern" -> {
+        if (vals.isEmpty()) return;
+        if (budget.usedUp(idx)) {
+          budget.skipped[idx]++;
+          return;
+        }
         List<String> bad = new ArrayList<>();
         List<String> unchecked = new ArrayList<>();
         String reason = null;
-        for (String v : vals) {
+        long since = System.nanoTime();
+        for (int n = 0; n < vals.size(); n++) {
+          String v = vals.get(n);
           try {
             if (!c.regex().matches(v)) bad.add(v);
           } catch (SafeRegex.LimitException limit) {
             unchecked.add(v);
             reason = limit.getMessage();
+          }
+          since = budget.charge(idx, since);
+          if (budget.usedUp(idx) && n + 1 < vals.size()) {
+            // The rest of this entry's values are not checked either: it counts with those that follow.
+            budget.skipped[idx]++;
+            break;
           }
         }
         if (!bad.isEmpty()) sink.add(c, idx, source, e.dn(), title, c.attribute(), bad, "Does not match " + r.pattern());

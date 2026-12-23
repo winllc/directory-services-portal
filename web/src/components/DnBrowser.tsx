@@ -73,6 +73,12 @@ export function DnBrowser({
         ))}
         {q.data && q.data.children.length === 0 && <li className="muted empty-inline">No child entries.</li>}
       </ul>
+      {/* The server stops at a number of children: said, or the list looks like all of them (P2-FEC-16). */}
+      {q.data?.truncated && (
+        <p className="muted small" role="status">
+          Only the first {q.data.children.length} entries are shown; this container has more.
+        </p>
+      )}
     </Modal>
   );
 }

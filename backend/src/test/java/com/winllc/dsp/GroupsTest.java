@@ -47,10 +47,25 @@ class GroupsTest extends ApiTestSupport {
   @Autowired com.winllc.dsp.integration.IntegrationProperties integration;
   @Autowired LoginThrottle throttle;
   @Autowired com.winllc.dsp.groups.GovernanceClient governance;
+  @Autowired com.winllc.dsp.audit.AccessDenials denials;
+  @Autowired com.winllc.dsp.groups.GroupService groupService;
+  @Autowired io.micrometer.core.instrument.MeterRegistry meters;
+
+  long searches() {
+    return meters.find("ens.dsp.ldap.operation").tag("operation", "search").timers().stream()
+        .mapToLong(io.micrometer.core.instrument.Timer::count).sum();
+  }
 
   @BeforeEach
   void noRequests() {
     requests.clear();
+    // The owners kept for the navigation's counter (P2-GRP-01): tests change them in the directory.
+    groupService.forgetOpenOwners();
+    // Which groups are nested in an administrators' group is kept for a minute (P2-GRP-06).
+    groupService.forgetNestedGroups();
+    // A user refused on more than a few paths within a minute is recorded once for the rest
+    // (P2-AUD-01): each test starts with no such window open, as if a minute had passed.
+    denials.closeWindows();
     expiries.clearAll();
     // Other tests lock users out on purpose (AuditLogTest: carol); a negative window drops every count.
     throttle.sweep(-1);
@@ -70,6 +85,246 @@ class GroupsTest extends ApiTestSupport {
 
   boolean member(Client c, String dn) throws Exception {
     return body(c.get("/api/groups/def-groups/group" + q(dn))).get("group").get("member").asBoolean();
+  }
+
+  /**
+   * P2-GRP-06: a group the directory reports as a member of an administrators' group is guarded
+   * like one. Sign-in makes a user an administrator by their memberOf values and by what the group
+   * filter finds for their DN; where either follows nesting, the nested group's members are
+   * administrators, so its owners, its open filter and its approvers must not decide who they are.
+   */
+  @Test
+  void aGroupNestedInAnAdministratorsGroupIsGuardedToo() throws Exception {
+    String social = "cn=social-club,ou=groups," + B;
+    String erinDn = "uid=erin,ou=people," + B;
+    String daveDn = "uid=dave,ou=people," + B;
+    setGroups(groups(Map.of("openFilter", "(cn=social-club)", "ownersManageOwners", true, "allowLeave", true)));
+    Client dave = login("dave");
+    Client erin = login("erin");
+    // Not nested: open to join, and its owner manages it.
+    assertThat(byName(body(dave.get("/api/groups"))).get("social-club").get("open").asBoolean()).isTrue();
+    assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+    try {
+      // The administrators' group gets it as a member: the group filter now finds the administrators'
+      // group for social-club's DN, as it does for a user's.
+      directory.modify(ADMINS, List.of(new Modification(ModificationType.ADD, "member", social)));
+      groupService.forgetNestedGroups();
+
+      assertThat(body(dave.get("/api/groups/def-groups/group" + q(social))).get("group").get("open").asBoolean()).isFalse();
+      MvcResult joined = dave.post("/api/groups/def-groups/join" + q(social), null);
+      assertThat(status(joined)).as(joined.getResponse().getContentAsString()).isEqualTo(403);
+      assertThat(member(dave, social)).isFalse();
+      // It takes requests instead; its owner can no longer approve, add anyone, change owners or end dates.
+      String asked = ask(dave, social, "Please");
+      assertThat(status(erin.post("/api/groups/requests/" + asked + "/approve", Map.of()))).isEqualTo(403);
+      assertThat(requests.find(asked).pending()).isTrue();
+      MvcResult added = erin.post("/api/groups/def-groups/members" + q(social), Map.of("add", List.of(daveDn), "remove", List.of()));
+      assertThat(status(added)).isEqualTo(403);
+      assertThat(added.getResponse().getContentAsString()).contains("makes its members portal administrators");
+      assertThat(status(erin.post("/api/groups/def-groups/owners" + q(social), Map.of("add", List.of(daveDn), "remove", List.of())))).isEqualTo(403);
+      String until = LocalDate.now(ZoneOffset.UTC).plusDays(30).toString();
+      assertThat(status(erin.post("/api/groups/def-groups/members/until" + q(social), Map.of("member", erinDn, "until", until)))).isEqualTo(403);
+      assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isFalse();
+      assertThat(member(dave, social)).isFalse();
+      // Removing members still works (it takes rights away), and an administrator decides the rest.
+      directory.modify(social, List.of(new Modification(ModificationType.ADD, "member", "uid=bob,ou=people," + B)));
+      MvcResult removed = erin.post("/api/groups/def-groups/members" + q(social), Map.of("add", List.of(), "remove", List.of("uid=bob,ou=people," + B)));
+      assertThat(status(removed)).as(removed.getResponse().getContentAsString()).isEqualTo(200);
+      MvcResult approved = login("admin").post("/api/groups/requests/" + asked + "/approve", Map.of());
+      assertThat(status(approved)).as(approved.getResponse().getContentAsString()).isEqualTo(200);
+      assertThat(member(dave, social)).isTrue();
+
+      // Groups that are not nested are unaffected.
+      assertThat(status(dave.post("/api/groups/def-groups/requests" + q(ENGINEERING), Map.of("reason", "please")))).isEqualTo(201);
+    } finally {
+      directory.modify(ADMINS, List.of(new Modification(ModificationType.DELETE, "member", social)));
+      if (directory.get(social, List.of("member")).values("member").stream().anyMatch(m -> m.equalsIgnoreCase(daveDn))) {
+        directory.modify(social, List.of(new Modification(ModificationType.DELETE, "member", daveDn)));
+      }
+      groupService.forgetNestedGroups();
+    }
+    // No longer nested: as before.
+    assertThat(byName(body(login("alice").get("/api/groups"))).get("social-club").get("open").asBoolean()).isTrue();
+  }
+
+  /**
+   * Found in review of P2-GRP-06: the guard looked one level up. A group two levels below the
+   * administrators' group was open to its owners, though single sign-on with an identity provider
+   * that sends nested groups makes its members administrators. And an answer kept for a minute
+   * outlived the portal's own change that nested the group.
+   */
+  @Test
+  void aGroupTwoLevelsBelowAnAdministratorsGroupIsGuardedAndAMemberChangeInThePortalAsksAgain() throws Exception {
+    String social = "cn=social-club,ou=groups," + B;
+    String daveDn = "uid=dave,ou=people," + B;
+    String bobDn = "uid=bob,ou=people," + B;
+    setGroups(groups(Map.of("openFilter", "(cn=social-club)", "ownersManageOwners", true, "allowLeave", true)));
+    Client dave = login("dave");
+    Client erin = login("erin");
+    groupService.forgetNestedGroups();
+    // Asked now, and kept: not nested.
+    assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+    List<String> salesBefore = new ArrayList<>(directory.get(SALES, List.of("member")).values("member"));
+    try {
+      // social-club is put into engineering, and engineering into the administrators' group.
+      directory.modify(ENGINEERING, List.of(new Modification(ModificationType.ADD, "member", social)));
+      directory.modify(ADMINS, List.of(new Modification(ModificationType.ADD, "member", ENGINEERING)));
+      // The answer kept is still the old one, for up to a minute ...
+      assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+      // ... until someone changes a group's members in the portal (here: another group's): it then asks the directory again.
+      List<String> sales = new ArrayList<>(salesBefore);
+      sales.add(List.of(bobDn, "uid=george,ou=people," + B, "uid=alice,ou=people," + B).stream()
+          .filter(dn -> salesBefore.stream().noneMatch(m -> m.equalsIgnoreCase(dn))).findFirst().orElseThrow());
+      MvcResult changed = login("admin").put("/api/directories/groups/entry" + q(SALES), Map.of("values", Map.of("member", sales)));
+      assertThat(status(changed)).as(changed.getResponse().getContentAsString()).isEqualTo(200);
+
+      assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isFalse();
+      MvcResult added = erin.post("/api/groups/def-groups/members" + q(social), Map.of("add", List.of(daveDn), "remove", List.of()));
+      assertThat(status(added)).as(added.getResponse().getContentAsString()).isEqualTo(403);
+      assertThat(added.getResponse().getContentAsString()).contains("makes its members portal administrators");
+      assertThat(status(dave.post("/api/groups/def-groups/join" + q(social), null))).isEqualTo(403);
+      assertThat(member(dave, social)).isFalse();
+      // One level below is guarded as before.
+      assertThat(status(login("carol").post("/api/groups/def-groups/members" + q(ENGINEERING), Map.of("add", List.of(daveDn), "remove", List.of()))))
+          .isEqualTo(403);
+    } finally {
+      directory.modify(ENGINEERING, List.of(new Modification(ModificationType.DELETE, "member", social)));
+      if (directory.get(ADMINS, List.of("member")).values("member").stream().anyMatch(m -> m.equalsIgnoreCase(ENGINEERING))) {
+        directory.modify(ADMINS, List.of(new Modification(ModificationType.DELETE, "member", ENGINEERING)));
+      }
+      directory.modify(SALES, List.of(new Modification(ModificationType.REPLACE, "member", salesBefore.toArray(String[]::new))));
+      groupService.forgetNestedGroups();
+    }
+    assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+  }
+
+  /**
+   * P2-GRP-01: the navigation's counter read every open request and one group per request from
+   * the directory, for each user, once a minute per open page. It now counts in the store and
+   * reads the owners of the groups with open requests in a few searches, kept for all users.
+   */
+  @Test
+  void theRequestCounterReadsTheDirectoryOnceForEveryone() throws Exception {
+    String carolDn = "uid=carol,ou=people," + B;
+    String adminDn = "uid=admin,ou=people," + B;
+    List<String> made = new ArrayList<>();
+    try {
+      for (int i = 0; i < 60; i++) {
+        String dn = "cn=p2grp-" + i + "," + GROUPS_OU;
+        // Carol owns three of them directly and one through a group she is in (none of them: she is in no group).
+        directory.add(dn, Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of("p2grp-" + i), "member", List.of(ALICE),
+            "owner", List.of(i < 3 ? carolDn : adminDn)));
+        made.add(dn);
+        // Two requesters for the first group: its two requests are both counted.
+        for (String who : i == 0 ? List.of("p2-a", "p2-b") : List.of("p2-" + i)) {
+          requests.add("def-groups", dn, "p2grp-" + i, who, "uid=" + who + ",ou=people," + B, who, "uid=" + who + ",ou=people," + B, "please", 1_000);
+        }
+      }
+      // One whose group is gone, and one decided in the governance console: never counted.
+      requests.add("def-groups", "cn=p2grp-gone," + GROUPS_OU, "gone", "p2-gone", "uid=p2-gone,ou=people," + B, "x", "uid=p2-gone,ou=people," + B, "please", 1_000);
+      requests.add("def-groups", made.get(1), "p2grp-1", "p2-gov", "uid=p2-gov,ou=people," + B, "x", "uid=p2-gov,ou=people," + B, "please", null, 1_000,
+          "gov-1", "PENDING");
+      Client bob = login("bob");
+      Client carol = login("carol");
+      Client admin = login("admin");
+      Client dave = login("dave");
+      ask(dave, made.get(5), "mine");
+
+      // Someone who owns nothing: a few searches for all 62 groups, where there were 62.
+      long before = searches();
+      JsonNode none = body(bob.get("/api/groups/requests/summary"));
+      assertThat(none.get("toReview").asInt()).isZero();
+      assertThat(none.get("myPending").asInt()).isZero();
+      assertThat(searches() - before).as("searches of the first call").isLessThanOrEqualTo(2);
+
+      // Everyone after that, within the time the owners are kept: none.
+      before = searches();
+      assertThat(body(bob.get("/api/groups/requests/summary")).get("toReview").asInt()).isZero();
+      JsonNode owner = body(carol.get("/api/groups/requests/summary"));
+      assertThat(owner.get("toReview").asInt()).as("two requests for the first group, one each for the next two").isEqualTo(4);
+      JsonNode requester = body(dave.get("/api/groups/requests/summary"));
+      assertThat(requester.get("myPending").asInt()).isEqualTo(1);
+      assertThat(requester.get("toReview").asInt()).isZero();
+      assertThat(searches() - before).as("searches of the calls that follow").isZero();
+
+      // The counter says what the list shows, and the list no longer reads one group per request.
+      before = searches();
+      JsonNode review = body(carol.get("/api/groups/requests?scope=review"));
+      assertThat(review).hasSize(4);
+      assertThat(searches() - before).as("searches of the review list").isLessThanOrEqualTo(2);
+      // An editor of the definition decides all of them, without the directory being asked.
+      before = searches();
+      assertThat(body(admin.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(63);
+      assertThat(searches() - before).isZero();
+      assertThat(body(admin.get("/api/groups/requests?scope=review"))).hasSize(63);
+
+      // A decision shows at once: the requests are counted in the store on every call.
+      String first = review.get(0).get("request").get("id").asString();
+      assertThat(status(carol.post("/api/groups/requests/" + first + "/reject", Map.of("note", "no")))).isEqualTo(200);
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(3);
+
+      // A new request for a group that is not known yet is read at once.
+      String late = "cn=p2grp-late," + GROUPS_OU;
+      directory.add(late, Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of("p2grp-late"), "member", List.of(ALICE),
+          "owner", List.of(carolDn)));
+      made.add(late);
+      requests.add("def-groups", late, "p2grp-late", "p2-late", "uid=p2-late,ou=people," + B, "x", "uid=p2-late,ou=people," + B, "please", 1_000);
+      before = searches();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(4);
+      assertThat(searches() - before).isEqualTo(1);
+
+      // Owners changed outside the portal are followed once the kept ones are dropped (30 seconds, or a change made here).
+      directory.modify(late, List.of(new Modification(ModificationType.REPLACE, "owner", adminDn)));
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(4);
+      groupService.forgetOpenOwners();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(3);
+      // Deciding never uses what is kept: carol no longer owns the group.
+      String lateId = requests.pendingIn("def-groups", late).get(0).id();
+      assertThat(status(carol.post("/api/groups/requests/" + lateId + "/approve", Map.of()))).isEqualTo(404);
+    } finally {
+      for (String dn : made) directory.delete(dn);
+    }
+  }
+
+  /** P2-GRP-01: one group the directory refuses to read must not hide every other group's requests from their owners. */
+  @Test
+  void oneGroupThatCannotBeReadDoesNotHideTheOthersFromTheCounter() throws Exception {
+    String carolDn = "uid=carol,ou=people," + B;
+    List<String> made = new ArrayList<>();
+    try {
+      for (String name : List.of("p2ok-1", "p2ok-2", "p2bad-1")) {
+        String dn = "cn=" + name + "," + GROUPS_OU;
+        directory.add(dn, Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of(name), "member", List.of(ALICE), "owner", List.of(carolDn)));
+        made.add(dn);
+        requests.add("def-groups", dn, name, "who-" + name, "uid=who-" + name + ",ou=people," + B, name, "uid=who-" + name + ",ou=people," + B, "please", 1_000);
+      }
+      Client carol = login("carol");
+      // The directory refuses every search that names the third group: the search for all three, and its own read.
+      embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+        @Override
+        public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request)
+            throws com.unboundid.ldap.sdk.LDAPException {
+          String asked = request.getRequest().getBaseDN() + " " + request.getRequest().getFilter();
+          if (asked.contains("p2bad-1")) {
+            throw new com.unboundid.ldap.sdk.LDAPException(com.unboundid.ldap.sdk.ResultCode.UNWILLING_TO_PERFORM, "refused for this entry");
+          }
+        }
+      });
+      groupService.forgetOpenOwners();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).as("the two groups that can be read").isEqualTo(2);
+      // The one that failed is not read again by every call that follows.
+      long before = searches();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(2);
+      assertThat(searches() - before).isZero();
+      // Readable again: counted once the kept owners are read again.
+      embedded.intercept(null);
+      groupService.forgetOpenOwners();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(3);
+    } finally {
+      embedded.intercept(null);
+      for (String dn : made) directory.delete(dn);
+      groupService.forgetOpenOwners();
+    }
   }
 
   @Test
@@ -146,6 +401,36 @@ class GroupsTest extends ApiTestSupport {
     embedded.intercept(null);
     assertThat(status(carol.post("/api/groups/requests/" + id + "/approve", Map.of()))).isEqualTo(200);
     assertThat(member(dave, ENGINEERING)).isTrue();
+  }
+
+  /** P2-GRP-03: control characters (U+0000 first: the shared database takes it in no text) are refused in a reason and a note. */
+  @Test
+  void aReasonOrANoteWithControlCharactersIsRefused() throws Exception {
+    Client dave = login("dave");
+    for (String reason : List.of("please\u0000 now", "\u0000", "ring\u0007", "esc\u001b[2J", "next\u0085line", "del\u007f")) {
+      MvcResult r = dave.post("/api/groups/def-groups/requests" + q(ENGINEERING), Map.of("reason", reason));
+      assertThat(status(r)).as(mapper.writeValueAsString(reason)).isEqualTo(400);
+      assertThat(body(r).get("details").get("reason").asString()).isEqualTo("Control characters are not accepted");
+    }
+    assertThat(requests.list()).isEmpty();
+    // Tabs and line breaks are text.
+    String id = ask(dave, ENGINEERING, "On call:\n\t- weekdays\r\n\t- some weekends");
+    assertThat(requests.find(id).reason()).isEqualTo("On call:\n\t- weekdays\r\n\t- some weekends");
+
+    Client carol = login("carol");
+    MvcResult refused = carol.post("/api/groups/requests/" + id + "/reject", Map.of("note", "no\u0000 budget"));
+    assertThat(status(refused)).as(refused.getResponse().getContentAsString()).isEqualTo(400);
+    assertThat(body(refused).get("details").get("note").asString()).isEqualTo("Control characters are not accepted");
+    assertThat(requests.find(id).pending()).isTrue();
+    // Together: each is answered on its own, the note refused for the one that is hers to decide, the made-up id not found.
+    MvcResult bulk = carol.post("/api/groups/requests/decide", Map.of("ids", List.of(id, "req\u0000-x"), "approve", false, "note", "no\u0000"));
+    assertThat(status(bulk)).isEqualTo(200);
+    assertThat(body(bulk).get("results").get(0).get("code").asInt()).isEqualTo(400);
+    assertThat(body(bulk).get("results").get(1).get("code").asInt()).isEqualTo(404);
+    assertThat(requests.find(id).pending()).isTrue();
+    // A line break as an office application pastes it (a vertical tab, a form feed) is a line break.
+    assertThat(status(carol.post("/api/groups/requests/" + id + "/reject", Map.of("note", "Not this quarter.\u000BAsk again\fin May.")))).isEqualTo(200);
+    assertThat(requests.find(id).note()).isEqualTo("Not this quarter.\nAsk again\nin May.");
   }
 
   @Test
@@ -926,7 +1211,7 @@ class GroupsTest extends ApiTestSupport {
     // Rejecting together: the administrator decides any group's requests, but not without rights or beyond the limit.
     MvcResult none = login("bob").post("/api/groups/requests/decide", Map.of("ids", List.of(georges, fatimas), "approve", false));
     assertThat(body(none).get("decided").asInt()).isZero();
-    body(none).get("results").forEach(x -> assertThat(x.get("code").asInt()).isEqualTo(404));
+    assertThat(body(none).get("results")).hasSize(2).allSatisfy(x -> assertThat(x.get("code").asInt()).isEqualTo(404));
     MvcResult rejected = admin.post("/api/groups/requests/decide", Map.of("ids", List.of(georges, fatimas, carols), "approve", false, "note", "Not this quarter"));
     assertThat(body(rejected).get("decided").asInt()).isEqualTo(3);
     assertThat(requests.find(fatimas).status()).isEqualTo(AccessRequests.REJECTED);
@@ -1522,7 +1807,7 @@ class GroupsTest extends ApiTestSupport {
   @Test
   void readsRequestsAndSettingsStoredBeforeTheNewFields() throws Exception {
     // Exactly what the first release wrote.
-    java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("dsp-requests");
+    java.nio.file.Path dir = TestDirs.dir("dsp-requests");
     java.nio.file.Files.writeString(dir.resolve("group-access-requests.json"), """
         [{"id":"req-1","definitionId":"def-groups","groupDn":"cn=engineering,ou=groups,dc=example,dc=com","groupName":"engineering",
           "requester":"dave","requesterDn":"uid=dave,ou=people,dc=example,dc=com","requesterName":"Dave Diaz",

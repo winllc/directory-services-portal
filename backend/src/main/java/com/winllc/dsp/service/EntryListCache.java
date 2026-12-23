@@ -20,8 +20,12 @@ import org.springframework.stereotype.Component;
  * always read afresh. A change made elsewhere (another instance, another tool) shows on page 1, and
  * in the order of later pages within {@link #TTL}.
  *
- * <p>Kept per user and query. At most {@link #MAX_DNS} DNs are held in all, the least recently used
- * order going first.
+ * <p>Kept per query, for every user who may read the definition: the order depends on the search
+ * alone, and access is checked before it is used (P2-ENT-08: it was kept per user, so each user of
+ * a large list held a copy and scanned for it). At most {@link #maxDns} DNs are held in all, the
+ * least recently used order going first: {@value #MAX_DNS}, or one whole list where
+ * {@code LIST_SORT_MAX_ENTRIES} is set higher (before, such a list was not kept and every page
+ * sorted it again).
  *
  * <p>Also remembers, for {@link #TTL}, the searches whose base entry is known not to match (so a
  * directory's sorted window holds only entries of the list).
@@ -33,7 +37,7 @@ public class EntryListCache {
   private static final int MAX_BASE_CHECKS = 1_000;
 
   /** {@code definition} is compared whole, so any change to it misses. */
-  record Key(String user, DirectoryDefinition definition, String filter, String sort, String order) {}
+  record Key(DirectoryDefinition definition, String filter, String sort, String order) {}
 
   /** The DNs of every match in order, whether there were more matches than were read, and the directory's id. */
   record Sorted(List<String> dns, boolean truncated, long at, String directory) {}
@@ -41,10 +45,30 @@ public class EntryListCache {
   /** A definition's search, for the base entry check. */
   record Search(DirectoryDefinition definition, String filter) {}
 
+  private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(EntryListCache.class);
+
+  private final int maxDns;
   private final Map<Key, Sorted> kept = new LinkedHashMap<>(16, 0.75f, true);
   private final Map<Search, Long> baseOutside = new LinkedHashMap<>(16, 0.75f, true);
   private int held;
   private long hits;
+
+  public EntryListCache() {
+    this(0);
+  }
+
+  @org.springframework.beans.factory.annotation.Autowired
+  public EntryListCache(@org.springframework.beans.factory.annotation.Value("${portal.entries.sort-max-entries:10000}") int sortMax) {
+    this.maxDns = Math.max(MAX_DNS, sortMax);
+    if (sortMax > MAX_DNS) {
+      log.warn("LIST_SORT_MAX_ENTRIES is {}: the order of one list of that size is kept at a time (other lists then sort again on their next "
+          + "page), and it holds up to {} DNs in memory. Up to {} the orders of several lists are kept together.", sortMax, sortMax, MAX_DNS);
+    }
+  }
+
+  int maxDns() {
+    return maxDns;
+  }
 
   /** The kept order for {@code key}, or null when there is none or it is too old. */
   synchronized Sorted get(Key key) {
@@ -60,9 +84,9 @@ public class EntryListCache {
 
   synchronized void put(Key key, List<String> dns, boolean truncated, String directory) {
     remove(key);
-    if (dns.size() > MAX_DNS) return;
+    if (dns.size() > maxDns) return;
     Iterator<Map.Entry<Key, Sorted>> oldest = kept.entrySet().iterator();
-    while (held + dns.size() > MAX_DNS && oldest.hasNext()) {
+    while (held + dns.size() > maxDns && oldest.hasNext()) {
       held -= oldest.next().getValue().dns().size();
       oldest.remove();
     }

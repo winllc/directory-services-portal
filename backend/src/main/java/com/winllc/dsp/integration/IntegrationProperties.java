@@ -63,6 +63,12 @@ public class IntegrationProperties {
     private Duration runBudget = Duration.ofSeconds(40);
     /** How long finished deliveries stay in the delivery log. */
     private Duration logRetention = Duration.ofDays(30);
+    /**
+     * How long a delivery may wait to be delivered: older ones are failed (audited as
+     * {@code webhook.delivery-expired}), so a receiver that stays down leaves a bounded backlog.
+     * Zero: no limit.
+     */
+    private Duration maxAge = Duration.ofHours(72);
 
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }
@@ -74,6 +80,8 @@ public class IntegrationProperties {
     public void setConnectTimeout(Duration connectTimeout) { this.connectTimeout = connectTimeout; }
     public Duration getReadTimeout() { return readTimeout; }
     public void setReadTimeout(Duration readTimeout) { this.readTimeout = readTimeout; }
+    public Duration getMaxAge() { return maxAge; }
+    public void setMaxAge(Duration maxAge) { this.maxAge = maxAge; }
     public Duration getLogRetention() { return logRetention; }
     public Duration getSendTimeout() { return sendTimeout; }
     public void setSendTimeout(Duration sendTimeout) { this.sendTimeout = sendTimeout; }

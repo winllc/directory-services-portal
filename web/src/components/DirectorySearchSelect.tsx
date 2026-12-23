@@ -37,6 +37,11 @@ export function DirectorySearchSelect({
   const [active, setActive] = useState(0);
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  // Closing on blur waits a moment so a click on an option still lands. The timer is dropped on
+  // refocus (and on unmount): left running, it closed the list under someone who had removed a
+  // chip and gone on typing within that moment (P2-FEC-16).
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(blurTimer.current), []);
   const q = useDebounced(query.trim(), 250);
   const enough = q.length >= minChars;
   const search = useOptionSearch(definitionId, field.id, q, open && enough && !disabled);
@@ -58,7 +63,7 @@ export function DirectorySearchSelect({
   // answered: until then Enter would pick a match for the previous text (FE-05).
   const settled = !enough || (q === typed && !search.isPlaceholderData && !search.isFetching);
   const canAddCustom = !!field.allowCustomValues && typed !== '' && !values.includes(typed) && !results.some((o) => o.value === typed);
-  const isDn = field.dropdown?.type === 'ldap' && field.dropdown.valueAttribute.toLowerCase() === 'dn';
+  const isDn = field.dropdown?.type === 'ldap' && field.dropdown.valueAttribute?.toLowerCase() === 'dn';
   const labelOf = (v: string) => seen.get(v)?.label ?? (isDn ? rdnValue(v) : v);
 
   const pick = (v: string) => {
@@ -86,6 +91,11 @@ export function DirectorySearchSelect({
     } else if (e.key === 'Backspace' && query === '' && values.length) {
       onChange(values.slice(0, -1));
     } else if (e.key === 'Escape') {
+      // With the list shown, Escape closes the list and nothing else (not the dialog around it too: P2-FEC-10).
+      if (listShown) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
       setOpen(false);
     }
   };
@@ -99,6 +109,7 @@ export function DirectorySearchSelect({
         : results.length === 0 && !canAddCustom
           ? 'No matches'
           : null;
+  const listShown = open && !disabled && (results.length > 0 || canAddCustom || !!hint);
 
   return (
     <div className={cx('multiselect', 'dir-search', disabled && 'disabled', invalid && 'invalid')} onClick={() => inputRef.current?.focus()}>
@@ -138,13 +149,18 @@ export function DirectorySearchSelect({
               setOpen(true);
               setActive(0);
             }}
-            onFocus={() => setOpen(true)}
-            onBlur={() => setTimeout(() => setOpen(false), 150)}
+            onFocus={() => {
+              clearTimeout(blurTimer.current);
+              setOpen(true);
+            }}
+            onBlur={() => {
+              blurTimer.current = setTimeout(() => setOpen(false), 150);
+            }}
             onKeyDown={onKeyDown}
           />
         )}
       </div>
-      {open && !disabled && (results.length > 0 || canAddCustom || hint) && (
+      {listShown && (
         <ul className={cx('combo-list', search.isFetching && 'is-loading')} id={listId} role="listbox">
           {results.map((o, i) => (
             <li

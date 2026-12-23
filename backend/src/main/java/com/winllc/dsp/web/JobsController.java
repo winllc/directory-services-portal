@@ -90,6 +90,11 @@ public class JobsController {
     if ("analysis".equals(view.kind()) && !user.isAdmin()) {
       throw ApiException.forbidden("Only administrators can see analysis results");
     }
+    // P2-JOB-05: an administrator may chart any attribute; a result computed that way is theirs
+    // only while they still are one.
+    if ("metrics".equals(view.kind()) && Boolean.TRUE.equals(view.asAdmin()) && !user.isAdmin()) {
+      throw ApiException.forbidden("This result was computed with administrator rights you no longer have. Run it again.");
+    }
     if (view.reads() == null) return;
     for (String definitionId : view.reads()) {
       DirectoryDefinition def;

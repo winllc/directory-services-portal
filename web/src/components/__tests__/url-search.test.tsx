@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
@@ -89,6 +89,9 @@ function Nav() {
     <div>
       <div data-testid="url">{location.pathname + location.search}</div>
       <button onClick={() => navigate(-1)}>test-back</button>
+      <button onClick={() => navigate(1)}>test-forward</button>
+      <button onClick={() => navigate('/d/staff')}>test-staff</button>
+      <button onClick={() => navigate('/d/staff?page=2')}>test-staff-page-2</button>
       <button onClick={() => navigate('/admin/audit?target=uid%3Dbob')}>test-open-bob-history</button>
     </div>
   );
@@ -157,5 +160,53 @@ describe('search boxes that follow the URL', () => {
     await user.click(within(screen.getByRole('complementary', { name: 'Main navigation' })).getByRole('link', { name: /Audit log/ }));
     await waitFor(() => expect(screen.getByLabelText('Target')).toHaveValue(''));
     expect(screen.getByLabelText('Source IP')).toHaveValue('');
+  });
+
+  /*
+   * P2-FEP-07: for 300 ms after the URL's search changed by navigation, the page still held the
+   * old text as its debounced value, and any further change of the URL in that time wrote it back.
+   * Two navigations one right after the other (clicks without a pause, so both fall well within
+   * the 300 ms), then a wait longer than the debounce.
+   */
+  const settled = () => act(() => new Promise<void>((r) => setTimeout(r, 450)));
+
+  it('a directory list keeps a navigation that follows another within the debounce', async () => {
+    const requests = server();
+    renderAt('/d/staff?q=ann');
+    const box = await screen.findByRole('searchbox');
+    expect(box).toHaveValue('ann');
+    await waitFor(() => expect(requests('/api/directories/def-staff/entries')).toHaveLength(1));
+
+    // The sidebar's link (no search), then "Next" at once.
+    fireEvent.click(screen.getByText('test-staff'));
+    fireEvent.click(screen.getByText('test-staff-page-2'));
+    await settled();
+    // Before: "ann" was put back and then removed again, which lost the page.
+    expect(screen.getByTestId('url')).toHaveTextContent(/^\/d\/staff\?page=2$/);
+    expect(box).toHaveValue('');
+    // And the abandoned search was not asked for again.
+    expect(requests('/api/directories/def-staff/entries').filter((u) => u.searchParams.get('q') === 'ann')).toHaveLength(1);
+    expect(requests('/api/directories/def-staff/entries').at(-1)!.searchParams.get('page')).toBe('2');
+  });
+
+  it('a directory list ends where a quick Back and Forward lead', async () => {
+    server();
+    renderAt('/d/staff?q=ann', '/d/staff');
+    const box = await screen.findByRole('searchbox');
+    expect(box).toHaveValue('');
+
+    fireEvent.click(screen.getByText('test-back'));
+    expect(screen.getByTestId('url')).toHaveTextContent('/d/staff?q=ann');
+    fireEvent.click(screen.getByText('test-forward'));
+    await settled();
+    // Before: Forward was undone, and the page ended on "ann" again.
+    expect(screen.getByTestId('url')).toHaveTextContent(/^\/d\/staff$/);
+    expect(box).toHaveValue('');
+
+    // Back still leads to the search, and the box follows it.
+    fireEvent.click(screen.getByText('test-back'));
+    await settled();
+    expect(screen.getByTestId('url')).toHaveTextContent('/d/staff?q=ann');
+    expect(box).toHaveValue('ann');
   });
 });

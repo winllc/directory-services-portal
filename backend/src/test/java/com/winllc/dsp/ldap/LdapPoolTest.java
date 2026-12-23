@@ -17,6 +17,7 @@ import com.unboundid.ldap.sdk.ResultCode;
 import com.unboundid.ldap.sdk.SearchRequest;
 import com.unboundid.ldap.sdk.SearchScope;
 import com.unboundid.ldap.sdk.controls.SimplePagedResultsControl;
+import com.winllc.dsp.model.DirectoryEntry;
 import java.net.InetAddress;
 import java.util.ArrayList;
 import java.util.List;
@@ -114,8 +115,120 @@ class LdapPoolTest {
   }
 
   LdapDirectory directory(int poolSize) {
+    return directory(poolSize, 5000);
+  }
+
+  LdapDirectory directory(int poolSize, int timeoutMs) {
     return new LdapDirectory(new LdapDirectory.Settings("corp", List.of("ldap://127.0.0.1:" + server.getListenPort()), false, "cn=admin", "secret",
-        false, true, 5000, poolSize));
+        false, true, timeoutMs, poolSize));
+  }
+
+  /** A scan that reads one person and then waits in its consumer until {@code hold} opens. */
+  static Runnable heldScan(LdapDirectory d, boolean now, AtomicInteger running, CountDownLatch hold) {
+    return () -> {
+      java.util.function.Consumer<DirectoryEntry> wait = e -> {
+        if (!e.dn().startsWith("uid=")) return;
+        running.incrementAndGet();
+        try {
+          hold.await(60, TimeUnit.SECONDS);
+        } catch (InterruptedException ex) {
+          Thread.currentThread().interrupt();
+        }
+        running.decrementAndGet();
+      };
+      if (now) d.scanNow(PEOPLE, SearchScope.ONE, Filter.createPresenceFilter("uid"), List.of("uid"), 1, wait);
+      else d.scan(PEOPLE, SearchScope.ONE, Filter.createPresenceFilter("uid"), List.of("uid"), 1, wait);
+    };
+  }
+
+  static void awaitRunning(AtomicInteger running, int n) throws InterruptedException {
+    long until = System.nanoTime() + TimeUnit.SECONDS.toNanos(20);
+    while (running.get() < n && System.nanoTime() < until) Thread.sleep(10);
+    assertThat(running.get()).isEqualTo(n);
+  }
+
+  /**
+   * P2-ENT-03: the first page of a list the portal sorts, and a user's sponsored entries, are
+   * scans. With every scan permit held by metrics, analysis and export reads they waited six times
+   * the LDAP time-out (a minute by default) on a request thread and then failed.
+   */
+  @Test
+  void aScanSomeoneWaitsForIsNotQueuedBehindLongReads() throws Exception {
+    assertThat(LdapDirectory.promptPermits(1)).isZero();
+    assertThat(LdapDirectory.promptPermits(2)).isZero();
+    assertThat(LdapDirectory.promptPermits(3)).isEqualTo(1);
+    assertThat(LdapDirectory.promptPermits(10)).isEqualTo(1);
+    ExecutorService threads = Executors.newFixedThreadPool(12);
+    CountDownLatch longReads = new CountDownLatch(1);
+    CountDownLatch oneLongRead = new CountDownLatch(1);
+    CountDownLatch promptRead = new CountDownLatch(1);
+    AtomicInteger running = new AtomicInteger();
+    // A time-out of one second: the long reads wait six for a permit, the prompt ones one.
+    try (LdapDirectory d = directory(10, 1000)) {
+      List<Future<?>> held = new ArrayList<>();
+      for (int i = 0; i < 7; i++) held.add(threads.submit(heldScan(d, false, running, longReads)));
+      held.add(threads.submit(heldScan(d, false, running, oneLongRead)));
+      awaitRunning(running, 8);
+
+      // Every permit of the long reads is taken: a prompt scan runs at once all the same.
+      AtomicInteger read = new AtomicInteger();
+      long start = System.nanoTime();
+      d.scanNow(PEOPLE, SearchScope.ONE, Filter.createPresenceFilter("uid"), List.of("uid"), 50, e -> read.incrementAndGet());
+      assertThat(read.get()).isEqualTo(50);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isLessThan(900);
+
+      // Its own permit taken too: the next one fails after the time-out, not after six of them,
+      // and a read of one entry still gets the connection no scan may take.
+      held.add(threads.submit(heldScan(d, true, running, promptRead)));
+      awaitRunning(running, 9);
+      long refusedAt = System.nanoTime();
+      assertThatThrownBy(() -> d.scanNow(PEOPLE, SearchScope.ONE, Filter.createPresenceFilter("uid"), List.of("uid"), 50, e -> {}))
+          .isInstanceOfSatisfying(DirectoryException.class, e -> assertThat(e.code()).isEqualTo(DirectoryException.Code.UNAVAILABLE));
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - refusedAt)).isBetween(900L, 3000L);
+      long single = System.nanoTime();
+      assertThat(d.get(BASE, List.of("dc"))).isNotNull();
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - single)).isLessThan(900);
+
+      // A long read that ends while a prompt scan waits gives it its permit.
+      Future<?> waiting = threads.submit(() -> d.scanNow(PEOPLE, SearchScope.ONE, Filter.createPresenceFilter("uid"), List.of("uid"), 50, e -> {}));
+      Thread.sleep(200);
+      oneLongRead.countDown();
+      waiting.get(5, TimeUnit.SECONDS);
+
+      longReads.countDown();
+      promptRead.countDown();
+      for (Future<?> f : held) f.get(60, TimeUnit.SECONDS);
+      assertThat(binds.get()).isLessThanOrEqualTo(10);
+    } finally {
+      longReads.countDown();
+      oneLongRead.countDown();
+      promptRead.countDown();
+      threads.shutdownNow();
+    }
+  }
+
+  /** A pool of two keeps nothing back to give: a prompt scan waits for the one permit, but only the time-out. */
+  @Test
+  void withASmallPoolAPromptScanStillFailsFast() throws Exception {
+    ExecutorService threads = Executors.newFixedThreadPool(2);
+    CountDownLatch hold = new CountDownLatch(1);
+    AtomicInteger running = new AtomicInteger();
+    try (LdapDirectory d = directory(2, 1000)) {
+      Future<?> longRead = threads.submit(heldScan(d, false, running, hold));
+      awaitRunning(running, 1);
+      long start = System.nanoTime();
+      assertThatThrownBy(() -> d.scanNow(PEOPLE, SearchScope.ONE, Filter.createPresenceFilter("uid"), List.of("uid"), 50, e -> {}))
+          .isInstanceOf(DirectoryException.class);
+      assertThat(TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)).isBetween(900L, 3000L);
+      assertThat(d.get(BASE, List.of("dc"))).isNotNull();
+      hold.countDown();
+      longRead.get(30, TimeUnit.SECONDS);
+      // With the long read gone it runs.
+      d.scanNow(PEOPLE, SearchScope.ONE, Filter.createPresenceFilter("uid"), List.of("uid"), 50, e -> {});
+    } finally {
+      hold.countDown();
+      threads.shutdownNow();
+    }
   }
 
   @Test

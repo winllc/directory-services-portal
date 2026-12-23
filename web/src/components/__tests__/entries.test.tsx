@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter, useLocation } from 'react-router-dom';
+import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
 import type { DirectoryEntry, FormDefinition, FormField } from '@dsp/shared';
 import { App } from '../../App';
 import { AuthProvider } from '../../lib/auth';
@@ -163,8 +163,11 @@ function server(opts: { who: ReturnType<typeof user>; staffAccess: 'read' | 'wri
   return { sent, entries, state };
 }
 
+/** Goes to another address as Back, Forward or a link would. */
+let go: (to: string) => void = () => undefined;
 function Where() {
   const l = useLocation();
+  go = useNavigate();
   return <div data-testid="where">{l.pathname + l.search}</div>;
 }
 
@@ -315,6 +318,37 @@ describe('editing a directory entry', () => {
     expect(screen.queryByRole('button', { name: 'Edit' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Delete' })).not.toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+    expect(api.sent).toEqual([]);
+  });
+
+  /*
+   * P2-FEP-18: "?edit=1" on an entry one may only read showed the read view without the header's
+   * actions, so an administrator had no History there until the parameter was taken out by hand.
+   */
+  it('shows the whole read view for ?edit=1 on an entry one may only read', async () => {
+    server({ who: { ...user('admin', `uid=admin,${B}`, 'Ada Admin'), isAdmin: true }, staffAccess: 'read' });
+    renderAt(entryUrl('staff', BOB) + '&edit=1');
+
+    expect(await screen.findByRole('heading', { name: 'Bob Brown' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'History' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Save changes' })).not.toBeInTheDocument();
+  });
+
+  /*
+   * P2-FEP-18: from one entry to another (Back, Forward, a link between them) the page stayed the
+   * same one, and what was open on the first entry was open on the second: here "Delete entry?",
+   * now naming an entry nobody had asked to delete.
+   */
+  it('does not carry an open "Delete entry?" over to another entry', async () => {
+    const u = userEvent.setup();
+    const api = server({ who: user('erin', `uid=erin,ou=people,${B}`, 'Erin Evans'), staffAccess: 'write' });
+    renderAt(entryUrl('staff', BOB));
+    await u.click(await screen.findByRole('button', { name: 'Delete' }));
+    expect(screen.getByRole('dialog', { name: 'Delete entry?' })).toHaveTextContent('Bob Brown');
+
+    act(() => go(entryUrl('staff', ALICE)));
+    expect(await screen.findByRole('heading', { name: 'Alice Anderson' })).toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(api.sent).toEqual([]);
   });
 

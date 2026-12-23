@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { MemoryRouter } from 'react-router-dom';
+import { MemoryRouter, useLocation } from 'react-router-dom';
 import type { DirectoryEntry, FormDefinition, FormField } from '@dsp/shared';
 import { App } from '../../App';
 import { AuthProvider } from '../../lib/auth';
@@ -37,6 +37,7 @@ const form: FormDefinition = {
   updatedAt: '',
   fields: [
     field('f-cn', 'cn', 'Full name'),
+    field('f-mail', 'mail', 'E-mail', { format: 'email' }),
     field('f-manager', 'manager', 'Manager', {
       widget: 'dropdown',
       dropdown: { type: 'ldap', baseDn: `ou=people,${B}`, scope: 'one', filter: '(objectClass=person)', valueAttribute: 'dn', labelAttribute: 'cn' },
@@ -53,7 +54,7 @@ const staff = {
   scope: 'sub' as const,
   mode: 'readwrite' as const,
   everyoneCanRead: false,
-  listAttributes: ['cn', 'manager'],
+  listAttributes: ['cn', 'manager', 'mail'],
   searchAttributes: ['cn'],
   titleAttribute: 'cn',
   createContainers: [],
@@ -65,7 +66,7 @@ const staff = {
 
 const entries: DirectoryEntry[] = ['alice', 'bob', 'erin', 'frank'].map((uid, i) => ({
   dn: person(uid),
-  attributes: { cn: [`Person ${uid}`], manager: [i % 2 ? person('dave') : person('carol')] },
+  attributes: { cn: [`Person ${uid}`], manager: [i % 2 ? person('dave') : person('carol')], mail: [`${uid}@example.com`] },
 }));
 
 const features = ['directory-editor', 'self-service-profile'].map((id) => ({ id, enabled: true }));
@@ -137,5 +138,36 @@ describe('a directory list', () => {
     expect(await screen.findByText('2,500+ entries')).toBeInTheDocument();
     expect(screen.getByText(/More than 2,500 entries match/)).toBeInTheDocument();
     expect(screen.getByText('Page 1 of 100')).toBeInTheDocument();
+  });
+
+  // P2-FEP-12: the click on a link in a cell went on to the row, which opened the entry too.
+  it('a click on an e-mail address in a row does not open the entry; a click on the row does', async () => {
+    server();
+    function Where() {
+      const location = useLocation();
+      return <div data-testid="url">{location.pathname + location.search}</div>;
+    }
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter initialEntries={['/d/staff']}>
+          <ToastProvider>
+            <AuthProvider>
+              <App />
+              <Where />
+            </AuthProvider>
+          </ToastProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const mail = await screen.findByRole('link', { name: 'alice@example.com' });
+    // The browser would hand the address to the mail program; there is none here.
+    mail.addEventListener('click', (e) => e.preventDefault());
+    fireEvent.click(mail);
+    expect(screen.getByTestId('url')).toHaveTextContent(/^\/d\/staff$/);
+    expect(screen.getByText('Person alice')).toBeInTheDocument();
+
+    // Anywhere else in the row still opens the entry.
+    fireEvent.click((await screen.findAllByText('Carol Chen'))[0]);
+    await waitFor(() => expect(screen.getByTestId('url')).toHaveTextContent(`/d/staff/entry?dn=${encodeURIComponent(person('alice'))}`));
   });
 });

@@ -91,11 +91,16 @@ public class SsoSignIn {
   private final SessionService sessions;
   private final ConsentService consent;
   private final AuditLog audit;
+  private final com.winllc.dsp.audit.AccessDenials denials;
   private final SecurityContextRepository contexts;
+  /** The SAML endpoints, read as the filters that serve them read a path. */
+  private static final org.springframework.security.web.util.matcher.RequestMatcher SAML_PATHS =
+      com.winllc.dsp.config.ApiPaths.matcher("/api/auth/sso/saml/**");
 
   public SsoSignIn(Directories directories, PortalProperties props, AuthService auth, SessionService sessions, ConsentService consent,
-      AuditLog audit, SecurityContextRepository contexts) {
+      AuditLog audit, com.winllc.dsp.audit.AccessDenials denials, SecurityContextRepository contexts) {
     this.contexts = contexts;
+    this.denials = denials;
     this.directories = directories;
     this.props = props;
     this.auth = auth;
@@ -190,7 +195,7 @@ public class SsoSignIn {
   }
 
   private void failed(HttpServletRequest request, HttpServletResponse response, AuthenticationException e) throws IOException {
-    String method = request.getRequestURI().contains("/saml/") ? "saml" : "oidc";
+    String method = SAML_PATHS.matches(request) ? "saml" : "oidc";
     String code = "failed";
     String asserted = null;
     Throwable t = e;
@@ -205,21 +210,45 @@ public class SsoSignIn {
     } else if (e instanceof Saml2AuthenticationException s && s.getSaml2Error() != null) {
       reason = s.getSaml2Error().getErrorCode() + ": " + s.getSaml2Error().getDescription();
     }
-    log.warn("Single sign-on ({}) refused: {}", method, LogSafe.of(reason));
-    try {
-      audit.event("auth.login").anonymous(asserted).target("user", asserted, null).detail("method", method).detail("reasonCode", code)
-          .failed(reason);
-    } catch (AuditUnavailableException ignored) {
-      // Refused either way.
+    if (asserted == null) {
+      // No identity was asserted: an unknown state or a made-up response, which anyone can send.
+      refused(request, method, code, reason, false);
+    } else {
+      // The provider answered a sign-on this browser started (starts are limited): each is recorded.
+      log.warn("Single sign-on ({}) refused: {}", method, LogSafe.of(reason));
+      try {
+        audit.event("auth.login").anonymous(asserted).target("user", asserted, null).detail("method", method).detail("reasonCode", code)
+            .failed(reason);
+      } catch (AuditUnavailableException ignored) {
+        // Refused either way.
+      }
     }
     redirect(request, response, "/login?sso_error=" + code);
   }
 
-  /** Refused before reaching the provider (the banner was not acknowledged), audited. */
-  public void deny(String method, String asserted, String reason, String code) {
+  /** A sign-on the provider completed, refused here (the banner was not acknowledged): each is audited. */
+  private void deny(String method, String asserted, String reason, String code) {
     try {
       audit.event("auth.login").anonymous(asserted).target("user", asserted, null).detail("method", method).detail("reasonCode", code)
           .denied(reason);
+    } catch (AuditUnavailableException ignored) {
+      // Refused either way.
+    }
+  }
+
+  /**
+   * A sign-on refused with no identity asserted (the banner not acknowledged, the per-address
+   * limit, a response that matches no request): audited and logged once per client network, method
+   * and {@code code} a minute, then counted ({@link com.winllc.dsp.audit.AccessDenials#ssoRefused}),
+   * since any client can cause these as fast as it can send requests. {@code denied}: refused by a
+   * rule, not a failed attempt.
+   */
+  public void refused(HttpServletRequest request, String method, String code, String reason, boolean denied) {
+    try {
+      if (denials.ssoRefused(request, method, code, reason, denied)) {
+        log.warn("Single sign-on ({}) refused: {} (further refusals of this kind from the same network are counted for a minute)",
+            method, LogSafe.of(reason));
+      }
     } catch (AuditUnavailableException ignored) {
       // Refused either way.
     }

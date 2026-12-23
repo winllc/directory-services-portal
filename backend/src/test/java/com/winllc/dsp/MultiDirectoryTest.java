@@ -129,7 +129,8 @@ class MultiDirectoryTest extends ApiTestSupport {
 
     // The admin API names each definition's directory; a new one without a directory gets the first.
     JsonNode defs = body(admin.get("/api/admin/definitions"));
-    defs.forEach(d -> assertThat(d.get("directory").asString()).isEqualTo(d.get("id").asString().equals("def-lab-staff") ? LAB : "default"));
+    assertThat(defs).isNotEmpty().allSatisfy(d ->
+        assertThat(d.get("directory").asString()).isEqualTo(d.get("id").asString().equals("def-lab-staff") ? LAB : "default"));
     MvcResult unknownDirectory = admin.post("/api/admin/definitions", Map.ofEntries(Map.entry("name", "X"), Map.entry("slug", "x"),
         Map.entry("formId", "form-person"), Map.entry("baseDn", "ou=people," + B), Map.entry("scope", "one"), Map.entry("mode", "readwrite"),
         Map.entry("everyoneCanRead", false), Map.entry("listAttributes", List.of("cn")), Map.entry("searchAttributes", List.of("cn")),
@@ -341,7 +342,7 @@ class MultiDirectoryTest extends ApiTestSupport {
   @Test
   void certificateSignInUsesTheFirstDirectoryAndAuditsTheOthers() throws Exception {
     TestCertificates.Ca ca = TestCertificates.ca("CN=Multi Directory CA,O=Example Corp");
-    java.nio.file.Path caFile = java.nio.file.Files.createTempFile("multi-ca", ".pem");
+    java.nio.file.Path caFile = TestDirs.file("multi-ca", ".pem");
     java.nio.file.Files.writeString(caFile, TestCertificates.pem(ca.cert()));
     com.winllc.dsp.config.PortalProperties.X509 x = props.getX509();
     x.setEnabled(true);

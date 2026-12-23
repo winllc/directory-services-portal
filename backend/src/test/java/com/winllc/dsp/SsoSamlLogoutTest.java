@@ -43,7 +43,7 @@ class SsoSamlLogoutTest extends ApiTestSupport {
 
   @DynamicPropertySource
   static void saml(DynamicPropertyRegistry registry) throws Exception {
-    Path metadata = Files.createTempFile("idp-metadata", ".xml");
+    Path metadata = TestDirs.file("idp-metadata", ".xml");
     String cert = Base64.getEncoder().encodeToString(SsoSamlTest.SIGNER.cert().getEncoded());
     Files.writeString(metadata, """
         <md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="%s">
@@ -53,8 +53,8 @@ class SsoSamlLogoutTest extends ApiTestSupport {
             <md:SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect" Location="%s/sso"/>
           </md:IDPSSODescriptor>
         </md:EntityDescriptor>""".formatted(IDP, cert, IDP, IDP));
-    Path key = Files.createTempFile("sp-signing", ".key");
-    Path crt = Files.createTempFile("sp-signing", ".crt");
+    Path key = TestDirs.file("sp-signing", ".key");
+    Path crt = TestDirs.file("sp-signing", ".crt");
     Base64.Encoder pem = Base64.getMimeEncoder(64, "\n".getBytes(StandardCharsets.US_ASCII));
     Files.writeString(key, "-----BEGIN PRIVATE KEY-----\n" + pem.encodeToString(SP_KEYS.keys().getPrivate().getEncoded()) + "\n-----END PRIVATE KEY-----\n");
     Files.writeString(crt, "-----BEGIN CERTIFICATE-----\n" + pem.encodeToString(SP_KEYS.cert().getEncoded()) + "\n-----END CERTIFICATE-----\n");

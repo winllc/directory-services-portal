@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { act, render, screen, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { App } from '../../App';
-import { AuthProvider } from '../../lib/auth';
+import { AuthProvider, useAuth } from '../../lib/auth';
 import { ToastProvider } from '../ui';
 import { api } from '../../api/client';
 
@@ -50,5 +50,52 @@ describe('session controls', () => {
     );
     expect(await screen.findByText('Your session timed out after a period of inactivity. Sign in again.')).toBeInTheDocument();
     expect(screen.getByLabelText('Username')).toBeInTheDocument();
+  });
+
+  // P2-FEC-13: each 401 used to run the whole "session gone" handling, with its own /api/auth/me.
+  it('asks once who is signed in when several requests are answered 401 at once', async () => {
+    let signedIn = true;
+    const checks: ((r: Response) => void)[] = [];
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn((url: string) => {
+        if (url !== '/api/auth/me') return Promise.resolve(json({ error: 'Not signed in' }, 401));
+        // The first check answers at once; the later ones when the test says so, as over a network.
+        if (signedIn) return Promise.resolve(json({ user: alice, consentRequired: false }));
+        return new Promise<Response>((resolve) => checks.push(resolve));
+      }),
+    );
+    function Who() {
+      const { user, loading } = useAuth();
+      return <div data-testid="who">{loading ? 'loading' : (user?.username ?? 'nobody')}</div>;
+    }
+    render(
+      <QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+        <MemoryRouter>
+          <AuthProvider>
+            <Who />
+          </AuthProvider>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => expect(screen.getByTestId('who')).toHaveTextContent('alice'));
+
+    // The session ends; the page's three requests are each answered 401.
+    signedIn = false;
+    await act(async () => {
+      await Promise.allSettled([api.get('/api/definitions'), api.get('/api/me/entries'), api.get('/api/jobs', { background: true })]);
+    });
+    expect(screen.getByTestId('who')).toHaveTextContent('nobody');
+    // Before: three checks, one per answer.
+    expect(checks).toHaveLength(1);
+
+    // Once that check is answered, a later 401 is another ended session and is looked into again.
+    await act(async () => checks[0](json({ user: null, consentRequired: false })));
+    await act(async () => {
+      await Promise.allSettled([api.get('/api/definitions')]);
+    });
+    expect(checks).toHaveLength(2);
+    await act(async () => checks[1](json({ user: null, consentRequired: false })));
   });
 });

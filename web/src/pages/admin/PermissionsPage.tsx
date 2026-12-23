@@ -1,9 +1,9 @@
 import { useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import { KeyRound, Plus, Search, Trash2, User, UsersRound } from 'lucide-react';
-import type { DirectoryDefinition, LdapDirectoryStatus, PermissionGrant, SubjectSearchResult, SubjectType } from '@dsp/shared';
+import type { DefinitionName, LdapDirectoryStatus, PermissionGrant, SubjectSearchResult, SubjectType } from '@dsp/shared';
 import { rdnValue } from '@dsp/shared';
-import { useAdminDefinitions, useGrantMutations, useGrants, useLdapDirectories, useSubjects } from '../../api/hooks';
+import { useDefinitionNames, useGrantMutations, useGrants, useLdapDirectories, useSubjects } from '../../api/hooks';
 import { DefinitionIcon } from '../../components/Layout';
 import { Alert, Badge, Button, Card, ConfirmDialog, EmptyState, ErrorAlert, PageHeader, Spinner, Tabs, cx, useDebounced, useToast } from '../../components/ui';
 
@@ -13,9 +13,18 @@ function SubjectIcon({ type }: { type: SubjectType }) {
 
 /** The configured LDAP directories when there are several (grants then name the subject's), else empty. */
 function useSeveralDirectories(): LdapDirectoryStatus[] {
+  return useDirectoryList().list;
+}
+
+/**
+ * The same, with whether the list is known yet. Until it is, nobody can say which directory a
+ * person would be searched in (none given means the primary one, which need not be the
+ * definition's), so the search waits for it (P2-FEP-05).
+ */
+function useDirectoryList(): { list: LdapDirectoryStatus[]; known: boolean; error: unknown } {
   const q = useLdapDirectories();
-  const list = q.data?.directories ?? [];
-  return list.length > 1 ? list : [];
+  const all = q.data?.directories ?? [];
+  return { list: all.length > 1 ? all : [], known: q.data !== undefined, error: q.error };
 }
 
 /** The id a definition's or grant's directory reference stands for ("default", or none: the first). */
@@ -23,17 +32,20 @@ function resolveDirectory(list: LdapDirectoryStatus[], id?: string): string | un
   return (list.find((x) => x.id === id) ?? (!id || id === 'default' ? list[0] : undefined))?.id ?? id;
 }
 
-function AddGrant({ definition }: { definition: DirectoryDefinition }) {
+function AddGrant({ definition }: { definition: DefinitionName }) {
   const [type, setType] = useState<SubjectType>('user');
   const [query, setQuery] = useState('');
   const [picked, setPicked] = useState<SubjectSearchResult | null>(null);
   const [access, setAccess] = useState<'read' | 'write'>('read');
-  const directories = useSeveralDirectories();
+  const { list: directories, known: directoriesKnown, error: directoriesError } = useDirectoryList();
   // Users and groups are searched in one directory: the definition's unless another is chosen.
   const [chosenDirectory, setChosenDirectory] = useState<string | undefined>(undefined);
   const subjectDirectory = directories.length ? (chosenDirectory ?? resolveDirectory(directories, definition.directory)) : undefined;
   const debounced = useDebounced(query, 250);
-  const subjects = useSubjects(debounced, type, subjectDirectory);
+  const subjects = useSubjects(debounced, type, subjectDirectory, directoriesKnown);
+  // What is offered was found in the directory and for the kind now chosen (P2-FEP-05): the hook
+  // keeps the previous list only while the typed text changes.
+  const found = subjects.data;
   const { create } = useGrantMutations();
   const toast = useToast();
   const readonly = definition.mode === 'readonly';
@@ -114,7 +126,7 @@ function AddGrant({ definition }: { definition: DirectoryDefinition }) {
             <input className="input" placeholder={`Search ${type}s in the directory…`} value={query} onChange={(e) => setQuery(e.target.value)} aria-label={`Search ${type}s`} />
           </div>
           <ul className="subject-results">
-            {subjects.data?.map((s) => (
+            {found?.map((s) => (
               <li key={s.type + s.id}>
                 <button type="button" onClick={() => setPicked(s)}>
                   <SubjectIcon type={s.type} />
@@ -125,8 +137,9 @@ function AddGrant({ definition }: { definition: DirectoryDefinition }) {
                 </button>
               </li>
             ))}
-            {subjects.data?.length === 0 && <li className="muted empty-inline">No {type}s found.</li>}
+            {found?.length === 0 && <li className="muted empty-inline">No {type}s found.</li>}
           </ul>
+          <ErrorAlert error={directoriesError ?? subjects.error} />
         </div>
       )}
       <div className="add-grant-actions">
@@ -143,7 +156,7 @@ function AddGrant({ definition }: { definition: DirectoryDefinition }) {
   );
 }
 
-function GrantsTable({ grants, definition }: { grants: PermissionGrant[]; definition: DirectoryDefinition }) {
+function GrantsTable({ grants, definition }: { grants: PermissionGrant[]; definition: DefinitionName }) {
   const directories = useSeveralDirectories();
   const directoryName = (g: PermissionGrant) => {
     const id = resolveDirectory(directories, g.directory ?? definition.directory);
@@ -247,15 +260,28 @@ function GrantsTable({ grants, definition }: { grants: PermissionGrant[]; defini
   );
 }
 
-function Matrix({ definitions, grants }: { definitions: DirectoryDefinition[]; grants: PermissionGrant[] }) {
-  const subjects = useMemo(() => {
-    const map = new Map<string, { type: SubjectType; subject: string; label: string }>();
+/**
+ * Who may do what, in every directory definition. A row is one user or group of one LDAP directory:
+ * the same login in two directories is two people (P2-FEP-10; they shared a row, and each cell
+ * showed whichever of their grants came first).
+ */
+function Matrix({ definitions, grants }: { definitions: DefinitionName[]; grants: PermissionGrant[] }) {
+  const directories = useSeveralDirectories();
+  // Rows and cells are worked out once per list of grants: looking the grant of every cell up in
+  // the list took seconds with a few thousand grants, again after every grant or revoke.
+  const { subjects, cells } = useMemo(() => {
+    const definitionDirectory = new Map(definitions.map((d) => [d.id, d.directory]));
+    const rows = new Map<string, { type: SubjectType; label: string; directory?: string }>();
+    const cells = new Map<string, PermissionGrant>();
     for (const g of grants) {
-      const key = `${g.subjectType}:${g.subject.toLowerCase()}`;
-      if (!map.has(key)) map.set(key, { type: g.subjectType, subject: g.subject, label: g.subjectLabel ?? g.subject });
+      // With one directory (the list is empty then) everybody is in it.
+      const directory = directories.length ? resolveDirectory(directories, g.directory ?? definitionDirectory.get(g.definitionId)) : undefined;
+      const key = `${directory ?? ''}|${g.subjectType}:${g.subject.toLowerCase()}`;
+      if (!rows.has(key)) rows.set(key, { type: g.subjectType, label: g.subjectLabel ?? g.subject, directory: directory && (directories.find((x) => x.id === directory)?.name ?? directory) });
+      if (!cells.has(`${g.definitionId}|${key}`)) cells.set(`${g.definitionId}|${key}`, g);
     }
-    return [...map.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label));
-  }, [grants]);
+    return { subjects: [...rows.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label)), cells };
+  }, [grants, definitions, directories]);
   return (
     <div className="table-wrap">
       <table className="table table-compact matrix">
@@ -281,10 +307,11 @@ function Matrix({ definitions, grants }: { definitions: DirectoryDefinition[]; g
               <td>
                 <div className="cell-with-icon">
                   <SubjectIcon type={s.type} /> {s.label}
+                  {s.directory && <span className="muted small">Directory: {s.directory}</span>}
                 </div>
               </td>
               {definitions.map((d) => {
-                const g = grants.find((x) => x.definitionId === d.id && `${x.subjectType}:${x.subject.toLowerCase()}` === key);
+                const g = cells.get(`${d.id}|${key}`);
                 return <td key={d.id}>{g ? g.access === 'write' ? <Badge tone="success">edit</Badge> : <Badge tone="info">view</Badge> : <span className="muted">—</span>}</td>;
               })}
             </tr>
@@ -297,12 +324,13 @@ function Matrix({ definitions, grants }: { definitions: DirectoryDefinition[]; g
 }
 
 export function PermissionsPage() {
-  const defs = useAdminDefinitions();
+  const defs = useDefinitionNames();
   const grants = useGrants();
   const [params, setParams] = useSearchParams();
   const [tab, setTab] = useState<'definition' | 'matrix'>('definition');
-  const selectedId = params.get('definition') ?? defs.data?.[0]?.id;
-  const selected = defs.data?.find((d) => d.id === selectedId);
+  // The definition in the address, or the first: also when the address names one that is gone
+  // (deleted since the link was made), which left the right half of the page empty (P2-FEP-18).
+  const selected = defs.data?.find((d) => d.id === params.get('definition')) ?? defs.data?.[0];
 
   if (defs.isLoading || grants.isLoading) return <Spinner />;
 
@@ -310,7 +338,8 @@ export function PermissionsPage() {
     <div className="page page-wide">
       <PageHeader icon={<KeyRound size={22} />} title="Permissions" subtitle="Grant users or directory groups read or write access to specific directory definitions." />
       <ErrorAlert error={defs.error ?? grants.error} />
-      {!defs.data?.length ? (
+      {!defs.data ? null : !defs.data.length ? (
+        // Only when the list was read and is empty: a list that could not be read is the error above.
         <EmptyState title="No directory definitions" icon={<KeyRound size={28} />}>Create a directory definition first.</EmptyState>
       ) : (
         <>

@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import type { Job } from '@dsp/shared';
-import { useBackgroundQuery, useJob } from '../hooks';
+import { useAnalysisRun } from '../../components/analysis/useAnalysisRun';
+import { isWatched } from '../../lib/jobWatch';
+import { useBackgroundQuery, useJob, useJobMutations, useJobResult, useJobs } from '../hooks';
 
 /*
  * A job the server no longer knows (after a restart, or evicted from the job list) answers 404:
@@ -140,5 +142,91 @@ describe('useBackgroundQuery', () => {
     rerender({ k: 'a' });
     await waitFor(() => expect(qc.getQueryData(['a'])).toEqual({ value: 'A' }));
     expect(qc.getQueryData(['b'])).toEqual({ value: 'B' });
+  });
+});
+
+/*
+ * P2-FEC-16. The list of jobs has the key every job and every result starts with, and "ask for
+ * the list again" was written without `exact`: each "seen", dismiss and cancel also asked again
+ * for every job and result a page showed.
+ */
+describe('asking for the list of jobs again', () => {
+  const shown = () => ({ list: useJobs(), job: useJob('j9'), result: useJobResult<{ rows: number }>('j9'), change: useJobMutations() });
+  const routes = () => ({
+    '/api/jobs': () => json([job('j9', 'succeeded')]),
+    '/api/jobs/j9': () => json(job('j9', 'succeeded')),
+    '/api/jobs/j9/result': () => json({ job: job('j9', 'succeeded'), result: { rows: 3 } }),
+    '/api/jobs/seen': () => json({}),
+    '/api/jobs/j9/cancel': () => json(job('j9', 'cancelled')),
+  });
+
+  it('leaves the jobs and results a page shows alone', async () => {
+    const asked = server(routes());
+    const { Wrapper } = wrapper();
+    const { result } = renderHook(shown, { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.result.data?.result).toEqual({ rows: 3 }));
+    await waitFor(() => expect(result.current.list.data).toHaveLength(1));
+
+    await act(() => result.current.change.seen.mutateAsync(['j9']));
+    await waitFor(() => expect(count(asked, '/api/jobs')).toBe(2));
+    expect(count(asked, '/api/jobs/j9')).toBe(1);
+    expect(count(asked, '/api/jobs/j9/result')).toBe(1);
+  });
+
+  it('asks for a cancelled job as well, and not for its result', async () => {
+    const asked = server(routes());
+    const { Wrapper } = wrapper();
+    const { result } = renderHook(shown, { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.result.data?.result).toEqual({ rows: 3 }));
+    await waitFor(() => expect(result.current.list.data).toHaveLength(1));
+
+    await act(() => result.current.change.cancel.mutateAsync('j9'));
+    await waitFor(() => expect(count(asked, '/api/jobs')).toBe(2));
+    // The page that shows the job learns of the cancel now, not at its next poll.
+    await waitFor(() => expect(count(asked, '/api/jobs/j9')).toBe(2));
+    expect(count(asked, '/api/jobs/j9/result')).toBe(1);
+  });
+});
+
+/*
+ * P2-FEC-16. A run of a saved analysis that the page found in progress was followed through the
+ * list of jobs alone. When the list reported the end before the job's own poll did, the page let
+ * go of the run in that instant: it was no longer watched (so it was announced to the user who
+ * was looking at it), and the page never marked it seen or reloaded the result itself.
+ */
+describe('a run of an analysis found in progress', () => {
+  it('is followed to its end, also when the list reports the end first', async () => {
+    const run = (status: Job['status']) => ({ ...job('j1', status), target: { type: 'analysis', id: 'an-1' }, seen: false });
+    let inList: Job['status'] = 'running';
+    let itself: Job['status'] = 'running';
+    const seen: unknown[] = [];
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        const path = url.split('?')[0];
+        if (path === '/api/jobs') return json([run(inList)]);
+        if (path === '/api/jobs/j1') return json(run(itself));
+        if (path === '/api/jobs/seen') seen.push(JSON.parse(String(init?.body)).ids);
+        return json({});
+      }),
+    );
+    const { qc, Wrapper } = wrapper();
+    const { result } = renderHook(() => ({ run: useAnalysisRun('an-1'), list: useJobs() }), { wrapper: Wrapper });
+    await waitFor(() => expect(result.current.run.running).toBe(true));
+    expect(isWatched('j1')).toBe(true);
+
+    // The list learns of the end; the job's own poll has not yet.
+    inList = 'succeeded';
+    await act(() => qc.refetchQueries({ queryKey: ['jobs'], exact: true }));
+    await waitFor(() => expect(result.current.list.data?.[0].status).toBe('succeeded'));
+    expect(isWatched('j1')).toBe(true);
+    expect(result.current.run.running).toBe(true);
+    expect(seen).toEqual([]);
+
+    itself = 'succeeded';
+    await act(() => qc.refetchQueries({ queryKey: ['jobs', 'j1'], exact: true }));
+    await waitFor(() => expect(seen).toEqual([['j1']]));
+    expect(result.current.run.running).toBe(false);
+    expect(result.current.run.job?.status).toBe('succeeded');
   });
 });

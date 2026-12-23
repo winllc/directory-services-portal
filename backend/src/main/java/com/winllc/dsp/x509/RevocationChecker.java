@@ -240,7 +240,7 @@ public class RevocationChecker {
    * A bounded fetch (see the class comment): refused at once while {@code uri} is remembered as
    * not answering, when the check has run out of time, or when no fetch slot frees in time.
    */
-  private byte[] fetch(URI uri, byte[] body, String contentType, long maxBytes, Instant deadline, boolean configured) throws IOException {
+  byte[] fetch(URI uri, byte[] body, String contentType, long maxBytes, Instant deadline, boolean configured) throws IOException {
     Instant down = failed.get(uri);
     if (down != null) {
       if (Instant.now().isBefore(down)) throw new IOException("it did not answer a moment ago; asked again after " + down);
@@ -254,11 +254,16 @@ public class RevocationChecker {
       Thread.currentThread().interrupt();
       throw new IOException("interrupted");
     }
+    // What was left once a slot was free: a fetch that began with less than a connection may take
+    // says nothing about the responder (P2-SEC-05).
+    long leftAtStart = Duration.between(Instant.now(), deadline).toMillis();
     try {
       return fetcher.fetch(uri, body, contentType, maxBytes, deadline, configured || allowedHost(uri));
     } catch (IOException e) {
-      if (failed.size() >= MAX_FAILURES_KEPT) failed.clear();
-      failed.put(uri, Instant.now().plus(FAILURE_TTL));
+      if (leftAtStart >= RevocationFetcher.CONNECT_TIMEOUT_MS) {
+        if (failed.size() >= MAX_FAILURES_KEPT) failed.clear();
+        failed.put(uri, Instant.now().plus(FAILURE_TTL));
+      }
       throw e;
     } finally {
       fetches.release();

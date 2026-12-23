@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { ArrowDown, ArrowUp, ChevronLeft, ChevronRight, Download, Plus, Search, SearchX, Upload } from 'lucide-react';
 import type { DirectoryEntry, FormDefinition, FormField, OptionItem } from '@dsp/shared';
@@ -71,12 +71,21 @@ function DirectoryView({ slug }: { slug: string }) {
   const form = def.data?.form;
 
   const pushed = useRef(debounced);
+  // The router gives a new setParams whenever the URL changes. The effect below reads the latest
+  // one from here and runs only when the debounced text changes (P2-FEP-07). It used to run on
+  // every change of the URL as well; within 300 ms of a navigation that changed the search, the
+  // debounced text was still the old one and was written back: a "Next" clicked right after a
+  // sidebar link was lost, and a quick Back and Forward ended on the wrong one.
+  const latestSetParams = useRef(setParams);
+  useLayoutEffect(() => {
+    latestSetParams.current = setParams;
+  });
   useEffect(() => {
     // Push the debounced search box value into the URL (only when the user typed): opening the
     // page navigates nowhere, so the page keeps its navigation state (e.g. that signing in led here).
     if (pushed.current === debounced) return;
     pushed.current = debounced;
-    setParams(
+    latestSetParams.current(
       (prev) => {
         if ((prev.get('q') ?? '') === debounced) return prev;
         const next = new URLSearchParams(prev);
@@ -87,7 +96,7 @@ function DirectoryView({ slug }: { slug: string }) {
       },
       { replace: true },
     );
-  }, [debounced, setParams]);
+  }, [debounced]);
 
   useEffect(() => {
     // The URL's search changed by navigation (a sidebar link, Back), not by typing: the box follows
@@ -132,6 +141,7 @@ function DirectoryView({ slug }: { slug: string }) {
   const pages = Math.max(1, Math.ceil(total / PAGE_SIZE));
   const entryLink = (dn: string) => `/d/${definition.slug}/entry?dn=${encodeURIComponent(dn)}`;
   const activeSort = (sort ?? definition.titleAttribute).toLowerCase();
+  // One export at a time (P2-FEP-16): the button of the other format started a second one meanwhile.
   const exportAs = async (format: 'csv' | 'ldif') => {
     setExporting(format);
     try {
@@ -158,10 +168,10 @@ function DirectoryView({ slug }: { slug: string }) {
         }
         actions={
           <div className="toolbar-actions">
-            <Button icon={<Download size={16} />} loading={exporting === 'csv'} onClick={() => exportAs('csv')} title={q ? 'Export the matching entries' : 'Export every entry'}>
+            <Button icon={<Download size={16} />} loading={exporting === 'csv'} disabled={exporting !== null} onClick={() => exportAs('csv')} title={q ? 'Export the matching entries' : 'Export every entry'}>
               Export CSV
             </Button>
-            <Button icon={<Download size={16} />} loading={exporting === 'ldif'} onClick={() => exportAs('ldif')} title={q ? 'Export the matching entries' : 'Export every entry'}>
+            <Button icon={<Download size={16} />} loading={exporting === 'ldif'} disabled={exporting !== null} onClick={() => exportAs('ldif')} title={q ? 'Export the matching entries' : 'Export every entry'}>
               Export LDIF
             </Button>
             {definition.access === 'write' && (
@@ -229,7 +239,13 @@ function DirectoryView({ slug }: { slug: string }) {
           </thead>
           <tbody>
             {entries.data?.entries.map((e) => (
-              <tr key={e.dn} onClick={() => navigate(entryLink(e.dn))} className="row-link">
+              <tr
+                key={e.dn}
+                // A click on a link or a control in a cell is that element's alone (P2-FEP-12): an
+                // e-mail address clicked in the list opened the mail program and the entry as well.
+                onClick={(ev) => !(ev.target as HTMLElement).closest('a, button, input') && navigate(entryLink(e.dn))}
+                className="row-link"
+              >
                 {columns.map((c, i) => (
                   <td key={c}>
                     {i === 0 ? (

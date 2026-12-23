@@ -17,9 +17,42 @@ map $http_x_forwarded_proto $dsp_forwarded_proto {
     default $scheme;
 }
 
+# What the limits below count requests by: the client's address, and for an IPv6 address its /64
+# network. One subscriber commonly has a whole /64 (or more) to choose addresses from, so a limit
+# for each address would be no limit for them; the API counts the same way (P2-SEC-06). An IPv4
+# address, and anything not recognized here, counts as itself. The address is the one nginx
+# writes ($remote_addr: lower case, the longest run of zero groups as "::"); the cases below
+# cover every place the "::" can be, so two addresses share a key only in the same /64.
+map $remote_addr $dsp_client_network {
+    default $remote_addr;
+    # An IPv4 client written as an IPv6 address (::ffff:192.0.2.1) is one client, not a network.
+    "~^::ffff:([0-9a-f]{1,4}:[0-9a-f]{1,4}|[0-9.]+)$"  $remote_addr;
+    # nginx writes an address of ::/96 with its last 32 bits dotted (::0.1.0.0).
+    "~^::[0-9]+\.[0-9.]+$"                             "0:0:0:0::/64";
+    # Four groups written out: they are the network.
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4}):"                                    "$dsp_net::/64";
+    # "::" after three groups: the fourth is 0.
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4}:[0-9a-f]{1,4})::"                                                 "$dsp_net:0::/64";
+    # "::" after two groups, after one, and at the start: it stands for every group the address
+    # does not write out, so what follows it says how many of the first four it covers.
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4})::(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                 "$dsp_net:0:$dsp_net4::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4}:[0-9a-f]{1,4})::([0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3})?$"                         "$dsp_net:0:0::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4})::(?<dsp_net3>[0-9a-f]{1,4}):(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"    "$dsp_net:0:$dsp_net3:$dsp_net4::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4})::(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                               "$dsp_net:0:0:$dsp_net4::/64";
+    "~^(?<dsp_net>[0-9a-f]{1,4})::([0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3})?$"                                       "$dsp_net:0:0:0::/64";
+    "~^::(?<dsp_net2>[0-9a-f]{1,4}):(?<dsp_net3>[0-9a-f]{1,4}):(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"  "0:$dsp_net2:$dsp_net3:$dsp_net4::/64";
+    "~^::(?<dsp_net3>[0-9a-f]{1,4}):(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                             "0:0:$dsp_net3:$dsp_net4::/64";
+    "~^::(?<dsp_net4>[0-9a-f]{1,4})(:[0-9a-f]{1,4}){4}$"                                                        "0:0:0:$dsp_net4::/64";
+    "~^::([0-9a-f]{1,4}(:[0-9a-f]{1,4}){0,3})?$"                                                                "0:0:0:0::/64";
+}
+
 # Sign-in requests per client address (WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh): a flood
 # is refused here, before the API's own per-address limit (LOGIN_RATE_LIMIT_PER_MINUTE).
 ${DSP_SIGN_IN_ZONE}
+
+# Single sign-on requests per client address (WEB_SSO_LIMIT_PER_MINUTE, see entrypoint.sh), the
+# same way: before the API's own limit on starts and returns (SSO_START_LIMIT_PER_MINUTE).
+${DSP_SSO_ZONE}
 
 # Hashed build files (/assets/*) never change, whatever the version: cached for a year and not
 # revalidated (immutable). Sent with successful answers only, so a missing file (a 404 during an
@@ -42,9 +75,14 @@ server {
     # Level 5 instead of nginx's 1: the app's main script is about a sixth smaller for a few
     # milliseconds more, once per release per browser (FE-18). text/javascript is how newer MIME
     # tables name .js files; Vary keeps a shared cache from giving gzip to a client without it.
+    # Also for requests that come through another proxy: nginx by default compresses nothing for
+    # an HTTP/1.0 request (what an nginx in front sends unless told otherwise) or for one with a
+    # Via header (load balancers, CDNs), so behind a TLS proxy everything went out uncompressed.
     gzip on;
     gzip_comp_level 5;
     gzip_vary on;
+    gzip_proxied any;
+    gzip_http_version 1.0;
     gzip_types text/css application/javascript text/javascript application/json image/svg+xml;
 
     # The client's address behind trusted proxies in front of this server (WEB_TRUSTED_PROXIES):
@@ -83,6 +121,15 @@ server {
         proxy_set_header X-Forwarded-Prefix "";
         proxy_set_header X-Forwarded-Port "";
         proxy_read_timeout 120s;
+        # An upload over MAX_BODY_SIZE is refused here, before the API sees it: answered in the
+        # API's error format, so the page shows why (nginx's own answer is an HTML page).
+        error_page 413 = @dsp_too_large;
+        # What a client reads more slowly than the API writes it, nginx keeps in a temporary file,
+        # and in the containers /tmp is memory inside the web tier's limit. At most 8m of one
+        # answer is kept there (nginx's default is 1024m): nearly every answer still leaves the
+        # API at once, and of a larger one (a big export to a slow client) nginx reads the rest
+        # from the API as the client reads it.
+        proxy_max_temp_file_size 8m;
         # The security headers come from this server block; drop the API's copies so each is sent once.
         proxy_hide_header Content-Security-Policy;
         proxy_hide_header Content-Security-Policy-Report-Only;
@@ -102,9 +149,24 @@ server {
         location ~ ^/api/auth/(login|x509|consent)$ {
             ${DSP_SIGN_IN_LIMIT}
             error_page 429 = @dsp_sign_in_limited;
+            error_page 413 = @dsp_too_large;
             set $api_upstream ${API_URL};
             proxy_pass $api_upstream;
         }
+        # Single sign-on (starts, returns from the provider, the SAML endpoints): anyone can
+        # send these without signing in, so they have a per-address limit of their own.
+        location ~ ^/api/auth/sso/ {
+            ${DSP_SSO_LIMIT}
+            error_page 429 = @dsp_sso_limited;
+            error_page 413 = @dsp_too_large;
+            set $api_upstream ${API_URL};
+            proxy_pass $api_upstream;
+        }
+    }
+
+    location @dsp_too_large {
+        default_type application/json;
+        return 413 '{"error":"The upload is larger than the web tier accepts (MAX_BODY_SIZE).","code":"too_large"}';
     }
 
     # What a browser gets when the limit refuses a sign-in: the API's error format, so the login
@@ -112,6 +174,14 @@ server {
     location @dsp_sign_in_limited {
         default_type application/json;
         return 429 '{"error":"Too many sign-in attempts from this address. Wait a minute, then try again.","code":"rate_limited"}';
+    }
+
+    # The browser is on its way to or from the identity provider: back to the login page, which
+    # says to wait, as the API answers its own limit. Relative, so the address the browser used
+    # stays whatever proxy is in front.
+    location @dsp_sso_limited {
+        absolute_redirect off;
+        return 302 /login?sso_error=busy;
     }
 
     # Hashed build assets: cached for a year by the Cache-Control header above.

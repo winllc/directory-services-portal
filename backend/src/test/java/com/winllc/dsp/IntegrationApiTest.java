@@ -36,6 +36,8 @@ class IntegrationApiTest extends ApiTestSupport {
   static final String BOB = "uid=bob,ou=people," + B;
 
   @Autowired PortalProperties props;
+  @Autowired com.winllc.dsp.integration.IntegrationProperties integration;
+  @Autowired com.winllc.dsp.audit.AccessDenials denials;
   @Autowired AuditLog audit;
   @Autowired ApiTokenOwners owners;
   @Autowired LdapDirectory directory;
@@ -83,7 +85,7 @@ class IntegrationApiTest extends ApiTestSupport {
     body(dirs).forEach(d -> slugs.add(d.get("slug").asString()));
     assertThat(slugs).contains("staff", "groups");
     // A read-only token sees read access even where its creator could write.
-    body(dirs).forEach(d -> assertThat(d.get("access").asString()).isEqualTo("read"));
+    assertThat(body(dirs)).isNotEmpty().allSatisfy(d -> assertThat(d.get("access").asString()).isEqualTo("read"));
     // Stateless: no session is created and no cookie set.
     assertThat(dirs.getRequest().getSession(false)).isNull();
     assertThat(dirs.getResponse().getHeader("Set-Cookie")).isNull();
@@ -258,6 +260,54 @@ class IntegrationApiTest extends ApiTestSupport {
     assertThat(status(anonymous(get("/api/v1/directories").header("Authorization", "Bearer dspat_guess")))).isEqualTo(401);
   }
 
+  /**
+   * P2-SEC-06: the invalid-token limit counts an IPv6 client by its /64, as the sign-in limit does,
+   * however the address reaches the API (a forwarded one comes in brackets); and what it refuses is
+   * in the audit trail, collapsed.
+   */
+  @Test
+  void invalidTokensFromOneIpv6NetworkShareOneLimitAndTheRefusalsAreAudited() throws Exception {
+    int before = integration.getApi().getFailedTokenLimitPerMinute();
+    integration.getApi().setFailedTokenLimitPerMinute(10);
+    try {
+      int refusedAsInvalid = 0;
+      int limited = 0;
+      for (int i = 1; i <= 100; i++) {
+        String address = "2001:db8:77:1::" + Integer.toHexString(i);
+        int status = status(badTokenFrom(address));
+        if (status == 401) refusedAsInvalid++;
+        if (status == 429) limited++;
+      }
+      // One bucket for the hundred addresses: ten tries, not a thousand.
+      assertThat(refusedAsInvalid).isEqualTo(10);
+      assertThat(limited).isEqualTo(90);
+      // The same network as a trusted proxy passes it on, and with a zone: still that bucket.
+      assertThat(status(badTokenFrom("[2001:db8:77:1::beef]"))).isEqualTo(429);
+      // Another /64 has its own.
+      assertThat(status(badTokenFrom("2001:db8:77:2::1"))).isEqualTo(401);
+
+      denials.closeWindows();
+      int recorded = 0;
+      for (JsonNode e : events(login("admin"), "access.denied")) {
+        JsonNode d = e.get("details");
+        if (!"api_token_rate_limited".equals(d.path("reasonCode").asString(""))) continue;
+        if (!e.path("source").path("ip").asString("").contains("2001:db8:77:1:")) continue;
+        recorded += d.get("count").asInt();
+      }
+      // Every refusal by the limit is counted in an event (before, none was recorded at all).
+      assertThat(recorded).isEqualTo(91);
+    } finally {
+      integration.getApi().setFailedTokenLimitPerMinute(before);
+    }
+  }
+
+  private MvcResult badTokenFrom(String address) throws Exception {
+    return mvc.perform(get("/api/v1/directories").header("Authorization", "Bearer dspat_guess").with(r -> {
+      r.setRemoteAddr(address);
+      return r;
+    })).andReturn();
+  }
+
   @Test
   void revokedTokensStopWorking() throws Exception {
     Client admin = login("admin");
@@ -268,8 +318,10 @@ class IntegrationApiTest extends ApiTestSupport {
     assertThat(status(r)).isEqualTo(401);
     assertThat(body(r).get("code").asString()).isEqualTo("token_revoked");
     JsonNode listed = body(admin.get("/api/admin/api-tokens"));
-    listed.forEach(v -> {
-      if (v.get("id").asString().equals(t.id())) assertThat(v.get("status").asString()).isEqualTo("revoked");
+    // The revoked token is still listed, as revoked.
+    assertThat(listed).anySatisfy(v -> {
+      assertThat(v.get("id").asString()).isEqualTo(t.id());
+      assertThat(v.get("status").asString()).isEqualTo("revoked");
     });
     assertThat(events(admin, "api.token-revoked").get(0).get("target").get("id").asString()).isEqualTo(t.id());
     assertThat(events(admin, "access.denied").stream().anyMatch(e -> e.get("details").get("reasonCode").asString().equals("api_token_revoked"))).isTrue();

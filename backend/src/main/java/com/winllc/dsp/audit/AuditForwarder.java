@@ -49,6 +49,8 @@ public abstract class AuditForwarder {
   private volatile boolean running;
   /** The delivery thread of the current start; one from an earlier start that is still running ends at its next check. */
   private volatile Thread thread;
+  /** The delivery thread {@link #stop} ended last: what it was sending did not fail, it was stopped. */
+  private volatile Thread stopping;
   /** How long {@link #stop} waits for the delivery thread. */
   long stopWaitMillis = 5_000;
   /**
@@ -106,6 +108,7 @@ public abstract class AuditForwarder {
       running = false;
       t = thread;
       thread = null;
+      stopping = t;
     }
     if (t != null) {
       t.interrupt();
@@ -163,7 +166,10 @@ public abstract class AuditForwarder {
     try {
       send(batch);
     } catch (IOException | RuntimeException e) {
-      failed(e);
+      // Ended by stop() (shutdown, or another replica leads now), not refused by the output: no
+      // failure is recorded. One recorded here stayed on this replica's status as "failing" for as
+      // long as it did not deliver, while the replica that leads delivered normally.
+      if (Thread.currentThread() != stopping) failed(e);
       close();
       throw e;
     }

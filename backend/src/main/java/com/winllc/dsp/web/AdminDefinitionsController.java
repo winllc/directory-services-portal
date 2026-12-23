@@ -34,12 +34,27 @@ public class AdminDefinitionsController {
   private final com.winllc.dsp.ldap.Directories directories;
   private final com.winllc.dsp.service.Memberships memberships;
 
+  private final com.winllc.dsp.schema.SchemaService schema;
+
   public AdminDefinitionsController(ConfigStore store, AuditLog audit, com.winllc.dsp.ldap.Directories directories,
-      com.winllc.dsp.service.Memberships memberships) {
+      com.winllc.dsp.service.Memberships memberships, com.winllc.dsp.schema.SchemaService schema) {
     this.store = store;
     this.audit = audit;
     this.directories = directories;
     this.memberships = memberships;
+    this.schema = schema;
+  }
+
+  /**
+   * The schema of the definition's directory, to recognize a password attribute by an alias or OID
+   * too; null when it can't be read now (the check is then by name).
+   */
+  private com.winllc.dsp.schema.SchemaIndex index(String directory) {
+    try {
+      return schema.mergedIndex(directories.canonicalId(directory));
+    } catch (RuntimeException e) {
+      return null;
+    }
   }
 
   private AuditLog.Draft event(String action, DirectoryDefinition before, DirectoryDefinition after) {
@@ -47,6 +62,8 @@ public class AdminDefinitionsController {
     return audit.event(action).target("definition", def.id(), def.name()).definition(def.id()).directory(def.directory())
         .changes(audit.diff(before, after, Set.of("id", "createdAt", "updatedAt")));
   }
+
+  private static final String FILTER_TESTS_PASSWORD = "Password attributes can't be used in a filter";
 
   private void check(DefinitionInput in, String id) {
     if (store.snapshot().forms.stream().noneMatch(f -> f.id().equals(in.formId()))) {
@@ -65,6 +82,15 @@ public class AdminDefinitionsController {
     if (directories.find(in.directory()).isEmpty()) {
       throw ApiException.badRequest("Unknown LDAP directory", Map.of("directory", "No directory \"" + in.directory() + "\" is configured"));
     }
+    // Nor tested by a filter: which entries a list shows would answer questions about the values (P2-ENT-09).
+    com.winllc.dsp.schema.SchemaIndex index = index(in.directory());
+    Map<String, String> filters = new java.util.LinkedHashMap<>();
+    if (EntryService.hiddenIn(in.filter(), index) != null) filters.put("filter", FILTER_TESTS_PASSWORD);
+    if (in.groups() != null) {
+      if (EntryService.hiddenIn(in.groups().requestFilter(), index) != null) filters.put("groups.requestFilter", FILTER_TESTS_PASSWORD);
+      if (EntryService.hiddenIn(in.groups().openFilter(), index) != null) filters.put("groups.openFilter", FILTER_TESTS_PASSWORD);
+    }
+    if (!filters.isEmpty()) throw ApiException.badRequest("The filter uses an attribute that can't be searched on", filters);
     // A directory the license doesn't enable can't be given new definitions (403, multi-directory).
     directories.require(in.directory());
     checkGroups(in);

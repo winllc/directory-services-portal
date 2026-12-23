@@ -210,7 +210,7 @@ spec:
               mountPath: /etc/dsp/x509
               readOnly: true
             {{- end }}
-            {{- if $v.x509.enabled }}
+            {{- if include "dsp.proxySecretEnabled" . }}
             - name: x509-proxy
               mountPath: /etc/dsp/x509-proxy
               readOnly: true
@@ -316,7 +316,7 @@ spec:
                 path: ca.pem
             {{- end }}
         {{- end }}
-        {{- if $v.x509.enabled }}
+        {{- if include "dsp.proxySecretEnabled" . }}
         - name: x509-proxy
           secret:
             secretName: {{ include "dsp.x509ProxySecretName" . }}
@@ -416,7 +416,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $v.api.topologySpreadConstraints }}
+      {{- with include "dsp.spread" (dict "root" . "component" "api" "values" $v.api) }}
       topologySpreadConstraints:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}

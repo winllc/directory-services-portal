@@ -52,6 +52,7 @@ function server(opts: { directories: LdapDirectoryListing; signedIn: boolean; lo
       if (path === '/api/admin/forms') return json([form]);
       if (path === '/api/admin/schema') return json({ merged: { attributeTypes: [], objectClasses: [] }, custom: { attributeTypes: [], objectClasses: [] } });
       if (path === '/api/admin/definitions' && method === 'POST') return json({ id: 'def-new', name: 'Lab people', slug: 'lab-people' }, 201);
+      if (path.startsWith('/api/admin/definitions/') && method === 'PUT') return json({ ...JSON.parse(String(init?.body)), id: path.split('/').pop() });
       if (path === '/api/admin/definitions') {
         return json([
           { id: 'def-staff', name: 'Staff', slug: 'staff', formId: 'form-person', baseDn: 'ou=people,dc=corp,dc=example', scope: 'one', mode: 'readwrite', everyoneCanRead: false, listAttributes: ['cn'], searchAttributes: [], titleAttribute: 'cn', createContainers: [], selfMatch: { type: 'none' }, createdAt: '', updatedAt: '', directory: 'default' },
@@ -134,6 +135,73 @@ describe('directory definitions', () => {
     fireEvent.change(screen.getByLabelText(/^Name/), { target: { value: 'Lab people' } });
     fireEvent.click(screen.getByRole('button', { name: 'Save' }));
     await waitFor(() => expect(sent.find((s) => s.url === '/api/admin/definitions')?.body).toMatchObject({ directory: 'lab', baseDn: 'o=lab', slug: 'lab-people' }));
+  });
+});
+
+/*
+ * P2-FEP-15: a definition whose LDAP directory is not configured (any more) was shown, and on the
+ * next Save stored, as the first directory; with one directory there was no select to put it right
+ * with. And a look at the "Read-only white pages" card left "Every signed-in user can read" on.
+ */
+describe("a definition's editor", () => {
+  const saved = (sent: Sent[], id: string) => sent.find((s) => s.method === 'PUT' && s.url === `/api/admin/definitions/${id}`)?.body;
+  const everyone = () => screen.getByRole('switch', { name: /Every signed-in user can read/ });
+
+  it('shows a directory that is not configured as such, and has one chosen before it saves', async () => {
+    // One directory, "corp": the definition of "lab" names a directory that is gone.
+    const sent = server({ directories: one, signedIn: true });
+    renderAt('/admin/definitions/def-lab');
+    const select = await screen.findByLabelText('LDAP directory');
+    expect(select).toHaveValue('lab');
+    expect(within(select).getByRole('option', { name: '(not configured: lab)' })).toBeInTheDocument();
+    expect(screen.getByText('Choose an LDAP directory: "lab" is not configured')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+
+    fireEvent.change(select, { target: { value: 'corp' } });
+    expect(screen.queryByText(/is not configured/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saved(sent, 'def-lab')).toMatchObject({ directory: 'corp' }));
+  });
+
+  it('does not show the first of several directories for one that is not configured', async () => {
+    server({ directories: { ...two, directories: [two.directories[0], { ...two.directories[1], id: 'lab2', name: 'Lab 2' }] }, signedIn: true });
+    renderAt('/admin/definitions/def-lab');
+    const select = await screen.findByLabelText('LDAP directory');
+    expect(select).toHaveValue('lab');
+    expect(screen.getByRole('button', { name: 'Save' })).toBeDisabled();
+  });
+
+  it('keeps "default" and a configured directory as they are', async () => {
+    const sent = server({ directories: two, signedIn: true });
+    renderAt('/admin/definitions/def-lab');
+    expect(await screen.findByLabelText('LDAP directory')).toHaveValue('lab');
+    expect(screen.queryByText(/is not configured/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saved(sent, 'def-lab')).toMatchObject({ directory: 'lab' }));
+  });
+
+  it('puts "every signed-in user can read" back after a look at the read-only card', async () => {
+    const sent = server({ directories: one, signedIn: true });
+    renderAt('/admin/definitions/def-staff');
+    await screen.findByLabelText(/^Name/);
+    expect(everyone()).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: /Read-only white pages/ }));
+    expect(everyone()).toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: /Read \/ write directory/ }));
+    expect(everyone()).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+    await waitFor(() => expect(saved(sent, 'def-staff')).toMatchObject({ mode: 'readwrite', everyoneCanRead: false }));
+  });
+
+  it('keeps what was set by hand on the read-only card', async () => {
+    server({ directories: one, signedIn: true });
+    renderAt('/admin/definitions/def-staff');
+    await screen.findByLabelText(/^Name/);
+    fireEvent.click(screen.getByRole('button', { name: /Read-only white pages/ }));
+    fireEvent.click(everyone()); // off
+    fireEvent.click(everyone()); // and on again: the administrator's choice
+    fireEvent.click(screen.getByRole('button', { name: /Read \/ write directory/ }));
+    expect(everyone()).toBeChecked();
   });
 });
 

@@ -47,6 +47,8 @@ public class MetricEngine {
   private final ConfigStore store;
   private final int maxEntries;
   private final long cacheMillis;
+  /** What the charts of one scan may keep in memory together, in estimated bytes ({@link MemoryBudget}). */
+  private final long scanMemory;
   private final Map<String, Cached> cache = new LinkedHashMap<>(64, 0.75f, true) {
     @Override
     protected boolean removeEldestEntry(Map.Entry<String, Cached> eldest) {
@@ -84,6 +86,36 @@ public class MetricEngine {
     this.schema = schema;
     this.maxEntries = Math.max(1, props.getMetrics().getMaxEntries());
     this.cacheMillis = Math.max(0, props.getMetrics().getCacheSeconds()) * 1000L;
+    int configured = props.getMetrics().getJobMemoryMb();
+    this.scanMemory = configured > 0
+        ? (long) configured << 20
+        : MemoryBudget.defaultLimit(Runtime.getRuntime().maxMemory(), props.getJobs().getMetricsThreads());
+  }
+
+  /** What the charts of one scan may keep in memory together, in estimated bytes. */
+  long scanMemory() {
+    return scanMemory;
+  }
+
+  /**
+   * One accumulation of a scan and the widgets it answers: those whose {@link
+   * MetricWidget#aggregationKey()} is the same (P2-JOB-02). Once it has failed it holds nothing.
+   */
+  private static final class Shared {
+    Aggregator aggregator;
+    final List<Integer> widgets = new ArrayList<>();
+    RuntimeException failure;
+
+    Shared(Aggregator aggregator) {
+      this.aggregator = aggregator;
+    }
+
+    /** Fails every widget of this accumulation and lets go of what it kept. */
+    void fail(RuntimeException e) {
+      failure = e;
+      aggregator.discard();
+      aggregator = null;
+    }
   }
 
   public int maxEntries() {
@@ -155,14 +187,21 @@ public class MetricEngine {
       }
       String version = source.definition().updatedAt() + "/" + source.form().updatedAt() + "/" + configuration;
       EntryValues values = new EntryValues(schema.mergedIndex(source.definition().directory()));
-      Map<Integer, Aggregator> pending = new LinkedHashMap<>();
+      // The groups are scanned one after another, so what one scan's charts keep is what the request keeps.
+      MemoryBudget budget = new MemoryBudget(scanMemory);
+      Map<Integer, Shared> pending = new LinkedHashMap<>();
+      Map<MetricWidget, Shared> shared = new LinkedHashMap<>();
       Map<Integer, String> keys = new HashMap<>();
       Map<String, Integer> computing = new HashMap<>();
       Map<String, CompletableFuture<MetricResult>> owned = new HashMap<>();
       for (int i : group) {
         MetricWidget w = widgets.get(i);
         try {
-          Aggregator agg = build(source, w, values);
+          // Built for its checks even when another widget's accumulation answers this one.
+          MetricWidget aggregation = w.aggregationKey();
+          Shared mineOrTwin = shared.get(aggregation);
+          Aggregator agg = mineOrTwin == null ? build(source, w, values, budget) : null;
+          if (mineOrTwin != null) build(source, w, values, MemoryBudget.unlimited());
           String key = w.computeKey() + "@" + version;
           Cached hit = refresh ? null : cached(key);
           if (hit != null) {
@@ -181,43 +220,47 @@ public class MetricEngine {
             continue;
           }
           owned.put(key, mine);
-          pending.put(i, agg);
+          if (mineOrTwin == null) shared.put(aggregation, mineOrTwin = new Shared(agg));
+          mineOrTwin.widgets.add(i);
+          pending.put(i, mineOrTwin);
           keys.put(i, key);
         } catch (RuntimeException e) {
           out.put(ids[i], Outcome.failed(e));
         }
       }
       if (pending.isEmpty()) continue;
+      List<Shared> scanned = List.copyOf(shared.values());
       Set<String> attrs = new LinkedHashSet<>();
-      pending.values().forEach(a -> attrs.addAll(a.attributes()));
-      // A widget that fails mid-scan (e.g. a regex over its time budget) drops out; the others carry on.
-      Map<Integer, RuntimeException> failed = new HashMap<>();
+      scanned.forEach(a -> attrs.addAll(a.aggregator.attributes()));
+      // A widget that fails mid-scan (e.g. a regex over its time budget, or the scan's memory) drops out; the others carry on.
+      int[] failed = {0};
       try {
         LdapDirectory.ScanResult scan;
         try {
           scan = sources.scan(source, attrs, maxEntries, e -> {
-            for (Map.Entry<Integer, Aggregator> p : pending.entrySet()) {
-              if (failed.containsKey(p.getKey())) continue;
+            for (Shared a : scanned) {
+              if (a.failure != null) continue;
               try {
-                p.getValue().accept(e);
+                a.aggregator.accept(e);
               } catch (RuntimeException | StackOverflowError ex) {
-                failed.put(p.getKey(), unexpected(ex, widgets.get(p.getKey())));
+                a.fail(unexpected(ex, widgets.get(a.widgets.get(0))));
+                failed[0]++;
               }
             }
             // Every widget has failed: the rest of the scan would be read for none (MET-16).
-            if (failed.size() == pending.size()) throw new AllFailed();
+            if (failed[0] == scanned.size()) throw new AllFailed();
           });
         } catch (AllFailed stop) {
           scan = null; // each widget's own failure is answered below
         }
-        for (Map.Entry<Integer, Aggregator> p : pending.entrySet()) {
+        for (Map.Entry<Integer, Shared> p : pending.entrySet()) {
           int i = p.getKey();
           CompletableFuture<MetricResult> mine = owned.get(keys.get(i));
-          RuntimeException ex = failed.get(i);
+          RuntimeException ex = p.getValue().failure;
           if (ex == null) {
             // Finishing one widget can fail too (MET-07): it alone fails.
             try {
-              MetricResult r = relabel(source, widgets.get(i), p.getValue().finish(scan.truncated()));
+              MetricResult r = relabel(source, widgets.get(i), p.getValue().aggregator.finish(widgets.get(i), scan.truncated()));
               if (scan.truncated()) {
                 List<String> warnings = new ArrayList<>(r.warnings() == null ? List.of() : r.warnings());
                 // As many as were read: fewer than the limit when the directory or the time budget stopped the scan (MET-13).
@@ -289,9 +332,14 @@ public class MetricEngine {
 
   /** Checks the widget against the source and builds its aggregator; throws a 400 naming the bad field. */
   Aggregator build(DataSources.Source source, MetricWidget w, EntryValues values) {
+    return build(source, w, values, MemoryBudget.unlimited());
+  }
+
+  /** As {@link #build(DataSources.Source, MetricWidget, EntryValues)}, keeping what it accumulates within {@code budget}. */
+  Aggregator build(DataSources.Source source, MetricWidget w, EntryValues values, MemoryBudget budget) {
     switch (w.kind()) {
       case "count" -> {
-        return new Aggregator.Count(w, values);
+        return new Aggregator.Count(w, values, budget);
       }
       case "distribution" -> {
         sources.requireAttribute(source, w.attribute(), "attribute");
@@ -304,7 +352,7 @@ public class MetricEngine {
         Map<String, String> labels = "none".equals(w.transformOrNone()) ? optionLabels(source, w.attribute()) : Map.of();
         Map<String, String> splitLabels = split != null && (w.splitTransform() == null || "none".equals(w.splitTransform()))
             ? optionLabels(source, w.splitBy()) : Map.of();
-        return new Aggregator.Distribution(w, values, t, split, labels, splitLabels);
+        return new Aggregator.Distribution(w, values, t, split, labels, splitLabels, budget);
       }
       case "completeness" -> {
         List<String> attrs = w.attributes() == null || w.attributes().isEmpty()
@@ -314,15 +362,15 @@ public class MetricEngine {
         for (String a : attrs) sources.requireAttribute(source, a, "attributes");
         Map<String, String> labels = new HashMap<>();
         source.form().fields().forEach(f -> labels.putIfAbsent(f.attribute().toLowerCase(Locale.ROOT), f.label()));
-        return new Aggregator.Completeness(w, values, attrs, labels);
+        return new Aggregator.Completeness(w, values, attrs, labels, budget);
       }
       case "timeline" -> {
         sources.requireAttribute(source, w.attribute(), "attribute");
-        return new Aggregator.Timeline(w, values);
+        return new Aggregator.Timeline(w, values, budget);
       }
       case "numeric" -> {
         sources.requireAttribute(source, w.attribute(), "attribute");
-        return new Aggregator.Numeric(w, values);
+        return new Aggregator.Numeric(w, values, budget);
       }
       default -> throw ApiException.badRequest("Unknown metric kind", Map.of("kind", "Unknown metric kind"));
     }

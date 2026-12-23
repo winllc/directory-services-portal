@@ -352,6 +352,75 @@ class EntryChangesTest extends ApiTestSupport {
     });
   }
 
+  /** Puts a certificate field named {@code attribute} on the staff form. */
+  private void certificateOnTheStaffForm(String attribute) {
+    store.update(d -> {
+      String formId = d.definitions.stream().filter(def -> def.id().equals("def-staff")).findFirst().orElseThrow().formId();
+      d.forms.replaceAll(form -> {
+        if (!form.id().equals(formId)) return form;
+        tools.jackson.databind.node.ObjectNode tree = mapper.valueToTree(form);
+        tools.jackson.databind.node.ArrayNode fields = (tools.jackson.databind.node.ArrayNode) tree.get("fields");
+        for (int i = fields.size() - 1; i >= 0; i--) if (fields.get(i).get("id").asString().equals("certificate")) fields.remove(i);
+        fields.addObject().put("id", "certificate").put("attribute", attribute).put("label", "Certificate").put("widget", "text")
+            .put("multiValued", false).put("required", false).put("readOnly", false).put("selfEditable", false);
+        return mapper.treeToValue(tree, com.winllc.dsp.model.FormDefinition.class);
+      });
+      return null;
+    });
+  }
+
+  /**
+   * P2-ENT-12: a directory whose schema requires the binary transfer returns a certificate as
+   * userCertificate;binary. A field named userCertificate showed nothing, and its save wrote a
+   * second attribute beside the one held (or was refused).
+   */
+  @Test
+  void aCertificateIsFoundAndWrittenUnderTheNameTheDirectoryUses() throws Exception {
+    byte[] first = {0x30, (byte) 0x82, 0x01, 0x0A, 0x02, 0x01, 0x01};
+    byte[] second = {0x30, (byte) 0x82, 0x01, 0x0B, 0x02, 0x01, 0x02};
+    String b1 = java.util.Base64.getEncoder().encodeToString(first);
+    String b2 = java.util.Base64.getEncoder().encodeToString(second);
+    Client admin = login("admin");
+    // The other direction (a field named with the option, a directory answering without it) can't
+    // be staged here: the embedded directory returns nothing for a name it doesn't hold. It is
+    // covered on the entry itself, below.
+    com.winllc.dsp.model.DirectoryEntry plain = new com.winllc.dsp.model.DirectoryEntry(BOB, Map.of("usercertificate", List.of(b1)));
+    assertThat(plain.values("userCertificate;binary")).containsExactly(b1);
+    assertThat(plain.nameAsRead("userCertificate;binary")).isEqualTo("userCertificate");
+    assertThat(plain.nameAsRead("userCertificate")).isEqualTo("userCertificate");
+    assertThat(plain.nameAsRead("mail")).isEqualTo("mail");
+    assertThat(plain.values("mail;lang-en")).isEmpty();
+    String[][] cases = {{"userCertificate", "userCertificate;binary"}};
+    for (String[] c : cases) {
+      String field = c[0];
+      String held = c[1];
+      certificateOnTheStaffForm(field);
+      java.net.URI url = java.net.URI.create(embedded.url());
+      try (var raw = new com.unboundid.ldap.sdk.LDAPConnection(url.getHost(), url.getPort(), com.winllc.dsp.ldap.EmbeddedDirectory.SERVICE_DN,
+          com.winllc.dsp.ldap.EmbeddedDirectory.SERVICE_PASSWORD)) {
+        raw.modify(BOB, new Modification(com.unboundid.ldap.sdk.ModificationType.REPLACE, "userCertificate"),
+            new Modification(com.unboundid.ldap.sdk.ModificationType.REPLACE, "userCertificate;binary"),
+            new Modification(com.unboundid.ldap.sdk.ModificationType.ADD, held, first));
+        // Shown under the field's name.
+        JsonNode read = body(admin.get("/api/directories/staff/entry" + q(BOB)));
+        assertThat(read.get("attributes").get(field.toLowerCase(java.util.Locale.ROOT))).as(field + " shown").isNotNull();
+        assertThat(read.get("attributes").get(field.toLowerCase(java.util.Locale.ROOT)).get(0).asString()).isEqualTo(b1);
+        // Saved under the name the directory holds it with: one attribute, the new bytes.
+        MvcResult saved = admin.put("/api/directories/staff/entry" + q(BOB), Map.of("values", Map.of(field, b2)));
+        assertThat(status(saved)).as(error(saved)).isEqualTo(200);
+        assertThat(body(saved).get("attributes").get(field.toLowerCase(java.util.Locale.ROOT)).get(0).asString()).isEqualTo(b2);
+        com.unboundid.ldap.sdk.Entry now = raw.getEntry(BOB, "userCertificate", "userCertificate;binary");
+        assertThat(now.getAttributes()).as("held as " + held).hasSize(1);
+        assertThat(now.getAttributes().iterator().next().getName()).isEqualToIgnoringCase(held);
+        assertThat(now.getAttributes().iterator().next().getValueByteArray()).isEqualTo(second);
+        // Cleared through the form as well.
+        MvcResult cleared = admin.put("/api/directories/staff/entry" + q(BOB), Map.of("values", Map.of(field, "")));
+        assertThat(status(cleared)).as(error(cleared)).isEqualTo(200);
+        assertThat(raw.getEntry(BOB, "userCertificate", "userCertificate;binary").getAttributes()).isEmpty();
+      }
+    }
+  }
+
   /** The bytes the directory holds (read base64-encoded, as the API returns them). */
   private byte[] photoOf(String dn) {
     String value = read(dn).first("jpegPhoto");

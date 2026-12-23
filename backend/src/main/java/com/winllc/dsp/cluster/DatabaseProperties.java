@@ -28,6 +28,19 @@ public class DatabaseProperties {
    */
   private Duration configRefresh = Duration.ofSeconds(2);
   /**
+   * How long a replica that cannot check the database goes on accepting API tokens and audit pull
+   * tokens from the copy it holds (P2-CLU-03): one revoked on another replica meanwhile works here
+   * for at most this long; after it, requests with a token are answered 503 until the database
+   * answers again. 0: for as long as the database is away, as before.
+   */
+  private Duration tokenOutageLimit = Duration.ofMinutes(5);
+  /**
+   * The shortest limit that is applied. A quiet replica checks its copy every half minute, and a
+   * check may itself take up to the statement timeout: a shorter limit would answer 503 to valid
+   * tokens while the database is merely slow.
+   */
+  public static final Duration MIN_TOKEN_OUTAGE_LIMIT = Duration.ofMinutes(1);
+  /**
    * The longest one statement may run on the database before PostgreSQL cancels it
    * ({@code statement_timeout}); it also sets how long a transaction may sit idle (twice this) and
    * how long the API waits for any answer from the server (this plus 15 seconds) before giving up on
@@ -67,6 +80,14 @@ public class DatabaseProperties {
   public void setPoolSize(int poolSize) { this.poolSize = poolSize; }
   public Duration getConfigRefresh() { return configRefresh; }
   public void setConfigRefresh(Duration configRefresh) { this.configRefresh = configRefresh; }
+  public Duration getTokenOutageLimit() { return tokenOutageLimit; }
+  public void setTokenOutageLimit(Duration tokenOutageLimit) { this.tokenOutageLimit = tokenOutageLimit; }
+
+  /** {@link #getTokenOutageLimit}, as applied: zero (or less) is no limit, and a shorter one is raised to {@link #MIN_TOKEN_OUTAGE_LIMIT}. */
+  public Duration effectiveTokenOutageLimit() {
+    if (tokenOutageLimit == null || tokenOutageLimit.isZero() || tokenOutageLimit.isNegative()) return Duration.ZERO;
+    return tokenOutageLimit.compareTo(MIN_TOKEN_OUTAGE_LIMIT) < 0 ? MIN_TOKEN_OUTAGE_LIMIT : tokenOutageLimit;
+  }
   public Duration getStatementTimeout() { return statementTimeout; }
   public void setStatementTimeout(Duration statementTimeout) { this.statementTimeout = statementTimeout; }
 }

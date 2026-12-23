@@ -144,7 +144,7 @@ package_docker() {
 
   say "Assembling $name (docker)"
   mkdir -p "$dir/scripts" "$dir/license"
-  for f in docker-compose.yml docker-compose.mtls.yml env.template engine.sh install.sh upgrade.sh portal.sh README.md license/README.txt; do
+  for f in docker-compose.yml docker-compose.mtls.yml docker-compose.logging.yml docker-compose.logging.podman.yml env.template engine.sh install.sh upgrade.sh portal.sh README.md license/README.txt; do
     render "$TEMPLATES/docker/$f" "$dir/$f"
   done
   # docker-compose.no-publish.yml: docker-compose.yml without the web tier's published port, for a
@@ -201,7 +201,8 @@ package_native() {
     command -v npm >/dev/null || die "Node.js/npm is required to build the web client"
     say "Building the web client and the API"
     [ -d "$ROOT/node_modules" ] || (cd "$ROOT" && npm ci)
-    (cd "$ROOT" && npm run build)
+    # The package's version goes into the jar (/api/info and every audit event report it).
+    (cd "$ROOT" && MAVEN_ARGS="${MAVEN_ARGS:-} -Drelease.version=$version" npm run build)
   fi
   [ -f "$jar" ] || die "$jar not found (build it, or drop --skip-build)"
   [ -f "$web_dist/index.html" ] || die "$web_dist/index.html not found (build it, or drop --skip-build)"
@@ -225,14 +226,28 @@ package_native() {
       -e 's|\${DSP_CSP_HEADER}|Content-Security-Policy|' \
       -e 's|"\${DSP_FORWARDED_HOST}"|"$http_host"|' \
       -e 's|\${DSP_MAX_BODY_SIZE}|5m|' \
+      -e '/^    client_max_body_size 5m;$/a\    # Request headers up to 32 KB, as the API accepts (MAX_HTTP_REQUEST_HEADER_SIZE) and the\n    # container'"'"'s nginx does: a stock nginx refuses a longer Cookie header than 8 KB with 400.\n    # At server level, where it cannot collide with a line in the host'"'"'s nginx.conf.\n    large_client_header_buffers 4 32k;' \
       -e 's|\${DSP_REAL_IP}|# WEB_TRUSTED_PROXIES in portal.env: none (install.sh writes them here)|' \
-      -e 's|(WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh)|(60 a minute, as the container default)|' \
-      -e 's|^\${DSP_SIGN_IN_ZONE}$|limit_req_zone $binary_remote_addr zone=dsp_sign_in:10m rate=60r/m;|' \
+      -e 's|(WEB_SIGN_IN_LIMIT_PER_MINUTE, see entrypoint.sh)|(60 a minute, or WEB_SIGN_IN_LIMIT_PER_MINUTE in portal.env: install.sh writes it here)|' \
+      -e 's|^\${DSP_SIGN_IN_ZONE}$|limit_req_zone $dsp_client_network zone=dsp_sign_in:10m rate=60r/m;|' \
       -e 's|\${DSP_SIGN_IN_LIMIT}|limit_req zone=dsp_sign_in burst=60 nodelay; limit_req_status 429;|' \
-      -e 's|CSP is only reported with ENS_CSP_REPORT_ONLY=true (see entrypoint.sh)|CSP is only reported with the header name Content-Security-Policy-Report-Only|' \
+      -e 's|(WEB_SSO_LIMIT_PER_MINUTE, see entrypoint.sh)|(1200 a minute, or WEB_SSO_LIMIT_PER_MINUTE in portal.env: install.sh writes it here)|' \
+      -e 's|^\${DSP_SSO_ZONE}$|limit_req_zone $dsp_client_network zone=dsp_sso:10m rate=1200r/m;|' \
+      -e 's|\${DSP_SSO_LIMIT}|limit_req zone=dsp_sso burst=1200 nodelay; limit_req_status 429;|' \
+      -e 's|CSP is only reported with ENS_CSP_REPORT_ONLY=true (see entrypoint.sh)|CSP is only reported with ENS_CSP_REPORT_ONLY=true in portal.env (install.sh then writes the Report-Only header name)|' \
       -e '/X509_EDGE_TERMINATION, see entrypoint.sh/d' \
       "$ROOT/web/nginx/templates/default.conf.template" | cat -s > "$dir/nginx/directory-services-portal.conf"
   if grep -q '\${' "$dir/nginx/directory-services-portal.conf"; then die "Unreplaced template variable in the nginx site"; fi
+  # install.sh rewrites these lines from portal.env: they must be there, spelt as it expects.
+  for line in '    client_max_body_size 5m;' '    large_client_header_buffers 4 32k;' \
+      'limit_req_zone $dsp_client_network zone=dsp_sign_in:10m rate=60r/m;' \
+      'limit_req_zone $dsp_client_network zone=dsp_sso:10m rate=1200r/m;'; do
+    grep -qxF -- "$line" "$dir/nginx/directory-services-portal.conf" || die "The nginx site lacks the line: $line"
+  done
+  grep -q 'limit_req zone=dsp_sign_in burst=60 nodelay; limit_req_status 429;' "$dir/nginx/directory-services-portal.conf" \
+    && grep -q 'limit_req zone=dsp_sso burst=1200 nodelay; limit_req_status 429;' "$dir/nginx/directory-services-portal.conf" \
+    && grep -q '^    add_header Content-Security-Policy "' "$dir/nginx/directory-services-portal.conf" \
+    || die "The nginx site lacks a line install.sh rewrites (limits or the Content-Security-Policy header)"
   # Settings: the container template without its compose section, plus the server settings.
   {
     echo "# Directory Services Portal $version settings (systemd EnvironmentFile)."
@@ -250,6 +265,16 @@ package_native() {
     echo "# TLS proxy on it; 8080 alone is every interface, which carries passwords and session cookies"
     echo "# in clear, so only behind TLS. install.sh writes it into the site: run it again after a change."
     echo "NGINX_LISTEN=127.0.0.1:8080"
+    echo "# install.sh writes the packaged nginx site anew on every run, from this file: NGINX_LISTEN"
+    echo "# above, the two limits below, and PUBLIC_HOST, WEB_TRUSTED_PROXIES, MAX_BODY_SIZE and"
+    echo "# ENS_CSP_REPORT_ONLY further down. Run it again (sudo ./install.sh) after changing one of"
+    echo "# them; a change made in the installed site file itself is replaced by the next run."
+    echo "# Sign-in requests (login, certificate, consent) per client address a minute that nginx passes"
+    echo "# to the API, in a burst of as many; 0 = no limit in nginx. Keep it at least twice"
+    echo "# LOGIN_RATE_LIMIT_PER_MINUTE, so that the API, which audits refusals, normally answers first."
+    echo "#WEB_SIGN_IN_LIMIT_PER_MINUTE=60"
+    echo "# Single sign-on requests (/api/auth/sso/) per client address a minute; 0 = no limit in nginx."
+    echo "#WEB_SSO_LIMIT_PER_MINUTE=1200"
     echo "# ENS Solutions license: without one only sign-in and the license screen work. Upload it"
     echo "# under Administration > License; it is written to ENS_LICENSE_FILE. ENS_LICENSE_STATE_DIR"
     echo "# keeps this installation's id (shown on the license screen) and must stay writable by dsp."
@@ -269,6 +294,8 @@ package_native() {
     sed -n '/^# --- Directory connection/,$p' "$TEMPLATES/docker/env.template" \
       | sed -e 's|@COOKIE_SECURE@|false|' -e 's|^# Empty: /data/audit inside the portal-data volume.|# Empty: $DATA_DIR/audit.|' \
             -e 's|(with docker-compose.mtls.yml)|(behind nginx: X509_SOURCE=header)|' \
+            -e 's|^# with IMPORT_MAX_BYTES\.$|# with IMPORT_MAX_BYTES, then run install.sh again: it writes MAX_BODY_SIZE into the nginx site.|' \
+            -e 's|^# and API): an escape hatch for a page the policy breaks; report it and turn this off again\.$|# and API): an escape hatch for a page the policy breaks; report it and turn this off again.\n# Run install.sh again after changing it: it writes the header name into the nginx site.|' \
             -e 's|=\"\(#[0-9a-fA-F]*\)\"$|=\1|' \
             -e '/^# Its password, or LDAP_BIND_PASSWORD_FILE/,/^LDAP_BIND_PASSWORD=change-me$/c\
 # Its password, in this file (root and dsp only; install.sh creates it empty), which keeps it out\
@@ -287,11 +314,24 @@ X509_PROXY_SECRET_FILE=/etc/directory-services-portal/proxy-secret' \
 # file (root and dsp only), which install.sh generates on a new installation. Keep a copy with\
 # your backups: without it the stored secrets can'"'"'t be read. Without this setting they are\
 # stored unencrypted, with a warning at start.\
-DSP_SECRETS_KEY_FILE=/etc/directory-services-portal/secrets-key'
+DSP_SECRETS_KEY_FILE=/etc/directory-services-portal/secrets-key' \
+            -e '/^# The JVM'"'"'s own options\. A JAVA_OPTS line here REPLACES/,/^#JAVA_OPTS=/c\
+# The JVM'"'"'s own options (heap size, a trust store with its password) are on the service unit'"'"'s\
+# ExecStart line, not in this file, and the JVM does not print them. Change them with a drop-in\
+# (systemctl edit directory-services-portal) that repeats the line with what you add, keeping\
+# -XX:+ExitOnOutOfMemoryError (out of heap the API stops and systemd starts it again):\
+#   [Service]\
+#   ExecStart=\
+#   ExecStart=/usr/bin/java -XX:+UseG1GC -XX:MaxRAMPercentage=60.0 -XX:+ExitOnOutOfMemoryError -Djavax.net.ssl.trustStore=/etc/directory-services-portal/truststore.p12 -Djavax.net.ssl.trustStorePassword=... -jar /opt/directory-services-portal/api/directory-services-portal.jar\
+# (the store replaces the JVM'"'"'s default one: include every CA the API must trust; make the\
+# drop-in readable by root only, as it holds the password).'
   } > "$dir/portal.env"
+  if grep -q 'JAVA_OPTS line here REPLACES' "$dir/portal.env"; then die "portal.env: the JVM options block was not replaced"; fi
   if grep -q '^DSP_SECRETS_KEY=' "$dir/portal.env"; then die "portal.env: the secrets key block was not replaced"; fi
   if grep -q '^X509_PROXY_SECRET=' "$dir/portal.env"; then die "portal.env: the X.509 proxy secret block was not replaced"; fi
   if grep -q '^LDAP_BIND_PASSWORD=' "$dir/portal.env"; then die "portal.env: the LDAP bind password block was not replaced"; fi
+  grep -q 'it writes MAX_BODY_SIZE into the nginx site' "$dir/portal.env" || die "portal.env: the MAX_BODY_SIZE note was not added"
+  grep -q 'it writes the header name into the nginx site' "$dir/portal.env" || die "portal.env: the ENS_CSP_REPORT_ONLY note was not added"
   chmod 644 "$dir/portal.env"
   finish "$dir" "$name-native"
 }

@@ -87,6 +87,61 @@ public class Cluster {
     advisoryXactLock(jdbc(), key);
   }
 
+  /**
+   * Runs {@code task} while this replica alone holds {@code key}: false, without running it, when
+   * another replica holds it now. For work on one record that must not be done twice even when
+   * the job's own lock ({@link #runLocked}) was lost: a run that outlasts its {@code atMost} is
+   * joined by the next replica's (P2-GRP-18). The lock is taken in a transaction on a connection
+   * of its own, so what the task writes (on other connections) commits as it goes and nothing waits
+   * behind it; it goes when the task ends, and with the connection if this process dies or the
+   * server ends the idle transaction (the task then runs on unguarded, as it did before). Alone,
+   * the task just runs.
+   */
+  public boolean runExclusively(String key, Runnable task) {
+    if (!shared()) {
+      task.run();
+      return true;
+    }
+    javax.sql.DataSource source = jdbc().getDataSource();
+    if (source == null) throw new IllegalStateException("The shared database has no data source");
+    java.sql.Connection connection;
+    try {
+      // Not Spring's connection for this thread: the task's own statements must not join this transaction.
+      connection = source.getConnection();
+    } catch (java.sql.SQLException e) {
+      throw new org.springframework.jdbc.CannotGetJdbcConnectionException("No database connection to lock " + key, e);
+    }
+    try {
+      boolean held;
+      try {
+        connection.setAutoCommit(false);
+        try (java.sql.PreparedStatement ps = connection.prepareStatement("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))")) {
+          ps.setString(1, key);
+          try (java.sql.ResultSet rs = ps.executeQuery()) {
+            held = rs.next() && rs.getBoolean(1);
+          }
+        }
+      } catch (java.sql.SQLException e) {
+        throw new org.springframework.dao.DataAccessResourceFailureException("Could not lock " + key, e);
+      }
+      if (!held) return false;
+      task.run();
+      return true;
+    } finally {
+      try {
+        connection.rollback();
+        connection.setAutoCommit(true);
+      } catch (java.sql.SQLException e) {
+        // The connection is gone, and the lock with it.
+      }
+      try {
+        connection.close();
+      } catch (java.sql.SQLException e) {
+        // Nothing to give back.
+      }
+    }
+  }
+
   private static <T> T require(T value) {
     if (value == null) throw new IllegalStateException("The shared database is not configured (DSP_DATABASE_URL)");
     return value;

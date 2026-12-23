@@ -7,6 +7,7 @@ import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchEntry;
 import com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest;
 import com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor;
 import com.winllc.dsp.groups.GovernanceClient;
+import com.winllc.dsp.groups.GovernanceContract;
 import com.winllc.dsp.ldap.LdapDirectory;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
@@ -67,8 +68,9 @@ class GroupSearchTest extends ApiTestSupport {
         Thread.currentThread().interrupt();
       }
       String query = URLDecoder.decode(String.valueOf(ex.getRequestURI().getRawQuery()), StandardCharsets.UTF_8).toLowerCase(Locale.ROOT);
-      byte[] b = (query.contains("cn=sales") ? "{\"id\":\"e-sales\",\"known\":true,\"requestable\":true,\"managed_by\":\"grant\"}"
-          : "{\"id\":\"e-x\",\"known\":true,\"requestable\":false,\"managed_by\":\"rule\"}").getBytes(StandardCharsets.UTF_8);
+      // The answers of the written contract (src/test/resources/governance).
+      byte[] b = (query.contains("cn=sales") ? GovernanceContract.answer("lookup-requestable") : GovernanceContract.answer("lookup-rule-managed"))
+          .getBytes(StandardCharsets.UTF_8);
       ex.getResponseHeaders().add("Content-Type", "application/json");
       ex.sendResponseHeaders(200, b.length);
       ex.getResponseBody().write(b);
@@ -91,7 +93,9 @@ class GroupSearchTest extends ApiTestSupport {
 
       // Once those lookups have timed out, they are remembered as failed: searches and the group's
       // page don't wait for the console at all, and ask it nothing.
-      Thread.sleep(4_500); // GovernanceClient.LOOKUP_TIMEOUT (4 s) and a little
+      // GovernanceClient.LOOKUP_TIMEOUT (4 s) and two more: the failures are remembered for a
+      // minute, so waiting longer costs nothing but the time.
+      Thread.sleep(6_000);
       list(dave, "/api/groups?q=s", Duration.ofSeconds(1));
       list(dave, "/api/groups?q=sa", Duration.ofSeconds(1));
       long t0 = System.nanoTime();

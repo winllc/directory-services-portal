@@ -14,3 +14,20 @@ spec:
       {{- include "dsp.selectorLabels" . | nindent 6 }}
       app.kubernetes.io/component: api
 {{- end }}
+{{- if gt (int .Values.web.replicaCount) 1 }}
+---
+# Every request passes through the web tier: keeps web pods serving through node drains too.
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "dsp.webName" . }}
+  labels:
+    {{- include "dsp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: web
+spec:
+  minAvailable: {{ .Values.web.podDisruptionBudget.minAvailable }}
+  selector:
+    matchLabels:
+      {{- include "dsp.selectorLabels" . | nindent 6 }}
+      app.kubernetes.io/component: web
+{{- end }}

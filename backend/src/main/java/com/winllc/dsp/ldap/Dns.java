@@ -43,6 +43,29 @@ public final class Dns {
     }
   }
 
+  /**
+   * {@code dn} after the entry {@code from} was renamed or moved to {@code to}: {@code to} itself
+   * for that entry, the same relative name below {@code to} for an entry below it; null when
+   * {@code dn} is neither (or one of them is not a DN).
+   */
+  public static String rebase(String dn, String from, String to) {
+    try {
+      DN d = new DN(dn);
+      DN f = new DN(from);
+      if (!d.isDescendantOf(f, true)) return null;
+      RDN[] rdns = d.getRDNs();
+      int own = rdns.length - f.getRDNs().length;
+      if (own == 0) return to;
+      DN t = new DN(to);
+      RDN[] out = new RDN[own + t.getRDNs().length];
+      System.arraycopy(rdns, 0, out, 0, own);
+      System.arraycopy(t.getRDNs(), 0, out, own, t.getRDNs().length);
+      return new DN(out).toString();
+    } catch (LDAPException e) {
+      return null;
+    }
+  }
+
   /** Number of RDNs between {@code dn} and {@code base} (0 = same entry, -1 = not below). */
   public static int depthBelow(String dn, String base) {
     try {

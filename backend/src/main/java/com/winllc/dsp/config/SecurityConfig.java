@@ -8,6 +8,7 @@ import com.winllc.dsp.integration.ApiTokens;
 import com.winllc.dsp.integration.IntegrationApi;
 import com.winllc.dsp.integration.IntegrationProperties;
 import com.winllc.dsp.service.SessionService;
+import com.winllc.dsp.service.SignInLimiter;
 import com.winllc.dsp.sso.SsoSecurity;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -75,7 +76,7 @@ public class SecurityConfig {
   @Bean
   @Order(0)
   SecurityFilterChain integrationApiFilterChain(HttpSecurity http, EnsProperties ens, ApiTokens tokens, ApiTokenOwners owners,
-      ApiRateLimiter limiter, IntegrationProperties props, AccessDenials denials) throws Exception {
+      ApiRateLimiter limiter, IntegrationProperties props, AccessDenials denials, SignInLimiter clients) throws Exception {
     http
         .securityMatcher(IntegrationApi.BASE + "/**")
         .csrf(AbstractHttpConfigurer::disable)
@@ -85,7 +86,7 @@ public class SecurityConfig {
         .requestCache(AbstractHttpConfigurer::disable)
         .sessionManagement(s -> s.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
         .securityContext(sc -> sc.securityContextRepository(new NullSecurityContextRepository()))
-        .addFilterAfter(new ApiTokenFilter(tokens, owners, limiter, props, denials), SecurityContextHolderFilter.class)
+        .addFilterAfter(new ApiTokenFilter(tokens, owners, limiter, props, denials, clients), SecurityContextHolderFilter.class)
         .authorizeHttpRequests(auth -> auth
             .requestMatchers(HttpMethod.GET, IntegrationApi.OPENAPI_PATH, IntegrationApi.OPENAPI_PATH + ".yaml").permitAll()
             .anyRequest().hasAuthority(ApiTokenFilter.ROLE))

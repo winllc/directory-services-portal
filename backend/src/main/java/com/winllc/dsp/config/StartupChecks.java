@@ -129,6 +129,10 @@ public class StartupChecks {
    */
   private void checkClientAddresses() {
     String strategy = env.getProperty("server.forward-headers-strategy", "none").trim();
+    if (strategy.equalsIgnoreCase("framework")) {
+      checkForwardedHeaderSenders();
+      return;
+    }
     if (!strategy.isEmpty() && !strategy.equalsIgnoreCase("none")) return;
     boolean headerCertificates = props.getX509().isEnabled() && "header".equalsIgnoreCase(props.getX509().getSource());
     boolean loopback = isLoopback(env.getProperty("server.address", ""));
@@ -138,6 +142,31 @@ public class StartupChecks {
         + " sign-in lockout) count all clients behind it together, and the audit trail records the proxy as source.ip. Set"
         + " SERVER_FORWARD_HEADERS_STRATEGY=framework, with a proxy that overwrites X-Forwarded-For (the packaged web tier does).",
         headerCertificates ? "X509_SOURCE=header" : "SERVER_ADDRESS is a loopback address");
+  }
+
+  /**
+   * With SERVER_FORWARD_HEADERS_STRATEGY=framework the client's address, scheme and host come from
+   * Forwarded / X-Forwarded-*. They are honoured only from a sender that proves itself (the proxy
+   * secret the web tier sends, or an address in API_TRUSTED_PROXIES); with neither configured,
+   * from anyone who reaches the API port, as before the check existed: warned about, so an
+   * existing installation still starts (P2-INF-01).
+   */
+  private void checkForwardedHeaderSenders() {
+    boolean secret;
+    try {
+      secret = props.getX509().resolvedProxySecret() != null;
+    } catch (UncheckedIOException e) {
+      log.warn("{}: until the file can be read, Forwarded / X-Forwarded-* headers are honoured only from API_TRUSTED_PROXIES, so"
+          + " requests through the web tier are seen as coming from the web tier's own address.", e.getMessage());
+      return;
+    }
+    if (secret || !props.trustedProxyList().isEmpty()) return;
+    log.warn("SERVER_FORWARD_HEADERS_STRATEGY is framework, but neither a proxy secret (X509_PROXY_SECRET_FILE or X509_PROXY_SECRET,"
+        + " which the portal's web tier sends with every request) nor API_TRUSTED_PROXIES is set: the API takes the client's address"
+        + " from X-Forwarded-For whoever sends it. Anyone who can reach the API port directly (another pod in a cluster without a"
+        + " NetworkPolicy, a process on the same host) can then choose the address the per-address sign-in limit, the lockout and"
+        + " the audit trail see. Give the web tier and the API the same proxy secret, or list your proxy's address in"
+        + " API_TRUSTED_PROXIES.");
   }
 
   /**

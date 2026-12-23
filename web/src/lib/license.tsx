@@ -5,7 +5,7 @@ import { AlertTriangle, KeyRound } from 'lucide-react';
 import type { LicensedFeatureId, LicenseStatus } from '@dsp/shared';
 import { keys, useLicense } from '../api/hooks';
 import { setLicenseRefusalHandler } from '../api/client';
-import { EmptyState } from '../components/ui';
+import { Alert, Button, EmptyState } from '../components/ui';
 import { useUser } from './auth';
 
 export const FEATURE_LABELS: Record<LicensedFeatureId, string> = {
@@ -26,13 +26,22 @@ export const UNLICENSED_PATH = '/unlicensed';
 /** The audit log stays available to administrators whatever the license says (it is not a licensed feature). */
 export const AUDIT_PATH = '/admin/audit';
 
+type LicenseQuery = ReturnType<typeof useLicense>;
+
+/** The first answer about the license is on its way. Asking again after a failure is not that: what is on the page stays. */
+const firstLoad = (license: LicenseQuery) => license.isLoading && license.errorUpdateCount === 0;
+
+/** The status was asked for and could not be read (it may be being asked for again): nothing is known about the license. */
+const statusUnknown = (license: LicenseQuery) => !license.data && license.errorUpdateCount > 0;
+
 /**
  * Whether the license enables a feature. Unknown (still loading, or the status could not be read)
- * counts as not enabled; the server refuses unlicensed requests either way.
+ * counts as not enabled; the server refuses unlicensed requests either way. `unknown` says that the
+ * status could not be read: that is not "not licensed", and pages say so (P2-FEP-13).
  */
-export function useFeature(feature: LicensedFeatureId): { enabled: boolean; loading: boolean } {
+export function useFeature(feature: LicensedFeatureId): { enabled: boolean; loading: boolean; unknown: boolean } {
   const license = useLicense();
-  return { enabled: featureEnabled(license.data, feature), loading: license.isLoading };
+  return { enabled: featureEnabled(license.data, feature), loading: firstLoad(license), unknown: statusUnknown(license) };
 }
 
 export function featureEnabled(status: LicenseStatus | undefined, feature: LicensedFeatureId): boolean {
@@ -47,17 +56,40 @@ export function LicenseRequired({ feature }: { feature: LicensedFeatureId }) {
   );
 }
 
+/**
+ * Shown where what the license includes could not be read (the server restarting, the network):
+ * the reason and a way to ask again. Such a failure is not "… is not licensed. Ask your
+ * administrator about a license that does" (P2-FEP-13).
+ */
+export function LicenseUnknown() {
+  const license = useLicense();
+  return (
+    <div className="stack">
+      <Alert tone="danger" title="The license could not be checked">
+        {license.error instanceof Error ? license.error.message : 'The server did not answer.'}
+      </Alert>
+      <div>
+        <Button onClick={() => license.refetch()} loading={license.isFetching}>
+          Try again
+        </Button>
+      </div>
+    </div>
+  );
+}
+
 /** Renders the page only when the license enables its feature. */
 export function RequireLicense({ feature, children }: { feature: LicensedFeatureId; children: ReactNode }) {
-  const { enabled, loading } = useFeature(feature);
+  const { enabled, loading, unknown } = useFeature(feature);
   if (loading) return <div className="page-loading"><span className="spinner" /></div>;
+  if (unknown) return <div className="page"><LicenseUnknown /></div>;
   return enabled ? <>{children}</> : <LicenseRequired feature={feature} />;
 }
 
 /** Renders the page when the license enables any of the features (as the API's @RequiresFeature with several). */
 export function RequireAnyLicense({ features, children }: { features: LicensedFeatureId[]; children: ReactNode }) {
   const license = useLicense();
-  if (license.isLoading) return <div className="page-loading"><span className="spinner" /></div>;
+  if (firstLoad(license)) return <div className="page-loading"><span className="spinner" /></div>;
+  if (statusUnknown(license)) return <div className="page"><LicenseUnknown /></div>;
   return features.some((f) => featureEnabled(license.data, f)) ? <>{children}</> : <LicenseRequired feature={features[0]} />;
 }
 
@@ -111,7 +143,7 @@ export function LicenseGate({
   const license = useLicense();
   const location = useLocation();
   useLicenseRefusalRouting();
-  if (license.isLoading) return <div className="page-loading"><span className="spinner" /></div>;
+  if (firstLoad(license)) return <div className="page-loading"><span className="spinner" /></div>;
   if (license.data?.mode === 'UNLICENSED') {
     const allowed = user.isAdmin ? [LICENSE_PATH, AUDIT_PATH] : [UNLICENSED_PATH];
     if (!allowed.includes(location.pathname)) return <Navigate to={allowed[0]} replace state={{ from: location.pathname }} />;

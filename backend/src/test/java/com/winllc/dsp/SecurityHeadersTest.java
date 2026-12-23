@@ -71,7 +71,7 @@ class SecurityHeadersTest extends ApiTestSupport {
   @Test
   void marksTheAutoLoginCookieSecureOverTlsOrWhenConfigured() throws Exception {
     TestCertificates.Ca ca = TestCertificates.ca("CN=Headers Test CA");
-    Path caFile = Files.createTempFile("ca", ".pem");
+    Path caFile = TestDirs.file("ca", ".pem");
     Files.writeString(caFile, TestCertificates.pem(ca.cert()));
     props.getX509().setEnabled(true);
     props.getX509().setTrustedCaFile(caFile.toString());

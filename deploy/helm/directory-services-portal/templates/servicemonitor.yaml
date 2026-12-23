@@ -1,6 +1,7 @@
 {{- if and .Values.metrics.enabled .Values.metrics.serviceMonitor.enabled -}}
 {{- $sm := .Values.metrics.serviceMonitor -}}
-# Prometheus Operator: scrape the API's metrics port (the management port, never the ingress).
+# Prometheus Operator: scrape the API's metrics port (the management port, never the ingress),
+# through the metrics Service.
 apiVersion: monitoring.coreos.com/v1
 kind: ServiceMonitor
 metadata:
@@ -18,7 +19,7 @@ spec:
   selector:
     matchLabels:
       {{- include "dsp.selectorLabels" . | nindent 6 }}
-      app.kubernetes.io/component: api
+      app.kubernetes.io/component: api-metrics
   endpoints:
     - port: metrics
       path: /actuator/prometheus

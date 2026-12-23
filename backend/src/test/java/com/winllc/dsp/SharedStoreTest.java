@@ -236,19 +236,24 @@ class SharedStoreTest extends ApiTestSupport {
   @Test
   void theLockoutHoldsOnEveryReplica() throws Exception {
     int max = props.getLogin().getMaxFailures();
-    for (int i = 0; i < max; i++) {
-      MvcResult r = mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "wrong"))).andReturn();
-      assertThat(status(r)).isEqualTo(401);
+    try {
+      for (int i = 0; i < max; i++) {
+        MvcResult r = mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "wrong"))).andReturn();
+        assertThat(status(r)).isEqualTo(401);
+      }
+      assertThat(status(mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "password"))).andReturn())).isEqualTo(429);
+      LoginThrottle elsewhere = new LoginThrottle(otherReplica());
+      // Counted per client, directory and username (AuthService): grace signed in to the default directory.
+      String key = "127.0.0.1|default|grace";
+      assertThat(elsewhere.recordFailure(key, props.getLogin().getLockoutWindow().toMillis())).as("the count another replica sees: past the limit").isGreaterThan(max);
+      elsewhere.undo(key);
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_login_failure WHERE throttle_key LIKE '%grace%'", Long.class))
+          .as("only hashes are stored").isZero();
+    } finally {
+      // Also when a check above fails: lockouts left behind fail the sign-ins of the tests after
+      // this one, and hide which test broke.
+      jdbc.update("DELETE FROM dsp_login_failure");
     }
-    assertThat(status(mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "password"))).andReturn())).isEqualTo(429);
-    LoginThrottle elsewhere = new LoginThrottle(otherReplica());
-    // Counted per client, directory and username (AuthService): grace signed in to the default directory.
-    String key = "127.0.0.1|default|grace";
-    assertThat(elsewhere.recordFailure(key, props.getLogin().getLockoutWindow().toMillis())).as("the count another replica sees: past the limit").isGreaterThan(max);
-    elsewhere.undo(key);
-    assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_login_failure WHERE throttle_key LIKE '%grace%'", Long.class))
-        .as("only hashes are stored").isZero();
-    jdbc.update("DELETE FROM dsp_login_failure");
   }
 
   @Test
@@ -314,11 +319,8 @@ class SharedStoreTest extends ApiTestSupport {
   }
 
   /** Puts the service's guard and sender back as configured (a test points them at local receivers). */
-  private void restoreWebhookSending() throws Exception {
-    var w = integration.getWebhooks();
-    webhookService.use(new com.winllc.dsp.webhooks.UrlGuard(w.allowedHostList(), java.net.InetAddress::getAllByName),
-        new com.winllc.dsp.webhooks.WebhookSender(javax.net.ssl.SSLContext.getDefault(), w.getConnectTimeout(), w.getReadTimeout(),
-            w.getSendTimeout()));
+  private void restoreWebhookSending() {
+    webhookService.useConfigured();
   }
 
   @Test
@@ -347,13 +349,113 @@ class SharedStoreTest extends ApiTestSupport {
   }
 
   @Test
-  void theDeliveryTableSkipsWebhooksWhenClaimingAndPostponesAWebhookAsAWhole() {
+  void theDeliveryTableSkipsWebhooksWhenClaimingAndHoldsAWebhookAsAWhole() {
     webhookService.pauseBackground(true);
     try {
-      WebhookRuns.claimSkipsAndPostponeMoves(new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica()));
+      WebhookRuns.claimSkipsAndAHoldKeepsAWebhookBack(new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica()));
     } finally {
       webhookService.pauseBackground(false);
     }
+  }
+
+  @Test
+  void aCancelledBacklogDoesNotWaitForTheDeliveryThreadWithTheSharedOutbox() throws Exception {
+    try {
+      WebhookRuns.aCancelledBacklogDoesNotWaitForTheDeliveryThread(webhookService, webhooks);
+    } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  @Test
+  void theHoldCountsFromTheEndOfTheAttemptWithTheSharedOutbox() throws Exception {
+    try {
+      WebhookRuns.theHoldCountsFromTheEndOfTheAttempt(webhookService, webhooks);
+    } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  /**
+   * Review of Batch P2-E: a delivery one replica is claiming this moment is passed over by
+   * another at once (SKIP LOCKED), not waited for, and is not claimed a second time once the
+   * first claim is stored.
+   */
+  @Test
+  void aDeliveryBeingClaimedIsPassedOverByAnotherReplicaAtOnce() throws Exception {
+    webhookService.pauseBackground(true);
+    var replicaA = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    var replicaB = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    String hook = java.util.UUID.randomUUID().toString();
+    List<com.winllc.dsp.webhooks.Deliveries.Delivery> five = WebhookRuns.due(hook, 5, Duration.ofMinutes(1));
+    List<String> ids = five.stream().map(com.winllc.dsp.webhooks.Deliveries.Delivery::id).toList();
+    assertThat(replicaA.enqueue(five)).isEqualTo(5);
+    var pool = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      TransactionTemplate tx = context.getBean(TransactionTemplate.class);
+      List<com.winllc.dsp.webhooks.Deliveries.Delivery> other = tx.execute(status -> {
+        assertThat(replicaA.claim(java.time.Instant.now(), 50, Duration.ofMinutes(2))).extracting(d -> d.id()).containsAll(ids);
+        // Not stored yet: the rows are locked. The other replica's claim (its own connection) answers at once, without them.
+        try {
+          return pool.submit(() -> replicaB.claim(java.time.Instant.now(), 50, Duration.ofMinutes(2))).get(5, java.util.concurrent.TimeUnit.SECONDS);
+        } catch (Exception e) {
+          throw new IllegalStateException("the other replica's claim waited for the one in progress", e);
+        }
+      });
+      assertThat(other).extracting(d -> d.id()).doesNotContainAnyElementsOf(ids);
+      // Stored: leased, and still claimed by nobody else.
+      assertThat(replicaB.claim(java.time.Instant.now(), 50, Duration.ofMinutes(2))).extracting(d -> d.id()).doesNotContainAnyElementsOf(ids);
+      assertThat(jdbc.queryForObject("SELECT max(attempts) FROM dsp_webhook_delivery WHERE webhook_id = ?", Integer.class, hook)).isEqualTo(1);
+    } finally {
+      pool.shutdownNow();
+      replicaA.cancel(hook, "test over");
+      webhookService.pauseBackground(false);
+    }
+  }
+
+  /**
+   * Review of Batch P2-E: the pass that fails deliveries for their age leaves one alone that
+   * another replica has claimed and is sending (a lease is no row lock). It was failed and audited
+   * as not delivered, and the receiver's 2xx was dropped when it came. One that failed and waits
+   * for a retry hours ahead is nobody's at the moment: it is expired like the rest.
+   */
+  @Test
+  void expiryPassesOverADeliveryAnotherReplicaIsSending() {
+    webhookService.pauseBackground(true);
+    var replicaA = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    var replicaB = new com.winllc.dsp.webhooks.JdbcDeliveries(otherReplica());
+    String hook = java.util.UUID.randomUUID().toString();
+    Duration lease = Duration.ofSeconds(70);
+    java.time.Instant tooOld = java.time.Instant.now().minus(Duration.ofHours(72));
+    try {
+      assertThat(replicaA.enqueue(WebhookRuns.due(hook, 3, Duration.ofHours(90)))).isEqualTo(3);
+      var sending = replicaA.claim(java.time.Instant.now(), 1, lease).get(0);
+      assertThat(sending.webhookId()).isEqualTo(hook);
+      assertThat(replicaB.expire(tooOld, "too old (test)", 100, lease.multipliedBy(2)).get(hook)).as("the two nobody is sending").isEqualTo(2);
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_webhook_delivery WHERE id = ?", String.class, sending.id())).isEqualTo("pending");
+      // The receiver answers 204: stored as delivered, not dropped.
+      replicaA.record(outcome(sending, java.time.Instant.now(), 204, null, com.winllc.dsp.webhooks.Deliveries.DELIVERED, sending.nextAttemptAt()));
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_webhook_delivery WHERE id = ?", String.class, sending.id())).isEqualTo("delivered");
+
+      // Answered with an error, next tried in six hours: not in flight, expired by the pass.
+      assertThat(replicaA.enqueue(WebhookRuns.due(hook, 1, Duration.ofHours(90)))).isEqualTo(1);
+      var failing = replicaA.claim(java.time.Instant.now(), 1, lease).get(0);
+      assertThat(failing.webhookId()).isEqualTo(hook);
+      java.time.Instant at = java.time.Instant.now();
+      replicaA.record(outcome(failing, at, 500, "HTTP 500", com.winllc.dsp.webhooks.Deliveries.PENDING, at.plus(Duration.ofHours(6))));
+      assertThat(replicaB.expire(tooOld, "too old (test)", 100, lease.multipliedBy(2)).get(hook)).isEqualTo(1);
+      assertThat(jdbc.queryForObject("SELECT status FROM dsp_webhook_delivery WHERE id = ?", String.class, failing.id())).isEqualTo("failed");
+    } finally {
+      replicaA.cancel(hook, "test over");
+      webhookService.pauseBackground(false);
+    }
+  }
+
+  /** A claimed delivery with the outcome of its attempt, as the delivery run records it. */
+  private static com.winllc.dsp.webhooks.Deliveries.Delivery outcome(com.winllc.dsp.webhooks.Deliveries.Delivery d, java.time.Instant at, Integer code,
+      String error, String status, java.time.Instant next) {
+    return new com.winllc.dsp.webhooks.Deliveries.Delivery(d.id(), d.webhookId(), d.eventId(), d.eventType(), d.payload(), status, d.attempts(), next,
+        d.createdAt(), at, code, error, com.winllc.dsp.webhooks.Deliveries.DELIVERED.equals(status) ? at : null);
   }
 
   @Test
@@ -361,6 +463,72 @@ class SharedStoreTest extends ApiTestSupport {
     try {
       WebhookRuns.aDeadReceiverIsBackedOffAsAWhole(webhookService, webhooks, integration);
     } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  /**
+   * P2-CLU-01: 50,000 deliveries wait for a receiver that gives no answer. An attempt used to
+   * rewrite every one of them (and their index entries) to move them to a later time, and the
+   * claim read them all to find what was due. Now an attempt changes one delivery and one hold,
+   * and the claim reads a handful of rows however many wait.
+   */
+  @Test
+  void aLargeBacklogForADeadReceiverIsLeftAloneWithTheSharedOutbox() throws Exception {
+    try {
+      WebhookRuns.aLargeBacklogForADeadReceiverIsLeftAlone(webhookService, webhooks, 50_000, dead -> {
+        // No delivery was moved, and one was tried.
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_webhook_delivery WHERE webhook_id = ? AND next_attempt_at > now()", Long.class,
+            dead)).isZero();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_webhook_delivery WHERE webhook_id = ? AND attempts > 0", Long.class, dead))
+            .isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_webhook_hold WHERE webhook_id = ? AND until > now()", Long.class, dead))
+            .isEqualTo(1);
+
+        // The claim's plan, as the next run executes it (rolled back): no node of it handles more
+        // than a few rows, whatever waits, and it finds each webhook's first deliveries by the index.
+        jdbc.execute("ANALYZE dsp_webhook_delivery");
+        List<String> plan = context.getBean(TransactionTemplate.class).execute(tx -> {
+          tx.setRollbackOnly();
+          return jdbc.queryForList("EXPLAIN (ANALYZE) " + com.winllc.dsp.webhooks.JdbcDeliveries.claimSql(0), String.class, 0L, 200, 0L, 60_000L,
+              0L, 200);
+        });
+        String text = String.join("\n", plan);
+        assertThat(text).contains("dsp_webhook_delivery_claim");
+        long most = 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("actual time=[0-9.]+ rows=(\\d+) loops=(\\d+)").matcher(text);
+        while (m.find()) most = Math.max(most, Long.parseLong(m.group(1)) * Long.parseLong(m.group(2)));
+        java.util.regex.Matcher removed = java.util.regex.Pattern.compile("Rows Removed by Filter: (\\d+)").matcher(text);
+        while (removed.find()) most = Math.max(most, Long.parseLong(removed.group(1)));
+        System.out.println("The claim with 50,000 deliveries waiting for a held webhook: the largest node handles " + most + " rows");
+        assertThat(most).as(text).isLessThan(500);
+      });
+    } finally {
+      restoreWebhookSending();
+    }
+  }
+
+  /** P2-CLU-01 / P2-CLU-02: what waited longer than WEBHOOK_MAX_AGE is failed, and that is audited once per webhook. */
+  @Test
+  void deliveriesThatWaitedTooLongAreFailedAndAuditedWithTheSharedOutbox() throws Exception {
+    WebhookRuns.Tls tls = WebhookRuns.localhostTls();
+    webhookService.pauseBackground(true);
+    try (WebhookRuns.Receiver live = new WebhookRuns.Receiver(tls.server(), Duration.ZERO)) {
+      WebhookRuns.sendLocally(webhookService, tls, Duration.ofSeconds(5));
+      String id = WebhookRuns.deliveriesThatWaitedTooLongAreFailed(webhookService, webhooks, live);
+      try {
+        String mine = "%\"action\":\"webhook.delivery-expired\"%" + id + "%";
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_audit_event WHERE line LIKE ?", Long.class, mine)).isEqualTo(1);
+        assertThat(jdbc.queryForObject("SELECT line FROM dsp_audit_event WHERE line LIKE ?", String.class, mine)).contains("\"expired\":3");
+        // Nothing left to expire: no second event.
+        webhookService.use(webhookService.deliveries());
+        webhookService.dispatch();
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_audit_event WHERE line LIKE ?", Long.class, mine)).isEqualTo(1);
+      } finally {
+        WebhookRuns.remove(webhookService, webhooks, id);
+      }
+    } finally {
+      webhookService.pauseBackground(false);
       restoreWebhookSending();
     }
   }
@@ -391,7 +559,7 @@ class SharedStoreTest extends ApiTestSupport {
 
   @Test
   void replicasAppendToOneVerifiableAuditChain() throws Exception {
-    JdbcAuditStore other = new JdbcAuditStore(otherReplica(), Files.createTempDirectory("dsp-replica"));
+    JdbcAuditStore other = new JdbcAuditStore(otherReplica(), TestDirs.dir("dsp-replica"));
     for (int i = 0; i < 5; i++) {
       signIn("alice");
       other.append(new AuditEvent(java.util.UUID.randomUUID().toString(), 0, java.time.Instant.now().toString(), "directory-portal", "test", "replica-b", null,
@@ -436,6 +604,12 @@ class SharedStoreTest extends ApiTestSupport {
       assertThat(seen.result()).isNull();
       Job withResult = other.getWithResult(alice, done.id());
       assertThat(((JsonNode) withResult.result()).get("total").asInt()).isEqualTo(8);
+      // Marked seen through the other replica: the replica that ran it shows it as seen too
+      // (P2-JOB-10: its own copy went on saying "new").
+      assertThat(jobs.list(alice)).filteredOn(v -> v.id().equals(done.id())).extracting(Job.View::seen).containsExactly(false);
+      other.markSeen(alice, List.of(done.id()));
+      assertThat(other.list(alice)).filteredOn(v -> v.id().equals(done.id())).extracting(Job.View::seen).containsExactly(true);
+      assertThat(jobs.list(alice)).filteredOn(v -> v.id().equals(done.id())).extracting(Job.View::seen).containsExactly(true);
       other.dismiss(alice, done.id());
       assertThat(jobs.list(alice)).extracting(Job.View::id).doesNotContain(done.id());
     } finally {
@@ -475,11 +649,11 @@ class SharedStoreTest extends ApiTestSupport {
         // The job ends: writing its end waits for the row.
         finish.countDown();
         deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-        while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+        while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
             Long.class) == 0 && System.nanoTime() < deadline) {
           Thread.sleep(20);
         }
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
             Long.class)).as("the write is waiting").isEqualTo(1);
 
         Duration quick = Duration.ofSeconds(1);
@@ -496,6 +670,110 @@ class SharedStoreTest extends ApiTestSupport {
       assertThat(jdbc.queryForObject("SELECT status FROM dsp_job WHERE id = ?", String.class, slow.id())).isEqualTo("SUCCEEDED");
     } finally {
       finish.countDown();
+      other.destroy();
+    }
+  }
+
+  /**
+   * P2-JOB-09: joining a job already running removed the shared copies of replaced runs while
+   * holding the service's lock: a DELETE that waits (a locked row, a slow database) held up every
+   * job request on the replica.
+   */
+  @Test
+  void joiningARunningJobRemovesNoSharedCopyUnderTheLock() throws Exception {
+    SessionUser frank = new SessionUser("frank", "uid=frank,ou=people," + B, "Frank", null, List.of(), false, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch finish = new CountDownLatch(1);
+    java.util.concurrent.ExecutorService joiner = java.util.concurrent.Executors.newSingleThreadExecutor();
+    try {
+      JobService.Spec keyed = new JobService.Spec("metrics", "Long", new Job.Target("test", "long"), "/metrics", "long", JobService.Pool.METRICS,
+          Duration.ZERO);
+      Job running = other.submit(frank, keyed, () -> {
+        try {
+          finish.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return "done";
+      });
+      // Two unsaved analysis runs: the second, once it succeeded, replaces the first.
+      JobService.Spec draft = new JobService.Spec("analysis", "Draft", new Job.Target("analysis-draft", null), "/r/{job}", null,
+          JobService.Pool.ANALYSIS, null).latest();
+      Job first = other.submit(frank, draft, () -> Map.of("total", 1));
+      other.await(first, Duration.ofSeconds(10));
+      Job second = other.submit(frank, draft, () -> Map.of("total", 2));
+      other.await(second, Duration.ofSeconds(10));
+      long deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+      while (jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE id IN (?, ?) AND status = 'SUCCEEDED'", Long.class, first.id(), second.id()) < 2
+          && System.nanoTime() < deadline) {
+        Thread.sleep(20);
+      }
+      try (java.sql.Connection lock = context.getBean(javax.sql.DataSource.class).getConnection()) {
+        lock.setAutoCommit(false);
+        try (var st = lock.prepareStatement("SELECT 1 FROM dsp_job WHERE id = ? FOR UPDATE")) {
+          st.setString(1, first.id());
+          st.executeQuery().close();
+        }
+        // The same request again joins the running job; removing the replaced run's shared copy waits for the row.
+        java.util.concurrent.Future<Job> joined = joiner.submit(() -> other.submit(frank, keyed, () -> "again"));
+        String waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%DELETE FROM dsp_job%'";
+        deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
+        while (jdbc.queryForObject(waiting, Long.class) == 0 && System.nanoTime() < deadline) Thread.sleep(20);
+        assertThat(jdbc.queryForObject(waiting, Long.class)).as("the delete is waiting").isEqualTo(1);
+
+        // Before: these waited behind it, for as long as the database took.
+        Duration quick = Duration.ofSeconds(1);
+        assertThat(org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.list(frank)))
+            .extracting(Job.View::id).contains(running.id(), second.id());
+        Job next = org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(quick, () -> other.submit(frank, new JobService.Spec("metrics",
+            "Next", new Job.Target("test", "next"), "/metrics", "next", JobService.Pool.METRICS, Duration.ZERO), () -> "ok"));
+        lock.commit();
+        assertThat(joined.get(10, TimeUnit.SECONDS).id()).isEqualTo(running.id());
+        other.await(next, Duration.ofSeconds(10));
+      }
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_job WHERE id = ?", Long.class, first.id())).isZero();
+    } finally {
+      finish.countDown();
+      joiner.shutdownNow();
+      other.destroy();
+    }
+  }
+
+  /** P2-JOB-07: deleting what a job is about stops its runs on the other replicas too. */
+  @Test
+  void aTargetsRunsAreCancelledOnTheReplicaThatRunsThem() throws Exception {
+    SessionUser gina = new SessionUser("gina", "uid=gina,ou=people," + B, "Gina", null, List.of(), true, "password", null);
+    JobService other = new JobService(props, otherReplica(), mapper);
+    CountDownLatch release = new CountDownLatch(1);
+    try {
+      java.util.function.Supplier<Object> work = () -> {
+        try {
+          while (!release.await(20, TimeUnit.MILLISECONDS)) JobContext.current().checkCancelled();
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+        return "done";
+      };
+      Job run = jobs.submit(gina, new JobService.Spec("analysis", "Quality", new Job.Target("analysis", "an-deleted"), "/admin/analysis/an-deleted",
+          "analysis:an-deleted", JobService.Pool.ANALYSIS, null), work);
+      Job unrelated = jobs.submit(gina, new JobService.Spec("analysis", "Other", new Job.Target("analysis", "an-other"), "/admin/analysis/an-other",
+          "analysis:an-other", JobService.Pool.ANALYSIS, null), work);
+
+      other.cancelTarget("analysis", "an-deleted");
+      // The replica running it picks the request up on its next sync.
+      invokeSync(jobs);
+      jobs.await(run, Duration.ofSeconds(5));
+      assertThat(run.status()).isEqualTo(Job.Status.CANCELLED);
+      assertThat(unrelated.status().finished()).isFalse();
+
+      // On the replica that runs it, at once.
+      jobs.cancelTarget("analysis", "an-other");
+      jobs.await(unrelated, Duration.ofSeconds(5));
+      assertThat(unrelated.status()).isEqualTo(Job.Status.CANCELLED);
+      jobs.dismiss(gina, run.id());
+      jobs.dismiss(gina, unrelated.id());
+    } finally {
+      release.countDown();
       other.destroy();
     }
   }
@@ -531,25 +809,7 @@ class SharedStoreTest extends ApiTestSupport {
     jdbc.update("DELETE FROM dsp_job WHERE owner = ?", dave.key());
   }
 
-  @Test
-  void theJobQueriesEveryReplicaRunsEveryTwoSecondsUseAnIndex() {
-    // DB-02: each of these (as JobMirror writes them) read the whole job table, results included,
-    // every 2 s on every replica. Seq scans are switched off so that a missing or unusable index
-    // shows on a table this small.
-    List<String> queries = List.of(
-        "UPDATE dsp_job SET updated_at = now() WHERE replica = 'r' AND status IN ('QUEUED', 'RUNNING')",
-        "SELECT id FROM dsp_job WHERE replica = 'r' AND cancel_requested AND status IN ('QUEUED', 'RUNNING')",
-        "SELECT id, view_json FROM dsp_job WHERE status IN ('QUEUED', 'RUNNING') AND updated_at < now() - 60000 * interval '1 millisecond'",
-        "DELETE FROM dsp_job WHERE finished_at IS NOT NULL AND finished_at < now() - interval '1 day'");
-    context.getBean(TransactionTemplate.class).executeWithoutResult(status -> {
-      jdbc.execute("SET LOCAL enable_seqscan = off");
-      for (String q : queries) {
-        String plan = String.join("\n", jdbc.queryForList("EXPLAIN " + q, String.class));
-        assertThat(plan).as(q).containsPattern("(Index (Only )?Scan using|Bitmap Index Scan on) dsp_job_(unfinished|finished)").doesNotContain("Seq Scan");
-      }
-      status.setRollbackOnly();
-    });
-  }
+  // The plans of the job statements every replica runs every two seconds: jobs/JobMirrorPlansTest.
 
   /**
    * A user's job limit (5) holds across replicas (JOB-08). Before, each replica compared the larger

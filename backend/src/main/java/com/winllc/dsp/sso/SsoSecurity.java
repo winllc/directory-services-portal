@@ -1,6 +1,5 @@
 package com.winllc.dsp.sso;
 
-import com.winllc.dsp.integration.ApiRateLimiter;
 import com.winllc.dsp.service.ConsentService;
 import com.winllc.dsp.service.SignInLimiter;
 import jakarta.servlet.FilterChain;
@@ -72,6 +71,8 @@ import org.springframework.web.filter.OncePerRequestFilter;
 @Component
 public class SsoSecurity {
   public static final String OIDC_START = "/api/auth/sso/authorize/";
+  /** Where the OIDC provider sends the browser back, plus the registration id. */
+  public static final String OIDC_CALLBACK = "/api/auth/sso/callback/";
   public static final String SAML_START = "/api/auth/sso/saml/authenticate/";
   public static final String SAML_ACS = "/api/auth/sso/saml/acs/";
   /** This SP's SingleLogoutService: where the IdP returns the browser after single logout. */
@@ -86,18 +87,18 @@ public class SsoSecurity {
   private final SsoSignIn signIn;
   private final SsoStateStore state;
   private final ConsentService consent;
-  private final ApiRateLimiter limiter;
+  private final SignInLimiter clients;
   private final ClientRegistrationRepository oidcClients;
   private final SsoRegistrations.Saml samlParties;
 
   public SsoSecurity(SsoProperties props, SsoRequests requests, SsoSignIn signIn, SsoStateStore state, ConsentService consent,
-      ApiRateLimiter limiter) {
+      SignInLimiter clients) {
     this.props = props;
     this.requests = requests;
     this.signIn = signIn;
     this.state = state;
     this.consent = consent;
-    this.limiter = limiter;
+    this.clients = clients;
     this.oidcClients = new SsoRegistrations.Oidc(props);
     this.samlParties = new SsoRegistrations.Saml(props);
   }
@@ -133,7 +134,7 @@ public class SsoSecurity {
           .authorizedClientRepository(NO_AUTHORIZED_CLIENTS)
           .loginPage("/login")
           .authorizationEndpoint(a -> a.authorizationRequestResolver(resolver).authorizationRequestRepository(requests.oidc))
-          .redirectionEndpoint(r -> r.baseUri("/api/auth/sso/callback/*"))
+          .redirectionEndpoint(r -> r.baseUri(OIDC_CALLBACK + "*"))
           .userInfoEndpoint(u -> u.oidcUserService(this::loadOidcUser))
           // The provider's token is not kept; the success handler signs in the portal user.
           .securityContextRepository(new RequestAttributeSecurityContextRepository())
@@ -439,33 +440,48 @@ public class SsoSecurity {
   // ---------------------------------------------------------------------------
 
   /**
-   * No sign-on starts until the notice-and-consent banner is acknowledged (refusal audited). Starts
-   * are anonymous and each keeps a sign-in request for 5 minutes, so a client (its address, or its
-   * /64 for IPv6) may start at most SSO_START_LIMIT_PER_MINUTE (across replicas with the shared
-   * database): more are sent back to the login page with {@code sso_error=busy} and Retry-After,
-   * keeping nothing. When the store of requests is full, the store makes room from the client
-   * holding the most ({@link SsoStateStore#put}); no one else is refused.
+   * What reaches the sign-on filters. A client (its address, or its /64 for IPv6) may start at most
+   * SSO_START_LIMIT_PER_MINUTE sign-ons a minute and return from the provider as often (across
+   * replicas with the shared database): starts are anonymous and each keeps a sign-in request for
+   * 5 minutes, and a return, which anyone can make up, costs a look-up of its request. More are
+   * sent back to the login page with {@code sso_error=busy} and Retry-After, keeping nothing. The
+   * limit comes first, so nothing a client can repeat without it is recorded each time. Then no
+   * sign-on starts until the notice-and-consent banner is acknowledged. Both refusals are audited,
+   * collapsed per client network ({@link SsoSignIn#refused}). When the store of requests is full,
+   * the store makes room from the client holding the most ({@link SsoStateStore#put}); no one else
+   * is refused.
    */
   final class ConsentGate extends OncePerRequestFilter {
+    /** As the filters behind the gate match them, percent-escapes read ({@link com.winllc.dsp.config.ApiPaths}). */
+    private static final org.springframework.security.web.util.matcher.RequestMatcher OIDC =
+        com.winllc.dsp.config.ApiPaths.matcher(OIDC_START + "**");
+    private static final org.springframework.security.web.util.matcher.RequestMatcher SAML =
+        com.winllc.dsp.config.ApiPaths.matcher(SAML_START + "**");
+    private static final org.springframework.security.web.util.matcher.RequestMatcher OIDC_RETURN =
+        com.winllc.dsp.config.ApiPaths.matcher(OIDC_CALLBACK + "*");
+    private static final org.springframework.security.web.util.matcher.RequestMatcher SAML_RETURN =
+        com.winllc.dsp.config.ApiPaths.matcher(SAML_ACS + "*");
+
     @Override
     protected boolean shouldNotFilter(HttpServletRequest request) {
-      String uri = request.getRequestURI();
-      return !uri.startsWith(OIDC_START) && !uri.startsWith(SAML_START);
+      return !OIDC.matches(request) && !SAML.matches(request) && !OIDC_RETURN.matches(request) && !SAML_RETURN.matches(request);
     }
 
     @Override
     protected void doFilterInternal(HttpServletRequest request, HttpServletResponse response, FilterChain chain)
         throws ServletException, IOException {
-      if (consent.required(request)) {
-        signIn.deny(request.getRequestURI().startsWith(SAML_START) ? "saml" : "oidc", null,
-            "The notice and consent banner has not been acknowledged", ConsentService.CONSENT_REQUIRED);
-        SsoSignIn.redirect(request, response, "/login?sso_error=consent");
-        return;
-      }
-      long wait = limiter.acquireShared("sso-start:" + SignInLimiter.clientKey(request.getRemoteAddr()), props.getStartLimitPerMinute());
+      boolean start = OIDC.matches(request) || SAML.matches(request);
+      String method = SAML.matches(request) || SAML_RETURN.matches(request) ? "saml" : "oidc";
+      long wait = clients.admit(request, start ? "sso-start" : "sso-return", props.getStartLimitPerMinute(),
+          r -> signIn.refused(r, method, "busy", "Too many single sign-on requests from this address", false));
       if (wait > 0) {
         response.setHeader("Retry-After", Long.toString(wait));
         SsoSignIn.redirect(request, response, "/login?sso_error=busy");
+        return;
+      }
+      if (start && consent.required(request)) {
+        signIn.refused(request, method, ConsentService.CONSENT_REQUIRED, "The notice and consent banner has not been acknowledged", true);
+        SsoSignIn.redirect(request, response, "/login?sso_error=consent");
         return;
       }
       chain.doFilter(request, response);

@@ -125,6 +125,33 @@ class HelpersTest {
         null, null);
   }
 
+  /**
+   * P2-SEC-01: a stored pattern whose lookbehinds no time limit stops is not run: the field is saved
+   * without that check (it held a request thread for minutes on a twelve-character value), and
+   * saving the form asks for another pattern.
+   */
+  @Test
+  void aStoredPatternNoBudgetStopsIsNotApplied() {
+    String hostile = "(?<!\\zb{0,30})";
+    for (int k = 1; k < 30; k++) hostile = "(?<!" + hostile + "\\zb{0,30})";
+    FormField stored = patterned(hostile + "b");
+    org.junit.jupiter.api.Assertions.assertTimeoutPreemptively(java.time.Duration.ofSeconds(2), () -> {
+      assertThat(FormValidator.validateField(stored, List.of("Sales (EMEA)"), null)).isNull();
+      assertThat(FormValidator.validateField(stored, List.of("John Smith"), null)).isNull();
+      assertThat(FormValidator.validateField(stored, List.of("x".repeat(4000)), null)).isNull();
+      // As a form pattern is matched (anchored): this one ran for more than 30 s on a value of 4,096 characters.
+      FormField anchored = patterned(".*(?<!(?<!(?<!\\zb{0,1000})\\zb{0,1000})\\zb{0,1000})");
+      assertThat(FormValidator.validateField(anchored, List.of("a".repeat(4096)), null)).isNull();
+    });
+    FormLinter.Lint lint = FormLinter.lint("T", List.of("inetOrgPerson"), "uid", List.of(FORM.fields().get(0), stored), null);
+    assertThat(lint.errors()).anyMatch(e -> e.contains("Code") && e.contains("inside another lookaround"));
+    // An ordinary lookbehind is applied, as before.
+    FormField ordinary = patterned("[a-z]+(?<!x)");
+    assertThat(FormValidator.validateField(ordinary, List.of("abc"), null)).isNull();
+    assertThat(FormValidator.validateField(ordinary, List.of("abx"), null)).contains("does not match");
+    assertThat(FormLinter.lint("T", List.of("inetOrgPerson"), "uid", List.of(FORM.fields().get(0), ordinary), null).errors()).isEmpty();
+  }
+
   /** ENT-07: a form pattern is checked when the form is saved, compiled once, and matched with a budget. */
   @Test
   void formPatternsAreCheckedWhenSavedAndStoredOnesKeepWorking() {

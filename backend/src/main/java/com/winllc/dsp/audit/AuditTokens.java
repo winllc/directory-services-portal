@@ -95,6 +95,15 @@ public class AuditTokens {
    */
   private volatile List<Token> current = List.of();
   private volatile long checkedAt;
+  /**
+   * When the tokens were last read from the database or found current there (P2-CLU-03); a failed
+   * check leaves it. On the steady clock (the wall clock can be set back), and the moment the read
+   * or check began: what it found may have changed since.
+   */
+  private final java.util.concurrent.atomic.AtomicLong confirmedNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+  /** One pull at a time records a token's use; the others do not wait for its write. */
+  private final java.util.concurrent.locks.ReentrantLock recordingUse = new java.util.concurrent.locks.ReentrantLock();
+  private volatile boolean lastCheckFailed;
   private final long refreshMillis;
   private final java.util.concurrent.locks.ReentrantLock checking = new java.util.concurrent.locks.ReentrantLock();
 
@@ -123,6 +132,7 @@ public class AuditTokens {
 
   private void load() {
     if (shared != null) {
+      long began = System.nanoTime();
       SharedDocuments.Doc doc = shared.get(DOCUMENT);
       if (!doc.exists() && Files.exists(file)) {
         try {
@@ -133,6 +143,7 @@ public class AuditTokens {
         }
       }
       use(doc);
+      confirmed(began);
       return;
     }
     if (!Files.exists(file)) return;
@@ -155,6 +166,12 @@ public class AuditTokens {
     giveExpiries();
     publish();
     checkedAt = System.currentTimeMillis();
+    lastCheckFailed = false;
+  }
+
+  /** The copy is what the database held at {@code began} (nanoTime) or later; a later confirmation is never replaced by an earlier one. */
+  private void confirmed(long began) {
+    confirmedNanos.accumulateAndGet(began, (kept, fresh) -> fresh - kept > 0 ? fresh : kept);
   }
 
   /**
@@ -196,6 +213,7 @@ public class AuditTokens {
     if (shared != null && System.currentTimeMillis() - checkedAt >= refreshMillis && checking.tryLock()) {
       try {
         if (System.currentTimeMillis() - checkedAt >= refreshMillis) {
+          long began = System.nanoTime();
           try {
             long known = version;
             long stored = shared.version(DOCUMENT);
@@ -207,7 +225,11 @@ public class AuditTokens {
                 if (doc.version() > version || (stored < known && version == known)) use(doc);
               }
             }
+            confirmed(began);
+            lastCheckFailed = false;
           } catch (RuntimeException e) {
+            // The copy in hand is used on, unconfirmed: see authenticate.
+            lastCheckFailed = true;
             log.warn("Could not check the shared audit API tokens for changes: {}", LogSafe.of(e.getMessage()));
           }
           checkedAt = System.currentTimeMillis();
@@ -221,6 +243,7 @@ public class AuditTokens {
 
   /** Applies a change to the latest shared tokens and stores them (shared database only). */
   private void changeShared(Consumer<List<Token>> change) throws IOException {
+    long began = System.nanoTime();
     try {
       use(shared.update(DOCUMENT, current -> {
         List<Token> list = current == null ? new ArrayList<>() : parse(current);
@@ -228,6 +251,7 @@ public class AuditTokens {
         // A newer release's fields are kept through a change made here during an upgrade (CLU-02).
         return com.winllc.dsp.cluster.UnknownFields.keep(mapper, tokensType, current, mapper.writeValueAsString(list));
       }));
+      confirmed(began);
     } catch (RuntimeException e) {
       throw new IOException("Could not store the audit API tokens: " + e.getMessage(), e);
     }
@@ -289,10 +313,27 @@ public class AuditTokens {
     return null;
   }
 
+  /** As for the API tokens: a quiet replica's copy is checked every half minute, so the outage limit counts from about an outage's start. */
+  @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
+  void keepFresh() {
+    tokens();
+  }
+
+  /** A token matched, but the copy of the tokens has gone unchecked against the shared database for longer than the limit. */
+  public static class Unavailable extends RuntimeException {
+    Unavailable() {
+      super("audit API tokens unconfirmed for too long");
+    }
+  }
+
   /**
    * The active token matching an {@code Authorization: Bearer} value, recording its use; else null
    * (unknown, revoked or expired). Whether its creator may still read the audit trail is for the
    * caller to check.
+   *
+   * @throws Unavailable when the token would be accepted, but the tokens could not be checked
+   *     against the shared database for longer than {@code DSP_TOKEN_OUTAGE_LIMIT} (P2-CLU-03: it
+   *     may have been revoked on another replica meanwhile)
    */
   public Token authenticate(String presented) {
     if (presented == null || !presented.startsWith(PREFIX) || presented.length() > 200) return null;
@@ -301,7 +342,19 @@ public class AuditTokens {
       if (!MessageDigest.isEqual(hash, t.hash().getBytes(StandardCharsets.US_ASCII))) continue;
       Instant now = Instant.now();
       if (t.revokedAt() != null || t.expired(now)) return null;
-      return stale(t, now) ? recordUse(t) : t;
+      if (shared != null) {
+        long limit = shared.outageLimit().toMillis();
+        if (limit > 0 && System.nanoTime() - confirmedNanos.get() > java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(limit)) throw new Unavailable();
+        // The use is recorded when the database answers again: no pull waits for it meanwhile.
+        if (lastCheckFailed) return t;
+      }
+      // Recorded by one pull at a time: with a slow write, the others go on (found in review: they queued behind it).
+      if (!stale(t, now) || !recordingUse.tryLock()) return t;
+      try {
+        return recordUse(t);
+      } finally {
+        recordingUse.unlock();
+      }
     }
     return null;
   }

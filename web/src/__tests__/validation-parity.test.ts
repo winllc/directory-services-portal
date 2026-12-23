@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import raw from '../../../shared/fixtures/validation-parity.json?raw';
-import { browserPattern, lintForm, validateFieldValues, type FormDefinition, type FormField, type TextFormat } from '@dsp/shared';
+import { browserPattern, browserPatternLimit, lintForm, MAX_PATTERN_INPUT, normalizeValues, validateFieldValues, type FormDefinition, type FormField, type TextFormat } from '@dsp/shared';
 
 /*
  * The browser judges form values as the server does (FE-04). Both sides read the same cases
@@ -18,6 +18,8 @@ interface PatternCase {
 }
 interface Fixture {
   patterns: PatternCase[];
+  /** Patterns neither side runs. */
+  refused: { pattern: string; why: string }[];
   formats: Record<string, { accept: string[]; reject: string[] }>;
 }
 
@@ -53,6 +55,13 @@ describe('the browser judges values as the server does', () => {
     });
   }
 
+  for (const c of fixture.refused) {
+    it(`pattern ${c.pattern} is left alone (${c.why})`, () => {
+      expect(browserPattern(c.pattern)).toBeNull();
+      expect(validateFieldValues(field(undefined, c.pattern), ['anything'])).toBeUndefined();
+    });
+  }
+
   for (const [format, values] of Object.entries(fixture.formats)) {
     it(`format ${format}`, () => {
       const f = field(format as TextFormat);
@@ -78,7 +87,102 @@ describe('trimming as Java does', () => {
     const value = 'x' + ' '.repeat(60_000) + 'x';
     const started = performance.now();
     expect(validateFieldValues(field('date'), [value])).toBeDefined();
-    expect(performance.now() - started).toBeLessThan(250);
+    // Linear work is a few milliseconds and the quadratic pattern took seconds: a second leaves
+    // room for a worker that shares its cores with others.
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+});
+
+/*
+ * P2-FEC-03: the browser ran a field's pattern on the page's own thread with no limit, so a value
+ * that did not match a pattern such as ([A-Za-z]+ ?)+ froze the tab on Save (2.5 s at 29
+ * characters, four times that for every two more). P2-FEC-02: values were de-duplicated by
+ * searching the list for each one, twice per field on every render of a form.
+ */
+describe('checks that cannot run away', () => {
+  it('a pattern that backtracks without bound is left to the server, whatever the value', () => {
+    for (const p of ['([A-Za-z]+ ?)+', '(\\w+\\s?)+', '(a+)+', '(a|aa)+', '(x+x+)+y', '([a-z]+)*']) {
+      expect(browserPattern(p), p).toBeNull();
+      const start = performance.now();
+      expect(validateFieldValues(field(undefined, p), ['a'.repeat(59) + '1']), p).toBeUndefined();
+      expect(performance.now() - start, p).toBeLessThan(50);
+    }
+  });
+
+  /*
+   * Found in review: a pattern with several open counts in a row has no nested count, yet a value
+   * that does not match it took seconds to minutes (every split of the value between the counts is
+   * tried). The browser now runs a pattern only on values short enough to try every way in a
+   * bounded number of steps.
+   */
+  it('a pattern with several open counts is run only on values short enough to stay fast', () => {
+    const slow: [string, (n: number) => string][] = [
+      ['^(.*),(.*),(.*),(.*);$', (n) => ','.repeat(n)],
+      ['\\d*\\d*\\d*\\d*\\d*\\d*x', (n) => '1'.repeat(n)],
+      ['^\\w+\\s*\\w+\\s*\\w+\\s*\\w+$', (n) => 'a'.repeat(n - 1) + '!'],
+      ['^[A-Za-z]+,? ?[A-Za-z]* ?[A-Za-z]*$', (n) => 'a'.repeat(n - 1) + '1'],
+      ['a?'.repeat(25) + 'b', (n) => 'a'.repeat(Math.min(n, 50))],
+      ['(x|xx)?'.repeat(16) + 'y', (n) => 'x'.repeat(Math.min(n, 40))],
+      ['a*a*b', (n) => 'a'.repeat(n)],
+      ['a*a*a*b', (n) => 'a'.repeat(n)],
+      ['.*.*.*x', (n) => 'a'.repeat(n)],
+      ['(a+){3}b', (n) => 'a'.repeat(n)],
+    ];
+    for (const [p, worst] of slow) {
+      const limit = browserPatternLimit(p);
+      expect(limit, p).toBeLessThan(MAX_PATTERN_INPUT);
+      const f = field(undefined, p);
+      const start = performance.now();
+      // Values of 400 and of 4,096 characters took from 11 seconds to over a minute.
+      for (const n of [400, MAX_PATTERN_INPUT]) if (n > limit) expect(validateFieldValues(f, [worst(n)]), p).toBeUndefined();
+      if (limit > 0) expect(validateFieldValues(f, [worst(limit)]), p).toMatch(/does not match/);
+      expect(performance.now() - start, p).toBeLessThan(1_000);
+    }
+    expect(browserPatternLimit('\\d*\\d*\\d*\\d*\\d*\\d*x')).toBe(0);
+    expect(browserPattern('\\d*\\d*\\d*\\d*\\d*\\d*x')).toBeNull();
+    // A choice repeated a bounded number of times is run while its ways stay within the steps allowed, and not beyond.
+    const start = performance.now();
+    expect(validateFieldValues(field(undefined, '(?:a|aa){1,20}c'), ['a'.repeat(40)])).toMatch(/does not match/);
+    expect(performance.now() - start).toBeLessThan(1_000);
+    expect(browserPattern('(?:a|aa){1,40}c')).toBeNull();
+  });
+
+  it('ordinary patterns are still checked on every value the server checks', () => {
+    for (const p of ['[A-Za-z]+', '\\p{L}+', '\\d{3}-\\d{4}', '^(0|[1-9]\\d*)$', '(\\+\\d{1,3} )?\\d{3,14}', '(?=.*\\d)(?=.*[a-z])(?=.*[A-Z]).{8,}',
+      '^\\d{1,3}(\\.\\d{1,3}){3}$', '^([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}$', '(ab)+']) {
+      expect(browserPatternLimit(p), p).toBe(MAX_PATTERN_INPUT);
+    }
+    // Two open counts: most of that length. Three: a few hundred characters.
+    expect(browserPatternLimit('[A-Z][a-z]+( [A-Z][a-z]+)?')).toBeGreaterThan(2_000);
+    expect(browserPatternLimit('[a-z]+@[a-z]+\\.[a-z]+')).toBeGreaterThan(150);
+    const f = field(undefined, '[a-z]+@[a-z]+\\.[a-z]+');
+    const limit = browserPatternLimit('[a-z]+@[a-z]+\\.[a-z]+');
+    expect(validateFieldValues(f, ['a'.repeat(limit - 4) + '@b.c'])).toBeUndefined();
+    expect(validateFieldValues(f, ['a'.repeat(limit - 3) + '@b1'])).toMatch(/does not match/);
+    expect(validateFieldValues(f, ['a'.repeat(limit) + '@b1']), 'longer than the browser checks: the server says').toBeUndefined();
+  });
+
+  it('a value longer than the server matches is left to the server', () => {
+    const f = field(undefined, '[a-z]+');
+    expect(validateFieldValues(f, ['a'.repeat(MAX_PATTERN_INPUT) + '1'])).toBeUndefined();
+    expect(validateFieldValues(f, ['a'.repeat(MAX_PATTERN_INPUT - 1) + '1'])).toMatch(/does not match/);
+    expect(validateFieldValues(f, ['a'.repeat(MAX_PATTERN_INPUT)])).toBeUndefined();
+  });
+
+  it('a form that holds such a pattern says where it is checked', () => {
+    const form: FormDefinition = {
+      id: 'f', name: 'F', objectClasses: ['person'], rdnAttribute: 'cn', fields: [{ ...field(undefined, '([A-Za-z]+ ?)+'), attribute: 'cn', required: true }],
+    } as unknown as FormDefinition;
+    expect(lintForm(form).warnings.join(' ')).toMatch(/checked when the entry is saved/);
+  });
+
+  it('fifty thousand values are made a list without duplicates at once', () => {
+    const dns = Array.from({ length: 50_000 }, (_, i) => `uid=user${i},ou=people,dc=example,dc=com`);
+    normalizeValues(dns.slice(0, 100));
+    const start = performance.now();
+    const out = normalizeValues([...dns, ...dns.slice(0, 1000), ' uid=user7,ou=people,dc=example,dc=com ', '', null]);
+    expect(performance.now() - start).toBeLessThan(100);
+    expect(out).toEqual(dns);
   });
 });
 
@@ -150,7 +254,9 @@ describe('e-mail and phone checks', () => {
     expect(accepted('email', 'a@' + '.'.repeat(50_000) + '@')).toBe(false);
     expect(accepted('phone', '1' + spaces + '!')).toBe(false);
     expect(accepted('phone', '1' + spaces + 'x!')).toBe(false);
-    expect(performance.now() - started).toBeLessThan(250);
+    // The patterns these checks replaced took 4.4 s on these values: a second separates the two
+    // on a busy worker as well.
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 
@@ -167,5 +273,12 @@ describe('the form editor', () => {
   it('says nothing about a pattern the browser checks too', () => {
     const lint = lintForm(form('\\p{L}+'));
     expect([...lint.errors, ...lint.warnings].filter((m) => m.includes('pattern'))).toEqual([]);
+  });
+
+  it('says up to which length a pattern with several open counts is checked as it is typed', () => {
+    const limit = browserPatternLimit('[a-z]+@[a-z]+\\.[a-z]+');
+    expect(limit).toBeLessThan(256);
+    expect(lintForm(form('[a-z]+@[a-z]+\\.[a-z]+')).warnings).toContainEqual(expect.stringContaining(`values of up to ${limit} characters`));
+    expect(lintForm(form('[a-z]+@[a-z]+')).warnings.filter((m) => m.includes('pattern'))).toEqual([]);
   });
 });

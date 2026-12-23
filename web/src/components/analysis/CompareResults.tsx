@@ -1,7 +1,7 @@
 import { Fragment, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { Download, Search } from 'lucide-react';
-import type { AnalysisResult, CompareRow, DirectoryDefinition } from '@dsp/shared';
+import type { AnalysisResult, CompareRow, DefinitionName } from '@dsp/shared';
 import { Alert, Badge, Button, Card, ErrorAlert, cx } from '../ui';
 import { BarChart, exact, pct } from '../charts';
 import { dnParam } from '../../api/client';
@@ -23,7 +23,7 @@ export function CompareResults({
   name = 'comparison',
 }: {
   result: AnalysisResult;
-  definitions?: DirectoryDefinition[];
+  definitions?: DefinitionName[];
   findings: FindingsSource;
   name?: string;
 }) {
@@ -43,18 +43,23 @@ export function CompareResults({
           {w}
         </Alert>
       ))}
-      {c.sources.some((x) => x.truncated) && <Alert tone="warning">Some sources were larger than the scan limit; results cover the entries read.</Alert>}
+      {/* The API says which sources and what follows from it; this line is for a result of an earlier release. */}
+      {c.sources.some((x) => x.truncated) && !result.warnings?.length && (
+        <Alert tone="warning">Some sources were larger than the scan limit; results cover the entries read.</Alert>
+      )}
       <div className="stat-row">
         <Kpi label="Keys" value={exact(s.keys)} sub={`${exact(s.inAll)} in every source`} />
         <Kpi label="Identical" value={exact(s.identical)} sub={pct(s.keys ? s.identical / s.keys : 0) + ' of keys'} tone="good" />
         <Kpi label="Values differ" value={exact(s.different)} tone={s.different ? 'critical' : undefined} />
         <Kpi label="Missing from a source" value={exact(s.partial)} tone={s.partial ? 'warning' : undefined} />
+        {!!s.unchecked && <Kpi label="Not checked" value={exact(s.unchecked)} sub="beyond the scan limit" tone="warning" />}
         <Kpi label="Duplicate keys" value={exact(s.duplicates)} tone={s.duplicates ? 'warning' : undefined} />
       </div>
 
       <div className="split split-even">
         <Card title="Sources">
-          <div className="table-wrap">
+          {/* Wider than its card on most screens: focusable, so keyboard users can scroll it. */}
+          <div className="table-wrap" tabIndex={0} role="region" aria-label="Sources">
             <table className="table table-compact">
               <thead>
                 <tr>
@@ -169,6 +174,8 @@ export function CompareResults({
                                 </div>
                               );
                             })
+                          ) : c.sources[i]?.truncated ? (
+                            <span className="muted">not checked</span>
                           ) : (
                             <span className="muted">not present</span>
                           )}

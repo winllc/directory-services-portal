@@ -196,6 +196,10 @@ certificates in `./certs` and asks browsers for an (optional) client certificate
 
 Set `X509_ENABLED=true` (done by the installer) and adjust `X509_USER_FILTER` to map certificates to
 directory users. Password sign-in keeps working unless `PASSWORD_LOGIN_ENABLED=false`.
+For HTTPS without certificate sign-in, set `X509_ENABLED=false` in `.env` after installing and
+run `./portal.sh up` (it recreates the containers with the new setting): the API then ignores
+certificates. nginx still asks browsers for an optional one, so a browser that holds a certificate
+from a CA in `certs/ca.pem` shows its prompt.
 nginx forwards the verified certificate to the API together with `X509_PROXY_SECRET`, a random
 secret `install.sh` writes to `.env` (and `upgrade.sh` adds when an older `.env` has none): the
 API accepts a forwarded certificate only with it, and checks it against `certs/ca.pem` too. Keep
@@ -215,7 +219,8 @@ API container (a compose override) and set `ENS_X509_CRL_DIR` to it.
 ```bash
 ./portal.sh status                # containers, health, URL
 ./portal.sh logs api              # follow the API log (audit events are raw JSON lines on it, logger ens.audit)
-./portal.sh backup                # portal-backup-<date>.tar.gz: configuration, audit log, analysis results
+./portal.sh backup [--stop]       # portal-backup-<date>.tar.gz: configuration, audit log, analysis results,
+                                  # and portal-backup-<date>.license.tar.gz: the license volume
 ./portal.sh restore <file>        # checks the archive first; the data is replaced only once it is all extracted
 ./portal.sh license <file.lic>    # install or replace the ENS license (or upload it on the license screen)
 ./portal.sh down                  # stop (data is kept in the portal-data volume)
@@ -226,6 +231,55 @@ log) is in the volume `directory-services-portal_portal-data` (Docker or Podman)
 in your LDAP server. With `ENS_AUDIT_FILE` set in `.env`, the rolling audit file is in the
 `ens-audit` volume (`/var/log/ens` in the container) for a log forwarder to read; Splunk HEC and
 syslog delivery are configured in `.env` too (see the main README, Audit logging).
+
+### Backups
+
+`./portal.sh backup [file]` writes two archives, both readable by the user who ran it only (they
+hold webhook signing secrets, token hashes and the audit trail): the data volume, and next to it
+`<file>.license.tar.gz` with the license volume, which holds this installation's id. A license is
+issued for that id, so a portal rebuilt on a new host needs the license archive as well as the
+data. Not in either: `.env` (keep a copy, with the secrets key it names), `certs/`, and, with
+`DSP_DATABASE_URL`, the shared database (back it up with `pg_dump`).
+
+- **A copy of a portal in use can fail.** `tar` reports a file that changed while it was read (the
+  audit log, typically), and such a copy is not kept as a backup: the command ends with an error
+  and no archive. `./portal.sh backup --stop` stops the API for the copy and starts it again, a
+  few seconds of downtime for one moment's state; use it for scheduled backups of a busy portal
+  and before an upgrade (`upgrade.sh` does).
+- **Restore.** `./portal.sh restore <file>` replaces the data volume, and only that. The license
+  volume is replaced too, from the archive next to the file, with
+  `./portal.sh restore --with-license <file>`, or after a yes to a second question that is asked
+  on a terminal only: on a new host yes, when going back after an upgrade no. A script that
+  answers from a pipe (`yes | ./portal.sh restore <file>`) therefore replaces the data alone, as
+  it did before the license archive existed.
+
+### Container logs
+
+The API writes its log and, by default, every audit event to its output; the web tier writes one
+line per request. Where the engine would keep all of that without bound, the scripts
+(`install.sh`, `portal.sh`, `upgrade.sh`) limit it:
+
+| Engine and its log driver | What the scripts do |
+|---|---|
+| Docker with `json-file` (Docker's default) | add `docker-compose.logging.yml`: `LOG_MAX_FILES` files (default 5) of `LOG_MAX_SIZE` (default `50m`) per container |
+| Podman with `k8s-file` | add `docker-compose.logging.podman.yml`: one file of `LOG_MAX_SIZE` per container |
+| any other driver (`journald`, `local`, a remote one) | nothing: that driver has its own limits, and may be what ships your logs |
+
+`LOG_ROTATION=off` in `.env` leaves the engine's own settings in force. A change of these
+settings applies when the containers are next created (`./portal.sh up` after `./portal.sh down`).
+If you run the compose command yourself instead of `portal.sh`, name the file with `-f` after the
+others.
+
+Lines older than the rotation are gone from `./portal.sh logs`, audit events on the API's output
+included. If something reads the audit events from the container's output, it must keep up with
+the rotation; the audit file (`ENS_AUDIT_FILE`), Splunk and syslog outputs do not depend on it,
+and neither does the audit store. Before this package version the logs were not limited: a host
+that has run for a long time may hold large log files, which are removed when the containers are
+re-created by the upgrade.
+
+`./portal.sh down`, `restart` and an upgrade give the API 45 seconds to stop (requests in
+progress get up to 30 seconds to finish, then the API records that it stopped and closes its
+connections) and the web tier 40; before, the engine's 10 seconds applied.
 
 ## Upgrade
 
@@ -244,11 +298,24 @@ restarts with `./portal.sh up`. The data volume and the
 license volume (`ens-license`: installed license and installation id) are reused; a
 `license/license.lic` is set as `ENS_LICENSE` in `.env`, installed unless a different usable license,
 or a newer revision of it, is installed already.
+The new images are loaded or fetched before the API is stopped: a registry that cannot be
+reached ends the upgrade with nothing changed. If starting fails before the new API container
+exists, `.env` is put back and the version that ran is started again; once the new API was
+created it is **not** replaced by the old one (it may have changed the data), and the script
+prints how to go on or go back.
 To go back, run `./portal.sh up` in the old directory and, if needed, `./portal.sh restore` the
 backup. With the shared database (`DSP_DATABASE_URL`) the configuration and license state are in
 the database, which the upgrade does not back up and the new version may update as it starts:
 back it up first (`pg_dump`). `upgrade.sh` warns about it, and asks before going on when run
 from a terminal.
+
+The backup is taken with the API stopped (`./portal.sh backup --stop`): the upgrade is about to
+replace it anyway, and a copy of a directory the API is writing to is either refused by `tar`
+("file changed as we read it") or not one moment's state. So the portal is down from the start of
+the copy until the new version is healthy, a little longer than the restart alone; `--no-backup`
+skips the copy. If the upgrade ends between the copy and the start of the new version (settings
+the compose files refuse, for one), `.env` is put back and the version that was running is started
+again.
 
 From a package before Podman support, the upgrade keeps what the portal publishes and where:
 earlier, `docker-compose.yml` published nothing and `docker-compose.publish.yml` published

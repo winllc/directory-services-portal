@@ -1,0 +1,38 @@
+name: Test order
+
+# The API's tests in a random class order, once a week. CI runs them in one fixed order
+# (surefire.runOrder in backend/pom.xml), so a test that only passes after another one is not
+# noticed there; here it fails, and the log names the seed that repeats the order:
+#   ./mvnw -B test -Dsurefire.runOrder=random -Dsurefire.runOrder.random.seed=<seed>
+# A failed weekly run is e-mailed by GitHub to whoever last changed the schedule line below.
+on:
+  schedule:
+    - cron: "23 5 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-order-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  random-order:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@b843ebf9b913146b38da2eaa7aeddf76074ae1ad # v6.1.0
+        with:
+          java-version: "21"
+          distribution: temurin
+          cache: maven
+
+      - name: Test the API in a random order
+        working-directory: backend
+        env:
+          DSP_TEST_DATABASE_REQUIRED: "true"
+        run: ./mvnw -B test -Dsurefire.runOrder=random

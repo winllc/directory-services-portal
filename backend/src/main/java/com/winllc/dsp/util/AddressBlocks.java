@@ -2,6 +2,7 @@ package com.winllc.dsp.util;
 
 import java.net.Inet4Address;
 import java.net.InetAddress;
+import java.util.List;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -45,5 +46,32 @@ public final class AddressBlocks {
       }
     }
     return a.length() <= MAX_OTHER ? a : a.substring(0, MAX_OTHER);
+  }
+
+  /**
+   * The block of {@code address} ({@link #of}) and the networks around it that one customer may
+   * hold, narrowest first: for IPv6 its /64, its /48 (what a provider usually assigns a site) and
+   * its /32 (a provider's own allocation); for anything else the block alone. For limits that must
+   * hold against a client with a whole routed prefix, where every request can come from a new /64.
+   */
+  public static List<String> widening(String address) {
+    String block = of(address);
+    if (!block.endsWith("/64")) return List.of(block);
+    String literal = block.substring(0, block.length() - 3);
+    // Only a literal is parsed (no name is looked up): of() returns other values as they came.
+    if (literal.indexOf(':') < 0 || !IPV6.matcher(literal).matches()) return List.of(block);
+    try {
+      byte[] bytes = InetAddress.getByName(literal).getAddress();
+      if (bytes.length != 16) return List.of(block);
+      return List.of(block, prefix(bytes, 6) + "/48", prefix(bytes, 4) + "/32");
+    } catch (Exception notALiteral) {
+      return List.of(block);
+    }
+  }
+
+  private static String prefix(byte[] address, int keep) throws java.net.UnknownHostException {
+    byte[] bytes = address.clone();
+    for (int i = keep; i < bytes.length; i++) bytes[i] = 0;
+    return InetAddress.getByAddress(bytes).getHostAddress();
   }
 }

@@ -55,7 +55,7 @@ class X509RevocationTest extends ApiTestSupport {
   static void setUp() throws Exception {
     ca = TestCertificates.ca("CN=Revocation Test CA,O=Example Corp");
     otherCa = TestCertificates.ca("CN=Other Trusted CA,O=Example Corp");
-    caFile = Files.createTempFile("trusted-cas", ".pem");
+    caFile = TestDirs.file("trusted-cas", ".pem");
     Files.writeString(caFile, TestCertificates.pem(ca.cert()) + TestCertificates.pem(otherCa.cert()));
     server = new TestRevocationServer(ca);
     try (ServerSocket s = new ServerSocket(0)) {
@@ -121,7 +121,7 @@ class X509RevocationTest extends ApiTestSupport {
   }
 
   private Path crlDir(java.security.cert.X509CRL... crls) throws Exception {
-    Path dir = Files.createTempDirectory("crls");
+    Path dir = TestDirs.dir("crls");
     for (int i = 0; i < crls.length; i++) Files.write(dir.resolve("ca-" + i + ".crl"), crls[i].getEncoded());
     return dir;
   }

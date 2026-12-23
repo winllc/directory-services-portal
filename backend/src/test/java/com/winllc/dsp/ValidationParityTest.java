@@ -61,6 +61,26 @@ class ValidationParityTest {
     assertThat(wrong).isEmpty();
   }
 
+  /**
+   * The patterns neither side runs: refused when a form is saved, and a stored one is not run (the
+   * value is accepted and the pattern reported, StoredPatternNotices).
+   */
+  @Test
+  void refusedPatternsAreRefused() throws Exception {
+    List<String> accepted = new ArrayList<>();
+    for (JsonNode c : fixture().get("refused")) {
+      String p = c.get("pattern").asString();
+      try {
+        com.winllc.dsp.util.SafeRegex.compile(p, true, false);
+        accepted.add(p);
+      } catch (IllegalArgumentException expected) {
+        // refused
+      }
+    }
+    assertThat(accepted).isEmpty();
+    assertThat(fixture().get("refused")).hasSizeGreaterThanOrEqualTo(8);
+  }
+
   @Test
   void formatsAreJudgedAsTheFixtureSays() throws Exception {
     Map<String, List<String>> wrong = new java.util.LinkedHashMap<>();

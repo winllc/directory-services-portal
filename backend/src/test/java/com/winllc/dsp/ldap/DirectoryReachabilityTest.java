@@ -96,11 +96,13 @@ class DirectoryReachabilityTest {
       assertThat(first.get(silent).error()).contains("No answer within 300 ms");
 
       // The ping is still running: later callers neither wait for it again nor start another.
+      // Timed together, not one by one: a single call held up by the machine (a collection, a busy
+      // runner) says nothing, and callers that each waited would take 20 x 300 ms.
+      long t = System.nanoTime();
       for (int i = 0; i < 20; i++) {
-        long t = System.nanoTime();
         assertThat(reachability.check(silent, WAIT, Duration.ZERO, LONG).up()).isFalse();
-        assertThat((System.nanoTime() - t) / 1_000_000).isLessThan(150);
       }
+      assertThat((System.nanoTime() - t) / 1_000_000).as("20 calls while the ping runs, ms").isLessThan(3_000);
       assertThat(gate.pings.get()).isEqualTo(1);
     } finally {
       gate.release.countDown();

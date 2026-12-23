@@ -31,7 +31,7 @@ class ManagementPortTest {
 
   @DynamicPropertySource
   static void props(DynamicPropertyRegistry registry) throws IOException {
-    String dir = Files.createTempDirectory("dsp-mgmt-test").toString();
+    String dir = TestDirs.dir("dsp-mgmt-test").toString();
     registry.add("portal.directory-mode", () -> "memory");
     registry.add("portal.data-dir", () -> dir);
   }

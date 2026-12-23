@@ -49,11 +49,43 @@ Directory Services Portal {{ .Chart.AppVersion }} is installed as release "{{ .R
 {{- if eq $v.directory.mode "memory" }}
 
    directory.mode=memory: the built-in demo directory (evaluation only; entries are lost on restart).
-{{- else if contains "example.com" $v.ldap.url }}
+{{- else if contains "example.com" (include "dsp.joinComma" $v.ldap.url) }}
 
-   NOTE: ldap.url is still the example ({{ $v.ldap.url }}). Set ldap.url, ldap.bindDn,
+   NOTE: ldap.url is still the example ({{ include "dsp.joinComma" $v.ldap.url }}). Set ldap.url, ldap.bindDn,
    ldap.bindPassword, ldap.baseDn and admin.* for your directory.
+{{- end }}
+{{- if and (gt (int $v.api.replicaCount) 1) (le (int $v.web.replicaCount) 1) }}
+
+   WARNING: api.replicaCount={{ $v.api.replicaCount }} with web.replicaCount={{ $v.web.replicaCount }}. Every request passes through the
+   web tier, so a drain or failure of the one node that runs its pod takes the portal down while
+   the API replicas run. Set web.replicaCount to 2 or more.
+{{- end }}
+{{- if and (or $v.ingress.enabled $v.route.enabled) (not $v.web.trustedProxies) }}
+
+   NOTE: {{ ternary "ingress.enabled" "route.enabled" $v.ingress.enabled }}=true and web.trustedProxies is empty. The web tier then sees the
+   {{ ternary "ingress controller's" "router's" $v.ingress.enabled }} address for every user: the per-address sign-in limits count everyone together
+   and the audit trail shows that one address. Set web.trustedProxies to the addresses it connects
+   from (see Notes in the chart's README).
 {{- end }}
 
 4. Check it
    helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- if not $v.networkPolicy.enabled }}
+
+5. Who can reach the API
+   networkPolicy.enabled=false: every pod in the cluster can reach the API Service
+   ({{ include "dsp.apiName" . }}:{{ $v.api.service.port }}){{ if $v.metrics.enabled }} and the metrics Service ({{ include "dsp.metricsName" . }}:{{ $v.metrics.port }}, open
+   without sign-in){{ end }} directly, past the web tier's request limits.
+{{- if include "dsp.proxySecretEnabled" . }}
+   The API believes X-Forwarded-For only from the web pods (they send the proxy secret), so such
+   a pod cannot choose the address the sign-in limits and the audit trail see.
+{{- else }}
+   WARNING: this release was rendered without access to the cluster and without
+   x509.proxySecret.existingSecret, so there is no proxy secret: the API believes X-Forwarded-For
+   from any pod, which lets one get around the per-address sign-in limit and the lockout, and
+   write any source address into the audit trail. Create a Secret (openssl rand -hex 32) and set
+   x509.proxySecret.existingSecret.
+{{- end }}
+   Set networkPolicy.enabled=true (with a CNI that enforces NetworkPolicy) so that only the web
+   pods reach the API; review networkPolicy.egress first.
+{{- end }}

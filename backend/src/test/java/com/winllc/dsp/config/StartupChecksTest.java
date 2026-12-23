@@ -2,6 +2,7 @@ package com.winllc.dsp.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.winllc.dsp.TestDirs;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import org.junit.jupiter.api.BeforeAll;
@@ -37,9 +38,9 @@ class StartupChecksTest {
 
   @BeforeAll
   static void files() throws Exception {
-    caFile = Files.createTempFile("ca", ".pem");
+    caFile = TestDirs.file("ca", ".pem");
     Files.writeString(caFile, "-----BEGIN CERTIFICATE-----\n-----END CERTIFICATE-----\n");
-    secretFile = Files.createTempFile("proxy-secret", "");
+    secretFile = TestDirs.file("proxy-secret", "");
     Files.writeString(secretFile, SECRET + "\n");
   }
 
@@ -191,7 +192,7 @@ class StartupChecksTest {
 
   @Test
   void readsTheBindPasswordFromItsFile() throws Exception {
-    java.nio.file.Path file = java.nio.file.Files.createTempFile("bind-password", "");
+    java.nio.file.Path file = TestDirs.file("bind-password", "");
     java.nio.file.Files.writeString(file, " s3cret pass \n");
     PortalProperties.Ldap ldap = new PortalProperties().getLdap();
     ldap.setBindPassword("from-env");

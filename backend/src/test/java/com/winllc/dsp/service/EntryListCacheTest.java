@@ -14,8 +14,9 @@ class EntryListCacheTest {
     return out;
   }
 
+  /** {@code user} no longer matters: the order of a search is kept once for everyone (P2-ENT-08). */
   static EntryListCache.Key key(String user, String filter) {
-    return new EntryListCache.Key(user, null, filter, "cn", "asc");
+    return new EntryListCache.Key(null, filter, "cn", "asc");
   }
 
   @Test
@@ -33,8 +34,27 @@ class EntryListCacheTest {
     // A result larger than the whole cache is not kept at all.
     cache.put(key("bob", "huge"), entries(EntryListCache.MAX_DNS + 1), false, "default");
     assertThat(cache.get(key("bob", "huge"))).isNull();
-    // Another user's key is another list.
-    assertThat(cache.get(key("bob", "f0"))).isNull();
+    // Another user's search for the same is the same list.
+    assertThat(cache.get(key("bob", "f0"))).isNotNull();
+  }
+
+  /**
+   * P2-ENT-08: with LIST_SORT_MAX_ENTRIES above what was kept in all, a full list was silently not
+   * kept, so every page sorted it again. One list of that size is kept now.
+   */
+  @Test
+  void aListAsLongAsTheSettingAllowsIsKept() {
+    assertThat(new EntryListCache(10_000).maxDns()).isEqualTo(EntryListCache.MAX_DNS);
+    int most = EntryListCache.MAX_DNS + 50_000;
+    EntryListCache cache = new EntryListCache(most);
+    assertThat(cache.maxDns()).isEqualTo(most);
+    cache.put(key("alice", "small"), entries(10), false, "default");
+    cache.put(key("alice", "all"), entries(most), true, "default");
+    assertThat(cache.get(key("bob", "all"))).isNotNull();
+    assertThat(cache.get(key("alice", "small"))).as("made room for the long one").isNull();
+    assertThat(cache.held()).isEqualTo(most);
+    cache.put(key("alice", "more"), entries(most + 1), true, "default");
+    assertThat(cache.get(key("alice", "more"))).isNull();
   }
 
   @Test

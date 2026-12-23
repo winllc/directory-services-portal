@@ -25,7 +25,7 @@ spec:
         {{- if and $v.tls.enabled (not $v.tls.existingSecret) }}
         checksum/tls: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         {{- end }}
-        {{- if and $v.x509.enabled (not $v.x509.proxySecret.existingSecret) }}
+        {{- if and (include "dsp.proxySecretEnabled" .) (not $v.x509.proxySecret.existingSecret) }}
         # nginx reads the proxy secret at start: restart when it changes.
         checksum/x509-proxy: {{ include "dsp.x509ProxySecretValue" . | sha256sum }}
         {{- end }}
@@ -87,6 +87,9 @@ spec:
             # Sign-in requests per client address a minute (web.signInLimitPerMinute; 0 = no limit).
             - name: WEB_SIGN_IN_LIMIT_PER_MINUTE
               value: {{ include "dsp.str" $v.web.signInLimitPerMinute | quote }}
+            # Single sign-on requests per client address a minute (web.ssoLimitPerMinute; 0 = no limit).
+            - name: WEB_SSO_LIMIT_PER_MINUTE
+              value: {{ include "dsp.str" $v.web.ssoLimitPerMinute | quote }}
             {{- if $v.tls.enabled }}
             # HTTPS on 8443 with optional client certificates; 8080 redirects to HTTPS.
             - name: NGINX_ENVSUBST_TEMPLATE_DIR
@@ -104,7 +107,7 @@ spec:
             # Content-Security-Policy only reported (server.cspReportOnly).
             - name: ENS_CSP_REPORT_ONLY
               value: {{ $v.server.cspReportOnly | quote }}
-            {{- if $v.x509.enabled }}
+            {{- if include "dsp.proxySecretEnabled" . }}
             # Sent to the API with every request (X-DSP-Proxy-Secret).
             - name: X509_PROXY_SECRET_FILE
               value: /etc/dsp/x509-proxy/proxy-secret
@@ -160,7 +163,7 @@ spec:
               mountPath: /etc/nginx/tls
               readOnly: true
             {{- end }}
-            {{- if $v.x509.enabled }}
+            {{- if include "dsp.proxySecretEnabled" . }}
             - name: x509-proxy
               mountPath: /etc/dsp/x509-proxy
               readOnly: true
@@ -172,7 +175,12 @@ spec:
         - name: rendered-config
           emptyDir: {}
         - name: tmp
+          {{- if $v.web.tmpSizeLimit }}
+          emptyDir:
+            sizeLimit: {{ $v.web.tmpSizeLimit }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
         - name: nginx-log
           emptyDir: {}
         {{- if $v.tls.enabled }}
@@ -189,7 +197,7 @@ spec:
               - key: ca.pem
                 path: ca.pem
         {{- end }}
-        {{- if $v.x509.enabled }}
+        {{- if include "dsp.proxySecretEnabled" . }}
         - name: x509-proxy
           secret:
             secretName: {{ include "dsp.x509ProxySecretName" . }}
@@ -214,7 +222,7 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $v.web.topologySpreadConstraints }}
+      {{- with include "dsp.spread" (dict "root" . "component" "web" "values" $v.web) }}
       topologySpreadConstraints:
-        {{- toYaml . | nindent 8 }}
+        {{- . | nindent 8 }}
       {{- end }}

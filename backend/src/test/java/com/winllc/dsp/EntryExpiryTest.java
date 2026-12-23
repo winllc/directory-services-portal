@@ -26,6 +26,7 @@ import com.winllc.dsp.ldap.EmbeddedDirectory;
 import com.winllc.dsp.model.FormDefinition;
 import com.winllc.dsp.model.FormField;
 import com.winllc.dsp.service.Mailer;
+import com.winllc.dsp.service.RecordingMailSender;
 import java.net.URI;
 import java.nio.file.Files;
 import java.time.Clock;
@@ -39,6 +40,7 @@ import java.util.Map;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.mail.MailSendException;
 import org.springframework.test.web.servlet.MvcResult;
 import tools.jackson.databind.JsonNode;
 
@@ -51,6 +53,7 @@ class EntryExpiryTest extends ApiTestSupport {
   static final LocalDate TODAY = LocalDate.of(2026, 11, 25);
 
   @Autowired EntryExpiryService expiry;
+  @Autowired io.micrometer.core.instrument.MeterRegistry meters;
   @Autowired Mailer mailer;
   @Autowired com.winllc.dsp.service.LoginThrottle throttle;
   @Autowired EntryService entries;
@@ -193,7 +196,8 @@ class EntryExpiryTest extends ApiTestSupport {
   void aNoticeThatFailsDoesNotStopTheOthers() throws Exception {
     staffEndOnADate();
     contractors(5, TODAY.plusDays(2));
-    // The mail server drops the connection while one of the notices is sent.
+    // Something unexpected goes wrong while one of the notices is sent. (A mail server that fails is
+    // not this case: the real Mailer answers false for it, see the next test.)
     Mailer failing = Mockito.mock(Mailer.class);
     Mockito.when(failing.send(Mockito.anyList(), Mockito.anyString(), Mockito.anyString())).thenAnswer(call -> {
       if (call.<String>getArgument(1).startsWith("Temp 3 ")) throw new IllegalStateException("Connection reset");
@@ -209,6 +213,50 @@ class EntryExpiryTest extends ApiTestSupport {
     assertThat(run.failed()).isEqualTo(1);
     assertThat(run.notified()).isEqualTo(4);
     assertThat(run.mailed()).isEqualTo(4);
+  }
+
+  /**
+   * P2-TEST-11: the mail server drops the connection while one of the notices is sent, with the
+   * real Mailer and mail switched on. That is not a failed notice: its event and its audit record
+   * still go out and say the sponsor was not mailed, the others are mailed, and the next day's
+   * run mails her again (the entry is still within its warning days).
+   */
+  @Test
+  void aMailServerThatFailsForOneNoticeLeavesThatOneUnmailed() throws Exception {
+    staffEndOnADate();
+    contractors(5, TODAY.plusDays(2));
+    RecordingMailSender server = new RecordingMailSender();
+    server.failWith(m -> {
+      try {
+        return m.getSubject().startsWith("Temp 3 ") ? new MailSendException("Connection reset") : null;
+      } catch (jakarta.mail.MessagingException e) {
+        throw new IllegalStateException(e);
+      }
+    });
+    EntryExpiryService withMail = new EntryExpiryService(store, entries, directories, server.mailer("portal@example.test"), webhooks, audit, cluster);
+    withMail.useClock(Clock.fixed(Instant.parse("2026-11-25T08:00:00Z"), ZoneOffset.UTC));
+
+    EntryExpiryService.Run run = withMail.run();
+
+    assertThat(run.notified()).isEqualTo(5);
+    assertThat(run.mailed()).isEqualTo(4);
+    assertThat(run.failed()).isZero();
+    assertThat(server.sent).hasSize(4);
+    for (jakarta.mail.internet.MimeMessage m : server.sent) {
+      assertThat(m.getAllRecipients()).extracting(Object::toString).containsExactly("carol@example.com");
+      assertThat(m.getSubject()).doesNotStartWith("Temp 3 ").endsWith(" ends in 2 days");
+    }
+    List<String> notices = auditOutputOfThisTest().lines().filter(l -> l.contains("\"action\":\"entry.expiring\"")).toList();
+    assertThat(notices).hasSize(5);
+    assertThat(notices).filteredOn(l -> l.contains("uid=temp3,")).singleElement().asString().contains("\"mailed\":false");
+    assertThat(notices).filteredOn(l -> !l.contains("uid=temp3,")).hasSize(4).allMatch(l -> l.contains("\"mailed\":true"));
+
+    // The server is back the next day: the run mails the sponsor of every entry again, Temp 3's too.
+    server.failWith(m -> null);
+    server.sent.clear();
+    withMail.useClock(Clock.fixed(Instant.parse("2026-11-26T08:00:00Z"), ZoneOffset.UTC));
+    assertThat(withMail.run().mailed()).isEqualTo(5);
+    assertThat(server.sent).extracting(m -> m.getSubject()).contains("Temp 3 ends in 1 day");
   }
 
   @Test
@@ -233,7 +281,7 @@ class EntryExpiryTest extends ApiTestSupport {
     Mailer.Sent sent = mailer.recent().get(0);
     assertThat(sent.to()).containsExactly("carol@example.com");
     assertThat(sent.subject()).contains("in 3 days");
-    assertThat(auditOutput()).contains("\"action\":\"entry.expiring\"");
+    assertThat(auditOutputOfThisTest()).contains("\"action\":\"entry.expiring\"");
     // Ten days away: not yet.
     setAlice(TODAY.plusDays(10).toString());
     assertThat(expiry.run().notified()).isZero();
@@ -241,7 +289,12 @@ class EntryExpiryTest extends ApiTestSupport {
 
     // Carol sponsors Alice; Alice sponsors nobody.
     Client carol = login("carol");
+    // One plain search, not a paged scan that waits behind long reads for a permit (P2-ENT-03).
+    long scans = meters.find("ens.dsp.ldap.operation").tag("operation", "scan").timers().stream()
+        .mapToLong(io.micrometer.core.instrument.Timer::count).sum();
     JsonNode mine = body(carol.get("/api/sponsored"));
+    assertThat(meters.find("ens.dsp.ldap.operation").tag("operation", "scan").timers().stream()
+        .mapToLong(io.micrometer.core.instrument.Timer::count).sum() - scans).isZero();
     assertThat(mine).hasSize(1);
     assertThat(mine.get(0).get("dn").asString()).isEqualToIgnoringCase(ALICE);
     assertThat(mine.get(0).get("daysLeft").asLong()).isEqualTo(3);
@@ -259,9 +312,53 @@ class EntryExpiryTest extends ApiTestSupport {
     assertThat(body(ok).get("endDate").asString()).isEqualTo(TODAY.plusDays(30).toString());
     JsonNode entry = body(admin.get("/api/directories/def-staff/entry" + q(ALICE)));
     assertThat(entry.toString()).contains(TODAY.plusDays(30).toString());
-    assertThat(auditOutput()).contains("\"via\":\"sponsor-renewal\"");
+    assertThat(auditOutputOfThisTest()).contains("\"via\":\"sponsor-renewal\"");
     // Thirty days away now: no notice.
     mailer.clear();
     assertThat(expiry.run().notified()).isZero();
+  }
+
+  /**
+   * P2-ENT-10: a renewal added its date and removed the one it had read, as two value-level
+   * changes; the removal of a value that is no longer there does nothing, so of two renewals from
+   * the same date both took effect and the entry had two end dates (carLicense takes several).
+   */
+  @Test
+  void ofTwoRenewalsAtOnceTheSecondIsRefused() throws Exception {
+    staffEndOnADate();
+    setAlice(TODAY.plusDays(3).toString());
+    Client carol = login("carol");
+    // Another renewal lands between this one's read of the entry and its write.
+    java.util.concurrent.atomic.AtomicBoolean once = new java.util.concurrent.atomic.AtomicBoolean();
+    embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+      @Override
+      public void processModifyRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedModifyRequest request) throws LDAPException {
+        if (!com.winllc.dsp.ldap.Dns.equal(request.getRequest().getDN(), ALICE) || !once.compareAndSet(false, true)) return;
+        try (LDAPConnection c = connection()) {
+          c.modify(ALICE, new Modification(ModificationType.REPLACE, "carLicense", TODAY.plusDays(20).toString()));
+        }
+      }
+    });
+    MvcResult second;
+    try {
+      second = carol.post("/api/sponsored/renew", Map.of("definitionId", "def-staff", "dn", ALICE, "date", TODAY.plusDays(25).toString()));
+    } finally {
+      embedded.intercept(null);
+    }
+    assertThat(once).isTrue();
+    assertThat(status(second)).as(second.getResponse().getContentAsString()).isEqualTo(409);
+    try (LDAPConnection c = connection()) {
+      assertThat(c.getEntry(ALICE, "carLicense").getAttributeValues("carLicense")).containsExactly(TODAY.plusDays(20).toString());
+    }
+    // Asked again, from what is there now, it is extended; an entry left with two dates by the
+    // earlier releases gets the one.
+    try (LDAPConnection c = connection()) {
+      c.modify(ALICE, new Modification(ModificationType.ADD, "carLicense", TODAY.plusDays(21).toString()));
+    }
+    MvcResult again = carol.post("/api/sponsored/renew", Map.of("definitionId", "def-staff", "dn", ALICE, "date", TODAY.plusDays(25).toString()));
+    assertThat(status(again)).as(again.getResponse().getContentAsString()).isEqualTo(200);
+    try (LDAPConnection c = connection()) {
+      assertThat(c.getEntry(ALICE, "carLicense").getAttributeValues("carLicense")).containsExactly(TODAY.plusDays(25).toString());
+    }
   }
 }

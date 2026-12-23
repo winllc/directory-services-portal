@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { Check, LogOut, Plus, Search, UserPlus, Users, X } from 'lucide-react';
 import type { AccessRequest, GroupDirectory, GroupSummary } from '@dsp/shared';
@@ -28,10 +28,22 @@ export function GroupsPage() {
   const containers = useGroupContainers(editor.enabled);
   const navigate = useNavigate();
   const tab = (TABS.includes(params.get('tab') as Tab) ? params.get('tab') : 'find') as Tab;
-  const setTab = (t: Tab) => setParams(t === 'find' ? {} : { tab: t }, { replace: true });
+  // The tab that is open stays as it is: writing the address again would take the search out of it.
+  const setTab = (t: Tab) => {
+    if (t !== tab) setParams(t === 'find' ? {} : { tab: t }, { replace: true });
+  };
 
   if (dirs.isLoading) return <Spinner label="Loading…" />;
-  if (!dirs.data?.length) {
+  // P2-FEP-09: a list that could not be read is not an empty list. Here and below, a failed request
+  // used to read "No groups to join", "No requests", "Nothing to review".
+  if (!dirs.data) {
+    return (
+      <div className="page">
+        <ErrorAlert error={dirs.error} />
+      </div>
+    );
+  }
+  if (!dirs.data.length) {
     return (
       <EmptyState icon={<Users size={28} />} title="No groups to join">
         Your administrator hasn't opened any group directory to requests.
@@ -151,9 +163,24 @@ function GroupTable({ groups, directories, showDirectory, action }: { groups: Gr
 }
 
 function FindGroups({ directories }: { directories: GroupDirectory[] }) {
-  const [search, setSearch] = useState('');
+  // The search is kept in the address (?q=), so that Back from a group's page returns to what was
+  // found and not to an empty search (P2-FEP-18). Written once the typed text has settled, in
+  // place of the page's entry in the history; the latest address is read through a ref, so that
+  // writing it does not run the effect again.
+  const [params, setParams] = useSearchParams();
+  const [search, setSearch] = useState(() => params.get('q') ?? '');
   const [definition, setDefinition] = useState('');
   const q = useDebounced(search.trim(), 300);
+  const address = useRef({ params, setParams });
+  address.current = { params, setParams };
+  useEffect(() => {
+    const { params: now, setParams: write } = address.current;
+    if ((now.get('q') ?? '') === q) return;
+    const next = new URLSearchParams(now);
+    if (q) next.set('q', q);
+    else next.delete('q');
+    write(next, { replace: true });
+  }, [q]);
   const found = useGroupSearch(q, definition);
   const groups = found.data?.groups ?? [];
   return (
@@ -207,7 +234,7 @@ function MyGroups({ directories }: { directories: GroupDirectory[] }) {
   return (
     <div className="stack">
       <ErrorAlert error={mine.error} />
-      {groups.length === 0 ? (
+      {!mine.data ? null : groups.length === 0 ? (
         <EmptyState icon={<Users size={28} />} title="You aren't in any group yet">
           Find a group and ask to join it.
         </EmptyState>
@@ -258,7 +285,8 @@ function MyRequests() {
   const { cancel } = useGroupMutations();
   const toast = useToast();
   if (requests.isLoading) return <Spinner label="Loading…" />;
-  const list = requests.data ?? [];
+  if (!requests.data) return <ErrorAlert error={requests.error} />;
+  const list = requests.data;
   if (!list.length) {
     return (
       <EmptyState icon={<UserPlus size={28} />} title="No requests">
@@ -466,9 +494,9 @@ export function RequestQueue({
         <BulkDecisionDialog
           requests={bulk.requests}
           approve={bulk.approve}
-          onClose={() => {
+          onClose={(decided) => {
             setBulk(null);
-            setSelected(new Set());
+            if (decided) setSelected(new Set());
           }}
         />
       )}
@@ -488,11 +516,14 @@ function Review() {
       <RequestQueue
         requests={pending}
         empty={
-          <EmptyState icon={<Check size={28} />} title="Nothing to review">
-            Requests to join groups you own appear here.
-          </EmptyState>
+          open.data && (
+            <EmptyState icon={<Check size={28} />} title="Nothing to review">
+              Requests to join groups you own appear here.
+            </EmptyState>
+          )
         }
       />
+      <ErrorAlert error={decided.error} />
       {history.length > 0 && (
         <section className="stack">
           <h2 className="section-title">Recently decided</h2>

@@ -1,0 +1,44 @@
+{
+  "about": "The console already has such a request, or the user already has the access. Its message stays in the portal's log; people see the portal's own.",
+  "recorded": null,
+  "call": {
+    "method": "submit",
+    "login": "alice",
+    "entitlement": "e-sales",
+    "reason": "Quarter close",
+    "until": null,
+    "key": "req-0003"
+  },
+  "request": {
+    "method": "POST",
+    "path": "/api/v1/governance/requests",
+    "query": {},
+    "headers": {
+      "Authorization": "Bearer sdt_contract-test",
+      "Accept": "application/json",
+      "Content-Type": "application/json",
+      "Idempotency-Key": "req-0003"
+    },
+    "body": {
+      "on_behalf_of": "alice",
+      "source": "dsp",
+      "reason": "Quarter close",
+      "items": [
+        {
+          "entitlement_id": "e-sales"
+        }
+      ]
+    }
+  },
+  "response": {
+    "status": 409,
+    "body": {
+      "error": "conflict",
+      "message": "alice already has an open request for e-sales"
+    }
+  },
+  "portal": {
+    "error": 409,
+    "message": "The governance console already has a conflicting request or access"
+  }
+}

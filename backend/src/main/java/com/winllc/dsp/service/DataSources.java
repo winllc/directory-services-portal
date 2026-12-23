@@ -91,7 +91,7 @@ public class DataSources {
       } catch (LDAPException e) {
         throw ApiException.badRequest("Invalid LDAP filter", Map.of(field, "Invalid LDAP filter: " + e.getMessage()));
       }
-      for (String attr : filterAttributes(extra)) {
+      for (String attr : com.winllc.dsp.ldap.Filters.attributes(extra)) {
         String problem = attributeProblem(user, def, form, attr);
         if (problem != null) throw ApiException.badRequest("The filter uses an attribute you can't query", Map.of(field, problem));
       }
@@ -127,26 +127,6 @@ public class DataSources {
     return "\"" + attribute + "\" is not shown in \"" + def.name() + "\"";
   }
 
-  private static Set<String> filterAttributes(Filter f) {
-    Set<String> out = new LinkedHashSet<>();
-    collect(f, out);
-    return out;
-  }
-
-  private static void collect(Filter f, Set<String> out) {
-    switch (f.getFilterType()) {
-      case Filter.FILTER_TYPE_AND, Filter.FILTER_TYPE_OR -> {
-        for (Filter c : f.getComponents()) collect(c, out);
-      }
-      case Filter.FILTER_TYPE_NOT -> collect(f.getNOTComponent(), out);
-      default -> {
-        String name = f.getAttributeName();
-        // An extensible match without an attribute matches against every attribute (incl. hidden ones).
-        out.add(name == null ? "*" : name);
-      }
-    }
-  }
-
   /**
    * Stream the source's entries (excluding the base entry itself) with the given attributes.
    * {@code dn} in the list is ignored (the DN is always present).
@@ -168,6 +148,10 @@ public class DataSources {
     Integer expected = sizes.get(sizeKey);
     job.phase("Reading " + def.name(), expected == null ? null : expected.longValue());
     int[] skipped = {0};
+    // P2-JOB-06: one entry more than the limit is asked for, to leave room for the base entry. Where
+    // there is no base entry to skip (a one-level definition), that entry was passed on as well:
+    // max + 1 entries were analysed while the result said max. It now only says that more exist.
+    java.util.concurrent.atomic.AtomicInteger passed = new java.util.concurrent.atomic.AtomicInteger();
     LdapDirectory ldap = entries.directoryOf(def).ldap();
     // Entries whose values came in ranges (Active Directory, past 1,500 values of an attribute): read
     // in full once the scan is done, not with the first range only (MET-12). Their DNs are kept, not
@@ -180,6 +164,7 @@ public class DataSources {
         skipped[0]++;
         return;
       }
+      if (passed.incrementAndGet() > max) return;
       job.entryRead();
       if (!rangedAttributes(e).isEmpty()) {
         ranged.add(e.dn());
@@ -197,7 +182,7 @@ public class DataSources {
     }
     int delivered = r.entries() - skipped[0];
     if (!r.truncated()) sizes.put(sizeKey, delivered);
-    // max + 1 was requested to leave room for the base entry; trim back to max.
+    // max + 1 was requested to leave room for the base entry: more than max means one was left out.
     return new LdapDirectory.ScanResult(Math.min(delivered, max), r.truncated() || delivered > max);
   }
 

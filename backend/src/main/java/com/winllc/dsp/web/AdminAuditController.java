@@ -34,6 +34,7 @@ import org.springframework.web.bind.annotation.PathVariable;
 import org.springframework.web.bind.annotation.PostMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestHeader;
 import org.springframework.web.bind.annotation.RequestParam;
 import org.springframework.web.bind.annotation.RestController;
 import tools.jackson.databind.JsonNode;
@@ -81,13 +82,30 @@ public class AdminAuditController {
       @RequestParam(required = false) String to,
       @RequestParam(required = false) Integer page,
       @RequestParam(required = false) Integer pageSize,
-      @RequestParam(required = false) Boolean exactTotal) {
+      @RequestParam(required = false) Boolean exactTotal,
+      @RequestParam(required = false) Long beforeSeq,
+      @RequestHeader(name = "X-DSP-Search-Scope", required = false) String scope,
+      @AuthenticationPrincipal SessionUser user) {
     AuditSearch.Query query = query(q, category, action, outcome, severity, actor, target, ip, definitionId, from, to);
     if (page != null && (page < 1 || page > 100_000)) throw ApiException.badRequest("Invalid page");
+    if (beforeSeq != null && beforeSeq < 1) throw ApiException.badRequest("Invalid beforeSeq");
     if (pageSize != null && (pageSize < 1 || pageSize > 200)) throw ApiException.badRequest("Invalid page size");
     // exactTotal=false lets the count stop a few pages past the one asked for (the page says
     // totalExact=false); without it the whole history is counted, as before.
-    return search.page(query, page == null ? 1 : page, pageSize == null ? 50 : pageSize, exactTotal == null || exactTotal);
+    return search.page(query, page == null ? 1 : page, pageSize == null ? 50 : pageSize, exactTotal == null || exactTotal, beforeSeq,
+        searchScope(scope, user));
+  }
+
+  private static final java.util.regex.Pattern SEARCH_SCOPE = java.util.regex.Pattern.compile("[A-Za-z0-9_-]{8,64}");
+
+  /**
+   * Whose search this is, when the page says (P2-FEP-04): the page sends an id of its own (one
+   * per browser tab) with the searches it makes as filters change, and a newer search of the same
+   * tab and person replaces the one before. Without the header nothing replaces anything.
+   */
+  static String searchScope(String scope, SessionUser user) {
+    if (user == null || scope == null || !SEARCH_SCOPE.matcher(scope).matches()) return null;
+    return user.key() + "|" + scope;
   }
 
   /** The filter choices: categories, outcomes, severities and the known actions. */
@@ -118,16 +136,23 @@ public class AdminAuditController {
     if (!format.equals("csv") && !format.equals("ndjson")) throw ApiException.badRequest("Use format=csv or format=ndjson");
     AuditSearch.Query query = query(q, category, action, outcome, severity, actor, target, ip, definitionId, from, to);
     AuditSearch.Matches m = search.matches(query, AuditSearch.MAX_EXPORT);
+    // P2-AUD-03: an export can stop short in two ways, at 100,000 events (limited) or because the
+    // search ran out of time or reached its scan limit before the oldest event (truncated). The
+    // second was delivered as if it were complete. The file is still delivered (the owner's choice),
+    // but its name, a header and the audit event of the export all say that it is partial.
+    boolean partial = m.limited() || m.truncated();
     AuditLog.Draft event = audit.event("audit.exported").target("audit-log", audit.product(), "Audit log")
-        .detail("format", format).detail("count", m.events().size()).detail("limited", m.limited());
+        .detail("format", format).detail("count", m.events().size()).detail("limited", m.limited()).detail("truncated", m.truncated());
     filterDetails(query).forEach(event::detail);
+    if (partial) event.severity("warning");
     event.success();
 
     String stamp = Instant.now().toString().substring(0, 10);
     response.setCharacterEncoding("UTF-8");
-    response.setHeader("Content-Disposition", "attachment; filename=\"audit-" + stamp + "." + format + "\"");
+    response.setHeader("Content-Disposition", "attachment; filename=\"audit-" + stamp + (partial ? "-partial" : "") + "." + format + "\"");
     response.setHeader("X-Audit-Count", String.valueOf(m.events().size()));
     if (m.limited()) response.setHeader("X-Audit-Limited", "true");
+    if (m.truncated()) response.setHeader("X-Audit-Truncated", "true");
     response.setContentType(format.equals("csv") ? "text/csv" : "application/x-ndjson");
     Writer w = response.getWriter();
     if (format.equals("ndjson")) {
@@ -186,6 +211,14 @@ public class AdminAuditController {
     AuditStore.Verification v;
     try {
       v = audit.store().verify();
+    } catch (RuntimeException e) {
+      // P2-AUD-09: a check that cannot be completed is itself something to look at, and left no
+      // trace: only an error page for whoever asked. Recorded like a broken chain (never the
+      // exception's own text, which can quote stored lines), then reported as the error it is.
+      audit.event("audit.verified").target("audit-log", audit.product(), "Audit log").detail("intact", false)
+          .detail("error", e.getClass().getSimpleName()).severity(AuditEvent.ALERT)
+          .failed("The integrity check could not be completed (" + e.getClass().getSimpleName() + ")");
+      throw e;
     } finally {
       verifying.set(false);
     }

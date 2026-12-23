@@ -1,0 +1,20 @@
+# Log rotation for the Directory Services Portal @VERSION@ containers with Podman: the
+# counterpart of docker-compose.logging.yml (read its comment). Podman's k8s-file log driver
+# keeps one file per container without bound unless it is given a size; max-size is the one
+# size option it documents, so LOG_MAX_FILES does not apply: Podman keeps one file of
+# LOG_MAX_SIZE (default 50m) per container.
+#
+# The scripts add this file by themselves when Podman's log driver is k8s-file, and never for
+# another driver (journald is bounded by the journal's own limits). LOG_ROTATION=off in .env
+# leaves it out.
+services:
+  api:
+    logging:
+      driver: k8s-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-50m}"
+  web:
+    logging:
+      driver: k8s-file
+      options:
+        max-size: "${LOG_MAX_SIZE:-50m}"

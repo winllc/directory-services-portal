@@ -30,7 +30,8 @@ export function LdapDirectoriesPage() {
         </Alert>
       )}
       {q.data && (
-        <div className="table-wrap">
+        // Wider than a narrow screen: focusable, so keyboard users can scroll it.
+        <div className="table-wrap" tabIndex={0} role="region" aria-label="Configured LDAP directories">
           <table className="table">
             <caption className="sr-only">Configured LDAP directories</caption>
             <thead>

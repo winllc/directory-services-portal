@@ -67,6 +67,299 @@ Each package has its own README (`deploy/package/docker/README.md`,
 installers verify. Building from source, the demo compose stack in this repository and
 `docker build` are for development only (see [Development](#development)).
 
+### Upgrade notes: governed requests, imports, end dates and the shared database
+
+No new required setting and no database migration. What an installation notices:
+
+- **Governed group requests** (`GOVERNANCE_URL` set):
+  - A request the console gave no answer for is **kept and sent again** under the same
+    `Idempotency-Key` (before: removed, so a second click could make a second request in the
+    console). The user is told so (502). See *Group access*, governed mode.
+  - A request the console answers "not found" for is cancelled at the **second** 15-minute run
+    that gets that answer, not the first.
+  - An open governed request is **closed in the portal after 180 days** (new setting
+    `GOVERNANCE_REQUEST_OPEN_DAYS`, `0` = never). Before, a request the console ended in a state
+    the portal does not know stayed open here for ever and counted against the user's limit.
+  - A `GOVERNANCE_TOKEN_FILE` that can't be read for a while no longer makes group pages fail:
+    the last token read is used, and with none the directory's groups show as closed to requests.
+- **Membership end dates**: a removal the directory did not answer for is tried again at the next
+  hourly run. Before, it waited a day like a removal the directory refused.
+- **Import**: an LDIF record with two values for a single-valued field is refused with a message
+  (before: the first value was taken silently). An import that is cancelled, times out or fails
+  is still audited as `data.imported`, with `stopped` and how many rows were tried. After 5 rows
+  in a row the directory did not answer for, the import stops and the remaining rows are
+  reported as not tried.
+- **Sponsor renewals**: of two renewals of one entry at the same time, the second is answered
+  409 (*changed*); before, the entry could end up with two end dates.
+- **Attributes Active Directory returns in parts** (`;range=`, more than 1,500 values): saving a
+  form that would replace such an attribute is answered 409 (`ranged_values`). Before, only
+  member lists were protected, and any other such attribute was replaced by the part read.
+- **Certificates**: a field named `userCertificate` finds and writes the value a directory holds
+  as `userCertificate;binary`, and the other way round.
+- **Sorted entry lists**: a directory that answers a sorted page with a general error (result
+  codes 1, 2 or 80) is treated like one that refuses the sort: the portal sorts for a minute.
+- **Shared database**:
+  - `DSP_DATABASE_URL` must be a direct connection or a pooler in **session** mode. The instance
+    that runs the single-instance work now checks that its session still holds the lock; behind
+    a pooler in transaction mode it steps down, with an `ERROR` in the log that says so.
+  - A schema migration that can't get its lock within 30 s **fails the start** (the instance is
+    restarted and tries again) instead of waiting without limit, and so does one the database
+    stops answering for 15 minutes.
+  - A job marked seen through one instance no longer shows as new again on another.
+- **Webhooks**: a webhook whose host no longer resolves can be switched off or deleted; the host
+  is checked when a webhook is created, enabled or given another address.
+- **License upload**: a failure part-way through the installation is audited and answered with a
+  message that says the stored license may already be the new one. Before, a bare server error.
+- **Audit**: the summary of repeated denials no longer carries the request id and session of the
+  request that happened to write it. A search (file store) no longer shows an event whose write
+  to disk has not finished.
+
+### Upgrade notes: client limits, sign-in answers, filters, exports and request history
+
+- **Sign-in while the directory has trouble** is answered 503 (`directory_unavailable`) and not
+  counted towards the lockout: when the directory can't be reached, and when it answers the
+  sign-in with an error of its own (operations error, protocol error, busy, unavailable, a time
+  or administrative limit). A sign-in the directory refuses because of the account (locked,
+  inactivated, password to be changed) gets the same 401 as a wrong password and counts.
+- **Per-client limits count an IPv6 client by its /64 network**, in the web tier and in the API
+  (sign-in, single sign-on, invalid API tokens). An IPv4 client that a proxy reports in its IPv6
+  form (`::ffff:192.0.2.10`) counts as that IPv4 address.
+- **Invalid API tokens over the limit are audited**: `access.denied` with the reason
+  `api_token_rate_limited`, one event per network and minute with a count. They were not
+  recorded before; a SIEM rule on `access.denied` will see them.
+- **A filter that tests a password attribute is refused** when a directory, its group access or a
+  drop-down is saved (by any name, option or OID of the attribute, with spaces around the name,
+  or through a match on every attribute). A filter of that kind stored before the upgrade is
+  **still used as it is**: the API names each one in its log at startup (a warning that starts
+  with `Directory "<name>": its filter tests`), and the directory's settings can't be saved
+  again until the filter is changed.
+- **CSV exports** guard formula-like text inside a value too (after a `;`, a tab or a line
+  break), not only at the start of a cell, and the import removes those apostrophes again, in
+  the `dn` column as well. Re-importing a file an earlier release exported changes a value only
+  if it holds `'` followed by `=`, `+`, `-` or `@` right after a `;`, a tab or a line break.
+- **Request history**: requests their requester withdrew are counted apart from decisions (the
+  newest 20 of each requester, 1,000 in all). Older withdrawn requests beyond that are dropped
+  at the first change after the upgrade; the audit trail keeps every one. A request cancelled in
+  the governance console counts as a decision.
+
+### Upgrade notes: deployment defaults, packages and releases
+
+No new required setting and no database migration. What an installation notices:
+
+- **The API runs the G1 collector with 60% of its memory limit as heap** (image, chart and
+  systemd unit; before: the collector the JVM picked, the serial one under about 1792Mi, with
+  75%). Under the default 1536Mi limit the longest pause measured in a load test fell from
+  435 ms to 22 ms. G1 needs more memory outside the heap, so the heap is smaller: the memory a
+  chart may use is about a fifth less (58 MB a job instead of 72 MB at that limit), and exports
+  ran slower in the same test. A `JAVA_OPTS` (Helm `api.javaOpts`) you set yourself is used as it
+  is, as before: add `-XX:+UseG1GC` and lower `-XX:MaxRAMPercentage` there to get the same.
+- **`/api/info` and every audit event report the release's version** (`1.2.3`). They said
+  `0.1.0` in every release so far; a build that is not a release says `0.0.0-dev`. A SIEM rule or
+  dashboard that matches the old constant needs the new value.
+- **Docker and Podman package.** Container logs are bounded where the engine would keep them
+  without limit (Docker's `json-file`: 50 MB in 5 files a container; Podman's `k8s-file`: 50 MB;
+  `LOG_MAX_SIZE`, `LOG_MAX_FILES`, `LOG_ROTATION=off` in `.env`; another log driver is left as
+  it is). Containers get time to finish requests when stopped (API 45 s, web 40 s).
+  `./portal.sh backup` writes archives only the user who ran it can read, adds
+  `<file>.license.tar.gz` with the license volume (the installation id a license is bound to),
+  and takes `--stop` for a copy with the API stopped. `./upgrade.sh` now takes its backup that
+  way, so the portal is down from the copy until the new version is healthy; if the upgrade ends
+  in between, `.env` is put back and the running version is started again, unless the new API
+  was already created (then it stays, and the script says how to go on or back). Images that
+  come from a registry are fetched before the API is stopped. `./portal.sh restore` replaces
+  the license volume only with `--with-license` or a yes typed on a terminal. A scheduled
+  `./portal.sh backup` of a busy portal that failed now and then ("file changed as we read it")
+  still fails, and now says to use `--stop`.
+- **Native package.** `install.sh` writes the nginx site from `portal.env` on every run
+  (`MAX_BODY_SIZE`, `ENS_CSP_REPORT_ONLY` and the two web-tier limits now take effect; they were
+  offered in `portal.env` and ignored), and a change made by hand in the installed site is
+  replaced (the old site is kept as `/etc/directory-services-portal/nginx-site.previous`, and a
+  site that was changed by hand also as `nginx-site.edited-<time>`). The settings are checked
+  before anything is stopped or replaced, and nginx is restarted when `NGINX_LISTEN` changes. When
+  nginx refuses the new site, the previous one is put back and **`install.sh` ends with an
+  error**, where it used to report success and leave a site nginx could not load. An option it
+  does not know is refused, not ignored. On an upgrade, `--start` stops the API, archives its
+  data to `/var/backups/directory-services-portal` (with the directories `portal.env` moves it
+  to, and what a linked data directory points to) and keeps the previous jar next to the new one.
+- **Helm chart.** A values key the chart does not know (a misspelling such as
+  `networkPolicy.enable`, or a key from another chart version) now fails `helm install` and
+  `helm upgrade` with *Additional property ... is not allowed*: run `helm template` with your
+  values file before upgrading. As a dependency of another chart, the usual condition key
+  (`directory-services-portal.enabled`) is accepted. `api.javaOpts` has the new default above. Readiness is always
+  asked on the port that serves users. With more than one replica, pods are spread over nodes
+  where possible, and the web tier gets a PodDisruptionBudget; with several API replicas run at
+  least two web replicas (`web.replicaCount`), since every request passes through the web tier.
+  nginx's temporary files are limited to 1Gi a pod (`web.tmpSizeLimit`). The restart annotations
+  for a chart-generated proxy secret or secrets key describe the value that is stored from the
+  first install on, so the first upgrade after an install no longer restarts the pods for that
+  reason alone.
+- **Web tier.** Responses are compressed for clients that reach nginx through a proxy or load
+  balancer speaking HTTP/1.0 or adding `Via` (they got them uncompressed, three to eleven times
+  larger in our measurements), and a slow download buffers at most 8 MB on disk a request
+  instead of up to 1 GB, nginx's default. An upload over `MAX_BODY_SIZE` to `/api` is refused
+  with 413 in the API's error format (`{"error": …, "code": "too_large"}`) instead of nginx's
+  HTML page, so the page shows why. The web image no longer serves the base image's sample
+  files (`/poweredby.png`, `/404.html` and the like).
+- **PostgreSQL.** The documented minimum is now version 15: the PostgreSQL project no longer
+  supports 13 and 14. Nothing in the portal changed; it still runs on them.
+- **Membership end dates with several API replicas.** One end is carried out by one replica
+  even when a run of the job outlasts its 30-minute lock: before, two replicas could then both
+  remove the member, and the end was audited and sent to webhooks twice.
+- **Releases** (this repository's administrators): the images of a release tag are published
+  under the version's tags only once the `release` job is approved, a version that is already
+  released is not replaced, and two optional repository variables are new. See
+  [Releases](#releases).
+
+### Upgrade notes: webhook backlog, governance console, abandoned searches and editors
+
+One optional setting is new: `WEBHOOK_MAX_AGE` (Helm `integrations.webhooks.maxAge`, default
+`72h`). With the shared database there is one migration (V18): a small table for webhook holds
+and an index on the delivery table. Building the index reads the whole delivery table (the
+delivery log of the retention too, not only what waits), and writes to the table wait while it
+does: instances of the previous release queue new deliveries when it is over. Measured on a
+test database: 1.2 s for 2 million deliveries (1.6 GB) read from disk, 0.3 s from memory;
+slower storage takes longer in proportion. What behaves differently:
+
+- **A receiver that is down is held as a whole.** After a failed connection the webhook waits
+  one retry step, counted from the end of the failed attempt (in file mode it was counted from
+  its start); the deliveries behind it are not rewritten. Before, every waiting delivery of that
+  webhook was given a new time at each failure, which on a large backlog took seconds and filled
+  the database log. The delivery log shows the hold as the next attempt time, as before. "Send
+  test event", a change of the URL and a new signing secret end the hold.
+- **Deliveries expire.** One that has waited longer than `WEBHOOK_MAX_AGE` is failed with that
+  reason, and `webhook.delivery-expired` is audited once per webhook and hourly pass. Set `0` to
+  keep the old behaviour (no limit). The webhook stays enabled. A delivery an instance is
+  sending at that moment is left for the next pass, so an answer on its way is not lost.
+- **Disabling or deleting a webhook** with a large backlog answers after the first 5,000
+  deliveries are failed; the rest follow right after, also while deliveries to other receivers
+  are going out. In file mode the outbox limits are shared
+  among the enabled webhooks, so one dead receiver cannot fill the outbox for the others.
+- **Governance console**: reading an answer has a deadline (a console that sends headers and
+  then stalls fails after 4 s instead of holding a request); lookups for a group list wait their
+  turn among 16 at a time within 1.5 s, so a list of 100 groups shows all their governance states
+  when the console is quick, not only the first 16; "My requests" asks for the states of all the
+  user's requests together and waits at most 1.5 s, showing the stored state for the rest.
+- **Audit page**: a search the page has moved on from is ended on the server (the page sends
+  `X-DSP-Search-Scope`; the replaced request is answered `409` `superseded`, which only that page
+  sees). When both search places are taken the page asks again twice before it says so and offers
+  **Try again**. API clients that send no such header are unaffected.
+- **Charts being tried out**: when a chart in the explorer or the chart dialog is changed while
+  its computation runs in the background, the replaced computation is cancelled and not
+  announced (unless another tab of the browser is waiting for the same one). Leaving the
+  explorer still lets it finish and notifies, as before. Dashboards and
+  saved analyses are never cancelled this way.
+- **Permissions and Data analysis without the form builder**: these pages now name the
+  directories with a license that does not include `form-builder` (they read
+  `GET /api/admin/definition-names`: id, name, slug, icon, directory, base DN, mode and whether
+  everyone can read; administrators only). Before, the Permissions page said "No directory
+  definitions" and a new analysis never finished loading.
+- **Editors**: the analysis editor and the dashboard editor show and save the item the address
+  names (after following a notification from one item to another they kept the first item's
+  settings under the second's title, and Save put them over the second). In the chart editor
+  the filter keeps the spaces typed into it and the number boxes take what is typed. Emptying a
+  required setting of a directory-search drop-down no longer blanks the form editor. Warnings the
+  server returns when a form is saved are shown. A pattern such as `[A-Za-z\s-']+` is now also
+  checked in the browser (before, only when the entry was saved). When adding a grant with
+  several LDAP directories, only people found in the directory now chosen are offered.
+- During a rolling upgrade, instances of the previous release do not know holds: they try a
+  held webhook's first delivery again at their next run. While both releases run, a receiver
+  that is down is tried more often, and its oldest waiting deliveries use up their attempts
+  (`WEBHOOK_MAX_ATTEMPTS`) up to twice as fast; one that runs out is failed for good. Keep
+  that window short. After a rollback the new table and index are unused and harmless. A hold
+  is kept in memory in file mode and ends with a restart.
+
+### Upgrade notes: unanswered writes, incomplete results, audit outputs and background tasks
+
+Nothing needs changing. What behaves differently:
+
+- **A directory write with no answer is no longer sent again blindly.** When a change gets no
+  answer (a time-out, a connection dropped mid-request), the portal reads the entry to see
+  whether it was made. If it was, the request succeeds as usual. If it was not and the
+  connection was found dead before anything could have arrived, it is sent once more. Otherwise
+  the request fails with `503` and a message to look at the entry first, and its audit event has
+  `details.outcome` `unconfirmed`. Before, the change was sent a second time and the refusal of
+  the second ("already exists", "no such attribute value") was reported although the change had
+  been made.
+- **Audit exports that were cut short say so.** An export that stopped at its 100,000 events, at
+  `ENS_AUDIT_QUERY_MAX_SCAN` or at the search time limit is still delivered, but its file name
+  ends in `-partial`, the response has `X-Audit-Truncated: true`, the `audit.exported` event has
+  `details.truncated` and the severity `warning`, and the page keeps a warning on screen.
+- **Comparisons count what they could not check.** When a source is larger than
+  `METRICS_MAX_ENTRIES`, keys that were not found in it are reported as "not checked" (CSV cell
+  `not checked`, summary field `unchecked`), no longer as missing. The limit now counts entries,
+  so a source of exactly the limit is not marked as cut.
+- **Background tasks**: an analysis stops after `JOBS_ANALYSIS_TIMEOUT_MINUTES` (new, default 60;
+  imports have no limit); a quality check's pattern stops being tried after
+  `ANALYSIS_PATTERN_SECONDS` (new, default 10) of matching in one run, and the result says on how
+  many entries it was not checked; deleting an analysis cancels its runs; stored results whose
+  analysis no longer exists are removed at startup once they are an hour old. A chart answered
+  within its request is kept only as long as it can be reused, so quick requests no longer push
+  other users' finished results out of the list. A chart result computed with administrator
+  rights is refused (403, run it again) once the user is no longer an administrator.
+- **Audit outputs**: sending to Splunk HEC has a deadline for the whole request (twice the
+  time-out), not only for each read; a token containing white space is not used (the output
+  reports the error, without the token). The
+  delivery status shows, for stdout and the file, how many lines wait and how many were dropped,
+  and readiness details name dropped lines (the server stays ready: the events are stored).
+  **Verify integrity** reports a stored line without its chain field as broken, and no longer
+  fails when retention deletes events during the check. In file mode, when a failed write could
+  not be cut off the file again, audited requests are refused until it can. A send that ends
+  because the output is stopped (shutdown, or another instance took over delivering) is no longer
+  shown as a failed delivery.
+- During a rolling upgrade, instances of the previous release do not cancel a deleted analysis's
+  run and may store its result; the upgraded instances remove it at their next start (unless no
+  analysis is defined at all: then nothing is removed, because an empty list is also what a
+  configuration that did not load looks like). An instance of the previous release shows a key
+  that was not checked as "not present" and exports it as `no`, as before. A chart result it
+  marks as seen or expired loses the note that it was computed with administrator rights, so
+  that result is not refused later; this ends with the result, after `JOBS_RETAIN_MINUTES` at most.
+
+### Upgrade notes: who the API believes, self service, group access and tokens
+
+- **A proxy of your own in front of the API** (not the portal's web tier) must now either send
+  the proxy secret (`X-DSP-Proxy-Secret`) or be listed in `API_TRUSTED_PROXIES` (Helm
+  `api.trustedProxies`); otherwise its `X-Forwarded-*` headers are ignored and the API logs a
+  warning naming the address. The release packages and the Helm chart set this up for the
+  portal's own web tier. During a Helm rolling upgrade, web pods of the previous release don't
+  send the secret yet: for those minutes the API sees their requests as coming from the web
+  pod's address (sign-in limits count per web pod, audit events name it). A chart rendered with
+  `helm template` or by a GitOps tool gets no generated secret: set
+  `x509.proxySecret.existingSecret`. The demo `docker-compose.yml` in the source tree sets no
+  secret, so the API warns there
+  ([Security headers and cookies](#security-headers-and-cookies)).
+- **Helm: the metrics port left the API Service.** Prometheus scrapes the new headless Service
+  `<release>-directory-services-portal-api-metrics`; the chart's ServiceMonitor already points
+  at it. A scrape configuration of your own that named the API Service's `management` port needs
+  the new name. While the NetworkPolicy is off (the default), the install notes say which pods
+  can reach the API.
+- **Self service by an attribute may now be refused.** Where people with a write grant on a
+  definition (a help desk, say) can change the attribute another definition finds a user's own
+  entry by, one of them could make someone else's entry count as their own. Such a definition no
+  longer matches anyone: its page in *My profile* is gone until an administrator matches by the
+  DN or `entryUUID`, or makes the field read-only in the form those people write with. The API
+  logs each affected definition at startup (`Self service in "…" is REFUSED: …`), and the form
+  editor warns. `SELF_MATCH_TRUST_WRITERS=true` keeps the previous behaviour for an installation
+  that trusts everyone with such a grant ([End users](#end-users)).
+- **A group nested in an administrators' group is guarded like one.** Owners who are not
+  administrators can no longer add members or owners to it, approve its requests or change its
+  end dates (403), and it is never open to join. Nesting is followed up to five levels.
+  `PROTECTED_GROUPS` names further groups to guard ([Group access](#group-access)).
+- **Time-limited memberships follow a renamed member.** With the shared database, migration V17
+  adds a column to `dsp_group_membership_expiry` (the member's `entryUUID`, `nsUniqueId` or
+  `objectGUID`); it is filled in by the hourly run. A release before this one neither reads nor
+  writes it, so a rolling upgrade and a rollback are safe. An end date that is dropped because
+  the member left the group another way is now audited.
+- **A server that loses the database stops accepting API tokens after 5 minutes.** With several
+  API instances, one that cannot check the shared database answers requests that carry a valid
+  API token or audit pull token with `503` (`code` `store_unavailable`, `Retry-After: 30`) once
+  its copy of the tokens is older than `DSP_TOKEN_OUTAGE_LIMIT` (default `5m`), instead of
+  accepting them for as long as the outage lasts. Integrations should retry on 503. `0` keeps
+  the previous behaviour; a limit under one minute is raised to one minute
+  ([High availability](#high-availability-several-api-instances)).
+- **Sign out says when it failed.** If the request does not reach the API, the browser stays
+  signed in and shows "You are still signed in" with *Try again*, instead of the sign-in page
+  over a session that still works.
+
 ### Upgrade notes: sign-in, web tier and deployment fixes
 
 - **Client addresses behind a proxy in front of the web tier**: new `WEB_TRUSTED_PROXIES` (Helm
@@ -269,12 +562,16 @@ administrator sets it, and stored definitions and requests are read as before. W
 ## Releases
 
 Cut a release by pushing a tag: `git tag v1.2.3 && git push origin v1.2.3`. The CI `image` job
-then tests and publishes the images (`ghcr.io/winllc/directory-services-portal-api|web:1.2.3`)
-packages the Helm chart (`deploy/helm/directory-services-portal`, version and appVersion set to the
-release) and pushes it to `oci://ghcr.io/winllc/charts`, and builds the customer bundle from
-exactly those images with
+then builds and tests the images (the API jar is stamped with the version, which `/api/info`
+reports and the smoke test checks), packages the Helm chart
+(`deploy/helm/directory-services-portal`, version and appVersion set to the release) and builds
+the customer bundle from exactly those images with
 `scripts/release-bundle.sh --chart <chart.tgz> <version> <api-image> <web-image>` (runnable
-locally too):
+locally too). It pushes the images under a candidate tag only
+(`candidate-<version>-<run>-<attempt>`), which no package or chart refers to. The `release` job,
+once approved, gives those same images, by digest, the tags customers pull
+(`ghcr.io/winllc/directory-services-portal-api|web:1.2.3`, and `1.2` unless the version has a
+`-suffix`), and pushes the chart to `oci://ghcr.io/winllc/charts`:
 
 | File | |
 |---|---|
@@ -283,18 +580,36 @@ locally too):
 | `directory-services-portal-<version>.tgz` | the Helm chart (also pushed to `oci://ghcr.io/winllc/charts/directory-services-portal`) |
 | `sbom-directory-services-portal-api.spdx.json`, `sbom-...-web.spdx.json` | SPDX SBOMs of the images (syft) |
 | `SHA256SUMS` | checksums of the files above |
-| `SHA256SUMS.asc` | GPG detached signature of `SHA256SUMS` (when a signing key is configured) |
+| `SHA256SUMS.asc` | GPG detached signature of `SHA256SUMS` (when a signing key is configured; `RELEASE_REQUIRE_GPG` makes it mandatory) |
 
 **Releases are delivered from the S3 bucket**, not from GitHub Releases: nothing is attached to a
 GitHub Release, whose own "Source code" archives are not an installable package. On a release tag the
 `image` job first checks that `RELEASE_S3_BUCKET` and the AWS role (or, until it exists, the access
-keys) below are set, and fails before anything is built or published if they aren't. It builds,
-tests and publishes the images and builds the bundle; the **`release` job** then, in the GitHub
-environment `release`, pushes the chart, signs the images and chart (cosign), signs `SHA256SUMS`
-(GPG) and uploads the bundle with short-lived credentials from an IAM role assumed through GitHub
-OIDC. Only that job gets `id-token: write`, and only on a release tag: pull requests never reach it. Customers get the files from the bucket, for
-example through a presigned link (`aws s3 presign`, valid for up to 7 days) or a download site in front
-of it.
+keys) below are set, and fails before anything is built or published if they aren't. It builds
+and tests the images, pushes them as candidates and builds the bundle; the **`release` job** then,
+in the GitHub environment `release`, checks that the version is not released already, tags the
+images (`<version>` and, unless it is a pre-release, `<major>.<minor>` and `latest`), pushes the chart, signs the images and chart (cosign, by digest), checks those signatures
+the way a customer would, signs `SHA256SUMS` (GPG) and uploads the bundle with short-lived
+credentials from an IAM role assumed through GitHub OIDC. Only that job gets `id-token: write`,
+and only on a release tag: pull requests never reach it (they rehearse the tagging against a
+registry on the runner). Customers get the files from the bucket, for example through a presigned
+link (`aws s3 presign`, valid for up to 7 days) or a download site in front of it.
+
+**A released version is one set of files.** Building a tag again (all jobs re-run, or the tag
+moved and pushed again) makes other images and another bundle, and the `release` job refuses to
+put them in place of what customers may already have: it compares the registry's `<version>` tags
+with the digests it was handed, and the bucket's `SHA256SUMS` with its own. Re-running the
+`release` job alone after a failure further on is the same build and goes through. To replace a
+release on purpose, set the repository variable `RELEASE_ALLOW_REPLACE` to exactly that version
+for the run, and remove it afterwards; the run says so in a warning. The better fix for a bad
+release is a new version.
+
+**Who can release.** A release starts from any `v*` tag anyone with write access pushes, and is
+published when the `release` environment lets its job run. Nothing in this repository restricts
+either, so set both up in GitHub (Settings): a tag ruleset for `v*` that limits who may create,
+move or delete those tags, and required reviewers on the `release` environment (step 3 below).
+Until reviewers are set, the candidate images of every tag are tagged and uploaded without
+anyone approving.
 
 The files are uploaded to `s3://<bucket>/directory-services-portal/<version>/`, and for versions
 without a `-suffix` `directory-services-portal/latest.txt` is set to the version. They are also
@@ -314,6 +629,8 @@ Settings > Environments):
 | variable | `RELEASE_S3_ENDPOINT` | repository | S3 endpoint URL for Cloudflare R2 / MinIO (empty for AWS) |
 | secret | `RELEASE_GPG_PRIVATE_KEY` | environment `release` | ASCII-armored private signing key |
 | secret | `RELEASE_GPG_PASSPHRASE` | environment `release` | its passphrase (if any) |
+| variable | `RELEASE_REQUIRE_GPG` | repository | `true`: a release without the signing key fails before anything is tagged or uploaded. Set it once the key exists; unset, a missing key is a warning and `SHA256SUMS.asc` is not made |
+| variable | `RELEASE_ALLOW_REPLACE` | repository | normally unset; a version, to let that one release be replaced (above) |
 | secret | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | repository | **fallback only**, while `AWS_RELEASE_ROLE_ARN` is unset (R2 and MinIO, which have no IAM roles, keep using them); both jobs warn |
 
 The variables stay at repository level because the `image` job checks them before anything is
@@ -341,9 +658,16 @@ administrator sets up once:
 
    ```json
    {"Version": "2012-10-17", "Statement": [
-     {"Effect": "Allow", "Action": ["s3:PutObject"], "Resource": "arn:aws:s3:::<bucket>/directory-services-portal/*"}
+     {"Effect": "Allow", "Action": ["s3:PutObject", "s3:GetObject"], "Resource": "arn:aws:s3:::<bucket>/directory-services-portal/*"},
+     {"Effect": "Allow", "Action": ["s3:ListBucket"], "Resource": "arn:aws:s3:::<bucket>",
+      "Condition": {"StringLike": {"s3:prefix": "directory-services-portal/*"}}}
    ]}
    ```
+
+   `s3:GetObject` and `s3:ListBucket` are for the check that a version is not uploaded already
+   (with `ListBucket`, S3 answers "not found" for a new version instead of "forbidden"). A role
+   that may only write still releases: the job warns that it could not ask the bucket, and relies
+   on the registry's tags.
 
    A job in an environment gets `sub` = `repo:<owner>/<repo>:environment:<name>`, so the role can
    be assumed by the `release` environment of this repository only; step 3 limits that
@@ -368,20 +692,30 @@ API jar's Java libraries with Trivy (`--severity HIGH,CRITICAL --ignore-unfixed`
 with their reason and a review date, go in `.trivyignore`). The library scan and the npm audit
 also run every Monday (`.github/workflows/dependencies.yml`), so an advisory against a library
 that hasn't changed fails a run without waiting for the next pull request; GitHub e-mails a failed
-scheduled run to whoever last changed that workflow's schedule line. On a release tag, both images (by digest) and the chart are signed with
+scheduled run to whoever last changed that workflow's schedule line. Advisories against
+development-only npm packages (the test and build tools, which are not in what ships) do not fail
+a build; the Monday run lists them in its summary and warns on high and critical ones. The build's
+own inputs are pinned as well: the Maven wrapper checks the SHA-256 of the Maven it downloads
+(`backend/.mvn/wrapper/maven-wrapper.properties`), and the one repository besides Maven Central
+(Shibboleth's, for OpenSAML) is asked after Central and only for the `org.opensaml` and
+`net.shibboleth` groups (`backend/.mvn/repository-filters/`), so it cannot supply any other
+library. On a release tag, both images (by digest) and the chart are signed with
 cosign (keyless, GitHub OIDC), and each image gets its SPDX SBOM as an attestation. Verify an image
 with:
 
 ```bash
 cosign verify ghcr.io/winllc/directory-services-portal-api@<digest> \
-  --certificate-identity-regexp 'https://github.com/winllc/directory-services-portal/.github/workflows/.*' \
+  --certificate-identity-regexp '^https://github\.com/winllc/directory-services-portal/\.github/workflows/ci\.yml@refs/tags/v[0-9]' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 cosign verify-attestation --type spdxjson ghcr.io/winllc/directory-services-portal-api@<digest> \
-  --certificate-identity-regexp 'https://github.com/winllc/directory-services-portal/.github/workflows/.*' \
+  --certificate-identity-regexp '^https://github\.com/winllc/directory-services-portal/\.github/workflows/ci\.yml@refs/tags/v[0-9]' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
-(and the same for `-web` and `ghcr.io/winllc/charts/directory-services-portal@<digest>`).
+(and the same for `-web` and `ghcr.io/winllc/charts/directory-services-portal@<digest>`). The
+identity names the release workflow at a release tag: a looser pattern (any workflow of this
+repository) would also accept something signed from a branch. The `release` job runs these checks
+itself after signing and reports the result in its summary.
 
 A customer verifies a download (with the ENS release signing key imported) before unpacking:
 
@@ -438,7 +772,9 @@ the API with `@RequiresFeature` or in code, and the web client hides what isn't 
 
 A feature the license leaves out answers `403` with `"code": "feature_not_licensed"` and
 `"feature": "<id>"`. Core administration (schema, permissions, audit log, banners) needs only a
-license in effect. The size (`limit`, in directory users) is shown on the license screen but not
+license in effect; the Permissions page and the data-analysis pages take the directories' names
+from `GET /api/admin/definition-names` (administrators only), not from the form builder's list.
+The size (`limit`, in directory users) is shown on the license screen but not
 counted or enforced: counting directory users would mean scanning the whole directory.
 
 **License screen** (*Administration > License*, `/admin/license`; `GET /api/license` and
@@ -482,7 +818,7 @@ requests check the license. Spring properties (`ens.license-menu-visible`,
 | Variable | Default | Meaning |
 |---|---|---|
 | `ENS_LICENSE_MENU_VISIBLE` | `true` | `false` hides *Administration > License* from the navigation menu (the web client reads it from `GET /api/license`, field `menuVisible`). The page stays at `/admin/license` for administrators, and so do the ways to it: the license screen and its link in the reduced header while no license is in effect, and the links in the read-only and renewal notices. The license line at the bottom of the menu stays too. A value that is not a boolean stops the API at startup |
-| `ENS_LICENSE_RECHECK` | `2s` | requests use the license as checked at most this long ago: one check at a time runs in the background (it reads the license file, or the shared database) while requests go on with the last answer. A license uploaded on this instance is in force at once; one uploaded on another instance, or a file replaced by hand, within this time. `0s`: every request checks (as before) |
+| `ENS_LICENSE_RECHECK` | `2s` | requests use the license as checked at most this long ago: one check at a time runs in the background (it reads the license file, or the shared database) while requests go on with the last answer. A license uploaded on this instance is in force at once; a file replaced by hand within this time; one uploaded on another instance (shared database) within this time plus up to 5 s, the interval at which the license store itself looks for another instance's changes. `0s`: every request checks (as before) |
 
 The state directory, and the license file's directory, must be writable by the API (the upload
 writes the file) and persistent: losing it gives the installation a new id, and bound licenses
@@ -517,9 +853,9 @@ why at ERROR.
 |---|---|
 | `LDAP_URL` | `ldap://` or `ldaps://` URL; `LDAP_STARTTLS=true` upgrades plain connections. Certificates are verified against the JVM trust store unless `LDAP_TLS_REJECT_UNAUTHORIZED=false`. Several servers of the same directory (replicas), separated by commas or spaces, are tried in order: the first that answers is used, and the pool returns to the first once it answers again |
 | `LDAP_SERVER_SELECTION` | `failover` (default: the servers of `LDAP_URL` in order) or `round-robin` (in turn; every URL must then use the same scheme) |
-| `LDAP_POOL_SIZE` | Connections the service account keeps open to the directory (default `10`). It is a limit: when all are in use, a request waits for one (at most `LDAP_TIMEOUT_MS`, default 10 s) rather than opening another. Long reads (exports, analyses, dashboards) use at most all but two of them, so page views and saves still get one. Idle connections are checked every minute and replaced after 10 minutes. Size it to the concurrent requests one API instance serves; `ens_dsp_ldap_pool_checkouts_waited_total` rising steadily means it is too small |
+| `LDAP_POOL_SIZE` | Connections the service account keeps open to the directory (default `10`). It is a limit: when all are in use, a request waits for one (at most `LDAP_TIMEOUT_MS`, default 10 s) rather than opening another. Long reads (exports, analyses, dashboards) use at most all but two of them, so page views and saves still get one. A list page the portal sorts itself is a long read someone is waiting for: it takes a free one of those at once, else one connection kept for such pages (with a pool of three or more), and gives up after `LDAP_TIMEOUT_MS` ("The directory is busy…") instead of queueing behind the background reads for up to a minute. Idle connections are checked every minute and replaced after 10 minutes. Size it to the concurrent requests one API instance serves; `ens_dsp_ldap_pool_checkouts_waited_total` rising steadily means it is too small |
 | `LIST_SERVER_SORT` | `true` (default): a directory whose root DSE offers server-side sort and the virtual list view (Active Directory, 389 Directory Server and Red Hat Directory Server, OpenLDAP with the `sssvlv` overlay) sorts each list view search and returns only the page shown, with its count of every match. `false`: the portal always sorts (below) |
-| `LIST_SORT_MAX_ENTRIES` | Most matches the portal reads and sorts itself for a list view, when the directory doesn't sort or refuses to for a search (default `10000`). It reads only the sort attribute of each match, keeps their order for a minute, and reads the entries of each page; with more matches the list says so ("10,000+ entries") |
+| `LIST_SORT_MAX_ENTRIES` | Most matches the portal reads and sorts itself for a list view, when the directory doesn't sort or refuses to for a search (default `10000`). It reads only the sort attribute of each match, keeps their order for a minute, and reads the entries of each page; with more matches the list says so ("10,000+ entries"). The order of a list as long as this setting is kept, whatever its value; above `100000` the API warns at startup that each kept order holds that many DNs (about 20 MB at 200,000, up to 20 orders) |
 | `DIRECTORY_NAME` | the directory's display name (default `Directory`); its id is `default` |
 | `LDAP_BIND_DN` / `LDAP_BIND_PASSWORD` | service account used for every read and write. `LDAP_BIND_PASSWORD_FILE` names a file holding the password instead (it wins when set and not empty; the Helm chart mounts it from a Secret, the native package uses `/etc/directory-services-portal/ldap-bind-password`) |
 | `LDAP_BASE_DN` | default suffix (used by the DN browser) |
@@ -527,9 +863,13 @@ why at ERROR.
 | `LDAP_USERNAME_ATTRIBUTE` | login name attribute (`uid`, `sAMAccountName`, …) |
 | `LDAP_GROUP_SEARCH_BASE`, `LDAP_GROUP_FILTER` | group lookup (`{{dn}}`, `{{username}}`); `memberOf` is also used |
 | `ADMIN_USERS`, `ADMIN_GROUPS` | portal administrators, separated by `;` |
+| `PROTECTED_GROUPS` | further groups (DNs separated by `;`) that group owners who are not administrators may not add members or owners to, as for the administrators' groups; see [Group access](#group-access). Helm: `api.extraEnv` |
+| `SELF_MATCH_TRUST_WRITERS` | `false` (default): self service that finds a user's entry by an attribute is refused while people with a write grant on another definition can change that attribute. `true`: allowed, as before; see [End users](#end-users). Helm: `api.extraEnv` |
 | `DATA_DIR` | where `portal-config.json` (forms, definitions, grants, custom schema) and the audit log are stored. Each save keeps the previous version as `portal-config.json.bak`; if `portal-config.json` can't be read at start (a write cut short, a typo in a hand edit), the API starts from the backup, logs a warning and keeps the unreadable file as `portal-config.json.unreadable` |
 | `AUDIT_DIR` | where the audit store goes (default `$DATA_DIR/audit`). `AUDIT_MEMORY_EVENTS` is still accepted but no longer used. Outputs and retention: `ENS_AUDIT_*`, see [Audit logging](#audit-logging) |
-| `PORT`, `ENS_COOKIE_SECURE`, `SERVER_FORWARD_HEADERS_STRATEGY` | HTTP settings (see [Security headers and cookies](#security-headers-and-cookies)); session timeouts and sign-in lockout are under [Sessions](#sessions) |
+| `PORT` (the port the API listens on, default `3001`), `ENS_COOKIE_SECURE`, `SERVER_FORWARD_HEADERS_STRATEGY` | HTTP settings (see [Security headers and cookies](#security-headers-and-cookies)); session timeouts and sign-in lockout are under [Sessions](#sessions) |
+| `LOGIN_HINT` | text shown on the sign-in page, for example a help-desk contact (default: none; with the built-in demo directory, the demo sign-in names) |
+| `DEMO_DIRECTORIES` | with `DIRECTORY_MODE=memory` only: `2` runs a second built-in demo directory ("lab") next to the first, to try several directories without a real one (default `1`) |
 
 Users sign in with their own directory password (the portal verifies it with an LDAP bind).
 The service account needs read access to the schema and to the namespaces you expose, and write
@@ -665,7 +1005,7 @@ seconds after its check ends, so a hung directory never holds the probe past its
   - **Match typed text against** several attributes (e.g. `cn`, `uid`, `mail`). Each typed
     word must match one of them. Matching can be *contains*, *starts with* or *exact*.
   - **Most options shown**, **Sort by**, a **second line** under each option (e.g. `title`
-    or `mail`), and a **label template** such as `{cn} ({uid})`.
+    or `mail`), and a **label template** such as `{cn} ({uid})` (a value longer than 500 characters is cut in a label, with "…").
   - How long loaded lists are reused, in seconds.
   - **Test search** tries the settings while you edit. It shows the matches, the timing, and
     the exact LDAP filter.
@@ -675,11 +1015,23 @@ seconds after its check ends, so a hung directory never holds the probe past its
     editable for them, in the directory or on their own profile); others get just the labels of
     the values they are shown.
   - A password attribute (`userPassword`, `unicodePwd`, … by any name, option or OID) can't be a
-    value, label, sort, search or second-line attribute, nor in a template; the same goes for a
-    directory's list, search and title attributes.
+    value, label, sort, search or second-line attribute, nor in a template or the drop-down's
+    filter; the same goes for a directory's list, search and title attributes and its filters
+    (the directory's own, and the two of its group access). A filter that matches on every
+    attribute (`(:caseExactMatch:=x)`) is refused for the same reason: which entries it finds
+    would answer questions about the values.
 - Each field can also be required, read-only or self-service. You can add a format
   (email/phone/url/number/DN), a regex pattern, a max length, a placeholder, help text and a
-  section. A live preview shows the result.
+  section. A live preview shows the result. The browser checks a pattern as values are typed
+  when it can read it as the server does and it cannot run long. The server stops a pattern
+  after 50 ms; a browser cannot, so it runs one only on values short enough that every way of
+  matching them can be tried in a bounded number of steps: any value up to 4,096 characters for
+  most patterns (`[A-Za-z]+`, `\d{1,3}(\.\d{1,3}){3}`), a few hundred characters for one with
+  three open counts (`[a-z]+@[a-z]+\.[a-z]+`), and none at all for a pattern with an open count
+  inside another or many in a row (`([A-Za-z]+ ?)+`, `[a-z0-9]+(-[a-z0-9]+)*`, `\d*\d*\d*\d*\d*x`).
+  What the browser does not check, the server checks when the entry is saved; the form editor
+  says which patterns that is, and up to which length a pattern is checked as it is typed when
+  that is under 256 characters.
 
 ### Directory definitions (namespaces)
 *Admin → Directory definitions*
@@ -727,8 +1079,24 @@ seconds after its check ends, so a hung directory never holds the probe past its
   attribute self-editable. It is also refused for a user who can change the user attribute on
   their own entry through an ordinary write grant on another definition (one holding their entry
   whose form lets them edit it), unless they may write the matching definition anyway: they would
-  otherwise be one `mail` change away from a colleague's entry. Prefer an attribute nobody can
-  change, such as the DN or `entryUUID`.
+  otherwise be one `mail` change away from a colleague's entry. And it is refused for everyone
+  while people who are not administrators can change a matched attribute with a write grant on
+  **another** definition of the same directory: the user's side of it on other people's entries
+  (they would set their colleague's `mail` on an account of theirs, or their own on a
+  colleague's), or the entry's side on entries the definition may match, where its form shows
+  or lets users edit something theirs does not. Matching by the user's DN is left alone (whoever
+  may write the naming attribute decides whose the entry is, as for devices assigned to a
+  person): it is not refused, but where people with a write grant on another definition can set
+  that attribute and the self-service form gives more than theirs, the form editor and the
+  startup log say so (`Self service in "…": … It stays on`), so that the field can be made
+  read-only for them if they should not decide it. An attribute written with options
+  (`mail;lang-en`) counts as the attribute. The form editor warns when a form makes such a field
+  writable, also when it is the matching definition's own form, and the API logs each
+  definition it refuses at startup. Adding a write grant or a definition can turn a
+  self-service page off without the editor having warned: the startup log is where that shows. `SELF_MATCH_TRUST_WRITERS=true` accepts the risk for an
+  installation where everyone with such a write grant is trusted with every self-service page,
+  and keeps matching as it was. Prefer an attribute nobody can change, such as the DN or
+  `entryUUID`.
 - **Export** a directory's entries, or the current search's, as CSV or LDIF; **import** CSV or LDIF
   (checked first) where the user may write; export and change a group's members in bulk. See
   [Import and export](#import-and-export).
@@ -740,7 +1108,10 @@ seconds after its check ends, so a hung directory never holds the probe past its
   shows whether the user is a member, owns it or has asked to join. Looking groups up needs no
   grant on the definition: users see names, descriptions and owners, but only owners see members.
 - **Request access** with a reason (optional, or required per directory). **My requests** lists
-  the user's requests with their answers. An open request can be withdrawn.
+  the user's requests with their answers. An open request can be withdrawn. A reason, and an
+  owner's note with a decision, is text of at most 1,000 characters: tabs and line breaks are
+  kept (a vertical tab or form feed, which office applications paste for a line break, becomes
+  one), other control characters are refused (`400`).
 - **Requests expire**, when the directory sets a number of days (off by default): an open request
   nobody answered in that time is closed as *expired*. The requester sees that it expired, and
   after how many days, and can ask again. A job checks every 15 minutes; with several API
@@ -752,7 +1123,12 @@ seconds after its check ends, so a hung directory never holds the probe past its
 - **Owners approve.** A group's owner attribute (default `owner`) names its owners: people, or
   groups whose members all approve. Anyone who may edit the definition, administrators included,
   can approve too. *To review* lists the requests they can decide, and the menu shows how many
-  are waiting. Approving adds the requester to the group's member field (their DN, or their login
+  are waiting. For that count the portal reads the owners of the groups with open requests in
+  one search per directory and keeps them for 30 seconds on each API instance, for everyone: a
+  change made through the portal reads them again at once, and an owner changed in the directory
+  by other means shows in the count within those 30 seconds. The list reads the owners each
+  time it is opened (one search per directory, not one per request), and deciding a request
+  always reads the group itself. Approving adds the requester to the group's member field (their DN, or their login
   name for `memberUid`). Rejecting leaves the group as it is. Either way the requester sees the
   decision and the owner's note. Nobody decides their own request. Several requests can be
   ticked (or *Select all shown*) and approved or rejected together with one note, at most 50 at
@@ -783,7 +1159,18 @@ seconds after its check ends, so a hung directory never holds the probe past its
     date clears it. A member removed anywhere in the portal (the directory editor, the bulk tool,
     the integration API, an import) loses the end date at once, so being added again later
     doesn't bring it back. Renaming a group or a member in the portal keeps the end dates with
-    them; deleting a group drops its end dates.
+    them, and so does renaming an organizational unit above them (the open requests for its
+    groups move too, and a request of someone renamed adds them under their new DN); deleting a
+    group drops its end dates.
+  - A member renamed or moved **outside** the portal (a move to another unit, say) keeps the end
+    date as well: the portal stores the member's stable id with it (`entryUUID`, `nsUniqueId` or
+    `objectGUID`, whichever the directory gives), and when the hourly run no longer finds the
+    recorded DN in the group it looks the entry up by that id and moves the end date to the DN
+    the group now holds (audited as `group.membership-end-date` by the system, with
+    `details.previousMember` and `details.why` "member renamed in the directory"). This needs a
+    directory that rewrites the group's reference to the member (referential integrity), and a
+    member value that is a DN. An end date that is dropped because the member really left the
+    group another way is audited too (`details.why` "member no longer in the group").
   - A group the directory definition no longer shows (its filter or base changed) keeps its end
     dates until it is back; they are dropped, and recorded as `group.membership-end-date` by the
     system with `details.why`, only when the group is gone from the directory, or when the
@@ -835,7 +1222,18 @@ seconds after its check ends, so a hung directory never holds the probe past its
   only an administrator or someone who may edit the definition can approve a request for it, add
   members or owners, change an end date, or delete or create it as an owner of its unit (403 for
   anyone else). Requests can still be made, and removing members works as for other groups. If
-  the open-group filter matches such a group, the API logs a warning at startup.
+  the open-group filter matches such a group, the API logs a warning at startup. A group that is
+  itself a **member of** an administrators' group is guarded the same way, whether or not the
+  directory passes nested membership on at sign-in: where it does (Active Directory's chain
+  rule, `memberOf` on 389 Directory Server and FreeIPA) its members are administrators, and
+  where it does not they are one configuration change away. The portal asks the directory (the
+  group's `memberOf`, and the group filter with the group's DN), follows the groups it finds up
+  to five levels (50 groups), and keeps the answer for a minute, or until someone changes a
+  group's members in the portal; a group nested with another tool is seen within the minute.
+  When the directory can't say, the group's page shows it as guarded. `PROTECTED_GROUPS`
+  (DNs separated by `;`) names further groups to guard, for example groups that an
+  `SSO_*_ADMIN_GROUPS` entry names by a claim value rather than a DN, or ones that grant
+  administrator rights in other systems.
 - **My groups** lists the user's groups. Members can **leave** a group when its directory allows
   it; otherwise they ask the owners.
 - **Settings** (per definition): the member field (automatic: member, uniqueMember or memberUid),
@@ -864,7 +1262,9 @@ seconds after its check ends, so a hung directory never holds the probe past its
   with a deleted group are `group.access-rejected` with the same `via`.
 - Requests are kept in `group-access-requests.json` in the data directory, or in the shared
   database's `dsp_access_request` table (Flyway V15; one row per request) when one is configured.
-  Closed requests are kept for a year (at most 5,000); the audit trail keeps them for good. End
+  Closed requests are kept for a year (at most 5,000; requests their requester withdrew are
+  counted apart, the newest 20 of each requester and 1,000 in all, so withdrawing cannot push
+  decisions out of the history); the audit trail keeps them for good. End
   dates are kept in `group-membership-expiries.json`, or in the shared database's
   `dsp_group_membership_expiry` table (Flyway V13). A file found at the first start with the
   database is imported once and renamed `*.json.imported`.
@@ -887,6 +1287,7 @@ groups' owners.
 | `GOVERNANCE_TOKEN` (or `GOVERNANCE_TOKEN_FILE`) | A console API token with the scope `governance:delegate`, made by a governance administrator |
 | `GOVERNANCE_SYSTEMS` | Which directory's groups belong to which governance system: `dir-a=<system id>;dir-b=<system id>`, or `*=<system id>` for every directory. A directory not listed stays ungoverned |
 | `GOVERNANCE_PORTAL_URL` | Where people follow their requests in the console (its *My requests* page); by default `GOVERNANCE_URL` |
+| `GOVERNANCE_REQUEST_OPEN_DAYS` | An open governed request is closed in the portal after this many days, with the note *The governance console did not decide it in N days.* Default `180`; `0`: never. Set it above the longest the console's workflows can take |
 
 In the Helm chart: `integrations.governance.url`, `.portalUrl`, `.systems` (a map) and
 `.token` (`value`, or `existingSecret` and `existingSecretKey`).
@@ -901,27 +1302,41 @@ What changes for a governed directory:
   `governed: true` and `governanceRequest`. The record is made first, so a second click or a
   request over the limit of open requests is refused (409) before the console hears of it, and
   one the console refuses is removed again. The record's id goes with it as the
-  `Idempotency-Key` header, for a console that makes one request of a submission sent twice. A
-  request still not confirmed by the console 10 minutes after it was made (the portal stopped
-  in between) is cancelled so the user can ask again.
+  `Idempotency-Key` header, for a console that makes one request of a submission sent twice.
+  When the console gives no answer (a timeout, an error of its own), the record is kept and the
+  user is told (502) that the request is kept and will be sent again. The portal then sends it
+  again under the same key: when the user asks again 30 s or more later, and from the job
+  below. A request still not confirmed by the console 10 minutes after it was made is cancelled
+  with the note *It could not be sent to the governance console.*, so the user can ask again.
+  A console that ignores the key may then hold a request the portal does not: it is decided
+  there all the same.
 - **Owners don't decide**: approve and reject answer 409 with a link to the governance portal,
   and such requests don't appear under *To review*. The console's workflow decides.
 - **Groups governance closes** (not requestable there, or computed by a syncd rule) show as
   closed to requests. Lookups are cached for five minutes; when the console can't be reached,
   groups show as closed rather than offering a request that would fail. A group search waits at
   most 1.5 s for the console: groups it hasn't answered for by then show as closed, and are
-  offered on a later search once its answer has arrived. A lookup times out after 4 s and a
-  failure is remembered for a minute; after five failures in a row the portal stops asking for
-  30 s, then tries one lookup.
-- **My requests** reads each open governed request's state from the console and mirrors it:
+  offered on a later search once its answer has arrived. The portal has at most 16 lookups out
+  at once, for every search together; a search waits for its turn within its 1.5 s, so a console
+  that answers in tens of milliseconds is asked about all the groups of a page (up to 100) on
+  the first view. A lookup times out after 4 s, the whole answer included (one that starts and
+  then stalls fails like one that never came), and a failure is remembered for a minute; after
+  five failures in a row the portal stops asking for 30 s, then tries one lookup.
+- **My requests** reads the state of the open governed requests from the console and mirrors it:
   completed becomes approved, rejected and failed become rejected, cancelled becomes cancelled;
   the link opens it in the governance portal. A governed request is withdrawn there, not here.
+  The console is asked about them together and the page waits at most 1.5 s: a request it
+  hasn't answered for by then is shown as last stored, and is brought up to date by the next
+  look or by the job below.
   Every 15 minutes a job (one instance runs it; it pauses with the license like other scheduled
   work) does the same for up to 200 open governed requests, taking turns, so decisions are
   followed even when nobody opens the page. A request the console answers "not found" for is
-  cancelled with the note *The governance console no longer has this request.*, but only once
-  the console has answered for another request in that run or knows the request's group: a
-  wrong `GOVERNANCE_URL` doesn't close them all.
+  cancelled with the note *The governance console no longer has this request.*, but only when
+  it answered so in an earlier run too (a token that can't read requests for a while answers so
+  for all of them), and only once the console has answered for another request in that run or
+  knows the request's group: a wrong `GOVERNANCE_URL` doesn't close them all. The earlier answer
+  is remembered per instance, in memory. The job also closes requests open longer than
+  `GOVERNANCE_REQUEST_OPEN_DAYS`.
 - **End dates**: a request's *until* goes to the console as the item's end (`ends_at`, the
   start of the day after); the console's workflow, not the portal, sets the membership's end.
   The portal's `requestExpiryDays` doesn't expire governed requests: the console's timeouts
@@ -947,7 +1362,12 @@ the longest extension (default 180 days from today).
 - **Sponsors** see their entries under **Sponsored entries** (shown once they sponsor
   something) and move the end date out, never in, and at most the longest extension from
   today, without write access to the definition. The change is an `entry.update` with
-  `details.via = "sponsor-renewal"`.
+  `details.via = "sponsor-renewal"`. A renewal replaces the end date it read: when the date
+  was changed in between (another sponsor, the form), it is answered 409 and the page shows the
+  entry as it now is. Every signed-in page asks which entries the person
+  sponsors, in one search with the ordinary time limit (`LDAP_TIMEOUT_MS`): index the sponsor
+  attribute for equality in the directory, or that search is slow on every page and fails
+  when it takes longer than the limit.
 - **Mail**: `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_STARTTLS`
   (true) and `MAIL_FROM`; with the Helm chart, in `api.extraEnv`. Without `SMTP_HOST` nothing is
   mailed; the notices are still audited and sent as webhook events. The mail server is not part
@@ -1011,13 +1431,23 @@ error on its own; the dashboard's other charts are unaffected.
 - User-supplied regular expressions run with a time budget (50 ms per value, 2 s per chart), so
   a pathological pattern fails that chart instead of tying up the server. Patterns the budget
   can't stop are refused when they are entered: counts above 1000, a repeated part that can match
-  nothing (such as `(a*)+`), and back-references. Values longer than 4096 characters are not
-  matched.
+  nothing (such as `(a*)+`), back-references, a lookbehind inside another lookaround, and a
+  lookbehind whose longest and shortest match differ by more than 31 characters or that has no
+  longest match (`(?<=a+)`; write `(?<=a{1,8})`). A lookbehind of a fixed length, such as
+  `(?<!\.)` or `(?<=\d{3})`, is accepted. Values longer than 4096 characters are not matched.
 - At most `METRICS_MAX_ENTRIES` entries are read per directory; larger results are marked as
   partial.
 - A breakdown tells apart at most 20,000 distinct values; values first seen after that are
   counted under "Other" (shown as, say, "Other (19995+)") and the chart says so. An "over time"
   chart shows at most its last 1000 periods; a running total still includes earlier entries.
+- A split breakdown keeps at most 200,000 combinations of value and split value apart, and
+  10,000 of one entry (a group with thousands of members, split by its members); the rest are
+  counted under "Other" and the chart says so. What the charts of one request keep in memory
+  while a directory is read is limited too: a quarter of the heap shared by the chart threads
+  (58 MB with the packaged heap), or `METRICS_JOB_MEMORY_MB`. A chart that would pass it fails
+  with "This chart has more distinct values than one request may keep in memory" and the
+  others finish. Charts that differ only in how many values they show, their order, or whether
+  entries without a value are shown are counted once.
 
 ### Data analysis
 *Admin → Data analysis*
@@ -1029,7 +1459,13 @@ out of date when the analysis settings change afterwards. Running with unsaved c
 saved result and shows the draft's result separately; each user keeps one draft result, which the
 next draft run replaces once it succeeds. A saved analysis's task keeps only the run's
 summary: its findings are the stored result's, until the analysis runs again. A run's counts cover every entry read;
-the list of individual findings is capped at `ANALYSIS_MAX_ISSUES` (default 50,000). The
+the list of individual findings is capped at `ANALYSIS_MAX_ISSUES` (default 50,000). At most
+`METRICS_MAX_ENTRIES` entries are read per source; in a comparison, a key not found in a source
+that was cut there is counted as *not checked*, not as missing. A pattern rule (or a form
+field's pattern) may spend `ANALYSIS_PATTERN_SECONDS` (10) matching in one run; after that the
+rule is skipped on the remaining entries and the result says on how many. Deleting an analysis
+cancels its runs and removes its stored result; a result left behind by a run that ended after
+the delete is removed at the next start. The
 server pages, filters and searches the findings, so large results stay fast in the browser. The
 CSV download includes every finding that matches the current filters, not just the page shown.
 Each finding links to the entry.
@@ -1075,6 +1511,17 @@ Analyses, and metrics that take a while, run on the server independently of the 
 - The bell lists the user's recent tasks with their progress, outcome and links. Opening a result
   shortly after it finished (15 minutes, or `METRICS_CACHE_SECONDS` if longer) shows it without
   computing it again; asking for the same thing while it runs joins the running task.
+- A chart being tried out (the explorer, the dashboard editor's preview and chart dialog) is a
+  new computation on every change. One still running when its chart is changed is cancelled and
+  not announced, so quick changes leave one computation running, not one per change. Leaving
+  the page with a computation running lets it finish and announce itself as before; only the
+  chart dialog, which nothing leads back to, cancels its computation when it is closed. A second
+  tab of the same browser showing the very same chart shares the computation: the tab that moves
+  on asks the others first and leaves it running when one of them is waiting for it. A tab that
+  asks for the chart in that same moment, or the same person in another browser, can still see
+  it cancelled ("The computation was cancelled"); changing or refreshing the chart there
+  computes it again.
+  Dashboards and saved analyses are never cancelled this way.
 - Tasks belong to the user who started them. Each user can have `JOBS_MAX_ACTIVE_PER_USER` tasks
   running or queued. At most 500 analysis and import tasks wait for a thread (as many as the
   server keeps tasks, `portal.jobs.max-jobs`); past that a new one is refused (429) until some
@@ -1082,8 +1529,18 @@ Analyses, and metrics that take a while, run on the server independently of the 
   with what it holds (an import's file). Metrics and analyses have separate worker pools (`JOBS_METRICS_THREADS`,
   `JOBS_ANALYSIS_THREADS`), so a long analysis never holds up dashboards. One user's metrics tasks
   use at most half of the metrics threads; their other tasks wait their turn (shown as queued). A
-  metrics task stops (fails) after `JOBS_METRICS_TIMEOUT_MINUTES` (10). Finished tasks are kept
-  for `JOBS_RETAIN_MINUTES`.
+  metrics task stops (fails) after `JOBS_METRICS_TIMEOUT_MINUTES` (10), an analysis after
+  `JOBS_ANALYSIS_TIMEOUT_MINUTES` (60); either setting counts as at most a year (there is no
+  value for "no limit"). An import has no time limit, because stopping one
+  half-way would leave no report of the rows already written (it is bounded by the upload limit
+  and the directory time-outs, and can be cancelled). Finished tasks are kept for
+  `JOBS_RETAIN_MINUTES`, except those answered within their request (a quick chart): they are
+  kept only while the same request can reuse them, at least a minute. When the server holds its
+  most tasks (`portal.jobs.max-jobs`), it drops those first, then the oldest finished task of
+  whoever holds the most, so one user's requests don't push out another's results.
+- A result is shown only while the user may still read what it was computed from: the
+  directories it read, and for a chart computed as an administrator, the administrator role
+  (otherwise 403; run it again).
 - Tasks live in the API's memory: a restart cancels running ones (saved analysis results on disk
   are kept). Run a single API instance.
 
@@ -1114,7 +1571,10 @@ curl -H "Authorization: Bearer $DSP_TOKEN" "https://portal.example.com/api/v1/di
   supports the assertion control ([End users](#end-users)).
 - **API tokens**: an administrator creates one with a name, scopes, an expiry (at most
   `API_TOKEN_MAX_DAYS`, default 365), optionally a list of directories and its own rate limit. The
-  value (`dspat_…`) is shown once; only its SHA-256 is kept. Tokens can be revoked at once; the
+  value (`dspat_…`) is shown once; only its SHA-256 is kept. Tokens can be revoked at once (with
+  several instances, the others see it within `DSP_CONFIG_REFRESH`; one that cannot reach the
+  database stops accepting tokens after `DSP_TOKEN_OUTAGE_LIMIT`, see
+  [High availability](#high-availability-several-api-instances)); the
   list shows each token's last use. Creating and revoking are audited (`api.token-created`,
   `api.token-revoked`).
 - **Never more than its creator**: a token acts as the administrator who created it, with their
@@ -1134,7 +1594,8 @@ curl -H "Authorization: Bearer $DSP_TOKEN" "https://portal.example.com/api/v1/di
   own; over it, 429 with `Retry-After`. The count is kept in each API replica's memory, so with
   several replicas a token can make up to the limit on each. An address that presents more than
   `API_FAILED_TOKEN_LIMIT_PER_MINUTE` (30) unknown, expired or revoked tokens a minute gets 429
-  instead of 401 for further bad ones. Only failures count, and a request with a valid token is
+  instead of 401 for further bad ones (an IPv6 client counts by its /64 network; the refusals
+  are recorded as `access.denied` with the reason `api_token_rate_limited`, folded per network and minute). Only failures count, and a request with a valid token is
   never refused by it; the address is the client's as the web tier forwards it (the same one
   sign-in throttling uses), so integrations behind one proxy don't lock each other out. That needs
   `SERVER_FORWARD_HEADERS_STRATEGY=framework` behind a proxy that overwrites `X-Forwarded-For`
@@ -1180,9 +1641,21 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   together).
   A receiver that gives **no answer at all** (connection refused or timed out, TLS failure, no
   answer within the deadline, or its address refused by the guard below) is backed off as a whole:
-  all of that webhook's due deliveries wait as long as the one just tried, so a dead receiver
-  costs one attempt per backoff step however many deliveries wait for it, and doesn't hold up the
-  others. A receiver that answers with an error status is retried per delivery, as above.
+  the webhook is held for one backoff step from the end of that attempt, and none of its deliveries
+  is sent before then, so a dead receiver costs one attempt per backoff step however many
+  deliveries wait for it, and doesn't hold up the others. The hold is one fact about the webhook:
+  the deliveries behind the one tried are not changed, however many there are. The delivery that
+  was tried stays the first in line, so its attempts count on from step to step; when it runs out
+  of attempts it fails (audited) and the next one starts at the first step. The delivery log shows
+  the hold as the next attempt time of what waits. "Send test event", a change of the webhook's
+  URL and a new signing secret end the hold (the test event goes out after the deliveries already waiting). A receiver that
+  answers with an error status is retried per delivery, as above.
+  **Deliveries don't wait for ever**: one that has waited longer than `WEBHOOK_MAX_AGE` (default
+  `72h`; `0` for no limit) fails with that reason. An hourly pass does this (at most 50,000
+  deliveries a run; the following runs finish a larger backlog) and audits
+  `webhook.delivery-expired` once per webhook and pass, with how many expired. The webhook stays enabled: when its receiver is back it gets what is newer than
+  the limit, and the events before that are in the audit trail. Disabling or deleting a webhook
+  fails what waits for it: the first 5,000 before the request is answered, the rest right after.
   Deliveries go out oldest first, in runs of at most 20 attempts: while deliveries are due, one run
   follows another; otherwise a run starts every couple of seconds. Up to 4 webhooks are sent to at
   once, each one request at a time. One webhook gets at most 10 attempts and 20 s of a run (so a
@@ -1210,8 +1683,14 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   survive a restart; the outbox file is written every couple of seconds, not per change, so a
   crash loses at most the deliveries queued in those seconds, and it holds at most 100,000 waiting
   deliveries or 32 Mi (33,554,432) characters of their payloads: beyond that new ones are dropped, logged and audited as
-  `webhook.delivery-dropped`); with the shared database, the `webhooks` document and the
-  `dsp_webhook_delivery` table, where each due delivery is sent by one replica.
+  `webhook.delivery-dropped`, which names the webhook that has the most waiting. With more than
+  one webhook enabled, a webhook's own waiting deliveries may take no more than what is still
+  free, so one dead receiver stops at half of each limit, two at three quarters, and the others'
+  events are still queued; with one webhook the whole limit is its own. Which webhooks are held is
+  kept in memory, so after a restart a dead receiver gets one attempt before it is held again);
+  with the shared database, the `webhooks` document, the `dsp_webhook_delivery` table, where each
+  due delivery is sent by one replica, and `dsp_webhook_hold` (the webhooks that are held, for all
+  replicas). There the number of waiting deliveries is limited by their age only.
 - **No event lost with the database**: an entry change's deliveries are written in the same
   transaction as its audit event, so both are stored or neither is (then the change is answered
   503, unaudited, as any change whose audit event can't be stored); nothing waits in a replica's
@@ -1245,8 +1724,13 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   directory's form, never passwords. CSV: a `dn` column, then one column per field; several
   values in one cell separated by `|` (`\|` and `\\` inside a value). Cells a spreadsheet would
   run as a formula (`=`, `+`, `-` or `@` first, also after leading spaces, tabs or line breaks, or a
-  tab or CR first) get a leading `'`, which an import removes again. An apostrophe is removed only
-  before such text, so a value that really starts with `'=` comes back without its apostrophe. Audited as
+  tab or CR first) get a leading `'`, which an import removes again. So does such text after a
+  `;`, a tab or a line break inside a value, also behind a double quote there: a spreadsheet whose
+  list separator is the semicolon, or one that takes the file for tab-separated, starts a cell
+  there. The `dn` column is written and read the same way. An apostrophe is removed only before
+  such text, and what the portal exported imports unchanged; in a file from elsewhere, or one an
+  earlier release exported, a value that really holds `'=` at its start or after a `;`, a tab or
+  a line break is read without that apostrophe. Audited as
   `data.exported`. A group's page exports its members (CSV or LDIF). Both downloads are `POST`
   requests with the `X-DSP-Request` header (`/api/directories/{id}/export` and
   `/api/directories/{id}/members/export`, parameters in the query string), so a link, image or
@@ -1269,9 +1753,13 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   the import came from (address, user agent, request id and session), as the form's does, also when
   the import runs as a background task. An import with rows that failed is recorded with severity
   `warning` and the reason *N of M rows failed*; its outcome stays `success`, since the other rows
-  were written. Limits: `IMPORT_MAX_BYTES` (5 MiB;
-  raise the web tier's `MAX_BODY_SIZE` with it) and `IMPORT_MAX_ROWS` (5,000). A long import runs
-  as a background task.
+  were written. An import that is cancelled, times out or fails part-way is recorded too, with
+  `details.stopped`, `details.tried` and the reason *Stopped (why) after N of M rows*. After 5
+  rows in a row the directory gave no answer for, the import gives up: the rows left are
+  reported as *Not tried*. In LDIF, two values for a field that takes one are refused. Limits: `IMPORT_MAX_BYTES` (5 MiB;
+  raise the web tier's `MAX_BODY_SIZE` with it) and `IMPORT_MAX_ROWS` (5,000). A file over either
+  size limit is refused with 413 and a message that names the setting, whichever tier refused it.
+  A long import runs as a background task.
 - **Bulk membership**: on an entry with a member field, *Change members in bulk* adds and removes
   many members (one per line) in one audited change, up to `BULK_MAX_MEMBERS` (5,000). Sent as
   value-level adds and deletes with the permissive modify control (never a replace of the list),
@@ -1288,7 +1776,9 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   sorts, an account it doesn't let use the controls; the refusal is remembered for 10 minutes), the
   portal reads the sort attribute of up to `LIST_SORT_MAX_ENTRIES` matches (10,000), sorts them,
   and reads the entries of the page. Pages after the first keep that order for up to 60 seconds,
-  per user and per search and sort, and show their entries as they are now; a change made through
+  per search and sort (shared by everyone who may read that definition: the order holds only
+  DNs, and each page's entries are read for the person asking), and show their entries as they
+  are now; a change made through
   the portal to that directory, or page 1, reads the order again. With more matches the list shows
   "10,000+ entries" and says that it holds the first 10,000 the directory returned, sorted among
   themselves. When the portal sorts, values are compared without regard to case and spacing, and
@@ -1329,8 +1819,8 @@ Splunk or any SIEM.
 
 | Category | Actions |
 |---|---|
-| authentication | `auth.login` (success or failure; `details.method` `password` or `x509`, the attempted user name or certificate subject, serial and issuer, and the reason on failure; attempts `LOGIN_RATE_LIMIT_PER_MINUTE` refused are one failure per network block and minute, with `details.count`), `auth.logout`, `auth.lockout` (`LOGIN_MAX_FAILURES` failures within `LOGIN_LOCKOUT_WINDOW`, by default 8 in 15 minutes; severity alert), `auth.session-expired` (reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`, see [Sessions](#sessions)), `auth.consent-acknowledged` (see [Notice and consent banner](#notice-and-consent-banner)), `auth.password-changed` / `auth.password-reset` (a password attribute changed through *My profile* / by an administrator) |
-| authorization | `access.denied` for every 403: role refused, `license_required`, `license_read_only`, `feature_not_licensed`, CSRF header missing, the portal's own permission checks (method, path, reason code). Identical denials within 60 s are folded into one more event with `details.count`: for a signed-in user, the same path and reason; for anonymous requests, the same reason from the same network block (`details.network`, the /24 or /64) whatever the path, with a sample in `details.paths` and `details.distinctPaths` |
+| authentication | `auth.login` (success or failure; `details.method` `password` or `x509`, the attempted user name or certificate subject, serial and issuer, and the reason on failure; attempts `LOGIN_RATE_LIMIT_PER_MINUTE` refused are one failure per network block and minute, with `details.count`; for single sign-on `details.method` is `oidc` or `saml` with `details.reasonCode`, and a refusal before any identity was asserted (a return that matches no sign-on of that browser, a response that can't be read, the banner not acknowledged, the per-address limit `busy`) is likewise one event per network block, method and reason code a minute, then a count), `auth.logout`, `auth.lockout` (`LOGIN_MAX_FAILURES` failures within `LOGIN_LOCKOUT_WINDOW`, by default 8 in 15 minutes; severity alert), `auth.session-expired` (reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`, see [Sessions](#sessions)), `auth.consent-acknowledged` (see [Notice and consent banner](#notice-and-consent-banner)), `auth.password-changed` / `auth.password-reset` (a password attribute changed through *My profile* / by an administrator) |
+| authorization | `access.denied` for every 403: role refused, `license_required`, `license_read_only`, `feature_not_licensed`, CSRF header missing, the portal's own permission checks (method, path, reason code). Identical denials within 60 s are folded into one more event with `details.count`: for a signed-in user, the same path and reason, for the user's first 8 paths of a reason in the minute; the paths after those share one event (`details.anyPath`); for anonymous requests, the same reason from the same network block (`details.network`, the /24 or /64) whatever the path. An event that stands for several paths has a sample in `details.paths` and `details.distinctPaths`. One IPv6 site (/48) has at most 16 of its /64 blocks recorded apart in a minute and one provider allocation (/32) at most 64; the blocks after those are folded into the /48, then the /32, which `details.network` then names, with a sample of the blocks in `details.networks` and `details.distinctNetworks`. The refused sign-ins below are folded the same way |
 | account | `grant.save`, `grant.revoke`: permissions on directories for users and groups |
 | data | `entry.create`, `entry.update`, `entry.self_update`, `entry.delete` (each changed attribute as `<attribute>.old` / `.new`; a delete keeps every attribute the entry held, on its form or not, with secrets as `[redacted]` and binary values such as `jpegPhoto` in base64; a rename records `previousDn`; an update whose rename the directory refused after its other changes were made is recorded as what was done, with `partial`; like every detail, each attribute's values are cut at 1,000 characters), `form.*`, `definition.*`, `schema.import`, `schema.attribute_type.*`, `schema.object_class.*`, `analysis.export` and `data.exported` (findings CSV, schema export) |
 | configuration | `dashboard.*`, `analysis.create` / `update` / `delete` |
@@ -1365,15 +1855,31 @@ nor is a save that changes nothing.
 - **The page** searches all retained history, newest first and paged, by time range, category,
   action, outcome, severity, actor, target, source IP and free text (over the JSON); a search
   reads at most `ENS_AUDIT_QUERY_MAX_SCAN` events (default 2,000,000) or for 20 seconds, and
-  says when it stopped. The page counts matches only up to ten pages past the one shown ("550+
+  says when it stopped. A search that stopped offers **Search further back** (on the last page
+  of the matches found so far), which continues
+  below the last event it read, so events however old can be reached (API: the page has
+  `continueBefore`; pass it as `beforeSeq` with the same filters. `beforeSeq` alone lists the
+  events before that seq). With a time range, the file store skips events outside it without
+  parsing them. The page counts matches only up to ten pages past the one shown ("550+
   events"); API clients get that with `exactTotal=false` on `GET /api/admin/audit` (the page then
   has `totalExact: false`), and an exact count without it, as before. Two searches or exports
-  run at once per instance; a third waits up to 5 seconds, then gets 429. One integrity check
+  run at once per instance; a third waits up to 5 seconds, then gets 429. The page then asks
+  again by itself twice (1.5 s and 3 s later) before it says so and offers **Try again**. A
+  search the page has moved on from (a filter changed while it ran) is ended: the page sends an
+  id of its browser tab with each search (`X-DSP-Search-Scope`), and a newer search with the same
+  id and user replaces the older one, which stops reading, frees its place and is answered 409
+  `superseded`. API clients that send no such header are never replaced. Typing in a text filter
+  starts a search half a second after the last keystroke. One integrity check
   runs at a time (409 while one runs). Retention pruning no longer holds up audited actions:
   they wait only for the moment the pruned files are swapped in.
   A row opens every field, the JSON, seq and hash. An entry's **History** button opens the page
-  filtered to that entry, including events from before a rename. **Export** writes the current
-  filter (up to 100,000 events) as CSV or NDJSON (`audit.exported`). **Verify integrity**
+  filtered to that entry, including events from before a rename (the renames are read once and
+  then only the new ones; if they could not all be read in time the page says so, and
+  `renamesIncomplete` is true). **Export** writes the current
+  filter (up to 100,000 events) as CSV or NDJSON (`audit.exported`). An export cut short (by
+  that number, by `ENS_AUDIT_QUERY_MAX_SCAN` or by the search time limit) is delivered as
+  `audit-<date>-partial.<format>` with the header `X-Audit-Truncated: true`; its event has
+  `details.truncated` and the severity `warning`, and the page says how to narrow the search. **Verify integrity**
   recomputes the chain: intact, or the first broken seq; after pruning, the first retained
   event is the anchor, and it must be the event right after the last one retention deleted
   (recorded in `audit-pruned` next to the files, or in the shared database), chained to its
@@ -1413,7 +1919,20 @@ stored, so a slow reader of the container's stdout no longer slows the request t
 When 10,000 lines are waiting, further lines are dropped from those two outputs only, counted by
 `ens_audit_output_dropped_total` and logged as an error at most once a minute; the store, and
 Splunk and syslog delivery from it, keep every event. At shutdown the API waits up to 5 seconds for
-the waiting lines.
+the waiting lines. **Delivery** on the audit page shows, for stdout and the file, how many lines
+wait (`backlog`) and how many were dropped since the server started (`dropped`, with the time of
+the last one), and the readiness details of `auditLog` carry `outputDropped`; the server stays
+ready, since the events are stored.
+
+A batch to Splunk HEC must be sent and answered within twice the forwarder's time-out, however
+slowly the collector reads or answers; past that it fails and is retried. Only the first 8 KB of
+an answer are read. A token with white space or control characters (a file with two lines, say)
+is not used: the output logs an error and fails its batches (shown under **Delivery**) until the
+token is one value, and the token itself is never logged.
+
+In file mode, an event whose write fails is cut off the file again so the chain stays whole. If
+that cut fails too, the store refuses further events (and with them audited requests, 503) until
+the cut works, instead of appending after a half-written line.
 
 Syslog over `tcp` and `tls` has no delivery acknowledgement, so it is best effort. Before each
 batch the forwarder checks that the collector has not closed the connection, and it opens a new
@@ -1594,7 +2113,7 @@ make a user an administrator **only** when one of them is listed in `SSO_*_ADMIN
 |---|---|---|
 | `PORTAL_PUBLIC_URL` | | the address users open, e.g. `https://portal.example.com`: redirect URI, SAML entity id and ACS are built from it, never from the request's `Host`. **Required for SAML** (unless `SSO_SAML_ENTITY_ID` is set), recommended for OIDC. Give the web tier `PUBLIC_HOST` (its host[:port]) too |
 | `SSO_IDP_ADMIN_SESSION_LIFETIME` | `1h` | a session whose administrator rights come only from the provider's groups ends this long after sign-in (the provider is asked again then) |
-| `SSO_START_LIMIT_PER_MINUTE` | `600` | sign-ons one client address may start per minute (across replicas with the shared database, else per API replica; the address as resolved with `SERVER_FORWARD_HEADERS_STRATEGY`). Each start keeps a sign-in request for 5 minutes; more are sent back to `/login?sso_error=busy` with `Retry-After`. IPv6 clients are counted by their /64. Behind a proxy in front of the web tier that is not in `WEB_TRUSTED_PROXIES`, every user has the proxy's address and all share this limit (a startup WARN while single sign-on is on and `WEB_TRUSTED_PROXIES` is unset) |
+| `SSO_START_LIMIT_PER_MINUTE` | `600` | sign-ons one client address may start per minute (across replicas with the shared database, else per API replica; the address as resolved with `SERVER_FORWARD_HEADERS_STRATEGY`). Each start keeps a sign-in request for 5 minutes; more are sent back to `/login?sso_error=busy` with `Retry-After`. The same number limits how often an address may return from the provider (the OIDC callback and the SAML assertion consumer, which anyone can send made-up answers to), counted apart from its starts; the limit is checked before the consent banner and before anything is looked up, and its refusals are audited, collapsed like the other refusals anyone can cause (see [Audit logging](#audit-logging)). IPv6 clients are counted by their /64. Behind a proxy in front of the web tier that is not in `WEB_TRUSTED_PROXIES`, every user has the proxy's address and all share this limit (a startup WARN while single sign-on is on and `WEB_TRUSTED_PROXIES` is unset) |
 | `SSO_MAX_PENDING_REQUESTS` | `10000` | sign-in requests in flight kept at most, in memory or in the shared database (expired ones are deleted every minute). When full, the oldest request of the client address (IPv6: /64) holding the most is dropped to make room, so one client starting sign-ons in bulk displaces its own requests, not other users'. No start is refused for room |
 | `SSO_OIDC_ISSUER_URI` | | the issuer; `https://` (http only for localhost). Its discovery document must name the same issuer |
 | `SSO_OIDC_CLIENT_ID` | | with the issuer, turns OpenID Connect on |
@@ -1732,8 +2251,9 @@ sign-in (CAC/PIV), and set `PASSWORD_LOGIN_ENABLED=false`.
 ### High availability (several API instances)
 By default the API is a single instance: sessions, the sign-in lockout and background tasks are
 in its memory, and configuration and the audit store are files in `DATA_DIR`. To run several
-API instances behind one web tier or load balancer, give them a shared **PostgreSQL** (13 or
-later) database:
+API instances behind one web tier or load balancer, give them a shared **PostgreSQL** database:
+version 15 or later, a version the PostgreSQL project still supports (the portal's tests run on
+16; 13 and 14 work with it but no longer get security fixes from the project):
 
 | variable | default | |
 |---|---|---|
@@ -1742,6 +2262,7 @@ later) database:
 | `DSP_DATABASE_PASSWORD_FILE` / `DSP_DATABASE_PASSWORD` | | prefer the file |
 | `DSP_DATABASE_POOL_SIZE` | `10` | connections per instance |
 | `DSP_CONFIG_REFRESH` | `2s` | how soon an instance sees a configuration change made on another |
+| `DSP_TOKEN_OUTAGE_LIMIT` | `5m` | how long an instance that cannot check the database goes on accepting API tokens and audit pull tokens from its own copy; after it, requests with a valid token get `503` (`code` `store_unavailable`, `Retry-After: 30`) until the database answers. A token revoked on another instance meanwhile works on the cut-off one for at most this long. `0`: no limit (as before). A limit under `1m` is raised to `1m` (a quiet instance checks every half minute, and a check on a slow database can take as long again); the API says so when it starts. Helm: `api.extraEnv` |
 | `DSP_DATABASE_STATEMENT_TIMEOUT` | `30s` | longest a database statement may run before the database cancels it; a transaction left idle is ended after twice this, and the driver gives up on a database that stops answering 15 s after it. `0`: no limits (as before) |
 
 Every database connection is opened with those limits and with TCP keepalives (idle 30 s, then
@@ -1749,7 +2270,22 @@ Every database connection is opened with those limits and with TCP keepalives (i
 also notices an instance that vanished: its locks, such as the one held by the instance that runs
 the audit forwarders, are freed within about a minute and another instance takes over. Settings in
 `DSP_DATABASE_URL` win (`socketTimeout`, `options=-c statement_timeout=...`). A connection held
-by a request for more than 60 s is logged as a possible leak. Use `sslmode=verify-full` (with
+by a request for more than 60 s is logged as a possible leak.
+
+`DSP_DATABASE_URL` must reach PostgreSQL directly or through a pooler in **session** mode. The
+session settings above and the locks an instance holds for as long as it is the one that runs
+single-instance work belong to a database session; a pooler in transaction mode (PgBouncer's
+`pool_mode = transaction`) hands each transaction to another session and drops both. The
+instance holding that lock checks every few seconds that its session still does. When it does
+not, it logs an `ERROR` (*no longer holds the cluster leadership lock*; it names the pooler
+when the session behind the connection changed), stops the work and tries to take the lock
+again, so behind such a pooler the work stops and starts with an `ERROR` each time.
+
+Schema migrations run at start-up, by one instance at a time. A migration waits at most 30 s
+for a lock another session holds (a long query on the table it changes, for example) and at
+most 15 minutes for an answer from the database (`socketTimeout` in `DSP_DATABASE_URL`
+overrides this); past either, the start fails with the reason and the instance is started
+again by its supervisor. Use `sslmode=verify-full` (with
 `sslrootcert`) for a database that is not on the same host: the API logs a warning at startup
 otherwise.
 
@@ -1774,6 +2310,16 @@ upgrades its tables itself (Flyway, `backend/src/main/resources/db/migration`; t
   configuration stored by a newer release in a format the older one doesn't know is read but not
   changed there: configuration changes on the older instances fail (`409`, code
   `configuration_newer`) until they are upgraded.
+- **API tokens and audit pull tokens** are checked against a copy each instance keeps and
+  compares with the database every `DSP_CONFIG_REFRESH` while requests arrive (and every half
+  minute when none do). An instance that cannot reach the database, or cannot get a connection,
+  goes on with its copy for `DSP_TOKEN_OUTAGE_LIMIT` (default 5 minutes), so integrations keep
+  working through a failover; after that it answers requests that carry a valid token with
+  `503` until the database answers again, because a token revoked on another instance meanwhile
+  would otherwise go on working there for as long as the outage lasts. While the database is
+  away, a token's last use is not recorded. The configuration itself (grants, webhooks) stays in
+  use from the copy for the length of an outage: nothing in it is a credential, and a change
+  made elsewhere arrives when the database does.
 - **The audit store** is one hash chain in `dsp_audit_event` (appends are serialized by a database
   lock), with the same lines and verification as the files. Audit API tokens and forwarder
   cursors are shared too. The Splunk and syslog forwarders run on one elected instance (another
@@ -1803,6 +2349,15 @@ upgrades its tables itself (Flyway, `backend/src/main/resources/db/migration`; t
   instance the next time it reads the requests (it checks at most every `DSP_CONFIG_REFRESH`).
   After a rollback to an older release the requests stay in
   the table, unseen, until the newer release starts again; requests made meanwhile are imported then.
+
+  The import never stops the portal from starting. A request the table cannot hold as it was
+  stored (an id over 100 characters, a date that cannot be read) is left out, logged at `ERROR`
+  with its id, and kept as it was in the shared document `group-access-requests-not-imported`
+  (in `dsp_document`), for an administrator to look at; the others are imported. A U+0000
+  character in a stored text, which PostgreSQL takes in no text column, is dropped and the request
+  imported. If the import fails as a whole (the database, not a request), the document stays,
+  the error is logged, the portal starts without those requests, and the import is tried again
+  about once a minute.
 
 - **The license state** (installation id, license, revisions seen) moves into the database
   (`ens_license_*`, ENS license library 1.2.0's database store): every instance has the same
@@ -1883,13 +2438,18 @@ unattended tab still times out. An expired session answers `401` with `"code": "
 and the browser shows the sign-in page with the reason; each expiry is audited as
 `auth.session-expired` with the reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`.
 
+**Sign out** ends the session on the server. If that request fails (the network dropped, the API
+is restarting), the browser does not pretend: the user stays signed in and a notice says the
+session is still open, with *Try again*. On a shared computer, sign out again or close the
+browser before leaving.
+
 ### Health and metrics
 The API uses Spring Boot's probes, which need no sign-in or license:
 
 | path | answers |
 |---|---|
 | `/actuator/health/liveness` (also `/livez`) | the API itself is running |
-| `/actuator/health/readiness` (also `/readyz`) | it can serve: the directory answers (`ldap`), the audit log is writable (`auditLog`), and the data disk has 10 MB free (`diskSpace`); `503` otherwise |
+| `/actuator/health/readiness` (also `/readyz`) | it can serve: the directory answers (`ldap`), the audit log is writable (`auditLog`; its details name audit lines dropped from stdout or the file, without making the server unready), and the data disk has 10 MB free (`diskSpace`); `503` otherwise |
 | `/actuator/health` | both; details (components and errors) only for signed-in administrators |
 | `/api/health` | kept for existing monitoring: always `{"ok":true}` while the API runs (liveness only) |
 
@@ -1901,8 +2461,10 @@ for restarts in Kubernetes).
 `MANAGEMENT_SERVER_PORT` (Spring Boot's setting, unset by default; `MANAGEMENT_SERVER_ADDRESS` to
 bind it, the native package uses `127.0.0.1`). Without it there is no Prometheus endpoint. On the
 management port, health and Prometheus are open without sign-in, and `/livez` and `/readyz`
-stay on the main port; never publish the management port to users. Metrics, besides the JVM's and
-Tomcat's:
+stay on the main port; never publish the management port to users. In the Helm chart the port is
+named `metrics` on a headless Service of its own, `<release>-directory-services-portal-api-metrics`
+(the chart's ServiceMonitor scrapes it), not on the API Service the web tier uses. Metrics, besides
+the JVM's and Tomcat's:
 
 | metric | |
 |---|---|
@@ -1965,9 +2527,11 @@ responses for anyone who reaches it directly:
 |---|---|---|
 | `ENS_CSP_REPORT_ONLY` | `false` | `true` sends `Content-Security-Policy-Report-Only` instead (API and web image): an escape hatch for a page the policy breaks. Report it, and turn this off again |
 | `ENS_COOKIE_SECURE` | `false` | Always mark the session cookie (`DSP_SESSION`) `Secure`, for TLS terminated at a proxy. Over direct TLS it is `Secure` anyway. `COOKIE_SECURE` is the older name and still works |
-| `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works |
+| `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works. With `framework`, the API believes `Forwarded` and `X-Forwarded-*` (the client's address, scheme and host) only from a request that carries the proxy secret (`X-DSP-Proxy-Secret`, the value of `X509_PROXY_SECRET_FILE` or `X509_PROXY_SECRET`, which the web tier sends with every request) or comes from an address in `API_TRUSTED_PROXIES`. From anyone else they are removed, the request counts as coming from the address it came from, and the API log says so (once in 10 minutes per address). With neither a secret nor a list set, they are believed from anyone who reaches the API port, as in earlier releases; the API warns when it starts. A secret file that is named but empty or unreadable is not "no secret": until it can be read the headers are believed only from `API_TRUSTED_PROXIES`. A range in that list matches addresses of its own family only (an IPv6 range never an IPv4 peer) |
+| `API_TRUSTED_PROXIES` | | addresses or CIDR ranges, separated by `;`, of proxies of your own in front of the API, other than the portal's web tier, whose `X-Forwarded-*` the API believes: for a proxy that cannot send the proxy secret. Normally empty. The API does not start with an entry that is not an address or a range. Helm: `api.trustedProxies` |
 | `WEB_TRUSTED_PROXIES` | | web tier (and the API, which only warns without it): addresses or CIDRs, comma-separated, of proxies in front of the web tier (an ingress controller's pod CIDR, a load balancer, a TLS proxy on the Docker host as the web container sees it) whose `X-Forwarded-For` names the client. nginx then takes the client's address from it (`set_real_ip_from`, `real_ip_recursive`) and forwards that to the API. Unset, everyone behind such a proxy has its address, for the per-address limits and the audit trail alike. List only proxies; `0.0.0.0/0` is refused. Helm: `web.trustedProxies`; native package: in `portal.env`, then run `install.sh` again |
-| `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |
+| `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. An IPv6 client counts by its /64 network, as in the API, so one subscriber's choice of addresses is one client. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |
+| `WEB_SSO_LIMIT_PER_MINUTE` | `1200` | web tier: single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`; an IPv6 client by its /64 network); over it the browser is sent back to the login page (`sso_error=busy`) without reaching the API. `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` (a sign-on is a start and a return, which the API counts apart), so the API, which audits refusals, normally answers first. Helm: `web.ssoLimitPerMinute`; the native package's nginx site has 1200 written in |
 
 The session cookie is `HttpOnly` and `SameSite=Strict` (stricter than the baseline's `Lax`; the
 browser only ever reaches the API through the same origin).
@@ -2026,12 +2590,24 @@ either signature or both:
 - The web proxy overwrites `X-Forwarded-For` (clients can't spoof their address, which login
   throttling relies on; only the proxies in `WEB_TRUSTED_PROXIES` may name the client) and `X-DSP-Proxy-Secret`, and always replaces or removes the client
   certificate header. The API is not published in Docker Compose, so only the proxy can reach it.
+  Where something else can reach the API port (another pod in a cluster without a NetworkPolicy,
+  a process on the host of a native installation), the API does not take its word for the client's
+  address: `X-Forwarded-*` counts only with the proxy secret or from `API_TRUSTED_PROXIES` (see
+  `SERVER_FORWARD_HEADERS_STRATEGY` above).
 - Sessions are Spring Security `HttpSession`s in a `DSP_SESSION` cookie (`HttpOnly`,
   `SameSite=Strict`, `Secure` over TLS or when `ENS_COOKIE_SECURE=true`). The session ID is rotated at login,
   and every state-changing request must carry the `X-DSP-Request` header (CSRF defence).
   `/api/admin/**` requires `ROLE_ADMIN`, read again from the directory every
   `GROUP_REFRESH_INTERVAL`. Failed logins are throttled (`LOGIN_MAX_FAILURES`), and sessions time
-  out (see [Sessions](#sessions)).
+  out (see [Sessions](#sessions)). A sign-in the directory refuses for any reason (a wrong
+  password, a locked or inactivated account, a password that must be changed) gets the same 401
+  and counts as a failure; the directory's answer is in the `auth.login` event
+  (`details.directoryAnswer`), not in the response. When the directory can't be asked at all, or
+  answers the sign-in with an error of its own (an operations or protocol error, busy,
+  unavailable, a limit it ran into, or an exchange that broke off), the answer is 503
+  (`directory_unavailable`), nothing is counted, and no host name or other detail of the
+  directory is in it; an error of the directory for someone not signed in is likewise
+  answered with a fixed sentence and logged in full.
 - Sessions are held in server memory, or with `DSP_DATABASE_URL` in the shared database (Spring
   Session JDBC; see [High availability](#high-availability-several-api-instances)). Run a single
   instance without the database.
@@ -2183,9 +2759,10 @@ docker run -d --name dsp-api -p 3001:3001 -v dsp-data:/data -v dsp-license:/var/
   directory-services-portal-api:0.1.0
 # then upload the license on the license screen, or copy it into the volume:
 docker exec -i dsp-api sh -c 'cat > /var/lib/ens/directory-portal/license.lic' < acme.lic
-# JAVA_OPTS defaults to -XX:MaxRAMPercentage=75.0 -XX:+ExitOnOutOfMemoryError: a JVM out of heap
-# stops (exit code 3) so that --restart, Compose or Kubernetes starts it again. If you set
-# JAVA_OPTS yourself, keep -XX:+ExitOnOutOfMemoryError in it.
+# JAVA_OPTS defaults to -XX:+UseG1GC -XX:MaxRAMPercentage=60.0 -XX:+ExitOnOutOfMemoryError:
+# the G1 collector, a heap of 60% of the container's memory limit (the JVM uses another 350 to
+# 460 MB outside it), and a JVM out of heap stops (exit code 3) so that --restart, Compose or
+# Kubernetes starts it again. If you set JAVA_OPTS yourself, repeat what you keep.
 ```
 
 ### Building deployment packages

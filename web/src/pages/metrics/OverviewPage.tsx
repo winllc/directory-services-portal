@@ -32,6 +32,20 @@ export function OverviewPage() {
   };
 
   if (summary.isLoading) return <Spinner label="Loading…" />;
+  // P2-FEP-08: without the list of directories the page cannot say that this one does not exist.
+  // While the list was counted in the background (a large directory, opened by a link or a reload)
+  // and when it could not be read, the page said "Directory not found".
+  if (!summary.data) {
+    return (
+      <div className="page page-wide">
+        <Link to="/metrics" className="back-link">
+          <ArrowLeft size={14} /> Metrics
+        </Link>
+        <ErrorAlert error={summary.error} />
+        {summary.job ? <JobProgress job={summary.job} label="Counting entries" /> : !summary.error && <Spinner label="Loading…" />}
+      </div>
+    );
+  }
   if (!def) {
     return (
       <EmptyState title="Directory not found" action={<Link to="/metrics">Back to metrics</Link>}>

@@ -50,6 +50,37 @@ describe('a directory search drop down', () => {
     );
   }
 
+  /*
+   * P2-FEC-16: the list closes a moment after the field loses the focus (so that a click on an
+   * option still lands). The timer was not dropped when the focus came back within that moment,
+   * as after removing a chip, and closed the list under someone typing.
+   */
+  it('keeps its list open when the focus comes back before the list has closed', () => {
+    vi.useFakeTimers();
+    try {
+      render(
+        <QueryClientProvider client={client()}>
+          <Picker onPick={() => undefined} />
+        </QueryClientProvider>,
+      );
+      const input = screen.getByRole('combobox');
+      fireEvent.focus(input);
+      expect(input).toHaveAttribute('aria-expanded', 'true');
+      fireEvent.blur(input);
+      act(() => void vi.advanceTimersByTime(100));
+      fireEvent.focus(input);
+      act(() => void vi.advanceTimersByTime(500));
+      expect(input).toHaveAttribute('aria-expanded', 'true');
+
+      // Left for good, it closes as before.
+      fireEvent.blur(input);
+      act(() => void vi.advanceTimersByTime(200));
+      expect(input).toHaveAttribute('aria-expanded', 'false');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('ignores Enter until the results answer what is typed', async () => {
     vi.stubGlobal(
       'fetch',

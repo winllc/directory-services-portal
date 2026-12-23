@@ -35,7 +35,7 @@ import {
 import { useDefinitions, useGroupDirectories, useGroupRequestSummary, useLicense, useServerInfo } from '../api/hooks';
 import { useAuth, useUser } from '../lib/auth';
 import { AUDIT_PATH, featureEnabled, LICENSE_PATH, licenseMenuVisible, LicenseNotices, licenseSummary } from '../lib/license';
-import { Badge, Button, cx } from './ui';
+import { Alert, Badge, Button, cx, Modal } from './ui';
 import { JobsMenu } from './jobs/JobsMenu';
 import { PageFrame } from './PageFrame';
 
@@ -73,6 +73,45 @@ function NavItem({ to, icon, children, end, count, countLabel }: { to: string; i
         </>
       )}
     </NavLink>
+  );
+}
+
+/**
+ * A sign-out the server never heard of (P2-FEC-06): the session is still open, so the user stays
+ * signed in and is told, instead of being shown the login page over a session that still works.
+ * Not dismissed by Escape or a click outside: it is answered with one of its buttons.
+ */
+function SignOutFailed() {
+  const { signOutError, logout, dismissSignOutError } = useAuth();
+  const [retrying, setRetrying] = useState(false);
+  const retry = async () => {
+    setRetrying(true);
+    try {
+      await logout();
+    } finally {
+      setRetrying(false);
+    }
+  };
+  return (
+    <Modal
+      open={signOutError !== null}
+      onClose={dismissSignOutError}
+      title="You are still signed in"
+      dismissible={false}
+      footer={
+        <>
+          <Button onClick={dismissSignOutError}>Stay signed in</Button>
+          <Button variant="primary" onClick={retry} loading={retrying}>
+            Try again
+          </Button>
+        </>
+      }
+    >
+      <Alert tone="danger" title="Could not sign out">
+        {signOutError}
+      </Alert>
+      <p>Your session is still open on this computer. Try again in a moment. If it keeps failing, close the browser to end the session.</p>
+    </Modal>
   );
 }
 
@@ -257,6 +296,7 @@ export function Layout() {
           </div>
         </header>
         <LicenseNotices />
+        <SignOutFailed />
         <main className="content" id="main" tabIndex={-1}>
           <PageFrame>
             <Outlet />
@@ -308,6 +348,7 @@ export function UnlicensedLayout({ children }: { children: ReactNode }) {
           </Button>
         </div>
       </header>
+      <SignOutFailed />
       <main className="content" id="main">
         <PageFrame>{children}</PageFrame>
       </main>

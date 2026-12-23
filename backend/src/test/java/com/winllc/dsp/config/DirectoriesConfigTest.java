@@ -2,6 +2,7 @@ package com.winllc.dsp.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.winllc.dsp.TestDirs;
 import com.winllc.dsp.ldap.Directories;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -175,7 +176,7 @@ class DirectoriesConfigTest {
 
   @Test
   void readsEachBindPasswordFromItsFile() throws Exception {
-    Path file = Files.createTempFile("corp-bind", "");
+    Path file = TestDirs.file("corp-bind", "");
     Files.writeString(file, SECRET + "\n");
     Map<String, String> vars = new LinkedHashMap<>(Map.of(
         "PORTAL_DIRECTORIES_0_ID", "corp", "PORTAL_DIRECTORIES_0_URLS", "ldap://dc1.example",

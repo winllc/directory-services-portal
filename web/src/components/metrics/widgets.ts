@@ -58,14 +58,21 @@ export function chartsFor(w: Pick<MetricWidget, 'kind' | 'splitBy'>): ChartType[
   }
 }
 
-/** Drop options the widget's kind doesn't use, and make the chart fit the kind. */
-export function normalizeWidget(w: MetricWidget): MetricWidget {
+/**
+ * Drop options the widget's kind doesn't use, and make the chart fit the kind.
+ *
+ * <p>With {@code editing}, the filter is kept as typed (P2-FEC-05): the editor stores what this
+ * returns on every keystroke, and trimming there removed each space as it was typed at the end, so
+ * "(title=Software Engineer)" became "(title=SoftwareEngineer)", a filter that matches nothing.
+ * The pages normalise without it before a chart is computed, saved or put in a link.
+ */
+export function normalizeWidget(w: MetricWidget, opts: { editing?: boolean } = {}): MetricWidget {
   const out: MetricWidget = {
     id: w.id,
     title: w.title,
     description: w.description || undefined,
     definitionId: w.definitionId,
-    filter: w.filter?.trim() || undefined,
+    filter: (opts.editing ? w.filter : w.filter?.trim()) || undefined,
     kind: w.kind,
     chart: w.chart,
     width: w.width,
@@ -145,13 +152,38 @@ export function encodeWidget(w: MetricWidget): string {
   return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+const WIDGET_TEXTS = ['id', 'title', 'description', 'filter', 'attribute', 'transform', 'transformArg', 'splitBy', 'splitTransform', 'sort', 'bucket', 'measure', 'chart', 'width'];
+const WIDGET_NUMBERS = ['limit', 'bins'];
+const WIDGET_SWITCHES = ['includeMissing', 'cumulative'];
+
+/**
+ * Whether what an address held can be handled as a chart: a directory, a kind this page knows, and
+ * each other setting, if there, of its type. An address can be written by hand, and only the
+ * directory and the kind were looked at: a number as the filter, or a kind of one's own, stopped
+ * the page with its error screen (P2-FEC-16). Whether the settings make sense is the server's to say.
+ */
+function readableWidget(w: unknown): w is MetricWidget {
+  if (!w || typeof w !== 'object') return false;
+  const o = w as Record<string, unknown>;
+  const all = (names: string[], type: string) => names.every((k) => o[k] == null || typeof o[k] === type);
+  return (
+    typeof o.definitionId === 'string' &&
+    typeof o.kind === 'string' &&
+    Object.keys(KIND_LABELS).includes(o.kind) &&
+    all(WIDGET_TEXTS, 'string') &&
+    all(WIDGET_NUMBERS, 'number') &&
+    all(WIDGET_SWITCHES, 'boolean') &&
+    (o.attributes == null || (Array.isArray(o.attributes) && o.attributes.every((a) => typeof a === 'string')))
+  );
+}
+
 export function decodeWidget(s: string | null): MetricWidget | null {
   if (!s) return null;
   try {
     const bin = atob(s.replace(/-/g, '+').replace(/_/g, '/'));
     const json = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
-    const w = JSON.parse(json) as MetricWidget;
-    return w && typeof w === 'object' && typeof w.definitionId === 'string' && typeof w.kind === 'string' ? w : null;
+    const w: unknown = JSON.parse(json);
+    return readableWidget(w) ? w : null;
   } catch {
     return null;
   }
