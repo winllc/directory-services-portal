@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { Navigate, useLocation } from 'react-router-dom';
 import type { SessionUser } from '@dsp/shared';
@@ -76,15 +76,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     };
   }, [checkSession]);
 
+  // The session check that follows a session's end, while it is on its way.
+  const ending = useRef<Promise<void> | null>(null);
   useEffect(() => {
     setUnauthorizedHandler((expired) => {
       if (expired) setSessionNotice(expired);
+      // P2-FEC-13: when a session has gone, every request of the page is answered 401. They are one
+      // ended session, handled once. Each used to clear the cache and ask /api/auth/me on its own;
+      // with certificate sign-in each of those was a sign-in on the server, counted against the
+      // address's limit, and the answers raced.
+      if (ending.current) return;
       setUser(null);
       // The session a failed sign-out left open is over now: its notice is not for whoever signs in next.
       setSignOutError(null);
       qc.clear();
       // The session is gone (signed out elsewhere, or expired): a new one may need the banner first.
-      checkSession().catch(() => undefined);
+      ending.current = checkSession()
+        .catch(() => undefined)
+        .finally(() => {
+          ending.current = null;
+        });
     });
   }, [qc, checkSession]);
 
