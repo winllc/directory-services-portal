@@ -189,6 +189,108 @@ describe('license screen', () => {
   });
 });
 
+/*
+ * P2-FEP-13: a license status that could not be read was to be shown as "not licensed" (in fact the
+ * application never appeared: each time the request failed its parts asked again, and a spinner
+ * replaced them while that ran, round and round); the answer to installing the first license was
+ * lost with the bare license screen it replaces; and a file that could not be read did nothing.
+ */
+describe('a license status that could not be read', () => {
+  /** The status fails until `up` is set. `asked` counts the requests for it. */
+  const flaky = () => {
+    const state = { up: false, asked: 0 };
+    mockApi(admin, {
+      '/api/license': () => {
+        state.asked++;
+        return state.up ? { status: 200, body: license(['directory-editor']) } : { status: 503, body: { error: 'The portal is starting' } };
+      },
+    });
+    return state;
+  };
+
+  it('is an error with a way to try again, not "not licensed", on a licensed page', async () => {
+    const state = flaky();
+    renderAt('/d/staff');
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('The license could not be checked');
+    expect(alert).toHaveTextContent('The portal is starting');
+    expect(screen.queryByText(/is not licensed/)).not.toBeInTheDocument();
+    // Asked once: the parts of the application that appear now do not each ask again.
+    await new Promise((r) => setTimeout(r, 200));
+    expect(state.asked).toBe(1);
+    expect(screen.getByRole('alert')).toHaveTextContent('The license could not be checked');
+
+    state.up = true;
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    await waitFor(() => expect(screen.queryByText('The license could not be checked')).not.toBeInTheDocument());
+    expect(screen.queryByText(/is not licensed/)).not.toBeInTheDocument();
+    expect(state.asked).toBe(2);
+  });
+
+  it('is an error on the home page, not "Directories are not licensed"', async () => {
+    const state = flaky();
+    renderAt('/');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The license could not be checked');
+    expect(screen.queryByText('Directories are not licensed')).not.toBeInTheDocument();
+
+    state.up = true;
+    await userEvent.click(screen.getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('No directories yet')).toBeInTheDocument();
+  });
+
+  it('is an error on a page that either of two features opens', async () => {
+    flaky();
+    renderAt('/groups');
+    expect(await screen.findByRole('alert')).toHaveTextContent('The license could not be checked');
+    expect(screen.queryByText(/is not licensed/)).not.toBeInTheDocument();
+  });
+
+  it('still says "not licensed" for a feature the license does not include', async () => {
+    mockApi(admin, { '/api/license': license(['data-analysis']) });
+    renderAt('/');
+    expect(await screen.findByText('Directories are not licensed')).toBeInTheDocument();
+  });
+});
+
+describe('installing a license', () => {
+  const file = () => new File(['-----BEGIN ENS LICENSE-----\nx\n-----END ENS LICENSE-----'], 'ok.lic', { type: 'text/plain' });
+
+  it('says that the first license was installed, after the license screen gave way to the application', async () => {
+    mockApi(admin, {
+      '/api/license': unlicensed(),
+      '/api/admin/license': () => ({ status: 200, body: { installed: true, message: 'Licensed to Acme Corp until 2028-01-01.', license: license() } }),
+    });
+    renderAt('/admin/license');
+    const user = userEvent.setup();
+    await user.upload(await screen.findByLabelText('License file'), file());
+    await user.click(screen.getByRole('button', { name: 'Install license' }));
+    // The whole application is there now (its menu), and so is the answer.
+    expect(await screen.findByRole('link', { name: 'Home' })).toBeInTheDocument();
+    expect(await screen.findByText('License installed. Licensed to Acme Corp until 2028-01-01.')).toBeInTheDocument();
+  });
+
+  it('says so when the file cannot be read', async () => {
+    mockApi(admin, { '/api/license': license() });
+    // A file that was removed, or that the browser may not read.
+    class Unreadable {
+      onerror: (() => void) | null = null;
+      onload: (() => void) | null = null;
+      error = null;
+      result = null;
+      readAsText() {
+        queueMicrotask(() => this.onerror?.());
+      }
+    }
+    vi.stubGlobal('FileReader', Unreadable);
+    renderAt('/admin/license');
+    const user = userEvent.setup();
+    await user.upload(await screen.findByLabelText('License file'), file());
+    await user.click(screen.getByRole('button', { name: 'Install license' }));
+    expect(await screen.findByText('The license file could not be read. Choose it again.')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Install license' })).toBeEnabled();
+  });
+});
+
 describe('recorded clock time ahead of the clock', () => {
   it('explains it and lets an administrator reset it, after confirming', async () => {
     const ahead = license(ALL, {

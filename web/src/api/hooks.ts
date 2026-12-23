@@ -135,6 +135,11 @@ export const useLicense = () =>
     queryFn: () => api.get<LicenseStatus>('/api/license', { background: true }),
     staleTime: 60_000,
     refetchInterval: 5 * 60_000,
+    // A status that could not be read is not asked for again by every part of the page that
+    // appears (P2-FEP-13): the application appears when the request has failed, each of its parts
+    // asked again, and while that ran the application was taken away for a spinner. That went
+    // round for as long as the request failed. It is asked again at the interval, or by "Try again".
+    retryOnMount: false,
   });
 
 /** License screen upload: installs the file, or fails with the server's reason. */
