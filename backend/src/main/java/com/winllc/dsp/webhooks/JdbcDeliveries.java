@@ -163,13 +163,15 @@ public class JdbcDeliveries implements Deliveries {
     // In batches (P2-CLU-01): one UPDATE of a whole backlog ran into the statement time limit, on
     // the thread of the request that disabled or deleted the webhook. In the order of their ids,
     // so that two cancellations at once don't wait for each other's rows in a circle.
-    List<Object> args = new ArrayList<>(List.of(reason, webhookId));
-    if (createdUntil != null) args.add(ts(createdUntil));
-    args.add(limit);
-    return jdbc.update("UPDATE dsp_webhook_delivery SET status = 'failed', last_error = ?, last_attempt_at = now() WHERE id IN ("
-        + "SELECT id FROM dsp_webhook_delivery WHERE webhook_id = ? AND status = 'pending'" + (createdUntil == null ? "" : " AND created_at <= ?")
-        + " ORDER BY id LIMIT ? FOR UPDATE)", args.toArray());
+    if (createdUntil == null) return jdbc.update(CANCEL_ALL, reason, webhookId, limit);
+    return jdbc.update(CANCEL_UNTIL, reason, webhookId, ts(createdUntil), limit);
   }
+
+  // Two fixed statements, not one put together for the call: only the values differ.
+  private static final String CANCEL_ALL = "UPDATE dsp_webhook_delivery SET status = 'failed', last_error = ?, last_attempt_at = now() WHERE id IN ("
+      + "SELECT id FROM dsp_webhook_delivery WHERE webhook_id = ? AND status = 'pending' ORDER BY id LIMIT ? FOR UPDATE)";
+  private static final String CANCEL_UNTIL = "UPDATE dsp_webhook_delivery SET status = 'failed', last_error = ?, last_attempt_at = now() WHERE id IN ("
+      + "SELECT id FROM dsp_webhook_delivery WHERE webhook_id = ? AND status = 'pending' AND created_at <= ? ORDER BY id LIMIT ? FOR UPDATE)";
 
   @Override
   public Map<String, Integer> expire(Instant createdBefore, String reason, int limit, Duration inFlight) {

@@ -289,39 +289,43 @@ public class SplunkHecForwarder extends AuditForwarder {
   }
 
   /**
-   * Trusts any certificate, for any host name ({@code insecure}). The extended interface matters:
-   * with the plain one the TLS layer adds its own host name check on top.
+   * Trusts any certificate, for any host name: only with {@code insecure}, and refused without it,
+   * so that no other use of this output can be given such a context. The extended interface
+   * matters: with the plain one the TLS layer adds its own host name check on top.
    */
-  private static SSLContext trustAll() throws IOException {
-    try {
-      SSLContext ctx = SSLContext.getInstance("TLS");
-      ctx.init(null, new TrustManager[] {new X509ExtendedTrustManager() {
-        @Override
-        public void checkClientTrusted(X509Certificate[] chain, String authType) {}
+  private SSLContext trustAll() throws IOException {
+    if (insecure) {
+      try {
+        SSLContext ctx = SSLContext.getInstance("TLS");
+        ctx.init(null, new TrustManager[] {new X509ExtendedTrustManager() {
+          @Override
+          public void checkClientTrusted(X509Certificate[] chain, String authType) {}
 
-        @Override
-        public void checkServerTrusted(X509Certificate[] chain, String authType) {}
+          @Override
+          public void checkServerTrusted(X509Certificate[] chain, String authType) {}
 
-        @Override
-        public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) {}
+          @Override
+          public void checkClientTrusted(X509Certificate[] chain, String authType, Socket socket) {}
 
-        @Override
-        public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) {}
+          @Override
+          public void checkServerTrusted(X509Certificate[] chain, String authType, Socket socket) {}
 
-        @Override
-        public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
+          @Override
+          public void checkClientTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
 
-        @Override
-        public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
+          @Override
+          public void checkServerTrusted(X509Certificate[] chain, String authType, SSLEngine engine) {}
 
-        @Override
-        public X509Certificate[] getAcceptedIssuers() {
-          return new X509Certificate[0];
-        }
-      }}, new SecureRandom());
-      return ctx;
-    } catch (GeneralSecurityException e) {
-      throw new IOException(e.getMessage(), e);
+          @Override
+          public X509Certificate[] getAcceptedIssuers() {
+            return new X509Certificate[0];
+          }
+        }}, new SecureRandom());
+        return ctx;
+      } catch (GeneralSecurityException e) {
+        throw new IOException(e.getMessage(), e);
+      }
     }
+    throw new IllegalStateException("Certificates are checked unless the insecure setting is on");
   }
 }

@@ -241,7 +241,7 @@ public class WebhookService {
           deliveries.flush();
         } catch (RuntimeException e) {
           // What is left is failed one by one as it comes due ("the webhook is disabled").
-          log.warn("Could not cancel the waiting deliveries of webhook {}: {}", webhookId, LogSafe.of(e.getMessage()));
+          log.warn("Could not cancel the waiting deliveries of webhook {}: {}", LogSafe.of(webhookId), LogSafe.of(e.getMessage()));
         }
       });
     } catch (java.util.concurrent.RejectedExecutionException e) {
@@ -254,7 +254,7 @@ public class WebhookService {
     try {
       deliveries.release(webhookId);
     } catch (RuntimeException e) {
-      log.warn("Could not end the back-off of webhook {}: {}", webhookId, LogSafe.of(e.getMessage()));
+      log.warn("Could not end the back-off of webhook {}: {}", LogSafe.of(webhookId), LogSafe.of(e.getMessage()));
     }
   }
 

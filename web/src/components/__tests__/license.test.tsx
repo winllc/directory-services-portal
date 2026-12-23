@@ -145,7 +145,7 @@ describe('my profile', () => {
     mockApi({ ...alice, authMethod }, { '/api/license': license() });
     renderAt('/me');
     const label = await screen.findByText('Signed in with');
-    expect(label.nextElementSibling).toHaveTextContent(new RegExp(`^${shown.replace(/[()]/g, '\\$&')}$`));
+    expect(label.nextElementSibling?.textContent).toBe(shown);
   });
 
   it("offers to open one's entry only with the license for the directory pages", async () => {
