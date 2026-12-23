@@ -44,10 +44,12 @@ interface Options {
   directories?: { id: string; name: string }[] | Promise<{ id: string; name: string }[]>;
   /** Answers a search for users or groups; none: two groups. */
   subjects?: (params: URLSearchParams) => unknown[] | Promise<unknown[]>;
+  /** The grants there are; none: Bob may edit Devices. */
+  grants?: PermissionGrant[];
 }
 
 function server(opts: Options = {}) {
-  const grants: PermissionGrant[] = [
+  const grants: PermissionGrant[] = opts.grants ?? [
     { id: 'g-bob', definitionId: 'def-devices', subjectType: 'user', subject: 'bob', subjectLabel: 'Bob Baker (bob)', access: 'write', createdAt: '' },
   ];
   const sent: { method: string; url: string; body: unknown }[] = [];
@@ -278,4 +280,78 @@ describe('permissions page', () => {
     await waitFor(() => expect(api.searches.length).toBeGreaterThan(0));
     expect(api.searches.every((s) => s.includes('directory=corp'))).toBe(true);
   });
+});
+
+/*
+ * P2-FEP-10: the overview matrix had one row per kind and name, so "jsmith" of Corporate and
+ * "jsmith" of Partners (two people) shared a row whose cells showed whichever grant came first.
+ * And every cell searched the whole list of grants.
+ */
+describe('the overview matrix', () => {
+  const grant = (id: string, definitionId: string, subject: string, access: 'read' | 'write', directory?: string): PermissionGrant => ({
+    id,
+    definitionId,
+    subjectType: 'user',
+    subject,
+    subjectLabel: `${subject} (${subject})`,
+    access,
+    createdAt: '',
+    ...(directory ? { directory } : {}),
+  });
+  const two = [
+    { id: 'corp', name: 'Corporate' },
+    { id: 'partner', name: 'Partners' },
+  ];
+  const openMatrix = async () => {
+    renderAt('/admin/permissions');
+    await userEvent.click(await screen.findByRole('tab', { name: 'Overview matrix' }));
+  };
+  /** The rows of the matrix after "All signed-in users", as their cells' texts. */
+  const rows = () => [...document.querySelectorAll('table.matrix tbody tr')].slice(1).map((tr) => [...tr.children].map((td) => td.textContent?.trim()));
+
+  it('has a row per person: the same login in two directories is two rows', async () => {
+    server({
+      directories: two,
+      // In Corporate (the definitions' directory, not named by the grant) jsmith may edit Devices;
+      // the jsmith of Partners may view Devices and White pages.
+      grants: [grant('g1', 'def-devices', 'jsmith', 'write'), grant('g2', 'def-devices', 'JSmith', 'read', 'partner'), grant('g3', 'def-whitepages', 'jsmith', 'read', 'partner')],
+    });
+    await openMatrix();
+    await waitFor(() => expect(rows()).toHaveLength(2));
+    expect(rows()).toEqual([
+      ['jsmith (jsmith)Directory: Corporate', 'edit', '—'],
+      ['JSmith (JSmith)Directory: Partners', 'view', 'view'],
+    ]);
+  });
+
+  it('with one directory, has a row per login and does not name the directory', async () => {
+    server({ grants: [grant('g1', 'def-devices', 'jsmith', 'write'), grant('g3', 'def-whitepages', 'JSMITH', 'read')] });
+    await openMatrix();
+    await waitFor(() => expect(rows()).toHaveLength(1));
+    expect(rows()).toEqual([['jsmith (jsmith)', 'edit', 'view']]);
+  });
+
+  it('looks each cell up once, however many grants there are', async () => {
+    // 1,500 people with a grant in each of the two definitions. Finding every cell's grant in the
+    // list compared 3,000 cells with up to 3,000 grants. Counted here: how often a person's login
+    // is put in lower case to be compared (a count, not a time, so it does not depend on the machine).
+    const many = Array.from({ length: 1500 }, (_, i) => [grant(`a${i}`, 'def-devices', `user${i}`, 'write'), grant(`b${i}`, 'def-whitepages', `user${i}`, 'read')]).flat();
+    server({ grants: many });
+    const lowerCase = String.prototype.toLowerCase;
+    let compared = 0;
+    String.prototype.toLowerCase = function (this: string) {
+      const lowered = lowerCase.call(this);
+      if (lowered.startsWith('user')) compared++;
+      return lowered;
+    };
+    try {
+      await openMatrix();
+      await waitFor(() => expect(rows()).toHaveLength(1500));
+    } finally {
+      String.prototype.toLowerCase = lowerCase;
+    }
+    // Once per grant and time the rows are worked out; it was over a million per render.
+    expect(compared).toBeGreaterThan(0);
+    expect(compared).toBeLessThan(50_000);
+  }, 30_000);
 });

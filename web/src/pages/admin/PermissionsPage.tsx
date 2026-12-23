@@ -260,15 +260,28 @@ function GrantsTable({ grants, definition }: { grants: PermissionGrant[]; defini
   );
 }
 
+/**
+ * Who may do what, in every directory definition. A row is one user or group of one LDAP directory:
+ * the same login in two directories is two people (P2-FEP-10; they shared a row, and each cell
+ * showed whichever of their grants came first).
+ */
 function Matrix({ definitions, grants }: { definitions: DefinitionName[]; grants: PermissionGrant[] }) {
-  const subjects = useMemo(() => {
-    const map = new Map<string, { type: SubjectType; subject: string; label: string }>();
+  const directories = useSeveralDirectories();
+  // Rows and cells are worked out once per list of grants: looking the grant of every cell up in
+  // the list took seconds with a few thousand grants, again after every grant or revoke.
+  const { subjects, cells } = useMemo(() => {
+    const definitionDirectory = new Map(definitions.map((d) => [d.id, d.directory]));
+    const rows = new Map<string, { type: SubjectType; label: string; directory?: string }>();
+    const cells = new Map<string, PermissionGrant>();
     for (const g of grants) {
-      const key = `${g.subjectType}:${g.subject.toLowerCase()}`;
-      if (!map.has(key)) map.set(key, { type: g.subjectType, subject: g.subject, label: g.subjectLabel ?? g.subject });
+      // With one directory (the list is empty then) everybody is in it.
+      const directory = directories.length ? resolveDirectory(directories, g.directory ?? definitionDirectory.get(g.definitionId)) : undefined;
+      const key = `${directory ?? ''}|${g.subjectType}:${g.subject.toLowerCase()}`;
+      if (!rows.has(key)) rows.set(key, { type: g.subjectType, label: g.subjectLabel ?? g.subject, directory: directory && (directories.find((x) => x.id === directory)?.name ?? directory) });
+      if (!cells.has(`${g.definitionId}|${key}`)) cells.set(`${g.definitionId}|${key}`, g);
     }
-    return [...map.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label));
-  }, [grants]);
+    return { subjects: [...rows.entries()].sort((a, b) => a[1].label.localeCompare(b[1].label)), cells };
+  }, [grants, definitions, directories]);
   return (
     <div className="table-wrap">
       <table className="table table-compact matrix">
@@ -294,10 +307,11 @@ function Matrix({ definitions, grants }: { definitions: DefinitionName[]; grants
               <td>
                 <div className="cell-with-icon">
                   <SubjectIcon type={s.type} /> {s.label}
+                  {s.directory && <span className="muted small">Directory: {s.directory}</span>}
                 </div>
               </td>
               {definitions.map((d) => {
-                const g = grants.find((x) => x.definitionId === d.id && `${x.subjectType}:${x.subject.toLowerCase()}` === key);
+                const g = cells.get(`${d.id}|${key}`);
                 return <td key={d.id}>{g ? g.access === 'write' ? <Badge tone="success">edit</Badge> : <Badge tone="info">view</Badge> : <span className="muted">—</span>}</td>;
               })}
             </tr>
