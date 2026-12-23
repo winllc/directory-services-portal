@@ -238,7 +238,13 @@ function DirectoryView({ slug }: { slug: string }) {
           </thead>
           <tbody>
             {entries.data?.entries.map((e) => (
-              <tr key={e.dn} onClick={() => navigate(entryLink(e.dn))} className="row-link">
+              <tr
+                key={e.dn}
+                // A click on a link or a control in a cell is that element's alone (P2-FEP-12): an
+                // e-mail address clicked in the list opened the mail program and the entry as well.
+                onClick={(ev) => !(ev.target as HTMLElement).closest('a, button, input') && navigate(entryLink(e.dn))}
+                className="row-link"
+              >
                 {columns.map((c, i) => (
                   <td key={c}>
                     {i === 0 ? (
