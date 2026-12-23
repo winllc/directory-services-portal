@@ -144,6 +144,37 @@ export function ErrorAlert({ error }: { error: unknown }) {
   );
 }
 
+/** Where Tab stops inside a dialog, in order. */
+function tabStops(dialog: HTMLElement): HTMLElement[] {
+  const radios = [...dialog.querySelectorAll<HTMLInputElement>('input[type="radio"]')];
+  return [...dialog.querySelectorAll<HTMLElement>('a[href], button, input, select, textarea, [tabindex]')].filter((el) => {
+    const input = el as HTMLInputElement;
+    if (el.tabIndex < 0 || input.disabled || input.type === 'hidden' || el.closest('[hidden]')) return false;
+    // Of a group of radio buttons, Tab stops at the chosen one only.
+    if (input.type === 'radio' && !input.checked && radios.some((r) => r.name === input.name && r.checked)) return false;
+    return true;
+  });
+}
+
+/**
+ * Keeps Tab and Shift+Tab inside the dialog (P2-FEC-10): from its last control to its first and
+ * back. The page behind a dialog is covered, not switched off, so Tab used to walk on into links
+ * and buttons nobody could see.
+ */
+function keepFocusInside(e: KeyboardEvent, dialog: HTMLElement) {
+  // Of dialogs opened one over another, the one on top (the last in the page) keeps the focus.
+  const dialogs = document.querySelectorAll('[role="dialog"][aria-modal="true"]');
+  if (dialogs[dialogs.length - 1] !== dialog) return;
+  const stops = tabStops(dialog);
+  const first = stops[0];
+  const last = stops[stops.length - 1];
+  const at = document.activeElement;
+  if (!stops.length || !dialog.contains(at) || at === (e.shiftKey ? first : last)) {
+    e.preventDefault();
+    (e.shiftKey ? last : first)?.focus();
+  }
+}
+
 export function Modal({
   open,
   onClose,
@@ -177,7 +208,10 @@ export function Modal({
     if (!open) return;
     const prev = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && dismissibleRef.current) onCloseRef.current();
+      // An Escape a control inside has used for itself (a picker closing its list) is marked as
+      // handled and does not close the dialog as well.
+      if (e.key === 'Escape' && !e.defaultPrevented && dismissibleRef.current) onCloseRef.current();
+      if (e.key === 'Tab' && ref.current) keepFocusInside(e, ref.current);
     };
     document.addEventListener('keydown', onKey);
     const t = setTimeout(() => {

@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
-import type { AccessRequest, FormDefinition } from '@dsp/shared';
+import type { AccessRequest, FormDefinition, FormField } from '@dsp/shared';
+import { DirectorySearchSelect } from '../DirectorySearchSelect';
 import { MembersCard } from '../MembersCard';
+import { TagSelect } from '../TagSelect';
 import { BulkDecisionDialog, DecisionDialog, RequestAccessDialog } from '../groups/GroupParts';
 import { Modal, ToastProvider } from '../ui';
 
@@ -272,5 +274,132 @@ describe('A dialog whose change is on its way', () => {
     await act(async () => server.answer({ decided: 0, results: [{ id: 'r1', ok: false, error: 'Jane is no longer in the directory' }] }));
     expect(await screen.findByText(/Jane is no longer in the directory/)).toBeInTheDocument();
     expect(screen.getByText('0 of 1 request was approved.')).toBeInTheDocument();
+  });
+});
+
+/*
+ * P2-FEC-10: Tab stays inside an open dialog (it used to walk on into the covered page, where
+ * links and buttons could be used unseen), and Escape pressed in a picker with its list open closes
+ * the list, not the dialog around it too.
+ */
+describe('Keyboard focus in a dialog', () => {
+  function Page({ second = false }: { second?: boolean }) {
+    return (
+      <>
+        <a href="#before">Before</a>
+        <Harness />
+        {second && (
+          <Modal open onClose={() => undefined} title="On top">
+            <button type="button">Yes</button>
+            <button type="button">No</button>
+          </Modal>
+        )}
+        <a href="#after">After</a>
+      </>
+    );
+  }
+
+  it('Tab from the last control goes to the first, and Shift+Tab back', async () => {
+    const user = userEvent.setup();
+    render(<Page />);
+    await user.click(screen.getByRole('button', { name: 'Open' }));
+    await tick();
+    const first = screen.getByRole('button', { name: 'Close' });
+    const last = screen.getByLabelText('Second');
+    last.focus();
+    await user.tab();
+    // Before: the link after the dialog, in the covered page.
+    expect(document.activeElement).toBe(first);
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(last);
+    // In between, Tab moves as usual.
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(screen.getByLabelText('First'));
+  });
+
+  it('Tab with the focus outside the dialog brings it in', async () => {
+    const user = userEvent.setup();
+    render(<Page />);
+    await user.click(screen.getByRole('button', { name: 'Open' }));
+    await tick();
+    (document.activeElement as HTMLElement).blur();
+    expect(document.activeElement).toBe(document.body);
+    await user.tab();
+    expect(document.activeElement).toBe(screen.getByRole('button', { name: 'Close' }));
+    screen.getByRole('link', { name: 'After' }).focus();
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(screen.getByLabelText('Second'));
+  });
+
+  it('of two dialogs, the one on top keeps the focus', async () => {
+    const user = userEvent.setup();
+    const view = render(<Page />);
+    await user.click(screen.getByRole('button', { name: 'Open' }));
+    await tick();
+    view.rerender(<Page second />);
+    await tick();
+    const top = within(screen.getByRole('dialog', { name: 'On top' }));
+    top.getByRole('button', { name: 'No' }).focus();
+    await user.tab();
+    expect(document.activeElement).toBe(top.getByRole('button', { name: 'Close' }));
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(top.getByRole('button', { name: 'No' }));
+  });
+
+  function Editor({ children }: { children: (values: string[], set: (v: string[]) => void) => React.ReactNode }) {
+    const [open, setOpen] = useState(true);
+    const [name, setName] = useState('');
+    const [values, setValues] = useState<string[]>([]);
+    return (
+      <Modal open={open} onClose={() => setOpen(false)} title="Object class">
+        <label htmlFor="oc-name">Name</label>
+        <input id="oc-name" value={name} onChange={(e) => setName(e.target.value)} />
+        {children(values, setValues)}
+      </Modal>
+    );
+  }
+
+  it('Escape in a chip picker with its list open closes the list and leaves the dialog open', async () => {
+    const user = userEvent.setup();
+    render(<Editor>{(values, set) => <TagSelect id="oc-must" options={['cn', 'sn', 'mail']} values={values} onChange={set} placeholder="Required attributes" />}</Editor>);
+    await tick();
+    await user.type(screen.getByLabelText('Name'), 'examplePerson');
+    await user.click(screen.getByRole('combobox'));
+    expect(screen.getByRole('listbox')).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    // Before: the dialog was gone too, with the name typed into it.
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    expect(screen.getByLabelText('Name')).toHaveValue('examplePerson');
+
+    // With no list to close, Escape closes the dialog as before.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+  });
+
+  it('Escape in a directory search with its list open closes the list and leaves the dialog open', async () => {
+    const user = userEvent.setup();
+    const field = {
+      id: 'manager',
+      attribute: 'manager',
+      label: 'Manager',
+      widget: 'dropdown',
+      multiValued: false,
+      required: false,
+      readOnly: false,
+      selfEditable: false,
+      dropdown: { type: 'ldap', baseDn: 'ou=people,dc=x', scope: 'one', filter: '(objectClass=person)', valueAttribute: 'uid', labelAttribute: 'cn' },
+    } as unknown as FormField;
+    render(providers(<Editor>{(values, set) => <DirectorySearchSelect field={field} values={values} onChange={set} definitionId="def-staff" minChars={2} id="manager" />}</Editor>));
+    await tick();
+    await user.click(screen.getByRole('combobox'));
+    expect(screen.getByRole('listbox')).toHaveTextContent('Type 2 more characters to search');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
+    expect(screen.getByRole('dialog')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
   });
 });

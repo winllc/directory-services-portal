@@ -86,6 +86,11 @@ export function DirectorySearchSelect({
     } else if (e.key === 'Backspace' && query === '' && values.length) {
       onChange(values.slice(0, -1));
     } else if (e.key === 'Escape') {
+      // With the list shown, Escape closes the list and nothing else (not the dialog around it too: P2-FEC-10).
+      if (listShown) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
       setOpen(false);
     }
   };
@@ -99,6 +104,7 @@ export function DirectorySearchSelect({
         : results.length === 0 && !canAddCustom
           ? 'No matches'
           : null;
+  const listShown = open && !disabled && (results.length > 0 || canAddCustom || !!hint);
 
   return (
     <div className={cx('multiselect', 'dir-search', disabled && 'disabled', invalid && 'invalid')} onClick={() => inputRef.current?.focus()}>
@@ -144,7 +150,7 @@ export function DirectorySearchSelect({
           />
         )}
       </div>
-      {open && !disabled && (results.length > 0 || canAddCustom || hint) && (
+      {listShown && (
         <ul className={cx('combo-list', search.isFetching && 'is-loading')} id={listId} role="listbox">
           {results.map((o, i) => (
             <li
