@@ -291,7 +291,7 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
-| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13) and P2-F (§10.14) done; of P2-F the parts that need a container engine, a cluster or a release tag are written and not run. The later batch not started |
+| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13), P2-F (§10.14), P2-G (§10.15) and P2-H (§10.16) done; of P2-F the parts that need a container engine, a cluster or a release tag are written and not run. R2-5.3 to R2-5.5 follow |
 | 9 Final verification | Done for Batches P2-A to P2-E (§10.9 to §10.13); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
@@ -362,7 +362,7 @@ Critical execution paths traced end to end in this pass: chart request → job �
 | P2-JOB-02 | The lead did not repeat the two-user run |
 | P2-SEC-03 | Counts are the reviewer's; needs OIDC or SAML configured. The SAML assertion consumer path is code analysis only |
 | P2-AUD-01, anonymous IPv6 route | Class-level probe only; not sent over HTTP from rotating /64 blocks |
-| P2-ENT-02, P2-GRP-06, P2-ENT-09 | Depend on configuration or directory behaviour; not run |
+| P2-ENT-02, P2-GRP-06, P2-ENT-09 | Depend on configuration or directory behaviour; not run (P2-ENT-09: the save is refused whatever the directory does since Batch P2-G, §10.15) |
 | P2-ENT-11, P2-ENT-12, P2-ENT-13 | Need Active Directory or OpenLDAP |
 | P2-GRP-09, P2-GRP-13 | Depend on the governance console's contract, which is not in the repository |
 | P2-INF-01 to P2-INF-03, P2-INF-08, P2-INF-14 | Read from the chart and compose files; no cluster or container run |
@@ -545,3 +545,47 @@ Critical execution paths traced end to end in this pass: chart request → job �
 - P2-TEST-13: gaps 2 to 6 are open (moved to R2-5.4).
 
 **Side effects on this machine.** A system user and directories created by the installer test were removed by the test; a license state directory that existed before was given back its owner and mode. Local nginx processes, demo servers, a registry stand-in and temporary worktrees were stopped and removed. The throwaway PostgreSQL cluster is still in use for the next batch. One run of a CI chart step without its temporary-directory variable left a directory `/parent-chart` (a copy of the chart) in the session's container; a safety check refused its removal, and it goes with the container.
+
+### 10.15 Batch P2-G (2026-12-23)
+
+**Scope.** R2-4.3 and R2-5.1 of the second-pass plan: architecture risks A-2 and A-3, and eight findings (P2-SEC-04, P2-SEC-05, P2-SEC-06, P2-SEC-07, P2-ENT-06, P2-ENT-09, P2-GRP-11, P2-GRP-12). Code commit `b79a20a`, follow-up `67678ed` after the independent review.
+
+**Files changed (production and delivery).** Backend: new `config/RequestClient.java` and `ldap/Filters.java`; `config/ApiPaths.java`, `config/SecurityConfig.java`, `service/SignInLimiter.java`, `service/AuthService.java`, `service/EntryService.java`, `service/DataSources.java`, `integration/ApiTokenFilter.java`, `integration/ApiRateLimiter.java`, `sso/SsoSecurity.java`, `sso/SsoRequests.java`, `web/AuthController.java`, `web/TransferController.java`, `web/ApiErrorHandler.java`, `web/AdminDefinitionsController.java`, `web/AdminDirectoryController.java`, `audit/AuditLog.java`, `audit/AccessDenials.java`, `schema/FormLinter.java`, `transfer/Csv.java`, `groups/AccessRequests.java`, `groups/GroupService.java`, `x509/RevocationFetcher.java`, `x509/RevocationChecker.java`, `ldap/EmbeddedDirectory.java` (the embedded test directory's hook now sees binds). Web tier: `web/nginx/templates/default.conf.template`, `web/nginx/templates-mtls/default.conf.template`, `web/nginx/entrypoint.sh`. Packages: `scripts/package.sh`, `deploy/package/native/install.sh`. CI: `.github/workflows/ci.yml` (one step, one lint target). `README.md`. Follow-up: `integration/ApiRateLimiter.java`, `integration/ApiTokenFilter.java`, `ldap/LdapDirectory.java`, `ldap/Filters.java`, `transfer/Csv.java`, `transfer/EntryTransfer.java`, `groups/AccessRequests.java`, `config/RequestClient.java`, `config/StoredPatternNotices.java`, `x509/RevocationFetcher.java`, `scripts/test-nginx-client-network.sh`, `README.md`.
+
+**Tests added.** New classes: `config/RequestRulesTest` (3), `service/SignInLimiterTest` (5), `integration/ApiRateLimiterTest` (3), `SignInDirectoryErrorsTest` (2), `web/ApiErrorHandlerTest` (2), `x509/RevocationFailureMemoTest` (2), `transfer/CsvGuardTest` (4). New tests in `IntegrationApiTest` (1), `x509/RevocationFetcherTest` (3), `DirectoryOptionsTest` (1), `GovernedRequestsTest` (1), `SharedAccessRequestsTest` (2); `service/LoginThrottleTest` extended (bracketed IPv6). New script `scripts/test-nginx-client-network.sh`. With the follow-up: new `ldap/BindFaultTest` (2), `groups/AccessRequestRetentionTest` (4), `config/RequestClientTest` (2); more tests in `integration/ApiRateLimiterTest` (now 5), `SignInDirectoryErrorsTest` (+1), `transfer/CsvGuardTest` (+1), `TransferTest` (+1), `SharedAccessRequestsTest` (+1), `config/StoredPatternNoticesTest` (+1), `x509/RevocationFetcherTest` (+1); `DirectoryOptionsTest` and `IntegrationApiTest` extended.
+
+**Tests and tools executed here.** The full backend suite with the PostgreSQL tests required (1,126 tests at the code commit and 1,173 after the follow-up (the second number includes the tests of Batch P2-H, committed in between); 0 failures, 1 skipped). Each new test against the code without its fix. `scripts/test-nginx-client-network.sh` with nginx 1.24 (both templates; with a rule removed; on the previous templates). The entrypoint's rendering with `nginx -t` (four settings). `scripts/package.sh` for both package kinds, `scripts/test-native-install.sh` (70 checks), `scripts/test-package-backup.sh` (54 checks). `shellcheck`. An independent review of the code commit (REMEDIATION_PLAN, implementation log), and after its fixes the full suite again, the nginx script (passes; fails with one of the entrypoint's zones reverted) and LibreOffice Calc 24.2 headless on three small CSV files.
+
+**Not run, and why.**
+
+| What | Why | Where it would be verified |
+|---|---|---|
+| The web image with the new map; CI's new step | No container engine here; branch pushes do not run CI | CI's bundle and image jobs on a pull request |
+| Result codes of a refused bind on Active Directory and OpenLDAP (locked, inactivated, must-change) | No such directory here; the embedded test directory was made to answer with result 53 | A sign-in with such an account on a test directory: the answer is 401 and the `auth.login` event carries the directory's answer |
+| The exported CSV in Excel with `;` as list separator | Excel is not available here. LibreOffice Calc 24.2 was used after the review: the unguarded `x;=1+1;y` is computed, the exported (guarded) form is text | Open an export containing `x;=1+1;` in Excel: no cell is evaluated |
+| The request history at its real limits | The tests lower the limits to 30, 3 and 8 | Not needed unless the limits are changed |
+| A revocation responder behind a real HTTP proxy | None here; the tests use local sockets | A sign-in with a certificate whose responder is reached through the configured proxy |
+
+**Findings requiring further validation, updated.** P2-ENT-09 was listed as depending on configuration: the save is now refused whatever the directory does, so nothing remains to validate except stored definitions that already have such a filter (they keep working until saved).
+
+### 10.16 Batch P2-H (2026-12-23)
+
+**Scope.** R2-5.2 of the second-pass plan: 22 findings (P2-ENT-07, P2-ENT-10 to P2-ENT-14, P2-GRP-07 to P2-GRP-09, P2-GRP-13 to P2-GRP-17, P2-CLU-04 to P2-CLU-06, P2-CLU-08, P2-CLU-09, P2-JOB-10, P2-JOB-11, P2-AUD-12). Code commit `0b7c0e0`.
+
+**Files changed (production).** `groups/GroupService.java`, `groups/AccessRequests.java`, `groups/GovernanceClient.java`, `groups/GovernanceProperties.java`, `transfer/EntryTransfer.java`, `service/EntryService.java`, `model/DirectoryEntry.java`, `expiry/EntryExpiryService.java`, `ldap/LdapDirectory.java`, `cluster/ClusterLeader.java`, `cluster/SharedDatabase.java`, `cluster/SharedDocuments.java`, `util/DurableFiles.java`, `jobs/Job.java`, `jobs/JobService.java`, `analysis/AnalysisFindings.java`, `audit/AccessDenials.java`, `audit/AuditLog.java`, `audit/FileAuditStore.java`, `web/LicenseController.java`, `webhooks/AdminWebhooksController.java`, the header of the vendored `com/enssolutions/license/FileLicenseStore.java`, `application.yml` (one setting), `README.md`.
+
+**Tests added.** New class `cluster/SharedDocumentsTest` (1). New tests in `GovernedRequestsTest` (5), `TransferTest` (4), `SharedAccessRequestsTest` (2), `MembershipEndDatesTest` (2), `cluster/DatabaseTimeoutsTest` (2), `EntryChangesTest` (1), `EntryExpiryTest` (1), `LicenseModesTest` (1), `WebhooksTest` (1), `audit/AccessDenialsTest` (1), `groups/GovernancePropertiesTest` (1), `ldap/FindByDnTest` (1), `ldap/SortedPageTest` (1); `AnalysisTest`, `SharedStoreTest` and `audit/AuditGroupCommitTest` extended.
+
+**Tests and tools executed here.** The full backend suite with the PostgreSQL tests required (1,157 tests, 0 failures, 1 skipped). The new tests against the commit before the batch in a separate working copy, and three with the fix switched off in place.
+
+**Not run, and why.**
+
+| What | Why | Where it would be verified |
+|---|---|---|
+| Ranged attributes, `;binary` names, the result code of a sort that cannot be served, attribute aliases in DNs | No Active Directory or OpenLDAP here; the embedded test directory is made to answer that way | A test directory of each kind: the regression tests' steps by hand |
+| The leader's check behind a pooler | No pooler here; the test takes the lock away on the database side | PgBouncer in transaction mode in front of a test database: the log shows the step-down with its reason |
+| Governed requests against the real console | None here; a stand-in answers | A test console: a submission that times out, then the same request sent again |
+| A directory sync that fails | The file systems here do not fail it | Not planned |
+| The tests of P2-GRP-09, P2-GRP-13, P2-GRP-14 and P2-CLU-08 against the earlier code | They need hooks this batch adds to the stand-ins | Not possible; the earlier behaviour is described in each finding |
+
+**Findings requiring further validation, updated.** P2-ENT-11 to P2-ENT-14 and P2-CLU-04 are fixed against stand-ins and stay on the list for a real directory and a real pooler.

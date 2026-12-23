@@ -1206,3 +1206,74 @@ The first three were run again on 2026-12-23 against the committed code, each wi
 **Acceptance for a dry run on a pre-release tag** (to be done by someone who may push tags, before the next release): push `v<next>-rc1`; in the run, the `image` job's log shows pushes of `candidate-…` tags only; the `release` job waits for approval; after approval `docker buildx imagetools inspect ghcr.io/winllc/directory-services-portal-api:<version>` gives the digest the `image` job printed; the `cosign verify` command of the README passes; `/api/info` of the image reports `<version>`; re-running the whole workflow for the same tag is refused at "Check that this version is not released already" (a re-run of the `release` job alone, with the same images, goes through). After the follow-up, also: the rc tag leaves `latest` and `<major>.<minor>` where they were; on the release that follows, both resolve to the released digest, `cosign verify` passes for it, and `docker inspect` of the released image shows the release's version in `org.opencontainers.image.version`.
 
 **Proposed acceptance criteria, still open after this batch.** R2-4.1 as above. R2-3.6: the first CI run on a pull request shows the collector, compression, log and stop-time steps green on real engines.
+
+### 7.14 Results after Batch P2-G (2026-12-23)
+
+Code commit `b79a20a`, follow-up `67678ed` after the independent review. Backend: 1,126 tests at the code commit and 1,173 after the follow-up (the second number includes the tests of Batch P2-H, committed in between), 0 failures, 1 skipped (as before), with the PostgreSQL tests required and run against a local PostgreSQL 16. The web client was not changed. Nothing here ran in a container or on GitHub.
+
+**Each new test fails without its fix.** "Old code" is the commit before the batch in a separate working copy; "fix off" is the fix disabled in place and restored afterwards.
+
+| Finding | Test | Without the fix |
+|---|---|---|
+| R2-4.3 | `RequestRulesTest` (3) | Passes only because every call site was moved; a direct `getRemoteAddr()`, `getRequestURI()` or `acquireShared(` in another class fails it, naming file and line |
+| P2-SEC-04 | `SignInDirectoryErrorsTest` (2) | Old code: a bind refused with result 53 is answered 502 with the directory's text, not 401, and is not counted |
+| P2-SEC-05 | `RevocationFetcherTest.aTlsHandshakeThatTricklesIsCutOffAtTheDeadline` | Old code: the fetch ran 19 s against a 2 s deadline |
+| P2-SEC-05 | `RevocationFailureMemoTest` (2) | Old code: the next check of the same responder fails with "it did not answer a moment ago" |
+| P2-SEC-06 | `IntegrationApiTest.invalidTokensFromOneIpv6NetworkShareOneLimitAndTheRefusalsAreAudited` | Old code: "expected: 10 but was: 100" (every address of the /64 had its own limit) |
+| P2-SEC-07 | `scripts/test-nginx-client-network.sh` | Previous templates: "the template has no $dsp_client_network map". One rule removed: 1,446 of 20,034 addresses keyed wrongly |
+| P2-ENT-06 | `CsvGuardTest` (4) | Fix off: 3 of 4 fail (`x;=1+1;` unguarded; `a;'=b` does not come back; a random value) |
+| P2-ENT-09 | `DirectoryOptionsTest.passwordAttributesCantBeTestedByAStoredFilter` | Fix off: the first filter, `(userPassword=x)`, is accepted |
+| P2-GRP-11 | `SharedAccessRequestsTest.withdrawnRequestsDoNotPushDecisionsOutOfTheKeptHistory` | Fix off, either store: the approved request is no longer in the history |
+| P2-GRP-12 | `GovernedRequestsTest.aUserNamedSystemDoesNotSeeTheRequestsThePortalClosed`, `SharedAccessRequestsTest.whatThePortalClosedIsNoUsersDecisionInEitherStore` | Fix off: the portal's rows are returned to the user `system` |
+
+**After the independent review (follow-up commit).** The same two ways of showing a failure.
+
+| Review finding | Test | Without the fix |
+|---|---|---|
+| 1 Limit buckets | `ApiRateLimiterTest` (5) | First commit's limiter: 3 of 5 fail (a new client's sign-in is refused once the map is full of one-request buckets) |
+| 2 Directory faults at sign-in | `SignInDirectoryErrorsTest.aBindThatFailsForTheDirectorysOwnReasonsIsNotAWrongPassword`, `BindFaultTest` (2) | Not run against the first commit: the helper the unit test calls is new. The first commit answers these codes 401 and counts them (read in the code and reported by the review with a reproduction) |
+| 3 The `dn` column | `TransferTest.anExportedDnThatNeededAGuardIsFoundAgainOnImport` | Fix off: the import reports one failed row (entry not found) |
+| 4 Withdrawn total | `SharedAccessRequestsTest.oneRequestersManyWithdrawalsDoNotRemoveTheOthers` | The first commit's count: the other requesters' withdrawn requests are gone from the table |
+| 6 Quote before a formula | `CsvGuardTest.aQuoteBeforeTheFormulaDoesNotHideIt` | Fix off: `x;"=1+1` is written without a guard |
+| 7 IPv4-mapped addresses | `RequestClientTest` (2) | Not run against the first commit; the first commit's key for `::ffff:192.0.2.10` is the /64 of the mapped form, as the review showed |
+| 8, 9a Stored filters | `DirectoryOptionsTest.passwordAttributesCantBeTestedByAStoredFilter` | Name reading off: `(userPassword =a*)` is accepted. Group-filter check off: `groups.requestFilter` is accepted |
+| 9b Startup notice | `StoredPatternNoticesTest.storedDirectoryFiltersThatTestPasswordsAreNamed` | New behaviour; no "before" |
+| 11 Name lookups | `RevocationFetcherTest.aNameThatDoesNotResolveDoesNotHoldUpTheLookupOfAnother` | First commit's fetcher: the healthy name's lookup times out behind four lookups of the dead one |
+| nit, nginx zones | `scripts/test-nginx-client-network.sh` | One of the entrypoint's zones keyed by `$binary_remote_addr`: "2 limit zone(s), 1 of them counted by $dsp_client_network", exit 1 |
+
+**A spreadsheet reading the export (P2-ENT-06).** LibreOffice Calc 24.2.7 headless read a seven-line CSV written the way the portal writes one (comma-separated, values quoted) with `;` as its only separator, and wrote the cells back out. The line `a,"x;=1+1;y"` gives three cells, the middle one computed (2). The guarded line `a,"x;'=1+1;y"` gives the text `'=1+1`. The line with a quote before the formula, `a,"x;""=1+1;y"`, gives the text `"=1+1;y` (not computed, with or without a guard). Reproduce: `soffice --headless --convert-to 'csv:Text - txt - csv (StarCalc):124,39,76,1' --infilter='Text - txt - csv (StarCalc):59,34,76,1' --outdir out in/semi.csv`, then read `out/semi.csv`. Excel was not available; the semicolon is its list separator in many locales, which is the case the guard is for.
+
+**Known limit of `RequestRulesTest`.** It reads the sources line by line for direct calls; a method reference (`HttpServletRequest::getRemoteAddr`) or a call through a constant would pass it. It guards against the plain mistake only.
+
+**The web tier's limit key, checked against a real nginx (P2-SEC-07).** Reproduce with `scripts/test-nginx-client-network.sh` (needs `nginx`, `python3` and `curl`; it starts nginx on a free local port and stops it). For each template it sends 34 chosen addresses and 20,000 random ones (seeded; many with runs of zero groups, where nginx shortens the address) as the client address through `X-Forwarded-For` from a trusted peer, reads back the key, and compares it with the network computed independently. Result here with nginx 1.24.0: `templates: 20034 addresses, 10826 keys: every IPv6 address counts as its /64, every other as itself`, and the same for `templates-mtls`; a limit of 2 requests is shared by two addresses of one /64 and not by a neighbour. About 6 s.
+
+**Acceptance criteria met.** R2-4.3: the tests of R2-1.3 (`EncodedPathTest`), R2-1.4 (`AccessDenialsTest`, `SsoOidcTest`, `SsoSamlTest`) and R2-1.6 (`ForwardedHeadersTest`, `TrustedForwardedHeaderFilterTest`) pass unchanged; `LoginThrottleTest` changed only in the class it calls and gained the bracketed cases. R2-5.1: one regression test per finding, above.
+
+### 7.15 Results after Batch P2-H (2026-12-23)
+
+Code commit `0b7c0e0`. Backend: 1,157 tests, 0 failures, 1 skipped (as before), with the PostgreSQL tests required and run against a local PostgreSQL 16. The web client was not changed.
+
+**Each new test without its fix.** "Earlier code" is the commit before the batch (`b79a20a`) in a separate working copy with the new tests copied in; "fix off" is the fix disabled in place and restored afterwards.
+
+| Finding | Test | Without the fix |
+|---|---|---|
+| P2-GRP-07 | `SharedAccessRequestsTest.aReplicaWithoutTheFileDoesNotKeepTheReplicaWithItFromImporting`, `.aFileSetAsideBecauseOfAnEmptyImportIsImportedAfterAll` | Earlier code: both fail (the file is never imported) |
+| P2-GRP-08 | `MembershipEndDatesTest.aRemovalTheDirectoryDidNotAnswerIsTriedAgainAtTheNextRun` | Earlier code: fails (the next run leaves the member in) |
+| P2-ENT-07 | `TransferTest.anLdifRecordWithTwoValuesForASingleValuedFieldIsRefused`, `.anImportThatIsCancelledIsStillOnRecord`, `.anImportGivesUpOnADirectoryThatDoesNotAnswer` | Earlier code: all three fail |
+| P2-ENT-10 | `EntryExpiryTest.ofTwoRenewalsAtOnceTheSecondIsRefused` | Earlier code: fails (both renewals are accepted) |
+| P2-ENT-11 | `TransferTest.anyAttributeReadInRangesIsNeverReplacedByTheForm` | Earlier code: fails (the save is accepted) |
+| P2-ENT-12 | `EntryChangesTest.aCertificateIsFoundAndWrittenUnderTheNameTheDirectoryUses` | Fix off: fails |
+| P2-ENT-13 | `SortedPageTest.aRefusalThatSaysNothingOfWhyLeavesTheSortToThePortal` | Earlier code: fails (the page fails) |
+| P2-ENT-14 | `FindByDnTest.aDnThatNamesItsAttributeByOidIsFoundAsASingleReadFindsIt` | Earlier code: fails (reported missing) |
+| P2-CLU-04 | `DatabaseTimeoutsTest.aLeaderWhoseSessionLostTheLockStepsDown` | Fix off: fails (the replica goes on leading) |
+| P2-CLU-05 | `WebhooksTest.aWebhookWhoseHostNoLongerResolvesCanStillBeSwitchedOff` | Earlier code: fails (400) |
+| P2-CLU-06 | `LicenseModesTest`, `theFailureIsAnsweredAndAudited` | Earlier code: fails (no audit event) |
+| P2-CLU-09 | `SharedDocumentsTest.aFirstImportWaitsForAFirstChangeOfTheSameDocument` | Without the lock: fails |
+| P2-JOB-10 | `SharedStoreTest.jobsShowAndCancelFromAnotherReplica` | Earlier code: fails |
+| P2-JOB-11 | `AnalysisTest` (page 2147483647) | Earlier code: fails (the first page is returned) |
+| P2-AUD-12 | `AccessDenialsTest.theSummaryOfEarlierDenialsDoesNotCarryTheRequestThatWroteIt`, `AuditGroupCommitTest.onlySyncedEventsAreSeen` | The first without its fix, the second on the earlier code: both fail |
+| P2-GRP-09, P2-GRP-13, P2-GRP-14, P2-CLU-08 | `GovernedRequestsTest` (5 new), `GovernancePropertiesTest.anUnreadableTokenFileIsNotTheSameAsNoToken`, `DatabaseTimeoutsTest.aMigrationThatCantGetItsLockFailsTheStartInsteadOfWaiting` | **Not shown.** They use hooks of the stand-in console and of the database set-up that this batch adds, and do not compile against the earlier code |
+
+**Reproduce.** `cd backend && DSP_TEST_DATABASE_URL=jdbc:postgresql://127.0.0.1:<port>/postgres DSP_TEST_DATABASE_USERNAME=<role> DSP_TEST_DATABASE_PASSWORD=<password> DSP_TEST_DATABASE_REQUIRED=true ./mvnw -B test`; for one finding, `-Dtest='<Class>#<method>'`.
+
+**Acceptance criterion of R2-5.2** ("the regression test in each finding; the three that need Active Directory or OpenLDAP verified there"): the tests exist and pass; the verification on Active Directory and OpenLDAP is **open** (P2-ENT-11, P2-ENT-12, P2-ENT-13, and P2-ENT-14 as a fourth).

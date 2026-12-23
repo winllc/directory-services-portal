@@ -560,6 +560,8 @@ Sections 1 to 8 above describe revision `5792c26` and the fixes made since. This
 
 **Batch P2-F (2026-12-23, code commit `bf5dcdc` and `1925291`):** the eight deployment findings of this report are fixed (R2-3.6): P2-INF-02 (the web tier gets replicas, a disruption budget and a spread in the HA setup), P2-INF-03 (container logs bounded), P2-INF-04 (G1 with 60% of the limit as heap, chosen from four measured configurations, M-6), P2-INF-07 (the exit-on-out-of-memory flag stays), P2-INF-08 (readiness on the user port), P2-INF-14 (time to stop), P2-INF-15 (compression behind an HTTP/1.0 or `Via` proxy) and P2-INF-17 (nginx's temporary files limited). Two of them have a measured cost that is recorded with the finding: the smaller heap under G1 (less memory for a chart job, slower exports in the test), and an API thread held by a large download to a slow client. The chart changes are rendered and linted, the nginx changes measured through a local nginx; **the image, the Docker and Podman settings and a cluster were not run**.
 
+**Batch P2-H (2026-12-23, code commit `0b7c0e0`):** the two Informational findings of this report in R2-5.2, P2-GRP-15, P2-GRP-16, were looked at again and are left as they are, each with its reason in its remediation line: the measured cost is small at the store's caps, and the results are correct with any number of replicas.
+
 ### P2.1 Measurement environment and its limits
 
 - One cloud VM: 4 vCPUs, 15 GB RAM, Linux 6.18, JDK 21.0.13, no Docker. Load generator, servers and the embedded directory share the machine, so absolute numbers are low and noisy; ratios between two revisions run side by side are the result.
@@ -1763,6 +1765,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed**, effort S. New (Batch O).
 - **Status:** new (Batch O). **Severity:** Informational. **Confidence:** Confirmed by `EXPLAIN (ANALYZE)` in probe 4 (5,000 closed and 2,000 open rows, 5.9 MB).
+- **Remediation:** **Left as it is (decided in Batch P2-H, 2026-12-23):** the measured cost is about 5 ms a change at the store's caps, and the finding rates it acceptable. Moving the prune to the 15-minute job would let the history exceed its caps between runs. To revisit if open requests reach tens of thousands: the index the finding names. (Batch P2-G changed the prune's withdrawn-request count; it is still one statement per rule.)
 - **Location:** `groups/AccessRequests.java:797-801` (`prune`), `history`, `decided`, `pendingIn`, `pendingGoverned`.
 - **Measured:**
 
@@ -1787,6 +1790,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed**, effort –. First-pass gap.
 - **Status:** first-pass gap. **Severity:** Informational. **Confidence:** Confirmed by code analysis.
+- **Remediation:** **Left as it is (decided in Batch P2-H, 2026-12-23):** the results are correct with any number of replicas, and the extra runs find nothing to do. Removing a group's due members in one modify would change one failure into a failure for all of them and would need the audit trail's one-event-per-member rule reworked; with P2-GRP-08 a directory that does not answer now ends the group's run at once. That memberships do not end while the license pauses scheduled work is documented behaviour (README, Group access).
 - **Location:** `groups/GroupAccessJobs.java` (three `@Scheduled(fixedDelay = ...)` methods under `cluster.runLocked`); `groups/GroupService.java:1840` (`expire`), `:1887` (`refreshFrom`).
 - **What happens:**
   - Each replica has its own `fixedDelay` timer, and the lock only prevents overlap. With N replicas the hourly membership run (which reads every group that has a record) and the two 15-minute runs happen N times per period. The results are correct: a second run finds nothing to do.

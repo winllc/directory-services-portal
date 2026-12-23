@@ -512,6 +512,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-F (2026-12-23, code commit `bf5dcdc` and `1925291`):** five findings of this report are fixed: P2-INF-06 (a build reports its release's version), P2-INF-09 (the chart installs with a list of directory addresses), P2-INF-10 (restart annotations describe the stored secret), P2-INF-12 (the native package's settings work, and its installer keeps a way back and fails when nginx refuses the site) and P2-INF-13 (a backup with the API stopped, owner-only archives, the license volume, and an upgrade that puts things back). One finding was added and fixed while verifying: **P2-INF-21**, a jar built with the Maven wrapper recorded 1980 as its build time, the date perpetual licenses' maintenance is checked against; whether any released image is affected is not established. The two package fixes are proven against the previous scripts with stand-ins (49 and 34 checks, of which 32 and 19 fail on the previous versions) and **have not run on a host with systemd or against a container engine**.
 
+**Batch P2-H (2026-12-23, code commit `0b7c0e0`):** the remaining backend findings of this report (R2-5.2): P2-AUD-12, P2-CLU-04, P2-CLU-05, P2-CLU-06, P2-CLU-08, P2-CLU-09, P2-ENT-07, P2-ENT-10, P2-ENT-11, P2-ENT-12, P2-ENT-13, P2-ENT-14, P2-GRP-07, P2-GRP-08, P2-GRP-09, P2-GRP-13, P2-GRP-14, P2-GRP-17, P2-JOB-10, P2-JOB-11. Seventeen findings of the batch are fixed, the two collections of small notes (P2-CLU-09, P2-AUD-12) in part, and P2-GRP-17 is left as it is; each carries its remediation line. Backend suite: 1,157 tests, 0 failures. Not verified here: Active Directory and OpenLDAP (P2-ENT-11 to P2-ENT-14), a pooler in transaction mode (P2-CLU-04), the real governance console (P2-GRP-09, P2-GRP-13).
+
 No functional finding of this pass is rated Critical or High. Fifteen are Medium. The ones with the widest effect:
 
 - **P2-GRP-03:** one stored access request with a NUL character in its reason stops `v0.0.14` and later from starting on the shared database, and any user of an older release can plant it.
@@ -1361,6 +1363,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Classification (lead):** severity **Low**, confidence **Potential**, effort S. First-pass gap.
 - **Status:** first-pass gap (the advisory-lock election predates `5792c26`; Batch J moved it to its own connection and
   listed PgBouncer under "not verified", mentioning only the session settings)
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): the leader's check asks, in one statement, which database session it is talking to and whether that session holds the leadership lock; when it does not, the replica logs an error that says why (a pooler in transaction mode is named when the session changed) and steps down (`ClusterLeader`). The README says `DSP_DATABASE_URL` must be a direct connection or a pooler in session mode. Test: `DatabaseTimeoutsTest.aLeaderWhoseSessionLostTheLockStepsDown` (PostgreSQL; fails with the check switched off). Not done: a replica that stepped down is not kept from trying again, so behind such a pooler it leads and steps down in turns, with the error each time. **Not run behind a real pooler.**
 - **Category / Severity / Confidence:** Reliability, deployment compatibility / **Low** / **Potential**: no pooler was
   available to test with; the PostgreSQL behaviour it rests on is shown by probe 2
 - **Location:** `cluster/ClusterLeader.java:111-140` (`check`), `cluster/DatabaseConnections.java:113-130` (`open` uses
@@ -1409,6 +1412,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap, sharpened by HOOK-05.
 - **Status:** first-pass gap, sharpened by HOOK-05 (the save-time lookup now also has a 5 s limit that can fail)
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): the host of a webhook is checked when the webhook is created, enabled or given another address, not on every change: one whose host no longer resolves, or now resolves to a refused address, can be switched off or deleted (`AdminWebhooksController`). Test: `WebhooksTest.aWebhookWhoseHostNoLongerResolvesCanStillBeSwitchedOff` (before the batch: 400).
 - **Category / Severity / Confidence:** Functional, operability / **Low** / **Confirmed** by code analysis (not run)
 - **Location:** `webhooks/AdminWebhooksController.java:124-145` (`update`), `:74-100` (`validate`, the lookup on line 81);
   the web UI's only update call is the full `PUT` (`web/src/api/hooks.ts`, around line 939)
@@ -1439,6 +1443,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. New (Batches I and L).
 - **Status:** new (the controller was reworked in Batches I and L)
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a license upload that fails after the license was stored is audited (`license.installed`, failure, with the reason) and answered with a message that says the stored license may already be the new one, instead of an unexplained 500 (the status is still 500; the body now explains it) (`LicenseController`). Test: `LicenseModesTest`, `theFailureIsAnsweredAndAudited` (fails before the batch).
 - **Category / Severity / Confidence:** Audit completeness, error handling / **Low** / **High confidence** (code analysis; I
   did not provoke the I/O error)
 - **Location:** `web/LicenseController.java:97-141` (`install`, the `catch` clauses on lines 108-116);
@@ -1503,6 +1508,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. Recorded as deliberate; consequences were not.
 - **Status:** recorded as deliberate in a code comment ("Migrations connect on their own, without the pool's timeouts: a
   migration may rightly take longer than a request's statement"); the consequences below are not recorded
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): the connection migrations run on waits at most 30 s for a lock and 15 minutes for an answer; a migration that cannot get its lock fails the start, the instance is restarted by its supervisor and tries again (`SharedDatabase`). Test: `DatabaseTimeoutsTest.aMigrationThatCantGetItsLockFailsTheStartInsteadOfWaiting` (PostgreSQL; uses a hook this batch adds, so it was not run against the code before it). A migration statement that needs longer than 15 minutes on a very large installation would now fail the start; the 11 shipped migrations were not timed on production-size data.
 - **Category / Severity / Confidence:** Reliability at start and during rolling upgrades / **Low** / **Confirmed** for
   the settings by probe 2, the scenarios by reasoning
 - **Location:** `cluster/SharedDatabase.java:84-88`
@@ -1535,6 +1541,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe)**, effort S. First-pass gap.
 - **Status:** first-pass gap (code older than 5792c26; ENT-21 changed neighbouring lines).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): an LDIF record with two values for a single-valued field is refused with a message that names the field (the first value was taken silently); an import that is cancelled, times out or fails is audited as `data.imported` with `stopped` and how many rows were tried; after 5 rows in a row the directory did not answer for, the import stops and reports the remaining rows as not tried (`EntryTransfer`). Tests: `TransferTest.anLdifRecordWithTwoValuesForASingleValuedFieldIsRefused`, `.anImportThatIsCancelledIsStillOnRecord`, `.anImportGivesUpOnADirectoryThatDoesNotAnswer` (each fails before the batch).
 - **Category / Severity / Confidence:** Functional, audit / Low / Confirmed by probe for the dropped value (`p11`); the missing event by code analysis.
 - **Location:** `backend/src/main/java/com/winllc/dsp/transfer/EntryTransfer.java:324` (`parseLdif`), `341-373` (`run`).
 - **What happens:** (a) `mail: a` and `mail: b` in one record, `mail` being single-valued in the form, import `a`; `b` is neither an error nor listed among the ignored attributes, although `FormValidator` would say "accepts a single value" if it were given both. A dry run shows nothing either. (b) `run` writes the `data.imported` event only after the last row. When the job is cancelled (`checkCancelled` throws), the audit store becomes unavailable or a row throws something `runRow` does not catch, the rows already written stay written (each audited on its own) and the import as a whole is not recorded. (c) With the directory unreachable every remaining row is still tried, on one of the two analysis threads, up to `IMPORT_MAX_ROWS` (5,000) times; how long each row then waits (connect and response time-outs) was not measured.
@@ -1554,6 +1561,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe)**, effort S. First-pass gap.
 - **Status:** first-pass gap (code older than 5792c26: `renew` already called `changeValues` there, and the permissive control dates from `79dc4c4`).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a sponsor's renewal makes the new date the field's value on condition that the attribute still holds what was read, instead of adding the new date and deleting the old one under the permissive control: of two renewals at once the second is answered 409 and the entry has one end date (`EntryExpiryService`, `EntryService.replaceValues`). Test: `EntryExpiryTest.ofTwoRenewalsAtOnceTheSecondIsRefused` (before the batch both dates were left).
 - **Category / Severity / Confidence:** Functional, concurrency / Low / Confirmed by probe for the two values (`p8`); the order problem on Active Directory is Potential (not verified).
 - **Location:** `backend/src/main/java/com/winllc/dsp/expiry/EntryExpiryService.java:263` (`renew`); `service/EntryService.java:1318-1319` (`changeValues`).
 - **What happens:** `renew` reads the current date and asks `changeValues` to add the new value and remove the old. The permissive-modify control makes a DELETE of a value that is no longer there a no-op, so when two sponsors (or two clicks) renew from the same old value, the second change adds its date without removing the first one's. With an attribute the schema allows several values of, the entry then has two end dates and `e.first(...)` decides which one counts, for the daily run and for the next renewal. With a single-valued attribute the second request fails with the directory's schema error (400) where a 409 "already ends on ..." would be the fitting answer. Also, the ADD is sent before the DELETE: a directory that checks single-valuedness after each modification rather than at the end would refuse every renewal (Active Directory may; not verified).
@@ -1574,6 +1582,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Potential**, effort S. First-pass gap.
 - **Status:** first-pass gap (code older than 5792c26: the guard dates from `b42ea29`).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): any attribute the directory returned in ranges (`;range=`) is marked on the entry as read in part, and a save that would replace it is refused with 409 `ranged_values`, as member lists already were (`DirectoryEntry`, `EntryService`); sent back empty, as the form showed it, it is not a change. Test: `TransferTest.anyAttributeReadInRangesIsNeverReplacedByTheForm` (before the batch the attribute was replaced by the part read). **Not verified on Active Directory**, the only directory that answers this way; the embedded test directory is made to.
 - **Category / Severity / Confidence:** Functional, data loss / Low / Potential (code analysis; needs Active Directory to verify).
 - **Location:** `backend/src/main/java/com/winllc/dsp/service/EntryService.java:1065` (`doUpdate`); `ldap/LdapDirectory.java:1070` (`toEntry`).
 - **What happens:** Active Directory returns an attribute with more values than its range limit under the name `attr;range=0-1499`. `toEntry` keeps that name, so `current.values("attr")` is empty. For the three member attributes a save is refused (`ranged_values`). For any other multi-valued form field (a linked attribute other than `member`, or a group type whose member attribute is not one of the three), the editor shows no values, and adding one sends a REPLACE with that single value. As far as I know Active Directory does not list the assertion control (1.3.6.1.1.12) among its supported controls, in which case the "still as read" condition is not applied there either (not verified).
@@ -1805,6 +1814,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New (Batch O).
 - **Status:** new (Batch O). `MembershipExpiries.importFile` does this correctly (`if (!Files.exists(path) || ...) return;`).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a replica that finds no request file records nothing, so the replica that holds the file still imports it; a file an earlier release set aside because of such an empty record is imported after all (`AccessRequests`). Tests: `SharedAccessRequestsTest.aReplicaWithoutTheFileDoesNotKeepTheReplicaWithItFromImporting` and `.aFileSetAsideBecauseOfAnEmptyImportIsImportedAfterAll` (PostgreSQL; both fail on the code before the batch).
 - **Category / Severity / Confidence:** Data loss on migration / **Low** / Confirmed by probe 3 (`marker`).
 - **Location:** `groups/AccessRequests.java:613-633` (`importFile`).
 - **What happens:** when the shared database is turned on for an installation that kept its requests in `group-access-requests.json`, and a replica whose data directory lacks that file starts first, it writes the marker with `"requests":0`. The replica with the file then sees the marker, imports nothing, and renames its file to `.imported`. All open requests and the request history are gone from the portal, with no error.
@@ -1830,6 +1840,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. Consequence of the GRP-23 fix.
 - **Status:** unstated consequence of the GRP-23 fix (the day's wait is documented for a refusal, such as a group that would be left empty).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a removal the directory did not answer for (unavailable, timed out, connection lost) is tried again at the next hourly run, and that run leaves the group for now instead of trying its other members against a directory that is not answering; a removal the directory refuses still waits a day (`GroupService.expire`). Tests: `MembershipEndDatesTest.aRemovalTheDirectoryDidNotAnswerIsTriedAgainAtTheNextRun` (fails before the batch: the next run does nothing) and `.aRemovalTheDirectoryRefusesIsNotTriedEveryHour`.
 - **Category / Severity / Confidence:** Functional, access removal delayed / **Low** / Confirmed by code analysis.
 - **Location:** `groups/GroupService.java:1840-1859` (`expire`), `:1712`.
 - **What happens:** any `RuntimeException` from `memberships.change` (the directory dropped the connection after the group was read, a timeout, the audit store unavailable) records `lastAttempt`, and the record is skipped until `EXPIRY_RETRY` (24 h) has passed, although the job runs hourly. If the directory goes down during a run, every due member of the current group waits for a timeout in turn and gets the same penalty.
@@ -1848,6 +1859,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort M. Fix incomplete (GRP-04).
 - **Status:** fix incomplete for GRP-04.
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a governed request the console gave no answer for is kept, marked as not confirmed, and sent again under the same `Idempotency-Key`: when the user asks again, and from the 15-minute job. It is cancelled only after 10 minutes without a confirmation. The user is told the console did not answer (502) and that the request is kept. Tests: `GovernedRequestsTest.aSubmissionWithoutAnAnswerIsSentAgainAsTheSameRequest`, `.theJobSendsAnUnansweredSubmissionAgain`. They use a hook of the stand-in console that this batch adds, so they could not be run against the code before it. **Not verified against the real governance console**: that it honours `Idempotency-Key` as the stand-in does.
 - **Category / Severity / Confidence:** Functional, duplicate or orphan requests in the console / **Low** / Confirmed by code analysis for the portal's side; what the console does with a repeated key is unknown.
 - **Location:** `groups/GroupService.java:1350-1360`.
 - **What happens:** the key is the reserved record's id. On any exception from `submit`, including a timeout or a connection lost after the console accepted the request, the record is deleted. The user sees an error and retries; that is a new record, a new id and a new key, so the console gets a second request and the first is unknown to the portal. A slow console is exactly when users retry. Separately, if the portal stops between `submit` and `attach`, the record stays `submitting` and is cancelled after 10 minutes although the console has it (documented).
@@ -1868,6 +1880,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Potential**, effort S. Fix incomplete (GRP-05).
 - **Status:** fix incomplete for GRP-05.
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a console "not found" cancels a request only when the run before got the same answer for it; an open governed request is closed in the portal (as closed by the portal, audited) after `GOVERNANCE_REQUEST_OPEN_DAYS` (new, default 180; 0 = never), so a request the console ended in a state the portal does not know no longer stays open and counts against the user's limit for ever. Tests: `GovernedRequestsTest.oneNotFoundDoesNotCancelARequest`, `.aRequestOpenLongerThanTheConsoleCanTakeIsClosed` (new hooks; not runnable on the code before the batch). The unknown states themselves are still not mapped: the console's list of states is not known here.
 - **Category / Severity / Confidence:** Functional / **Low** / Potential: needs the console's list of states and its 404 behaviour, which are not in the repository.
 - **Location:** `groups/GroupService.java:394-411` (`mirror`), `:1910-1922` (`refreshRequests`), `:1927` (`consoleKnowsGroup`).
 - **What happens:**
@@ -1890,6 +1903,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap (the same at `5792c26`; GRP-20 changed how the file is cached, not this).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): an unreadable `GOVERNANCE_TOKEN_FILE` is no longer "no token" and no longer an exception on a page: the last token read is used; with none ever read, governed groups show as not taking requests (403 with that sentence on a request) and every other group page works. The plan's 502 was not chosen: nothing was sent to the console. Tests: `GovernedRequestsTest.aTokenFileThatCantBeReadFailsNoGroupPage`, `GovernancePropertiesTest.anUnreadableTokenFileIsNotTheSameAsNoToken`.
 - **Category / Severity / Confidence:** Reliability / **Low** / Confirmed by code analysis (not run).
 - **Location:** `groups/GovernanceProperties.java:69-88` (`token`), `:192-197` (`systemFor`), `:148` (`enabled`).
 - **What happens:** `token()` throws `UncheckedIOException` when the file can't be read. `systemFor()` calls it before looking at the directory, and `GroupService` calls `systemFor()` for the list, the detail and each request.
@@ -2220,6 +2234,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 #### P2-AUD-12: Minor observations (Informational)
 
 - **Classification (lead):** severity **Informational**, confidence **High confidence**, effort S. Mixed.
+- **Remediation:** **Fixed in part in Batch P2-H** (`0b7c0e0`): items 1, 2 and 5 are fixed. (1) The summary of an expired window of denials is built without the request that happened to write it: no request id, session or API client of the later request (`AccessDenials`, `AuditLog`; test `AccessDenialsTest.theSummaryOfEarlierDenialsDoesNotCarryTheRequestThatWroteIt`, fails before the batch). (2) A search of the file store stops at the synced head, so it shows no event whose write has not finished (`FileAuditStore`; `AuditGroupCommitTest.onlySyncedEventsAreSeen`, extended, fails before the batch). (5) The audit directory is synced after a new month's file is created and after a prune's renames and deletes. Item 3 (the cost of an append under the cluster lock) is an estimate without a measured need, left as it is. Item 4 was already fixed in Batch P2-D, where the page began to read `X-Audit-Limited`.
 Each is by code reading unless a number is given; none is a demonstrated defect of consequence.
 
 1. `AccessDenials.collapse` records the repeats of an expired window on the thread of the next request with the same key
@@ -2239,6 +2254,7 @@ Each is by code reading unless a number is given; none is a demonstrated defect 
 #### P2-CLU-09: Small notes (Informational)
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed**, effort –. Notes.
+- **Remediation:** **Fixed in part in Batch P2-H** (`0b7c0e0`): four of the notes are acted on: `SharedDocuments.createIfAbsent` takes the document's advisory lock (test `SharedDocumentsTest.aFirstImportWaitsForAFirstChangeOfTheSameDocument`, PostgreSQL, fails without it); `DurableFiles.forceDirectory` logs a directory sync that failed for a real reason and stays silent only where the file system does not support it; the vendored `FileLicenseStore` says in its header what was changed in this tree; and the README's `ENS_LICENSE_RECHECK` text says another instance sees an uploaded license within that time plus the store's own 5 s (the text was corrected; the interval is not passed into the vendored store). Left as they are, with their reasons: the 6-hour step after a delivery's last attempt (intended, and Batch P2-E's outbox expires deliveries by age); temporary files left by a crash (not cleaned up; they are named apart from the data files); leadership following the leader's connection (P2-CLU-04 now also checks the lock); no catch-up for cluster-locked cron jobs (entries in the warning window are announced again the next day).
 - **Another instance sees an uploaded license after up to about 7 s, not 2 s.** `LicensingConfiguration` builds
   `new JdbcLicenseStore(shared, Licensing.PRODUCT)`, whose own recheck interval is 5 s
   (`JdbcLicenseStore.DEFAULT_RECHECK_INTERVAL`, used by `LicenseManager.refreshIfDue`), under the portal's 2 s snapshot.
@@ -2264,6 +2280,7 @@ Each is by code reading unless a number is given; none is a demonstrated defect 
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed on the in-memory directory**, effort S. First-pass gap.
 - **Status:** first-pass gap (code older than 5792c26; ENT-01 made the bytes round-trip, the name was not part of it, and REMEDIATION_PLAN lists OpenLDAP's `userCertificate;binary` among the things not tested).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a field's attribute is found under the name the directory uses, with or without `;binary`, and written back under that same name (`EntryService`). Test: `EntryChangesTest.aCertificateIsFoundAndWrittenUnderTheNameTheDirectoryUses` (fails with the lookup switched off). The entry list and the other read paths are not changed: they show what the directory names. **Not verified on OpenLDAP**, which is the directory that names certificates this way.
 - **Category / Severity / Confidence:** Functional / Informational / Confirmed on the in-memory server for the naming (`p9`); that OpenLDAP answers a request for `userCertificate` with `userCertificate;binary` is from RFC 4522 and experience, not verified here.
 - **Location:** `backend/src/main/java/com/winllc/dsp/ldap/LdapDirectory.java:1070-1071` (`toEntry`); `model/DirectoryEntry.java:22` (`values`).
 - **What happens:** `toEntry` keys values by the name the server sent, option included; `values("userCertificate")` looks up exactly `usercertificate`. A form field named `userCertificate` therefore shows nothing on a directory that answers with `;binary`, and a save sends the attribute without the option, which such a directory refuses. A field named `userCertificate;binary` works (`Patterns.ATTRIBUTE` allows options and `isBinary` ignores them), but then it does not work on Active Directory, which uses the plain name; nothing in the form editor or the linter says which one a directory needs. `X509AuthService` asks for both names for this reason.
@@ -2284,6 +2301,7 @@ Each is by code reading unless a number is given; none is a demonstrated defect 
 
 - **Classification (lead):** severity **Informational**, confidence **Potential**, effort S. New (Batch G).
 - **Status:** new (Batch G).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): a sorted page refused twice (the second time on a new connection) with result 1, 2 or 80 is treated like a refused sort: the portal sorts that search itself for a minute instead of failing every page view (`LdapDirectory`). Test: `SortedPageTest.aRefusalThatSaysNothingOfWhyLeavesTheSortToThePortal` (fails before the batch). A directory that is really failing fails the plain search too, so the error is not hidden. **Which directories answer a sort they cannot serve this way was not checked on a real server.**
 - **Category / Severity / Confidence:** Reliability / Informational / Potential (code analysis; no directory known to answer this way was available).
 - **Location:** `backend/src/main/java/com/winllc/dsp/ldap/LdapDirectory.java:900` and `931-935` (`sortedPage`, `refusedView`).
 - **What happens:** A refusal falls back to the portal's sort only for result codes that leave the connection usable. Codes 1, 2 and 80 do not, so the page is tried once more on a new connection and then fails (502 for codes 1 and 2, 503 for 80); nothing is remembered, so every later page view does the same, giving up the pooled connection of each attempt (`keep = ResultCode.isConnectionUsable(rc)`). `LIST_SERVER_SORT=false` is the only way out and applies to all directories.
@@ -2301,6 +2319,7 @@ Each is by code reading unless a number is given; none is a demonstrated defect 
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed (reviewer's probe)**, effort S. Regression (Batch D).
 - **Status:** regression of ENT-03 (Batch D, `dd2dec5`).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): when a batched look-up's answer holds an entry that none of the asked DNs claimed, the DNs still unmatched are read one by one, as before the batching, instead of being reported missing: a DN that names its attribute by OID or by an alias is found (`LdapDirectory.findByDns`). Test: `FindByDnTest.aDnThatNamesItsAttributeByOidIsFoundAsASingleReadFindsIt` (fails before the batch). The cost is one read for each such DN, only when the batch could not match.
 - **Category / Severity / Confidence:** Functional / Informational / Confirmed by probe on the in-memory server (`p12`).
 - **Location:** `backend/src/main/java/com/winllc/dsp/ldap/LdapDirectory.java:569` (`findByDn`; the clearing at 606).
 - **What happens:** `findByDn` searches under the parent for the RDNs and keeps the entries whose normalized DN equals a requested one; when the search was not cut short, every DN still unmatched is taken to be missing. A DN whose RDN is written `2.5.4.3=Ann Lee` matches the entry `cn=Ann Lee` on the server, but the two normalize to different strings in the portal, so the entry is found and then discarded. Before Batch D each DN was read on its own, which finds it. The callers are the look-ups of DN-valued drop-down values (labels, and whether a submitted value is an option) and of group members. Values written this way are rare: directories and the portal's own drop-downs produce the usual names.
@@ -2373,6 +2392,7 @@ Each confirmed by reading the code; none has a demonstrated serious consequence.
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed**, effort –. First-pass gap.
 - **Status:** first-pass gap. **Severity:** Informational. **Confidence:** Confirmed by code analysis.
+- **Remediation:** **Left as it is (decided in Batch P2-H, 2026-12-23):** mail before a group membership ends, and to owners for a new request, would be new features, not corrections, and are left to the owner to decide. The reliability notes are unchanged: one failed mail does not stop the others, a missed 06:07 run costs at most the last day's notice, and SMTP being down costs up to 10 s an entry on a scheduler thread.
 - **Location:** `expiry/EntryExpiryService.java:101-103` (the daily run), `service/Mailer.java`; no mail is sent anywhere under `groups/`.
 - **What I found:**
   - `Mailer` is used only by the entry-expiry run (sponsors of entries that end). Members and owners get no mail before a time-limited group membership ends, and owners get none for a new request.
@@ -2450,6 +2470,7 @@ Each confirmed by reading the code; none has a demonstrated serious consequence.
 
 - **Classification (lead):** severity **Informational**, confidence **High confidence**, effort S. New (Batches F and J).
 - **Status:** new (the per-replica read of the job list came with the JOB-01 and JOB-04 changes).
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): the job's own replica takes "seen" from the shared job row when another replica set it there: seen in either copy is seen (`JobService`, `Job`). Test: `SharedStoreTest.jobsShowAndCancelFromAnotherReplica`, extended (PostgreSQL; fails before the batch).
 - **Category / Severity / Confidence:** functional, multi-replica only / **Informational** / **High confidence**: code reading, not run (needs two replicas).
 - **Location:** `jobs/JobService.java:609-628` (`markSeen`) and `:530-538` (`shared`); `jobs/JobMirror.java:128-133` (`markSeen`).
 - **What happens:** replica B marks a job of replica A as seen by rewriting `view_json` in the table. Replica A answers the job list with its in-memory copy whenever it has one (`Job.View v = (local != null ? local : j).view();`), and that copy still says unseen. With requests alternating between replicas, the finished job shows as "new" again on every poll that A answers, until a "seen" request happens to reach A.
@@ -2471,6 +2492,7 @@ Each confirmed by reading the code; none has a demonstrated serious consequence.
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed (reviewer's run)**, effort S. First-pass gap.
 - **Status:** first-pass gap.
+- **Remediation:** **Fixed in Batch P2-H** (`0b7c0e0`): the offset of a findings page is computed in 64 bits; a page number past the end returns no items (`AnalysisFindings`). Test: `AnalysisTest`, page 2147483647 (before the batch: the first page).
 - **Category / Severity / Confidence:** input validation / **Informational** / **Confirmed**, end to end.
 - **Location:** `analysis/AnalysisFindings.java:70-79` (`page`), `web/AdminAnalysisController.java:249` (only `page < 1` is refused).
 - **What happens:** `(page - 1) * pageSize` is computed in `int`. For `page=2147483647&pageSize=200` it is negative, the test `total >= from` is always true, and the first page comes back labelled as page 2147483647. No error, administrators only.
