@@ -37,6 +37,11 @@ export function DirectorySearchSelect({
   const [active, setActive] = useState(0);
   const listId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
+  // Closing on blur waits a moment so a click on an option still lands. The timer is dropped on
+  // refocus (and on unmount): left running, it closed the list under someone who had removed a
+  // chip and gone on typing within that moment (P2-FEC-16).
+  const blurTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  useEffect(() => () => clearTimeout(blurTimer.current), []);
   const q = useDebounced(query.trim(), 250);
   const enough = q.length >= minChars;
   const search = useOptionSearch(definitionId, field.id, q, open && enough && !disabled);
@@ -144,8 +149,13 @@ export function DirectorySearchSelect({
               setOpen(true);
               setActive(0);
             }}
-            onFocus={() => setOpen(true)}
-            onBlur={() => setTimeout(() => setOpen(false), 150)}
+            onFocus={() => {
+              clearTimeout(blurTimer.current);
+              setOpen(true);
+            }}
+            onBlur={() => {
+              blurTimer.current = setTimeout(() => setOpen(false), 150);
+            }}
             onKeyDown={onKeyDown}
           />
         )}

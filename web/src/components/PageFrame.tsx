@@ -60,9 +60,12 @@ export function AppFrame({ children }: { children: ReactNode }) {
 
 /** Where a page goes in a layout: a spinner while its code loads, and a message if it fails. */
 export function PageFrame({ children }: { children: ReactNode }) {
-  const { pathname } = useLocation();
+  // The query string too: a page can fail on what it reads from there (a chart in the explorer's
+  // address), and Back to the address that worked used to keep the message up (P2-FEC-16). While
+  // no message is shown a new key changes nothing, so a page that writes its address is not disturbed.
+  const { pathname, search } = useLocation();
   return (
-    <PageErrorBoundary resetKey={pathname}>
+    <PageErrorBoundary resetKey={pathname + search}>
       <Suspense fallback={<Spinner label="Loading…" />}>{children}</Suspense>
     </PageErrorBoundary>
   );

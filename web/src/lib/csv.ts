@@ -21,5 +21,7 @@ export function saveBlob(blob: Blob, filename: string) {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  // The file is given up only well after the click: some browsers begin a large download late,
+  // and a second was not always enough for it (P2-FEC-16).
+  setTimeout(() => URL.revokeObjectURL(url), 40_000);
 }

@@ -77,3 +77,23 @@ describe('labels of a multi-valued directory drop down', () => {
     expect(asked).toHaveLength(6);
   });
 });
+
+/*
+ * P2-FEC-16: an e-mail address is shown as a link written from the directory's value. Written as
+ * it is, a value such as "a@b.c?cc=…&body=…" made a link that filled in more than the recipient.
+ */
+describe('an e-mail address shown as a link', () => {
+  const mail = { id: 'f-mail', attribute: 'mail', label: 'E-mail', widget: 'text', format: 'email', multiValued: true, required: false, readOnly: false, selfEditable: false } as FormField;
+
+  it('leads to that address only, whatever the value holds', () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <FieldValue field={mail} values={['alice@example.com', 'a@b.c?cc=x@y.z&body=Pay now', 'first+tag@example.com']} definitionId="def-staff" />
+      </QueryClientProvider>,
+    );
+    const href = (text: string) => screen.getByRole('link', { name: text }).getAttribute('href');
+    expect(href('alice@example.com')).toBe('mailto:alice@example.com');
+    expect(href('a@b.c?cc=x@y.z&body=Pay now')).toBe('mailto:a@b.c%3Fcc%3Dx@y.z%26body%3DPay%20now');
+    expect(href('first+tag@example.com')).toBe('mailto:first%2Btag@example.com');
+  });
+});

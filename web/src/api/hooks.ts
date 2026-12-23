@@ -720,11 +720,25 @@ export const useJobResult = <T,>(id: string | undefined, enabled = true) =>
     staleTime: Infinity,
   });
 
+/**
+ * Has the list of jobs asked for again. The list only: its key is also the start of every job's
+ * and every result's key, and without `exact` each cancel, "seen" and dismiss asked again for
+ * every job and result a page showed as well (P2-FEC-16).
+ */
+const refreshJobs = (qc: QueryClient) => qc.invalidateQueries({ queryKey: keys.jobs, exact: true });
+
 export function useJobMutations() {
   const qc = useQueryClient();
-  const refresh = () => qc.invalidateQueries({ queryKey: keys.jobs });
+  const refresh = () => refreshJobs(qc);
   return {
-    cancel: useMutation({ mutationFn: (id: string) => api.post<Job>(`/api/jobs/${encodeURIComponent(id)}/cancel`), onSuccess: refresh }),
+    cancel: useMutation({
+      mutationFn: (id: string) => api.post<Job>(`/api/jobs/${encodeURIComponent(id)}/cancel`),
+      onSuccess: (_job, id) => {
+        // The page that shows this job learns of it now, not at its next poll.
+        qc.invalidateQueries({ queryKey: keys.job(id), exact: true });
+        return refresh();
+      },
+    }),
     seen: useMutation({ mutationFn: (ids: string[]) => api.post('/api/jobs/seen', { ids }), onSuccess: refresh }),
     dismiss: useMutation({ mutationFn: (id: string) => api.del(`/api/jobs/${encodeURIComponent(id)}`), onSuccess: refresh }),
   };
@@ -764,7 +778,7 @@ function abandonJob(qc: QueryClient, id: string) {
         .post(`/api/jobs/${encodeURIComponent(id)}/cancel`, {}, { background: true })
         .catch(() => undefined)
         .then(() => api.post('/api/jobs/seen', { ids: [id] }, { background: true }))
-        .then(() => qc.invalidateQueries({ queryKey: keys.jobs }));
+        .then(() => refreshJobs(qc));
     })
     .catch(() => undefined);
 }
@@ -858,7 +872,7 @@ export function useBackgroundQuery<T>(
         const key = jobKeys.current.get(current.id);
         jobKeys.current.delete(current.id);
         if (key) qc.setQueryData(key, r.result);
-        api.post('/api/jobs/seen', { ids: [current.id] }, { background: true }).then(() => qc.invalidateQueries({ queryKey: keys.jobs }));
+        api.post('/api/jobs/seen', { ids: [current.id] }, { background: true }).then(() => refreshJobs(qc));
       })
       .catch(() => undefined);
     return () => {
@@ -1052,7 +1066,7 @@ export function useAnalysisMutations() {
         'id' in target
           ? api.post<PendingResponse>(`/api/admin/analysis/${encodeURIComponent(target.id)}/run`)
           : api.post<PendingResponse>('/api/admin/analysis/run', target.draft),
-      onSuccess: () => qc.invalidateQueries({ queryKey: keys.jobs }),
+      onSuccess: () => refreshJobs(qc),
     }),
   };
 }

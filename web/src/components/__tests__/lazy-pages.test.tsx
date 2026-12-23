@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { useState } from 'react';
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { Link, MemoryRouter, Route, Routes } from 'react-router-dom';
+import { Link, MemoryRouter, Route, Routes, useSearchParams } from 'react-router-dom';
 import { lazyPage } from '../../lib/lazyPage';
 import { PageFrame } from '../PageFrame';
 
@@ -94,6 +95,46 @@ describe('pages fetched on demand', () => {
     expect(screen.getByRole('link', { name: 'Other' })).toBeInTheDocument();
     fireEvent.click(screen.getByRole('link', { name: 'Other' }));
     expect(await screen.findByText('The other page')).toBeInTheDocument();
+    expect(screen.queryByText('Something went wrong on this page')).not.toBeInTheDocument();
+  });
+
+  /*
+   * P2-FEC-16: the message was cleared by another path only. A page that failed on what its
+   * address held after the "?" kept the message when one went back to an address that works.
+   */
+  it('clears the message when only the query string changes, and leaves a working page alone', async () => {
+    let mounted = 0;
+    function Chart(): React.ReactElement {
+      const [params] = useSearchParams();
+      const [n] = useState(() => ++mounted);
+      if (params.get('w') === 'bad') throw new Error('boom');
+      return (
+        <p>
+          Chart {params.get('w')}, page {n}
+        </p>
+      );
+    }
+    render(
+      <MemoryRouter initialEntries={['/page?w=good']}>
+        <Link to="/page?w=bad">Bad</Link>
+        <Link to="/page?w=good">Good</Link>
+        <Link to="/page?w=other">Other</Link>
+        <PageFrame>
+          <Routes>
+            <Route path="/page" element={<Chart />} />
+          </Routes>
+        </PageFrame>
+      </MemoryRouter>,
+    );
+    expect(screen.getByText('Chart good, page 1')).toBeInTheDocument();
+    // A page that works is not started anew by a change of its query string.
+    fireEvent.click(screen.getByRole('link', { name: 'Other' }));
+    expect(screen.getByText('Chart other, page 1')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('link', { name: 'Bad' }));
+    expect(await screen.findByText('Something went wrong on this page')).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('link', { name: 'Good' }));
+    expect(await screen.findByText(/^Chart good, page \d$/)).toBeInTheDocument();
     expect(screen.queryByText('Something went wrong on this page')).not.toBeInTheDocument();
   });
 });
