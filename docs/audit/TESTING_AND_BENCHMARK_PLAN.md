@@ -606,6 +606,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-01: The PostgreSQL and multi-replica tests skip silently when Docker cannot be used, and CI does not notice
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. First-pass gap.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `SharedDatabaseTest.Condition` fails the class instead of skipping it when `DSP_TEST_DATABASE_REQUIRED=true` and neither Docker nor `DSP_TEST_DATABASE_URL` gives a server (`SharedDatabaseConditionTest` covers the four cases). CI sets it, and its new step "Check that the PostgreSQL tests ran" reads the reports: every class with `@SharedDatabaseTest` must have run at least one test, and no test may be skipped beyond the one known. Run here on the reports of the full suite: 1096 tests, 163 PostgreSQL tests in 19 classes, 1 skipped.
 - Status: first-pass gap (the first audit itself ran with these skipped: "476 tests / 40 skipped" in `docs/audit/TESTING_AND_BENCHMARK_PLAN.md`)
 - Category: CI / tests silently not run. Severity: **Medium**. Confidence: **Confirmed** by code analysis (the condition and the workflow); the Docker-unavailable run was not repeated here.
 - Location: `backend/src/test/java/com/winllc/dsp/SharedDatabaseTest.java:21-28` (`Condition.evaluateExecutionCondition`); `.github/workflows/ci.yml`, job `api-test`, step "Test the API" (`run: ./mvnw -B test`).
@@ -628,6 +629,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-02: `theTokenIsNotSentOverHttpToAnotherHost` passes whether or not the guard exists
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. Fix incomplete (GRP-20).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `GovernanceClient` takes its HTTP client from a package-private constructor; the test routes every request to the console stub whatever host the address names and asserts that no call and no `Authorization` header arrives. With the guard removed the test fails (the token arrives).
 - Status: fix incomplete for GRP-20 (the product guard is in place; its regression test proves nothing)
 - Category: test that cannot fail (security). Severity: **Medium**. Confidence: **Confirmed** by probe (`probe4`).
 - Location: `backend/src/test/java/com/winllc/dsp/groups/GovernanceClientTest.java:335-341`; the guard under test is in `GovernanceClient.request()` (`if (!props.secureTransport()) throw new ApiException(BAD_GATEWAY, UNREACHABLE)`).
@@ -650,6 +652,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-03: Audit-output checks share one JVM-wide logger and one file across every test context; the CI patch works around it, and positive checks can be satisfied by an earlier test
 
 - **Classification (lead):** severity **Medium**, confidence **High confidence**, effort S. New (commit `a7fd2e9`).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `ApiTestSupport.auditOutputOfThisTest()` returns only what was written after the test began, and positive checks use it; sign-in failures counted by earlier tests are cleared before each test; `surefire.runOrder` is `alphabetical`, and `.github/workflows/test-order.yml` runs the suite weekly in a random order and prints the seed. The fixed order showed a real dependence (`ConcurrentEditsTest` failed after `AuditLogTest`, which locks a user out), now fixed. Three random orders here (seeds 101, 2027, 77777): 1096 tests, 0 failures each.
 - Status: new (the patch is commit `a7fd2e9`)
 - Category: order dependence, shared global state. Severity: **Medium**. Confidence: **High confidence** (code reading of `AuditOutputs`, `AuditEmitter`, `ApiTestSupport` and the patch; the Logback reset on a later application start was not probed).
 - Location: `backend/src/test/java/com/winllc/dsp/ApiTestSupport.java:48` (`AUDIT_FILE`), `:56-59` (`auditOutput()`), `:69-76` (`auditOutputsOfThisContext()`), `:93` (`ens.audit.file`); product side `backend/src/main/java/com/winllc/dsp/audit/AuditOutputs.java` (constructor).
@@ -678,6 +681,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-13: Coverage gaps that matter (searched for, not found)
 
 - **Classification (lead):** severity **Medium**, confidence **High confidence**, effort M. First-pass gap.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): gap 1 only. `UpgradedDatabaseTest` migrates an empty database to the previous release's last version (V16), inserts rows as that release wrote them (a pending sign-on, access requests, an end date, a job, webhook deliveries), migrates to the head and reads them through the stores. **Gaps 2 to 6 are open** (two real concurrent saves of one entry; the end of a membership on two replicas at once; a database restart under a running context; an endpoint inventory for authorization; the plans of the job queries) and are carried into the later batch (R2-5.4).
 - Status: first-pass gap
 - Category: coverage. Severity: **Low** each, except the first, which is **Medium** because it concerns stored data. Confidence: **High confidence** that the tests do not exist (searched by keyword and by reading the method lists); none of the uncovered behaviours was shown to be broken.
 - Gaps:
@@ -695,6 +699,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-04: The AUD-01 regression test can pass with the old blocking code, and its two guards do not measure what they say
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. Fix incomplete (AUD-01, test adequacy).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the test holds the prune in the middle of its scan until three appends have begun and ended meanwhile, which the blocking code cannot satisfy on any machine; the comparison of the slowest append with the prune applies only when the prune took 200 ms or more. With appends made to wait for the prune the test fails.
 - Status: fix incomplete for AUD-01 (test adequacy; the product change was not re-examined in this slice)
 - Category: timing-dependent test. Severity: **Low**. Confidence: **High confidence** (code reading; the lead's run printed "AUD-01 prune 1354 ms; 183 appends, slowest 57 ms").
 - Location: `backend/src/test/java/com/winllc/dsp/audit/AuditPruneConcurrencyTest.java:65` (`Thread.sleep(100)`), `:82` (`isGreaterThan(5)`), `:83` (`isLessThan(500)`), method `appendsAndSearchesGoOnWhileOldEventsArePruned`.
@@ -734,6 +739,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 #### P2-TEST-06: `aBlockedOutputHoldsNothingUp` asserts an exact count that depends on a thread race (fails about one run in five where the temp directory is tmpfs)
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New (test for AUD-09).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the test waits until the blocked output has taken the first line before it sends the other 59, so the counts are exact however fast the appends are.
 - Status: new (test added for AUD-09)
 - Category: timing-dependent test. Severity: **Low**. Confidence: **Confirmed** by probe (`probe2`), for tmpfs; on ext4 the probe saw no failure in 300 runs.
 - Location: `backend/src/test/java/com/winllc/dsp/audit/AuditGroupCommitTest.java:174-199` (`aBlockedOutputHoldsNothingUp`), assertions at `:194`, `:195`, `:199`.
@@ -1126,3 +1132,77 @@ Then run, each under `EXPLAIN (ANALYZE, BUFFERS, WAL)` and inside a transaction 
 **Acceptance criteria of the plan rows.** R2-2.5: M-5's reschedule is constant in the backlog (met: 0.5 ms and 27 kB at 200,000 waiting, and the tests assert that the waiting rows are unchanged) and the claim does not read the backlog (met: 2 rows in its largest plan node). R2-2.6: a stalled body ends at the deadline and a list of 100 groups is answered whole within its budget (met, tests above). R2-2.7: five quick changes leave one computation running, and a replaced audit search frees its place (met, tests above). R2-3.5: the regression tests of the findings (above).
 
 **Not measured or verified here:** the V18 index build on a production database (the figure above is from local storage with the table in one piece); a backlog of millions on real storage; a receiver down for days in production; a real governance console; the audit search's replacement behind several replicas (it works per replica); browsers other than the test DOM for the editor fixes.
+
+### 7.13 Results after Batch P2-F (2026-12-23)
+
+Code commit `bf5dcdc`, follow-up `1925291` after the independent review. Backend: `1096` tests, 0 failures, 1 skipped (as before), with the PostgreSQL tests required and run against a local PostgreSQL 16 (163 tests in 19 classes). Web: `312` tests, typecheck and production build pass. **Nothing in this section ran in a container, on a cluster or on GitHub**; what needs those is listed in AUDIT_COVERAGE §10.14.
+
+**M-6 completed: the collector under the default memory limit (P2-INF-04).** The demo server in a memory cgroup of 1,536 MiB on this machine (4 vCPUs, JDK 21.0.13), 20,008 people imported, 40 s of warm-up, then 180 s of load: six sessions paging a sorted list, two exporting the directory as CSV, one exporting the audit trail, and a probe asking `/api/info` every 50 ms. Pauses are read from the GC log from the start of the measured load; the probe shows what a client sees.
+
+| JVM options | Pauses (count, total) | Longest pause | Full collections | Probe p99 / max | List pages a second | Exports a second | Peak memory of the cgroup |
+|---|---|---|---|---|---|---|---|
+| as before: the JVM's choice (serial), heap 75% | 2,157, 47.8 s | 435 ms | 36, up to 435 ms | 354 ms / 460 ms | 7.7 | 0.5 | 1,106 MiB |
+| `-XX:+UseG1GC`, heap 75% | 921, 8.4 s | 21.5 ms | none | 35.5 ms / 56.5 ms | 8.2 | 0.3 | 1,487 MiB |
+| **`-XX:+UseG1GC`, heap 60% (chosen)** | 1,002, 8.9 s | 21.9 ms | none | 35.9 ms / 53.4 ms | 7.6 | 0.3 | 1,311 MiB |
+| `-XX:+UseParallelGC`, heap 75% | 1,653, 19.3 s | 328 ms | 25, up to 328 ms | 33.7 ms / 293 ms | 12.1 | 0.6 | 1,536 MiB (the limit) |
+
+No request failed and no `OutOfMemoryError` was logged in any run. Reading: the serial collector stops every request for up to 0.4 s, 36 times in three minutes; G1 removes those stalls. G1 with the old 75% heap left 49 MiB under the limit, which a cgroup kill would turn into an exit without a `system.stopped` audit event, so the heap share went to 60%. The cost of the choice is visible in the table: exports run at 0.3 a second instead of 0.5, and the memory a chart job may use falls with the heap (58 MB instead of 72 MB a job at this limit). The parallel collector had the best throughput and was not chosen: it stalls like the serial one and ran at the memory limit. One load, one machine: an installation with other proportions can set its own `JAVA_OPTS`.
+
+Reproduce: start `com.winllc.dsp.A11yDemoServer` in a memory cgroup with the limit, the options and `-Xlog:gc*,safepoint:file=gc.log:uptime,level,tags`; import 20,000 people through `/api/directories/{id}/import`; run the load above; read the lines `Pause …ms` after the warm-up from `gc.log`, and `memory.max_usage_in_bytes` of the cgroup.
+
+**Web tier: compression through a proxy, and temporary files (P2-INF-15, P2-INF-17).** nginx 1.24.0 on this machine with the rendered site of the commit before the batch and of the batch, in front of a stand-in API; `Accept-Encoding: gzip` on every request. Run twice with the same result.
+
+| Request | Before | After |
+|---|---|---|
+| Vendor script, HTTP/1.1 direct | gzip, 92,430 bytes | gzip, 92,430 bytes |
+| Vendor script, HTTP/1.0 | not compressed, 296,138 bytes | gzip, 92,430 bytes |
+| Vendor script, HTTP/1.1 with `Via: 1.1 lb` | not compressed, 296,138 bytes | gzip, 92,430 bytes |
+| API answer (JSON), HTTP/1.0 or with `Via` | not compressed, 336,170 bytes | gzip, 28,960 bytes |
+| One 100 MiB download read at 500 kB/s: peak of nginx's temporary files | 96.0 MiB | 8.0 MiB |
+| Three such downloads at once | 286.2 MiB | 24.0 MiB |
+| The same downloads: when the API has finished writing | after 0.1 to 0.2 s | not within the 20 s watched: the API writes as the client reads |
+| One 4 MiB download read at 500 kB/s | no temporary file; API done at once | the same |
+
+The last-but-one row is the cost of the limit: an answer larger than 8 MB to a slow client keeps its API thread for the length of the download. Before, the web container's memory paid instead (in the containers `/tmp` is memory inside its 256 MB limit).
+
+**Delivery scripts against their previous versions.**
+
+| Check | New | Previous |
+|---|---|---|
+| `scripts/test-native-install.sh` (ten scenarios: new install, settings reach the site, a refused site with and without a previous one, upgrade with and without `--start`, a backup that cannot be written, the same version again, an unknown option, a refused setting after the stop) | 49 passed, 0 failed | 17 passed, 32 failed |
+| `scripts/test-package-backup.sh` (eleven cases: live and stopped backup, a file that changes while it is read, a failing tar, archive modes, the license archive, restore with and without it, upgrade order, an upgrade that ends early) | 34 passed, 0 failed | 15 passed, 19 failed |
+| A 16 KB cookie through the native site | 200 | 400 |
+| A 6 MB upload with `MAX_BODY_SIZE=20m` in `portal.env` | passed on to the API | 413 (the setting was ignored) |
+
+**After the independent review (follow-up `1925291`).** Both scripts gained a case for each defect the review found, and each new case fails on the scripts of `bf5dcdc`:
+
+| Check | With the follow-up | Scripts of `bf5dcdc` |
+|---|---|---|
+| `scripts/test-native-install.sh` (14 scenarios; new: a refused setting on an upgrade with `--start` stops nothing; Windows line ends and `ENS_CSP_REPORT_ONLY=TRUE`; a site changed by hand is kept past two runs; a changed listening address restarts nginx; the archive holds a linked data directory's target and `AUDIT_DIR`) | 70 passed, 0 failed | 55 passed, 15 failed |
+| `scripts/test-package-backup.sh` (16 cases; new: a piped yes leaves the license volume alone and `--with-license` replaces it; images that cannot be fetched stop the upgrade before the API; images are fetched before the stop; a start that fails before and after the new API exists; the whole help) | 54 passed, 0 failed | 41 passed, 13 failed |
+| The chart as a dependency with `condition: directory-services-portal.enabled` | renders | *Additional property enabled is not allowed* |
+| The rehearsal's sequence of `scripts/release-images.sh` (real `buildx imagetools`, local registry stand-in): `latest` and `<major>.<minor>` follow a release, a pre-release moves neither | passes, no annotation | fails: `latest` is not the build |
+
+Run them: `scripts/package.sh --target native --skip-build --version 9.9.9 --output <dir> --keep`, then as root on a machine **without** a portal installed `scripts/test-native-install.sh <dir>/directory-services-portal-9.9.9-native` (it installs into `/opt`, `/etc` and `/var`, removes what it installed, and refuses to start where a portal is installed); `scripts/package.sh --no-images --skip-build --registry ghcr.io/winllc --version 9.9.9 --output <dir> --keep`, then `scripts/test-package-backup.sh <dir>/directory-services-portal-9.9.9-docker` (a stand-in engine; needs no root).
+
+**Changed tests fail without their guard (R2-3.7).**
+
+| Test | Switched off | Result |
+|---|---|---|
+| `GovernanceClientTest.theTokenIsNotSentOverHttpToAnotherHost` | the client's refusal to call the console over a transport that is not secure | fails: the stub answers the lookup |
+| `AuditPruneConcurrencyTest.appendsAndSearchesGoOnWhileOldEventsArePruned` | the prune made to hold the lock that appends take | fails after its 20 s wait: no append ends while the prune is held |
+| `BuildVersionTest.theInfoEndpointAndTheAuditEventsReportTheBuildsVersion` | a constant put back in `InfoController` | fails |
+| `UpgradedDatabaseTest` | the column V17 adds made `NOT NULL` without a default | fails at start: "column … contains null values" |
+| The classes with `@SharedDatabaseTest`, run with `DSP_TEST_DATABASE_REQUIRED=true` and neither Docker nor a server | – | the class fails with "The PostgreSQL tests are required here"; without the variable it is skipped |
+| CI's "Check that the PostgreSQL tests ran", on the reports of a run that held no PostgreSQL test | – | fails and names the 19 classes |
+| `ConcurrentEditsTest` after `AuditLogTest` (alphabetical order) | – | failed in the first fixed-order run, before earlier sign-in failures were cleared between tests |
+
+The first three were run again on 2026-12-23 against the committed code, each with its guard switched off in place and restored afterwards.
+
+**Random order.** `./mvnw -B test -Dsurefire.runOrder=random -Dsurefire.runOrder.random.seed=<seed>` with seeds 101, 2027 and 77777: 1096 tests, 0 failures, 0 errors, 1 skipped, each. The weekly workflow `test-order.yml` does the same with a new seed and prints it.
+
+**Release tagging, rehearsed on this machine (R2-4.1).** `scripts/release-images.sh` against a local registry stand-in: a free version is tagged and read back; the same build again is accepted; another build under the same version is refused; `ALLOW_REPLACE` naming another version is refused and naming this one replaces; a pre-release gets no `major.minor` tag; a candidate whose digest differs from the one handed over is refused; a registry that does not answer stops the script instead of reading as "free". The release job's settings check and already-released check were run as shell with a stand-in `aws` for: the present settings (no GPG key, long-lived keys: warnings, release goes on), `RELEASE_REQUIRE_GPG` without a key (refused), no AWS access at all (refused), the bucket holding the same checksums (goes on), other checksums (refused), other checksums with the version named in `RELEASE_ALLOW_REPLACE` (goes on with a warning). **None of this is the job running on GitHub.**
+
+**Acceptance for a dry run on a pre-release tag** (to be done by someone who may push tags, before the next release): push `v<next>-rc1`; in the run, the `image` job's log shows pushes of `candidate-…` tags only; the `release` job waits for approval; after approval `docker buildx imagetools inspect ghcr.io/winllc/directory-services-portal-api:<version>` gives the digest the `image` job printed; the `cosign verify` command of the README passes; `/api/info` of the image reports `<version>`; re-running the whole workflow for the same tag is refused at "Check that this version is not released already" (a re-run of the `release` job alone, with the same images, goes through). After the follow-up, also: the rc tag leaves `latest` and `<major>.<minor>` where they were; on the release that follows, both resolve to the released digest, `cosign verify` passes for it, and `docker inspect` of the released image shows the release's version in `org.opencontainers.image.version`.
+
+**Proposed acceptance criteria, still open after this batch.** R2-4.1 as above. R2-3.6: the first CI run on a pull request shows the collector, compression, log and stop-time steps green on real engines.

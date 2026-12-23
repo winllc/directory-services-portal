@@ -359,6 +359,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-E (2026-12-23, code commits `7cdfada`, `6dfe9d8` and `3d871d8`):** no finding of this report was in the batch. Two of its changes touch access control and were checked: the new `GET /api/admin/definition-names` is for administrators only (a test asserts 403 for another user) and returns names, not the definitions' forms, filters or lists; the header that lets the audit page replace its own search is scoped to the signed-in user, so one user cannot end another's search (`AuditSearchScopeTest`, added after the review, fails when the user is left out of the key).
 
+**Batch P2-F (2026-12-23, code commit `bf5dcdc` and `1925291`):** six findings of this report are fixed in the repository: P2-INF-05 (a release is tagged and signed after approval, by digest, and a released version is not replaced), P2-INF-11 (misspelt chart values are refused, the security switches included), P2-INF-16 (the settings template no longer suggests a password where the JVM prints it), P2-INF-18 (the Maven wrapper checks its download; the extra repository is limited to its two groups), P2-INF-19 (the demo directory image on a supported base, built in CI) and P2-BUILD-01 (Vite patched; two development-only advisories through `jsdom` remain, and the newer `jsdom` was tried and breaks four tests). **P2-INF-05 is fixed as far as a workflow file can be and has not run**: the release job runs only on a version tag. Four parts of it are settings that only the repository's owner can make and are still open: a tag ruleset for `v*`, required reviewers on the `release` environment, read access for the release role to check what is already released, and versioning or Object Lock on the bucket; and the tagger is still outside the repository.
+
 ### P2.1 Summary
 
 | ID | Finding | Severity | Confidence | Against the first audit | Effort |
@@ -434,6 +436,7 @@ Also in this report: P2-BUILD-01 (Low), development-only npm advisories, under "
 #### P2-BUILD-01: Development-only npm packages have known advisories (Vite dev server, parse5 through jsdom)
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed** (tool output), effort S. New since the first audit (advisories published after it).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): Vite 8.3.8 (range and lock file). `npm audit` reports two advisories instead of three; both are `jsdom` and `parse5` through it, used by the tests only, and `npm audit --omit=dev --audit-level=high` is clean. The `jsdom` major (31) was tried and not taken: 4 of the 312 web tests fail on it. The typecheck, the 312 tests and the build pass; the bundle is 755,089 bytes against 755,055. A weekly job (`web-development` in `.github/workflows/dependencies.yml`) reports advisories against development-only packages in its summary without failing. **Follow-up `1925291` (independent review):** the weekly report leaves out packages that also ship, so nothing in it is called "not shipped" that is.
 - **Category:** Dependencies, development tooling.
 - **Location:** `web/package.json:32-33` (`jsdom ^25.0.1`, `vite ^8.3.4`); `package-lock.json` (`vite` 8.3.4, `jsdom` 25.0.1, `parse5` 7.3.0); `web/vite.config.ts:12` (the dev server).
 - **What happens:** `npm audit` reports GHSA-p4f5-76q4-ffq7 against `vite` 8.3.4 (rated critical by the advisory; it concerns a development server that is reachable over the network; fixed in 8.3.7) and GHSA-wp8c-jm64-5g84 against `parse5` 7.3.0 (high), which `jsdom` 25.0.1 brings in for the unit tests.
@@ -971,6 +974,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort M. New.
 - **Status:** new (the release job arrived with RR-22; the first pass did not review it or the tagging).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): on a version tag the `image` job pushes the tested images under `candidate-<version>-<run>-<attempt>` only and passes their digests on as job outputs. The `release` job, in the `release` environment: checks its settings; refuses the version when its registry tags or the bucket's `SHA256SUMS` already hold another build (the same build again is accepted, so a failed release can be re-run; the repository variable `RELEASE_ALLOW_REPLACE`, naming the exact version, allows a deliberate replacement); adds the version tags to the built digests with `scripts/release-images.sh`; signs and attests by digest; verifies the signatures as a customer would; signs the checksums when a key exists (required when `RELEASE_REQUIRE_GPG` is true); uploads. The AWS keys go to the two steps that use them. The README documents the tighter `cosign` identity (the release workflow on version tags) and the settings. A pull request rehearses the tagging against a registry on the runner. **Not run:** the release job needs a version tag, the rehearsal a container engine. **Open, for the repository's owner:** a tag ruleset for `v*`, required reviewers on the `release` environment, `s3:GetObject` and `s3:ListBucket` for the release role, bucket versioning or Object Lock; the tagger is still outside the repository. **Follow-up `1925291` (independent review):** a release that is not a pre-release moves `latest` again, with `<major>.<minor>` (the workflow change had left `latest` on the unsigned build of `main`); released images carry the release's version in `org.opencontainers.image.version` again (it had become `sha-<commit>`), and CI checks that label on both images; the registry lookup keeps the client's error output apart from its answer; the rehearsal prints its deliberate refusals as plain lines. Rehearsed here with the real `buildx imagetools` against a local registry stand-in; the label change and the tagging of a real release are **not run**.
 - **Category / Severity / Confidence:** Supply chain / Medium / Confirmed for the workflow mechanics
   (reading `ci.yml`); the repository's settings (environment reviewers, tag rules, who creates tags) are
   not verifiable offline.
@@ -1188,6 +1192,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S–M. New.
 - **Status:** new.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `values.schema.json` sets `additionalProperties: false` on every object whose keys the chart defines; free-form maps (annotations, labels, node selectors, resources, security contexts, the `extra*` lists) and `global` stay open. All 181 documented keys and all 281 value paths the templates read are in the schema (`api.trustedProxies` was missing and was added). CI renders misspelt keys, among them `networkPolicy.enable`, and expects a refusal. A values file with a key the chart never read now fails `helm upgrade`: the upgrade notes say to render first. **Follow-up `1925291` (independent review):** the root `enabled` key is accepted, so the chart still works as a dependency with the usual condition (`helm template` of a parent chart failed with *Additional property enabled is not allowed*); CI renders that case.
 - **Category / Severity / Confidence:** Configuration safety / Low / Confirmed (probe 6).
 - **Location:** `deploy/helm/directory-services-portal/values.schema.json`.
 - **What happens:** The schema validates types and enumerations but 88 of its 96 object nodes do not set
@@ -1214,6 +1219,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the settings template now says that the JVM prints `JAVA_TOOL_OPTIONS` at every start and must hold no secret, gives the trust-store example for `JAVA_OPTS` (which is not printed) with the default flags to repeat, and no longer shows `-Xmx2g`, which exceeded the default limit. No new trust-store settings were added.
 - **Category / Severity / Confidence:** Security (secret in logs) / Low / Confirmed (JVM behaviour seen in
   probes 8 and 9: `Picked up JAVA_TOOL_OPTIONS: ...` on stderr with the full value).
 - **Location:** `deploy/package/docker/env.template` (JVM section; the native `portal.env` is generated
@@ -1252,6 +1258,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New.
 - **Status:** new.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `distributionSha256Sum` in the wrapper's properties (a wrong sum stops the wrapper; tried both ways); Central is listed before the Shibboleth repository, and `.mvn/maven.config` with `.mvn/repository-filters/groupId-shibboleth-releases.txt` limits that repository to `org.opensaml` and `net.shibboleth`. Maven reports the rule as loaded for that repository, and with `org.opensaml` taken out of the filter file the build fails with "NOT allowed from shibboleth-releases", so the filter is in force. The API image copies `.mvn` into its build. **Not run:** the image build itself. The finding's third item (base images by digest, not by signature) stays a recorded trade-off. **Follow-up `1925291` (independent review):** on a machine without `unzip` the wrapper took the `.tar.gz`, compared it with the `.zip`'s sum and reported a download that "might be compromised"; it now says that `unzip` is needed. The builder image's Maven is 3.9 (read from the image's configuration), which applies the group filter in the image build.
 - **Category / Severity / Confidence:** Supply chain / Low / Confirmed (files); exploitation needs a
   compromised mirror or repository.
 - **Location:** `backend/.mvn/wrapper/maven-wrapper.properties`, `backend/pom.xml` (`<repositories>`),
@@ -1301,6 +1308,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Potential**, effort S. First-pass gap.
 - **Status:** first-pass gap.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `deploy/openldap/Dockerfile` builds on `ubuntu:26.04` by digest, and CI's new `demo-directory` job builds the image, starts it and searches it. **Not built here** (no container engine).
 - **Category / Severity / Confidence:** Maintainability (demo only) / Low / Potential (the archive's
   state cannot be checked offline).
 - **Location:** `deploy/openldap/Dockerfile` (`FROM ubuntu:25.10@sha256:...`), `docker-compose.yml`

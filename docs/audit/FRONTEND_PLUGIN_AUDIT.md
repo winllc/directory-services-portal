@@ -170,8 +170,8 @@ The portal still loads no jQuery, DataTables, Bootstrap, Select2, charting libra
 | React, react-dom | 19.3.1 | one copy; no second version in the bundle |
 | react-router-dom | 7.18.5 | route-level `lazy` for admin and metrics pages (Batch N) |
 | TanStack Query | 5.104.2 | one `QueryClient` created in `main.tsx` |
-| Vite (build only) | 8.3.4 | advisory against its dev server: P2-BUILD-01 in SECURITY_REPORT |
-| vitest 5, jsdom 25.0.1 (tests only) | | advisory against `parse5` through `jsdom`: P2-BUILD-01 |
+| Vite (build only) | 8.3.4 (8.3.8 since Batch P2-F) | advisory against its dev server: P2-BUILD-01 in SECURITY_REPORT, fixed by the patch release |
+| vitest 5, jsdom 25.0.1 (tests only) | | advisory against `parse5` through `jsdom`: P2-BUILD-01; open, `jsdom` 31 was tried in Batch P2-F and 4 of 312 tests fail on it |
 | Playwright 1.56.1 (accessibility run only) | | |
 | TypeScript 7 | | |
 

@@ -558,6 +558,8 @@ Sections 1 to 8 above describe revision `5792c26` and the fixes made since. This
 
 **Batch P2-E (2026-12-23, code commits `7cdfada`, `6dfe9d8` and `3d871d8`):** six findings of this report are fixed with regression tests: P2-CLU-01 and P2-CLU-02 (webhook outbox), P2-GRP-02 and P2-GRP-10 (governance client), P2-FEC-07 and P2-FEP-04 (abandoned computations and searches). Measurement M-5 was repeated on the same data: claiming due deliveries next to a backlog of 200,000 for a dead receiver went from 146 ms to 5.9 ms, and one failed attempt from 3,037 ms and 478 MB of WAL to 0.5 ms and 27 kB (`TESTING_AND_BENCHMARK_PLAN.md` §7.12).
 
+**Batch P2-F (2026-12-23, code commit `bf5dcdc` and `1925291`):** the eight deployment findings of this report are fixed (R2-3.6): P2-INF-02 (the web tier gets replicas, a disruption budget and a spread in the HA setup), P2-INF-03 (container logs bounded), P2-INF-04 (G1 with 60% of the limit as heap, chosen from four measured configurations, M-6), P2-INF-07 (the exit-on-out-of-memory flag stays), P2-INF-08 (readiness on the user port), P2-INF-14 (time to stop), P2-INF-15 (compression behind an HTTP/1.0 or `Via` proxy) and P2-INF-17 (nginx's temporary files limited). Two of them have a measured cost that is recorded with the finding: the smaller heap under G1 (less memory for a chart job, slower exports in the test), and an API thread held by a large download to a slow client. The chart changes are rendered and linted, the nginx changes measured through a local nginx; **the image, the Docker and Podman settings and a cluster were not run**.
+
 ### P2.1 Measurement environment and its limits
 
 - One cloud VM: 4 vCPUs, 15 GB RAM, Linux 6.18, JDK 21.0.13, no Docker. Load generator, servers and the embedded directory share the machine, so absolute numbers are low and noisy; ratios between two revisions run side by side are the result.
@@ -602,9 +604,20 @@ The AUD-02 fix holds for what it targeted, the unfiltered page (about 34 times f
 
 **M-6 Collector chosen by the JVM (P2-INF-04).** In a memory cgroup on this machine: limit 1,536 MiB → "Using Serial", heap 1,152 MiB; 1,792 MiB → G1; 2,048 MiB → G1; with one CPU → Serial. Pause lengths were not measured.
 
+**M-6, completed in Batch P2-F (2026-12-23): pause lengths under the default limit.** The demo server in a memory cgroup of 1,536 MiB (4 vCPUs, JDK 21.0.13), 20,008 people, 180 s of load after a warm-up: six sessions paging a sorted list, two exporting the directory, one exporting the audit trail, and a probe asking `/api/info` every 50 ms.
+
+| JVM options | Pauses (count, total) | Longest pause | Full collections | Probe p99 / max | List pages a second | Exports a second | Peak memory of the cgroup |
+|---|---|---|---|---|---|---|---|
+| the JVM's choice (serial), heap 75% (before) | 2,157, 47.8 s | 435 ms | 36 | 354 ms / 460 ms | 7.7 | 0.5 | 1,106 MiB |
+| G1, heap 75% | 921, 8.4 s | 21.5 ms | none | 35.5 ms / 56.5 ms | 8.2 | 0.3 | 1,487 MiB |
+| **G1, heap 60% (now the default)** | 1,002, 8.9 s | 21.9 ms | none | 35.9 ms / 53.4 ms | 7.6 | 0.3 | 1,311 MiB |
+| Parallel, heap 75% | 1,653, 19.3 s | 328 ms | 25 | 33.7 ms / 293 ms | 12.1 | 0.6 | 1,536 MiB (the limit) |
+
+No request failed in any run. The serial collector stopped every request for up to 0.4 s, 36 times in three minutes; G1 has no such stall. G1 with the previous heap share came within 49 MiB of the limit, so the share was lowered to 60%. What the choice costs: exports ran at 0.3 a second instead of 0.5, and a chart job may use 58 MB instead of 72 MB at this limit. The parallel collector had the highest throughput but stalls like the serial one and ran at the limit. One synthetic load on one machine; method and reproduction in TESTING_AND_BENCHMARK_PLAN §7.13.
+
 **M-7 Hostile input re-checks (B-10, B-11).** The four first-pass hostile patterns are refused in 6–17 ms; two backtracking-prone patterns that are accepted ran as background jobs in 4.5–5.6 s over 20,008 people, the same as a benign pattern, and the server was idle afterwards. 500 anonymous rejected requests from one address took 0.85 s and added 1 audit event. The patterns of P2-SEC-01 and the routes of P2-AUD-01 are not covered by those two checks, which is how both got through.
 
-**Not measured in this pass:** B-2 to B-4, B-6 to B-9 and B-12 were not repeated (the first pass's before-and-after numbers stand); JFR and GC logs; anything in a browser; Interaction to Next Paint; any real directory, database over a network, or multi-server setup.
+**Not measured in this pass:** B-2 to B-4, B-6 to B-9 and B-12 were not repeated (the first pass's before-and-after numbers stand); JFR and GC logs (GC logs were read later, for M-6 in Batch P2-F); anything in a browser; Interaction to Next Paint; any real directory, database over a network, or multi-server setup.
 
 ### P2.3 Findings (summary)
 
@@ -1266,6 +1279,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. New.
 - **Status:** new (the README claim and the HA values were not examined in the first pass).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the chart's `dsp.spread` helper gives a workload with more than one replica a soft spread over nodes (`ScheduleAnyway`; the operator's `topologySpreadConstraints` replace it); `templates/pdb.yaml` renders a PodDisruptionBudget for the web tier too (`web.podDisruptionBudget`); `ci/ha-values.yaml` runs two web replicas; `NOTES.txt` warns when several API replicas sit behind one web replica; the README sentence is corrected. CI's step "Check the availability defaults" asserts two budgets, two web replicas and the spread for the HA values, and no spread rule for one replica. A warning and not a refusal, so that installations that run one web replica today still upgrade. Checked with `helm template`; no cluster.
 - **Category / Severity / Confidence:** Availability / Medium / Confirmed (render).
 - **Location:** `deploy/helm/directory-services-portal/values.yaml` (`web.replicaCount: 1`, `affinity: {}`,
   `topologySpreadConstraints: []`), `templates/pdb.yaml`, `ci/ha-values.yaml`, chart `README.md`
@@ -1317,6 +1331,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **High confidence**, effort S. First-pass gap.
 - **Status:** first-pass gap.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the repository's compose files give every service `max-size` (`LOG_MAX_SIZE`, default 100m). In the Docker/Podman package `engine.sh` reads the engine's log driver and adds `docker-compose.logging.yml` (Docker `json-file`: `LOG_MAX_SIZE` 50m in `LOG_MAX_FILES` 5 files) or `docker-compose.logging.podman.yml` (Podman `k8s-file`: one file of `LOG_MAX_SIZE`); another driver is left alone, and `LOG_ROTATION=off` keeps the engine's settings. The package README and the settings template say that lines older than the rotation are gone from `./portal.sh logs`. An overlay instead of a block in the compose file, so that a driver the operator chose is not replaced. CI checks the merged configuration of the package for both engines and inspects the log configuration of the running containers on Podman. **Not run here** (no container engine): `docker compose config` accepts the files with each overlay.
 - **Category / Severity / Confidence:** Reliability / Medium / High confidence (Docker's default
   behaviour; not run, no daemon).
 - **Location:** `deploy/package/docker/docker-compose.yml`, `docker-compose.yml`, `docker-compose.demo.yml`
@@ -1369,6 +1384,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S (flag), M (with the memory measurement). New.
 - **Status:** new.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): G1 is named and the heap is 60% of the memory limit (`-XX:+UseG1GC -XX:MaxRAMPercentage=60.0`) in the image's `JAVA_OPTS`, the chart's default `api.javaOpts`, the systemd unit and the package's settings template, which say why. The decision follows four measured configurations under a 1,536 MiB limit (M-6 below: longest pause 435 ms with the serial collector, 22 ms with G1). G1 with the previous 75% peaked at 1,487 MiB of the limit, so the heap share was lowered with it; the cost is recorded in M-6. CI checks in the built image that the JVM under a 1,536 MiB limit reports G1 and the 60% heap. A `JAVA_OPTS` set by an operator is used unchanged.
 - **Category / Severity / Confidence:** Performance (JVM) / Medium / High confidence for the mechanism
   (HotSpot ergonomics; probe 8 shows the non-server-class choice), impact not measured.
 - **Location:** `backend/Dockerfile` (`JAVA_OPTS`), `deploy/helm/.../values.yaml` (`api.javaOpts`,
@@ -1512,6 +1528,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. Fix incomplete (INF-04).
 - **Status:** fix incomplete for INF-04.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the chart adds `-XX:+ExitOnOutOfMemoryError` unless `api.javaOpts` matches `(Exit|Crash)OnOutOfMemoryError`; a heap-dump option or `OnOutOfMemoryError=` keeps the flag. CI's "Check the availability defaults" renders four cases (heap dump, `OnOutOfMemoryError`, the flag turned off, the crash flag).
 - **Category / Severity / Confidence:** Reliability / Low / Confirmed (probe 3).
 - **Location:** `deploy/helm/directory-services-portal/templates/_helpers.tpl` (`dsp.javaOpts`).
 - **What happens:** The helper adds the exit flag unless the operator's options contain the substring
@@ -1549,6 +1566,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New.
 - **Status:** new.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the readiness probe asks `/readyz` on port `http` whether or not the metrics port exists; startup and liveness stay on the management port while it exists. CI renders both cases and asserts path and port.
 - **Category / Severity / Confidence:** Availability / Low / Confirmed for the configuration (probe 7);
   the consequence follows Spring Boot's documented caveat and was not reproduced.
 - **Location:** `deploy/helm/directory-services-portal/templates/api-deployment.yaml` (probes),
@@ -1583,6 +1601,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. Fix incomplete (INF-05).
 - **Status:** fix incomplete for INF-05 (done for Helm only).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `stop_grace_period: 45s` for the API and `40s` for the web tier in the repository's compose files and the package's. CI checks the merged configuration of the package for both engines. **Not run here** (no container engine); the finding's `docker inspect` of a running container was not added.
 - **Category / Severity / Confidence:** Reliability / Low / High confidence (compose default; not run).
 - **Location:** `deploy/package/docker/docker-compose.yml`, `docker-compose.yml`, `docker-compose.demo.yml`.
 - **What happens:** No service sets `stop_grace_period`. `compose down`, `restart` and the recreate in
@@ -1609,6 +1628,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. Fix incomplete (FE-18).
 - **Status:** fix incomplete for FE-18.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `gzip_proxied any;` and `gzip_http_version 1.0;` in both container templates and in the native site. Measured through a local nginx with a stand-in API (§7.13 of the testing plan): the vendor script over HTTP/1.0 or with a `Via` header went from 296,138 bytes to 92,430, an API answer from 336,170 to 28,960. CI asks the built web image the same two questions with `curl`.
 - **Category / Severity / Confidence:** Performance (web tier) / Low / Confirmed (probe 10).
 - **Location:** `web/nginx/templates/default.conf.template`, `templates-mtls/default.conf.template`, and
   the native site generated from them.
@@ -1644,6 +1664,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Potential**, effort S. New.
 - **Status:** new.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `proxy_max_temp_file_size 8m;` for `/api` in the container templates and the native site, and `sizeLimit` on the chart's scratch volume (`web.tmpSizeLimit`, 1Gi). 8m and not the proposed 0: answers up to 8 MB still leave the API at once, and only the rest of a larger one is read as the client reads. Measured (§7.13): temporary files for one slow 100 MiB download fell from 96 MiB to 8 MiB, for three from 286 MiB to 24 MiB. **The cost, measured in the same run:** an answer larger than 8 MB to a slow client now keeps its API thread until the client has read it; before, nginx took the whole answer within 0.2 s. CI checks that the site rendered in the built web image holds the limit; the finding's throttled download under a memory limit was run here against a local nginx, not in CI.
 - **Category / Severity / Confidence:** Reliability / Low / Potential (analysis; not run under a memory
   cgroup).
 - **Location:** `web/nginx/nginx.conf` (`proxy_temp_path /tmp/nginx-proxy`,

@@ -370,9 +370,9 @@ sequenceDiagram
 | A-5 | **No cancellation contract between the browser and server computations.** A superseded search or chart keeps its server slot until it ends. | P2-FEC-07, P2-FEP-04 |
 | A-6 | **The directory pool retries every operation type after a late answer**, including writes that are not idempotent. | P2-ENT-01 |
 | A-7 | **"Not read" is reported as "not there".** A comparison beyond the scan limit, an export cut by the search budget and a history cut by its budget are presented as complete results. | P2-JOB-04, P2-AUD-03, P2-FEP-03, P2-AUD-04 |
-| A-8 | **Release trust chain.** Images are published before the approval gate, signatures follow a mutable tag, a re-run replaces a released version, every build reports version 0.1.0, and the tagger is outside the repository. | P2-INF-05, P2-INF-06 |
-| A-9 | **High availability stops at the API.** The chart's HA values leave one web replica without a disruption budget; without the database a replica that cannot check it keeps honouring revoked tokens. | P2-INF-02, P2-CLU-03 |
-| A-10 | **Verification can report success without having run.** PostgreSQL tests skip silently without Docker, and some regression tests cannot fail. | P2-TEST-01, P2-TEST-02, P2-TEST-04 |
+| A-8 | **Release trust chain.** Images are published before the approval gate, signatures follow a mutable tag, a re-run replaces a released version, every build reports version 0.1.0, and the tagger is outside the repository. *Batch P2-F: the workflow now publishes after the gate, by digest, and refuses to replace a release, and a build reports its version; not yet run on a tag, and the tagger and the repository settings are unchanged.* | P2-INF-05, P2-INF-06 |
+| A-9 | **High availability stops at the API.** The chart's HA values leave one web replica without a disruption budget; without the database a replica that cannot check it keeps honouring revoked tokens. *Batch P2-C fixed the token part; Batch P2-F gives the web tier replicas, a budget and a spread in the HA values (rendered, not run on a cluster).* | P2-INF-02, P2-CLU-03 |
+| A-10 | **Verification can report success without having run.** PostgreSQL tests skip silently without Docker, and some regression tests cannot fail. *Batch P2-F: CI requires the PostgreSQL tests and counts them from the reports, and the three tests can fail.* | P2-TEST-01, P2-TEST-02, P2-TEST-04 |
 
 ### 10.5 Strengths confirmed
 

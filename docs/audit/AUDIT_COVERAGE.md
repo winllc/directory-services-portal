@@ -291,7 +291,7 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
-| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12) and P2-E (§10.13) done. P2-F and the later batch not started |
+| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13) and P2-F (§10.14) done; of P2-F the parts that need a container engine, a cluster or a release tag are written and not run. The later batch not started |
 | 9 Final verification | Done for Batches P2-A to P2-E (§10.9 to §10.13); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
@@ -310,6 +310,8 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | TEST | The test suite: infrastructure in full, about half of the tests added since the first audit, pattern searches over the rest |  |  | 4 | 9 | 1 | 14 |
 | Lead | Dependency scan (P2-BUILD-01) | | | | 1 | | 1 |
 | **All** | | **2** | **6** | **39** | **76** | **17** | **140** |
+
+One more finding was made during remediation and is not in this table: P2-INF-21 (Low, Batch P2-F, BUG_REPORT).
 
 Files: all 222 Java files under `backend/src/main/java` except the bootstrap class `PortalApplication` appear in a reviewer's list of files read in full or in the stated part; likewise all 73 non-test files under `web/src`, the 5 files of `shared/src`, all 9 migrations, `application.yml` and `application-mtls.yml`, both Dockerfiles, the three compose files, the nginx configuration, the whole Helm chart with its 11 CI value files, the Docker and native packages, the packaging scripts and the three workflows.
 
@@ -364,7 +366,7 @@ Critical execution paths traced end to end in this pass: chart request → job �
 | P2-ENT-11, P2-ENT-12, P2-ENT-13 | Need Active Directory or OpenLDAP |
 | P2-GRP-09, P2-GRP-13 | Depend on the governance console's contract, which is not in the repository |
 | P2-INF-01 to P2-INF-03, P2-INF-08, P2-INF-14 | Read from the chart and compose files; no cluster or container run |
-| P2-INF-04 | Collector choice confirmed; pause lengths not measured |
+| P2-INF-04 | Collector choice confirmed; pause lengths not measured (measured in Batch P2-F, §10.14) |
 | P2-INF-05 | Workflow mechanics read; the tagger and the approval rules could not be inspected |
 | P2-AUD-05 | Shown against a local peer that stops reading; no real collector or load balancer |
 | P2-CLU-01 to P2-CLU-04 | Statement costs measured locally; two real replicas and a pooler not available |
@@ -486,3 +488,60 @@ Critical execution paths traced end to end in this pass: chart request → job �
 - Whether licenses without `form-builder` are issued in practice (as noted in the finding): the server tests build one.
 
 **Findings requiring further validation.** None new. The items above are the open validations.
+
+### 10.14 Batch P2-F (2026-12-23)
+
+**Scope.** R2-3.6, R2-3.7, R2-4.1, R2-4.2 and R2-4.4 of the second-pass plan: 25 findings (P2-INF-02, P2-INF-03, P2-INF-04, P2-INF-07, P2-INF-08, P2-INF-14, P2-INF-15, P2-INF-17; P2-TEST-01, P2-TEST-02, P2-TEST-03, P2-TEST-04, P2-TEST-06, P2-TEST-13; P2-INF-05, P2-INF-06, P2-INF-18, P2-INF-19; P2-BUILD-01; P2-INF-09 to P2-INF-13, P2-INF-16), and one finding added while verifying (P2-INF-21). Code commit `bf5dcdc`, follow-up `1925291` after the independent review.
+
+**Files changed (production and delivery).** Workflows: `.github/workflows/ci.yml`, `dependencies.yml`, new `test-order.yml`. Scripts: `scripts/package.sh`, new `scripts/release-images.sh`, `scripts/test-native-install.sh`, `scripts/test-package-backup.sh`. Compose files in the repository and `deploy/package/docker/` (`docker-compose.yml`, new `docker-compose.logging.yml` and `docker-compose.logging.podman.yml`, `engine.sh`, `portal.sh`, `upgrade.sh`, `env.template`, `README.md`). Native package: `deploy/package/native/install.sh`, `README.md`, the unit. Helm chart: `templates/_helpers.tpl`, `api-deployment.yaml`, `web-deployment.yaml`, `pdb.yaml`, `NOTES.txt`, `values.yaml`, `values.schema.json`, `ci/ha-values.yaml`, new `ci/failover-list-values.yaml`. Web tier: both nginx templates. Images: `backend/Dockerfile`, `deploy/openldap/Dockerfile`. Build: `backend/pom.xml`, `backend/.mvn/` (wrapper checksum, `maven.config`, the repository filter), `web/package.json`, `package-lock.json`. Backend source: `web/InfoController`, `groups/GovernanceClient` (a constructor for tests). `README.md` (upgrade notes, Releases, supply chain).
+
+**Tests added.** Backend: new `BuildVersionTest`, `UpgradedDatabaseTest`, `SharedDatabaseConditionTest`; changed `ApiTestSupport`, `SharedDatabaseTest` (the condition), `GovernanceClientTest`, `AuditPruneConcurrencyTest`, `AuditGroupCommitTest`. Delivery: `scripts/test-native-install.sh` (49 checks) and `scripts/test-package-backup.sh` (34 checks), both run by CI's bundle job; new CI steps for the availability defaults, the PostgreSQL test count, the misspelt chart setting, the restart annotations, the collector in the image, compression and the temporary-file limit in the web image, the merged compose configuration of the package for both engines, the release tagging rehearsal on pull requests, and the new `demo-directory` job.
+
+**Tests and tools executed here.**
+
+| What | Result |
+|---|---|
+| Full backend suite, fixed order, PostgreSQL tests required (local PostgreSQL 16) | 1096 tests, 0 failures, 1 skipped as before; 163 PostgreSQL tests in 19 classes |
+| The same suite in three random class orders (seeds 101, 2027, 77777) | 1096 tests, 0 failures, 1 skipped, each |
+| Web: typecheck, tests, production build | Pass; 312 tests; bundle 755,089 bytes (before: 755,055) |
+| `npm audit`; `npm audit --omit=dev --audit-level=high` | 2 development-only advisories (before: 3); 0 |
+| `jsdom` 31 on a copy of the lock file | 4 of 312 web tests fail; not taken |
+| `helm lint --strict` and `helm template`, defaults and the 12 CI value files | Pass |
+| The two new chart checks, and each with its fix switched off | Pass; fail without the fix |
+| Schema coverage: documented keys and value paths read by the templates | 181 and 281, all in the schema |
+| `scripts/test-native-install.sh` as root, real nginx 1.24.0, stand-in `systemctl` | 49 passed on the new package; 17 passed and 32 failed on the previous installer |
+| `scripts/test-package-backup.sh`, stand-in engine | 34 passed on the new scripts; 15 passed and 19 failed on the previous ones |
+| The native site through a local nginx | 16 KB cookie: 400 before, 200 now; 6 MB upload with `MAX_BODY_SIZE=20m`: 413 before, passed on now |
+| `scripts/release-images.sh` against a registry stand-in on this machine | All cases as designed (free; same build again; another build refused; replacement allowed only for the named version; no minor tag for a pre-release; digest mismatch; registry not answering) |
+| The release job's settings check and already-released check, with a stand-in `aws` | Pass for the repository's present settings (no GPG key, long-lived keys) and for each refusal |
+| Maven wrapper with the right and a wrong checksum | Installs; refuses |
+| Repository filter: Maven's log, and a build with one group taken out of the filter | Rule loaded; build refused with "NOT allowed from shibboleth-releases" |
+| Build-info with the previous POM: Maven 3.10.0 and 3.9.11 | `1980-02-01T00:00:00Z`; the time of the run (P2-INF-21) |
+| Collector comparison under a 1,536 MiB memory cgroup (four configurations, 180 s of load each) | PERFORMANCE_REPORT M-6 |
+| nginx compression and temporary files, previous and new template | TESTING_AND_BENCHMARK_PLAN §7.13 |
+| `shellcheck`, `bash -n`, `docker compose config` (with each rotation overlay), YAML parse of the workflows | Clean |
+| After the review follow-up (`1925291`): `scripts/test-native-install.sh` (14 scenarios) | 70 passed; with the installer of `bf5dcdc` 55 passed and 15 failed (the new cases) |
+| After the follow-up: `scripts/test-package-backup.sh` (16 cases) | 54 passed; with the scripts of `bf5dcdc` 41 passed and 13 failed |
+| After the follow-up: the pull request rehearsal's sequence of `scripts/release-images.sh`, real `buildx imagetools` 0.39.0 against a local registry stand-in | Passes, no annotation printed; the script of `bf5dcdc` fails at the `latest` tag. With a warning written to the client's error output next to a good answer: the old script stops with "Unexpected answer", the new one goes on |
+| After the follow-up: the chart as a dependency of a parent chart (condition on, off) | Renders 10 objects, 0 objects; with the schema of `bf5dcdc`: *Additional property enabled is not allowed* |
+| After the follow-up: the Maven wrapper with no `unzip` on the path | Stops before any download and says `unzip` is needed |
+| The builder image's configuration, read from Red Hat's registry for the pinned digest | `MAVEN_VERSION=3.9` |
+| A reload of nginx 1.24 after `listen 18099` became `listen 127.0.0.1:18099` | `nginx -t` passes, the reload reports success, the log says the new address could not be bound, and the old one keeps serving |
+
+**Not run, and why.** This is the largest list of any batch; none of it could be run on this machine.
+- **The release job** (`release` in `ci.yml`): it runs only on a version tag, in an environment with an approval, with the registry and the bucket. Its shell steps were run with stand-ins; its GitHub mechanics (job outputs, permissions, the environment, artifact names) were read, not run. **The first real release after this change is its first run.**
+- **Everything that needs a container engine** (none here): both image builds, including `COPY .mvn` and the build argument for the version; the demo directory image and its job; the log options and stop times on Docker and Podman; the collector check in the image; compression and the temporary-file limit in the web image; the release rehearsal against a registry on the runner; `portal.sh` and `upgrade.sh` with the image's own `tar`; the Podman backup step.
+- **A Kubernetes cluster:** the spread, the budgets and the probes are rendered, not scheduled; the generated secrets on an upgrade (where the chart looks the stored value up) were read, not run.
+- **systemd:** the native installer was tested with a stand-in `systemctl`; the unit's new JVM options were not started under systemd.
+- **The new workflows on GitHub:** `test-order.yml` and the weekly `web-development` job have not run; the native-installer step uses `sudo`, nginx and Java on a runner, which was not tried.
+- **A real engine's log driver other than the two file drivers** (journald, a remote one): the scripts leave it alone by reading the engine's answer, which a stand-in gave here.
+
+**Findings requiring further validation.**
+- R2-4.1: a dry run on a pre-release tag, by someone who may push one (the plan's acceptance, not met here).
+- P2-INF-21: the build time inside a released image. The builder image's Maven is a 3.9 release, with which the time was real here, so a 1980 date in a release is unlikely; reading one image settles it.
+- The follow-up's two release changes (`latest` on a release; the version label) have not run on GitHub: the first pull request run shows the label check and the rehearsal, a pre-release tag does not move `latest`, and only a real release shows the tag move.
+- P2-INF-04: the collector decision rests on one synthetic load (20,000 people, list, export and audit export) on 4 vCPUs; an installation with a larger limit or another load may want another heap share, which the settings allow.
+- P2-INF-17: the 8 MB limit trades disk for API threads on large downloads to slow clients; how many such downloads an installation sees was not measured.
+- P2-TEST-13: gaps 2 to 6 are open (moved to R2-5.4).
+
+**Side effects on this machine.** A system user and directories created by the installer test were removed by the test; a license state directory that existed before was given back its owner and mode. Local nginx processes, demo servers, a registry stand-in and temporary worktrees were stopped and removed. The throwaway PostgreSQL cluster is still in use for the next batch. One run of a CI chart step without its temporary-directory variable left a directory `/parent-chart` (a copy of the chart) in the session's container; a safety check refused its removal, and it goes with the container.

@@ -33,6 +33,8 @@ The audit was run a second time on the code as it now stands: every batch of the
 
 **Batch P2-E (2026-12-23, code commits `7cdfada`, `6dfe9d8` and `3d871d8`):** the rest of Phase 2 and the frontend state fixes of Phase 3 are done (R2-2.5, R2-2.6, R2-2.7, R2-3.5: 14 findings, 13 Medium and 1 Low). A webhook receiver that is down is held as a whole instead of its backlog being rewritten at every attempt, deliveries expire, and one dead receiver no longer fills the file outbox for the others. The governance client has a deadline over the whole answer, a group list asks about every group within its budget, and "My requests" no longer waits for the console request by request. A search or chart computation the page has moved on from is ended on the server. Seven frontend defects are fixed, among them the two editors that saved one item's settings over another. With the two High findings fixed in Batch P2-B, every Critical, High and Medium finding of Phases 1 and 2 of the second-pass plan is now fixed; Batch P2-F (deployment defaults, the test suite, the release pipeline, packaging) and the later batch remain.
 
+**Batch P2-F (2026-12-23, code commit `bf5dcdc` and `1925291`):** the deployment defaults, the test suite, the release pipeline and the packages (R2-3.6, R2-3.7, R2-4.1, R2-4.2, R2-4.4: 25 findings, 8 Medium and 17 Low, and one found on the way, P2-INF-21). The high-availability setup no longer leaves the web tier as one pod; container logs are bounded; the API runs G1 with a smaller heap after a measurement showed pauses of up to 0.4 s under the default limit; CI fails when the PostgreSQL tests do not run, and the tests that could not fail can; a release is tagged and signed only after approval, by digest, and is not replaced; the chart refuses misspelt settings; the native installer and the package's backup and upgrade keep a way back. **This is the batch with the least verification behind it**: there is no container engine, cluster or release tag here, so the image builds, the Docker and Podman settings and the whole release job have not run. A version tag follows each merge to `main` within about a minute, so the first release after a merge is the release job's first run; a dry run on a pre-release tag by someone who may push one is the open acceptance step. With this batch every Critical, High and Medium finding of the second pass has a fix in the repository; the later batch (a refactor and the Low and Informational items of Phase 5) remains.
+
 ### Critical and High findings
 
 | ID | What happens | Severity | Lead verification | Report |
@@ -74,8 +76,8 @@ The second batch (P2-B) takes the two High performance findings (P2-GRP-01, P2-A
 ### Needs further investigation
 
 - Everything that needs a real environment, as in the first pass: Active Directory and OpenLDAP, a Kubernetes rolling upgrade, several servers behind a load balancer, a real identity provider, a real SIEM collector.
-- P2-INF-05 (release pipeline): who or what pushes the version tags could not be read from the repository; the approval rules of the `release` environment could not be read through the API available to the audit.
-- P2-INF-04: the pause lengths of the serial collector under the default memory limit were not measured.
+- P2-INF-05 (release pipeline): who or what pushes the version tags could not be read from the repository; the approval rules of the `release` environment could not be read through the API available to the audit. *(Still open after Batch P2-F, which changed the workflow but could not read or change these settings.)*
+- P2-INF-04: the pause lengths of the serial collector under the default memory limit were not measured. *(Measured in Batch P2-F: up to 435 ms; see PERFORMANCE_REPORT M-6.)*
 - Findings marked Potential or "reviewer's run" in the reports were not re-run by the lead; each says so.
 
 ## 1. Overall health

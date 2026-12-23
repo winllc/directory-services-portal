@@ -510,6 +510,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-E (2026-12-23, code commits `7cdfada`, `6dfe9d8` and `3d871d8`):** eight findings of this report are fixed, each with regression tests that fail on the code before: P2-GRP-04 (a group list asks about every group), P2-FEP-01 (one editor per analysis and per dashboard), P2-FEP-02 (permissions and analysis pages without the form builder), P2-FEP-05 (add-grant offers only the chosen directory's people), P2-FEP-06 (save warnings are shown), P2-FEC-01 (emptied drop-down settings), P2-FEC-04 (hyphen after a class shorthand) and P2-FEC-05 (the chart editor keeps what is typed).
 
+**Batch P2-F (2026-12-23, code commit `bf5dcdc` and `1925291`):** five findings of this report are fixed: P2-INF-06 (a build reports its release's version), P2-INF-09 (the chart installs with a list of directory addresses), P2-INF-10 (restart annotations describe the stored secret), P2-INF-12 (the native package's settings work, and its installer keeps a way back and fails when nginx refuses the site) and P2-INF-13 (a backup with the API stopped, owner-only archives, the license volume, and an upgrade that puts things back). One finding was added and fixed while verifying: **P2-INF-21**, a jar built with the Maven wrapper recorded 1980 as its build time, the date perpetual licenses' maintenance is checked against; whether any released image is affected is not established. The two package fixes are proven against the previous scripts with stand-ins (49 and 34 checks, of which 32 and 19 fail on the previous versions) and **have not run on a host with systemd or against a container engine**.
+
 No functional finding of this pass is rated Critical or High. Fifteen are Medium. The ones with the widest effect:
 
 - **P2-GRP-03:** one stored access request with a NUL character in its reason stops `v0.0.14` and later from starting on the shared database, and any user of an older release can plant it.
@@ -572,6 +574,7 @@ No functional finding of this pass is rated Critical or High. Fifteen are Medium
 | P2-INF-10 | Generated secrets are drawn again for the checksum annotations, so the first upgrade restarts both workloads for nothing | Low | Confirmed | New | S–M |
 | P2-INF-12 | Native package: settings in `portal.env` that do nothing, a smaller header limit than the container, and an installer that overwrites the site and reports success on a broken one | Low | Confirmed | Fix incomplete (Batch N native package); installer points are a first-pass gap | M |
 | P2-INF-13 | The pre-upgrade backup archives a live data directory: it aborts when a file changes, and is not a point-in-time copy when it does not | Low | Confirmed | First-pass gap | S |
+| P2-INF-21 | A jar built with the Maven wrapper records 1 February 1980 as its build time, the date perpetual licenses' maintenance is checked against | Low | Confirmed for wrapper builds; Potential for released images | New, found in Batch P2-F | S |
 | P2-JOB-06 | One entry more than the scan limit is analysed, so counts, the "Only the first N" warning and the analysis summaries disagree at the limit | Low | Confirmed (reviewer's run) | First-pass gap | S |
 | P2-JOB-07 | Deleting a saved analysis while its run is in progress leaves its stored result behind for good | Low | Confirmed (reviewer's run) | First-pass gap | S |
 | P2-AUD-12 | Minor observations (Informational) | Informational | High confidence | Mixed | S |
@@ -1905,6 +1908,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the build-info goal is given the release's version (`-Drelease.version`, `0.0.0-dev` otherwise); the image build (`ARG VERSION`) and the package build pass it; `InfoController` reads `BuildProperties` as the audit log does, so `/api/info` and audit events agree. `BuildVersionTest` asserts both, with and without the property. The project version itself is unchanged, so file names are. Installations see a new value where `0.1.0` stood: the upgrade notes say so.
 - **Category / Severity / Confidence:** Correctness (traceability) / Low / Confirmed (code and the built
   `build-info.properties`).
 - **Location:** `backend/src/main/java/com/winllc/dsp/web/InfoController.java`,
@@ -1947,6 +1951,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap (`NOTES.txt` last changed before `5792c26`).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `NOTES.txt` joins `ldap.url` with the helper the ConfigMap uses before testing and printing it; `ci/failover-list-values.yaml` gives the address as a list, and CI lints and renders every file there.
 - **Category / Severity / Confidence:** Correctness (deployment) / Low / Confirmed (probe 2).
 - **Location:** `deploy/helm/directory-services-portal/templates/NOTES.txt`.
 - **What happens:** `values.yaml` says `ldap.url` is "a list, or a string", the schema allows an array,
@@ -1975,6 +1980,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S–M. New.
 - **Status:** new.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): the generated proxy secret and secrets key are drawn once per render (`dsp.generatedOnce`) and every template reads that value, so the checksum annotations describe the Secret that is rendered. CI's step compares the hash of the rendered secret with the annotation; it fails with the helper's memo switched off. **Not verified on a cluster:** `helm template` cannot look up a stored secret, so the upgrade path (the stored value is found and reused) was read, not run.
 - **Category / Severity / Confidence:** Availability (deployment) / Low / Confirmed for the render
   (probe 4), High confidence for an install (needs a cluster for `lookup`).
 - **Location:** `templates/_helpers.tpl` (`dsp.x509ProxySecretValue`, `dsp.secretsKeyValue`),
@@ -2019,6 +2025,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort M. Fix incomplete (Batch N native package); installer points are a first-pass gap.
 - **Status:** fix incomplete for the Batch N native-package work (the drift it repaired has siblings);
   the installer points are a first-pass gap.
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `install.sh` writes the nginx site from the packaged file and `portal.env` on every run: `MAX_BODY_SIZE` and `ENS_CSP_REPORT_ONLY` now take effect, `WEB_SIGN_IN_LIMIT_PER_MINUTE` and `WEB_SSO_LIMIT_PER_MINUTE` are new, and the site takes 32 KB request headers like the containers. A site that differs from the installed one is kept as `nginx-site.previous`; when `nginx -t` refuses the new one, the previous site is put back (or none is left), nginx is not reloaded and the installer ends with an error. On an upgrade with `--start` the API is stopped, its data, license directory and settings are archived for root only under `/var/backups/directory-services-portal`, the previous jar is kept, and the API is started again if the run ends early. An unknown option is refused. `scripts/test-native-install.sh` (49 checks, run by CI) passes on the new package and fails 32 checks on the previous installer. Through nginx: a 16 KB cookie got 400 before and 200 now; a 6 MB upload with `MAX_BODY_SIZE=20m` got 413 before and is passed on now. Tested with stand-ins for `systemctl` and the host's `nginx.conf`, not on a host with systemd. **Follow-up `1925291` (independent review):** the site is built and every setting checked before anything is stopped or replaced (a refused setting used to end the run with the new version started behind the old site); settings are read without a carriage return and `ENS_CSP_REPORT_ONLY` as the API reads it; the upgrade archive also takes what a linked data directory points to and the directories `portal.env` moves things to, and lists what it holds; a site changed by hand is kept as `nginx-site.edited-<time>`, which later runs leave alone; nginx is restarted when the listening address changes (a reload kept the old address and reported success: reproduced with nginx 1.24). The test now runs 70 checks, 15 of which fail on `bf5dcdc`.
 - **Category / Severity / Confidence:** Deployment correctness / Low / Confirmed (probe 11 and code).
 - **Location:** `scripts/package.sh` (native site and `portal.env` generation),
   `deploy/package/native/install.sh`, `deploy/package/native/README.md`.
@@ -2085,6 +2092,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap (the backup code, commit `7a71d89`, is older than `5792c26`; the first pass
   did not review `deploy/package`).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc` and `1925291`): `portal.sh backup --stop` stops the API for the copy and starts it again; the archives are written under `umask 077`, to a temporary name first, and tar's exit status decides; the license volume is archived next to the data (`<file>.license.tar.gz`) and `restore` offers it. Without `--stop` the backup is still a live copy and fails with a pointer to `--stop` when a file changes. `upgrade.sh` takes its backup with the API stopped and, if it ends before the new version is started, puts `.env` back and starts the previous version. `scripts/test-package-backup.sh` (34 checks with a stand-in engine, run by CI) passes on the new scripts and fails 19 checks on the previous ones, among them the finding itself: an upgrade whose live backup read a changing file ended with exit 0. CI's Podman job backs up with `--stop` on a real engine. **Not run against an engine here.** The upgrade's downtime now starts at the copy. **Follow-up `1925291` (independent review):** `upgrade.sh` fetches images that are not on the host before the API is stopped, and after a failed start goes back only while no API container of the new image exists (the old version is never started over data the new one may have changed); `restore` replaces the license volume only with `--with-license` or a yes typed on a terminal, so a piped `yes` replaces the data alone as before; both scripts print their whole help. The test now runs 54 checks, 13 of which fail on `bf5dcdc`.
 - **Category / Severity / Confidence:** Reliability (backup) / Low / Confirmed for the tar behaviour
   (probe 12, GNU tar 1.35 on the host; the image's tar was not run); Potential for restore consistency.
 - **Location:** `deploy/package/docker/portal.sh` (`backup`), `deploy/package/docker/upgrade.sh`
@@ -2123,6 +2131,35 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 ---
 - **Lead verification:** Reviewer's probe with GNU tar on this machine; the image's tar was not run.
+
+#### P2-INF-21: A jar built with the Maven wrapper records 1 February 1980 as its build time, the date perpetual licenses' maintenance is checked against
+
+- **Classification (lead):** severity **Low**, confidence **Confirmed** for builds made with the wrapper. Released container images are built with the builder image's Maven 3.9 and, as far as could be established without running one, are not affected. Effort S. Found while implementing Batch P2-F (2026-12-23), not by the second-pass review.
+- **Status:** new (it arrived with the wrapper's move to Maven 3.10; the first pass did not look at the build time).
+- **Remediation:** **Fixed in Batch P2-F** (`bf5dcdc`): the build-info goal is given the time outright (`<time>${maven.build.timestamp}</time>`, with the timestamp format set to an ISO-8601 instant in UTC), so it no longer depends on what the Maven version makes of `project.build.outputTimestamp`. `BuildVersionTest.theBuildTimeIsWhenTheBuildRan` fails on a date before 2026 or in the future. Run here: `build.time=2026-12-23T07:27:56Z` with the wrapper's Maven.
+- **Category / Severity / Confidence:** Correctness (licensing, build) / Low / Confirmed by building with both Maven versions.
+- **Location:** `backend/pom.xml` (the `build-info` execution of `spring-boot-maven-plugin`, without a `time` parameter before the fix); `backend/.mvn/wrapper/maven-wrapper.properties` (Maven 3.10.0); `backend/src/main/java/com/winllc/dsp/license/LicensingConfiguration.java` (`releaseDate()` reads `BuildProperties.getTime()`).
+- **What happens:** `META-INF/build-info.properties` carries `build.time`. The goal's default for it is `project.build.outputTimestamp`. Maven 3.10.0, which the wrapper downloads, gives that property a fixed value for reproducible archives, so the jar says it was built on 1980-02-01. `LicensingConfiguration` hands that time to the license library as the release date, and the POM's own comment says a perpetual license's maintenance is checked against it. A release dated 1980 lies before the end of every maintenance period, so the check passes whatever the license says.
+- **Root cause:** the build time was left to a default whose meaning changed with the Maven version; nothing asserted it.
+- **Conditions:** the jar is built with Maven 3.10 (the wrapper: `./mvnw`, `npm run build`, `scripts/package.sh` without ready-made images). With Maven 3.9.11 the same configuration records the real time.
+- **Affected path:** build → `build-info.properties` → `BuildProperties` → `LicensingConfiguration.releaseDate()` → the license library's maintenance check; the release date is also written to the log at start.
+- **Impact:** for the vendor, not for an installation: a build made this way runs under a perpetual license whose maintenance has ended. CI builds the API image with the builder image's own `mvn`, and the native package takes its jar from that image. That image's configuration, read from Red Hat's registry for the pinned digest, says `MAVEN_VERSION=3.9` (the patch level is not given). With Maven 3.9.11 the build time was real here, so the releases so far most likely carry a real build time and the defect was latent, waiting for the builder image to move to a newer Maven; a jar built with the wrapper (a developer's build, or a package built outside CI) had the 1980 date. **The build time inside a released image was not read** (no container engine here).
+- **Under load:** not load dependent.
+- **Existing code (before the fix):**
+  ```xml
+  <execution>
+    <goals>
+      <goal>build-info</goal>
+    </goals>
+  </execution>
+  ```
+- **Recommended remediation / proposed change:** state the time in the goal's configuration and assert it in a test (done). For the releases already shipped: read `build.time` from a released image (`unzip -p app.jar META-INF/build-info.properties` in the image) to learn whether any carries 1980.
+- **Effort / regression risk:** S / low. The jar is no longer byte-for-byte reproducible in this one file, which it was not before Maven 3.10 either.
+- **Regression test:** `BuildVersionTest.theBuildTimeIsWhenTheBuildRan`.
+- **Evidence:** on this machine, with the POM of the commit before the batch: `./mvnw … spring-boot-maven-plugin:build-info` (Maven 3.10.0) wrote `build.time=1980-02-01T00:00:00Z`; the same goal with Maven 3.9.11 wrote the time of the run.
+
+---
+- **Lead verification:** Reproduced by the lead with both Maven versions on 2026-12-23. The builder image's Maven version (3.9) was read from the image's configuration in the registry on 2026-12-23, after the independent review reported it; the build time inside a released image was not checked.
 
 #### P2-JOB-06: One entry more than the scan limit is analysed, so counts, the "Only the first N" warning and the analysis summaries disagree at the limit
 
