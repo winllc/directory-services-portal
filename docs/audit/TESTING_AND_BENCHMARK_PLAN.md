@@ -1481,4 +1481,6 @@ On the three commits `f98b9c0`, `3dd902d` and `73de367` (Spring Boot 4.1.4, the 
 
 **To repeat:** `./mvnw -B -o test -Dtest=SafeRegexTest` for the two tests; the timings come from a small probe that calls the old expression and `SafeRegex.hasLookbehind` on the patterns in the first column.
 
-**Not run here:** Trivy and CodeQL. The scans' results on these commits are in the pull request's checks.
+**Not run here:** Trivy and CodeQL.
+
+**In CI, the pull request's second run (on `8789c85`):** every job passes. The library scan and the image scan report nothing (API image: packages and jar; web image: packages). The code scan reports no new alerts in the changed code. The release-tagging rehearsal, the chart package and the release bundle ran for the first time and passed. The release job did not run (a version tag only).

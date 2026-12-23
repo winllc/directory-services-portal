@@ -702,4 +702,6 @@ Run on commit `a65d81f` (pull request #84). Recorded here because Stage 9 could 
 
 Tools run for the fixes: the backend suite (1,210 tests, with a new throwaway PostgreSQL 16 cluster on this machine), the web typecheck and tests, a timing probe of the old and new lookbehind test, Maven's dependency resolution for Spring Boot 4.1.4, and the two advisories' published descriptions. Not available here: Trivy and CodeQL themselves, so whether the scans pass on the fixes is shown by the pull request's next run, not by this machine.
 
-Still not run anywhere: the three steps after the image scan, the release job, and everything Stage 9 lists under real systems (§10.19).
+**Second run, on `8789c85` (the fixes and their documents).** All jobs passed: `api-test`, `web-test`, `accessibility`, `demo-directory`, `bundle`, `helm`, `image`, `api-libraries` and both code analyses. The image scan reports nothing for either image, the library scan nothing for the jar, and the code-scanning check reads "No new alerts in code changed by this pull request". In the `image` job the three steps skipped in the first run ran for the first time and passed: the release-tagging rehearsal, the chart package and the release bundle (kept as a workflow artifact). Skipped, as on every pull request: the two publishing steps of the `image` job and the `release` job.
+
+Still not run anywhere: the release job and the image job's publishing steps (a version tag, or a push, only), and everything Stage 9 lists under real systems (§10.19).
