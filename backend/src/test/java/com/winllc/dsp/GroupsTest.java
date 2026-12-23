@@ -61,6 +61,8 @@ class GroupsTest extends ApiTestSupport {
     requests.clear();
     // The owners kept for the navigation's counter (P2-GRP-01): tests change them in the directory.
     groupService.forgetOpenOwners();
+    // Which groups are nested in an administrators' group is kept for a minute (P2-GRP-06).
+    groupService.forgetNestedGroups();
     // A user refused on more than a few paths within a minute is recorded once for the rest
     // (P2-AUD-01): each test starts with no such window open, as if a minute had passed.
     denials.closeWindows();
@@ -83,6 +85,66 @@ class GroupsTest extends ApiTestSupport {
 
   boolean member(Client c, String dn) throws Exception {
     return body(c.get("/api/groups/def-groups/group" + q(dn))).get("group").get("member").asBoolean();
+  }
+
+  /**
+   * P2-GRP-06: a group the directory reports as a member of an administrators' group is guarded
+   * like one. Sign-in makes a user an administrator by their memberOf values and by what the group
+   * filter finds for their DN; where either follows nesting, the nested group's members are
+   * administrators, so its owners, its open filter and its approvers must not decide who they are.
+   */
+  @Test
+  void aGroupNestedInAnAdministratorsGroupIsGuardedToo() throws Exception {
+    String social = "cn=social-club,ou=groups," + B;
+    String erinDn = "uid=erin,ou=people," + B;
+    String daveDn = "uid=dave,ou=people," + B;
+    setGroups(groups(Map.of("openFilter", "(cn=social-club)", "ownersManageOwners", true, "allowLeave", true)));
+    Client dave = login("dave");
+    Client erin = login("erin");
+    // Not nested: open to join, and its owner manages it.
+    assertThat(byName(body(dave.get("/api/groups"))).get("social-club").get("open").asBoolean()).isTrue();
+    assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+    try {
+      // The administrators' group gets it as a member: the group filter now finds the administrators'
+      // group for social-club's DN, as it does for a user's.
+      directory.modify(ADMINS, List.of(new Modification(ModificationType.ADD, "member", social)));
+      groupService.forgetNestedGroups();
+
+      assertThat(body(dave.get("/api/groups/def-groups/group" + q(social))).get("group").get("open").asBoolean()).isFalse();
+      MvcResult joined = dave.post("/api/groups/def-groups/join" + q(social), null);
+      assertThat(status(joined)).as(joined.getResponse().getContentAsString()).isEqualTo(403);
+      assertThat(member(dave, social)).isFalse();
+      // It takes requests instead; its owner can no longer approve, add anyone, change owners or end dates.
+      String asked = ask(dave, social, "Please");
+      assertThat(status(erin.post("/api/groups/requests/" + asked + "/approve", Map.of()))).isEqualTo(403);
+      assertThat(requests.find(asked).pending()).isTrue();
+      MvcResult added = erin.post("/api/groups/def-groups/members" + q(social), Map.of("add", List.of(daveDn), "remove", List.of()));
+      assertThat(status(added)).isEqualTo(403);
+      assertThat(added.getResponse().getContentAsString()).contains("makes its members portal administrators");
+      assertThat(status(erin.post("/api/groups/def-groups/owners" + q(social), Map.of("add", List.of(daveDn), "remove", List.of())))).isEqualTo(403);
+      String until = LocalDate.now(ZoneOffset.UTC).plusDays(30).toString();
+      assertThat(status(erin.post("/api/groups/def-groups/members/until" + q(social), Map.of("member", erinDn, "until", until)))).isEqualTo(403);
+      assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isFalse();
+      assertThat(member(dave, social)).isFalse();
+      // Removing members still works (it takes rights away), and an administrator decides the rest.
+      directory.modify(social, List.of(new Modification(ModificationType.ADD, "member", "uid=bob,ou=people," + B)));
+      MvcResult removed = erin.post("/api/groups/def-groups/members" + q(social), Map.of("add", List.of(), "remove", List.of("uid=bob,ou=people," + B)));
+      assertThat(status(removed)).as(removed.getResponse().getContentAsString()).isEqualTo(200);
+      MvcResult approved = login("admin").post("/api/groups/requests/" + asked + "/approve", Map.of());
+      assertThat(status(approved)).as(approved.getResponse().getContentAsString()).isEqualTo(200);
+      assertThat(member(dave, social)).isTrue();
+
+      // Groups that are not nested are unaffected.
+      assertThat(status(dave.post("/api/groups/def-groups/requests" + q(ENGINEERING), Map.of("reason", "please")))).isEqualTo(201);
+    } finally {
+      directory.modify(ADMINS, List.of(new Modification(ModificationType.DELETE, "member", social)));
+      if (directory.get(social, List.of("member")).values("member").stream().anyMatch(m -> m.equalsIgnoreCase(daveDn))) {
+        directory.modify(social, List.of(new Modification(ModificationType.DELETE, "member", daveDn)));
+      }
+      groupService.forgetNestedGroups();
+    }
+    // No longer nested: as before.
+    assertThat(byName(body(login("alice").get("/api/groups"))).get("social-club").get("open").asBoolean()).isTrue();
   }
 
   /**

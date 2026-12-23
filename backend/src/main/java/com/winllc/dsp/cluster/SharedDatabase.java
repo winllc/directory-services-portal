@@ -122,7 +122,7 @@ public class SharedDatabase {
 
   @Bean
   SharedDocuments sharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx, DatabaseProperties props) {
-    return new SharedDocuments(jdbc, tx, props.getConfigRefresh());
+    return new SharedDocuments(jdbc, tx, props.getConfigRefresh()).outageLimit(props.getTokenOutageLimit());
   }
 
   // ---------------------------------------------------------------------------

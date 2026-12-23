@@ -57,3 +57,22 @@ Directory Services Portal {{ .Chart.AppVersion }} is installed as release "{{ .R
 
 4. Check it
    helm test {{ .Release.Name }} -n {{ .Release.Namespace }}
+{{- if not $v.networkPolicy.enabled }}
+
+5. Who can reach the API
+   networkPolicy.enabled=false: every pod in the cluster can reach the API Service
+   ({{ include "dsp.apiName" . }}:{{ $v.api.service.port }}){{ if $v.metrics.enabled }} and the metrics Service ({{ include "dsp.apiName" . }}-metrics:{{ $v.metrics.port }}, open
+   without sign-in){{ end }} directly, past the web tier's request limits.
+{{- if include "dsp.proxySecretEnabled" . }}
+   The API believes X-Forwarded-For only from the web pods (they send the proxy secret), so such
+   a pod cannot choose the address the sign-in limits and the audit trail see.
+{{- else }}
+   WARNING: this release was rendered without access to the cluster and without
+   x509.proxySecret.existingSecret, so there is no proxy secret: the API believes X-Forwarded-For
+   from any pod, which lets one get around the per-address sign-in limit and the lockout, and
+   write any source address into the audit trail. Create a Secret (openssl rand -hex 32) and set
+   x509.proxySecret.existingSecret.
+{{- end }}
+   Set networkPolicy.enabled=true (with a CNI that enforces NetworkPolicy) so that only the web
+   pods reach the API; review networkPolicy.egress first.
+{{- end }}

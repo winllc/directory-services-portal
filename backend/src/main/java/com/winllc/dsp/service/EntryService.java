@@ -70,6 +70,7 @@ public class EntryService {
       "2.5.4.35", "1.2.840.113556.1.4.90", "1.3.6.1.4.1.7165.2.1.25", "1.3.6.1.4.1.7165.2.1.24", "2.16.840.1.113719.1.301.4.9.1");
   /** The order of list searches the portal sorted itself, so paging through them doesn't search again. */
   private final EntryListCache lists;
+  private final SelfMatchWriters selfMatchWriters;
   /** Whether a directory that offers server-side sort and virtual list view sorts and cuts lists (LIST_SERVER_SORT). */
   private final boolean serverSort;
   /** Most matches the portal reads to sort a list itself (LIST_SORT_MAX_ENTRIES). */
@@ -93,10 +94,11 @@ public class EntryService {
   public record ListQuery(String q, Integer page, Integer pageSize, String sort, String order) {}
 
   public EntryService(Directories directories, ConfigStore store, SchemaService schema, AuditLog audit, DirectoryOptions options,
-      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events, EntryListCache lists,
+      Licensing licensing, MeterRegistry meters, ApplicationEventPublisher events, EntryListCache lists, SelfMatchWriters selfMatchWriters,
       @Value("${portal.entries.server-sort:true}") boolean serverSort,
       @Value("${portal.entries.sort-max-entries:10000}") int sortMax) {
     this.lists = lists;
+    this.selfMatchWriters = selfMatchWriters;
     this.serverSort = serverSort;
     this.sortMax = Math.max(1, sortMax);
     this.directories = directories;
@@ -1526,7 +1528,8 @@ public class EntryService {
 
   /**
    * Entries in a definition that represent the given user. Matching by an attribute is refused
-   * while users can edit either side of it in self service ({@link SelfMatchCheck}), and, unless it
+   * while users can edit either side of it in self service, or people with a write grant on another
+   * definition can change it on other people's entries ({@link SelfMatchCheck}), and, unless it
    * matches by the user's DN (entries that name the user, such as their devices), must find exactly
    * one entry: several mean the value doesn't identify the user.
    */
@@ -1553,7 +1556,8 @@ public class EntryService {
     }
     SelfMatch.Attribute am = (SelfMatch.Attribute) match;
     com.winllc.dsp.store.StoreData config = store.snapshot();
-    String problem = SelfMatchCheck.problem(def, config.definitions, config.forms, schema.mergedIndex(def.directory()));
+    String problem = SelfMatchCheck.problem(def, config.definitions, config.forms, schema.mergedIndex(def.directory()),
+        selfMatchWriters.of(config));
     if (problem != null) {
       throw ApiException.forbidden("Self service is turned off for \"" + def.name() + "\": " + problem + ". Ask an administrator.");
     }

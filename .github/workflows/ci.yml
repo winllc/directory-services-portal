@@ -195,6 +195,33 @@ jobs:
           egress() { helm template dsp "$CHART" -f "$edge" "$@" --show-only templates/networkpolicy.yaml | grep -c 'cidr: 0.0.0.0/0' || true; }
           [ "$(egress)" -gt "$(egress --set x509.revocation.mode=off)" ] || { echo "no revocation egress by default"; exit 1; }
 
+      - name: Check who the API believes
+        run: |
+          # The API takes the client's address from X-Forwarded-For only with the proxy secret: both
+          # pods get it whenever the chart can keep one (here: an existing Secret; a render without
+          # the cluster generates none unless X.509 sign-in needs it). The metrics port, open
+          # without sign-in, is on a Service of its own, and the ServiceMonitor scrapes that one.
+          secret=(--set x509.proxySecret.existingSecret=my-proxy)
+          for t in api-deployment web-deployment; do
+            helm template dsp "$CHART" "${secret[@]}" --show-only "templates/$t.yaml" \
+              | grep -q 'secretName: my-proxy' || { echo "$t: no proxy secret"; exit 1; }
+          done
+          helm template dsp "$CHART" "${secret[@]}" --show-only templates/configmap.yaml \
+            | grep -q 'X509_PROXY_SECRET_FILE: "/etc/dsp/x509-proxy/proxy-secret"'
+          helm template dsp "$CHART" "${secret[@]}" --show-only templates/web-deployment.yaml \
+            | grep -A1 'name: X509_PROXY_SECRET_FILE' | grep -q '/etc/dsp/x509-proxy/proxy-secret'
+          if helm template dsp "$CHART" | grep -q 'x509-proxy'; then echo "a proxy secret generated without the cluster"; exit 1; fi
+          helm template dsp "$CHART" --set 'api.trustedProxies={10.0.0.5,10.1.0.0/16}' --show-only templates/configmap.yaml \
+            | grep -q 'API_TRUSTED_PROXIES: "10.0.0.5;10.1.0.0/16"'
+          services="$(helm template dsp "$CHART" --show-only templates/services.yaml)"
+          api="$(awk '/^---/{doc++} doc==1' <<<"$services")"
+          grep -q 'name: dsp-directory-services-portal-api$' <<<"$api"
+          if grep -q 'name: metrics' <<<"$api"; then echo "the metrics port is on the API Service"; exit 1; fi
+          grep -A12 'name: dsp-directory-services-portal-api-metrics$' <<<"$services" | grep -q 'clusterIP: None'
+          helm template dsp "$CHART" -f "$CHART/ci/metrics-values.yaml" --show-only templates/servicemonitor.yaml \
+            | grep -A3 'matchLabels:' | grep -q 'app.kubernetes.io/component: api-metrics'
+          if helm template dsp "$CHART" --set metrics.enabled=false | grep -q 'api-metrics'; then echo "a metrics Service without metrics"; exit 1; fi
+
       - name: Check the replica guards
         run: |
           # More than one API replica needs the shared database and volumes that don't pin pods to

@@ -56,7 +56,14 @@ public class AuditEventsController {
       HttpServletRequest request, HttpServletResponse response) throws IOException {
     String auth = request.getHeader("Authorization");
     String presented = auth != null && auth.regionMatches(true, 0, "Bearer ", 0, 7) ? auth.substring(7).trim() : null;
-    AuditTokens.Token token = tokens.authenticate(presented);
+    AuditTokens.Token token;
+    try {
+      token = tokens.authenticate(presented);
+    } catch (AuditTokens.Unavailable e) {
+      response.setHeader("Retry-After", "30");
+      throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
+          "Audit API tokens can't be checked right now: the portal's database has not answered for too long. Try again shortly.", "store_unavailable");
+    }
     if (token == null) {
       if (presented != null) denials.tokenRefused(request);
       response.setHeader("WWW-Authenticate", "Bearer realm=\"ens-audit\"");

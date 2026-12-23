@@ -25,7 +25,7 @@ spec:
         {{- if and $v.tls.enabled (not $v.tls.existingSecret) }}
         checksum/tls: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
         {{- end }}
-        {{- if and $v.x509.enabled (not $v.x509.proxySecret.existingSecret) }}
+        {{- if and (include "dsp.proxySecretEnabled" .) (not $v.x509.proxySecret.existingSecret) }}
         # nginx reads the proxy secret at start: restart when it changes.
         checksum/x509-proxy: {{ include "dsp.x509ProxySecretValue" . | sha256sum }}
         {{- end }}
@@ -107,7 +107,7 @@ spec:
             # Content-Security-Policy only reported (server.cspReportOnly).
             - name: ENS_CSP_REPORT_ONLY
               value: {{ $v.server.cspReportOnly | quote }}
-            {{- if $v.x509.enabled }}
+            {{- if include "dsp.proxySecretEnabled" . }}
             # Sent to the API with every request (X-DSP-Proxy-Secret).
             - name: X509_PROXY_SECRET_FILE
               value: /etc/dsp/x509-proxy/proxy-secret
@@ -163,7 +163,7 @@ spec:
               mountPath: /etc/nginx/tls
               readOnly: true
             {{- end }}
-            {{- if $v.x509.enabled }}
+            {{- if include "dsp.proxySecretEnabled" . }}
             - name: x509-proxy
               mountPath: /etc/dsp/x509-proxy
               readOnly: true
@@ -192,7 +192,7 @@ spec:
               - key: ca.pem
                 path: ca.pem
         {{- end }}
-        {{- if $v.x509.enabled }}
+        {{- if include "dsp.proxySecretEnabled" . }}
         - name: x509-proxy
           secret:
             secretName: {{ include "dsp.x509ProxySecretName" . }}

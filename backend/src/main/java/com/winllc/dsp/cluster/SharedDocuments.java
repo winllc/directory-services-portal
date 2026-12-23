@@ -25,6 +25,7 @@ public class SharedDocuments {
   private final JdbcTemplate jdbc;
   private final TransactionTemplate tx;
   private final Duration refresh;
+  private volatile Duration outageLimit = Duration.ofMinutes(5);
 
   /** Documents whose readers check for another replica's change on every read. */
   public SharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx) {
@@ -41,6 +42,19 @@ public class SharedDocuments {
   /** How often a copy kept in memory is checked against the database. */
   public Duration refresh() {
     return refresh;
+  }
+
+  /**
+   * How long a copy that could not be checked against the database is still trusted for accepting
+   * a token ({@code DSP_TOKEN_OUTAGE_LIMIT}, P2-CLU-03); zero: without limit.
+   */
+  public Duration outageLimit() {
+    return outageLimit;
+  }
+
+  public SharedDocuments outageLimit(Duration limit) {
+    this.outageLimit = limit == null || limit.isNegative() ? Duration.ZERO : limit;
+    return this;
   }
 
   public Doc get(String name) {

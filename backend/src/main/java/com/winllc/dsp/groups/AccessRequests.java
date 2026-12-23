@@ -142,6 +142,12 @@ public class AccessRequests {
           decidedAt, decidedBy, decidedByName, note, expiredAfterDays, until, grantedUntil, id2, state);
     }
 
+    /** The same request of a person whose entry was renamed: what approving it adds, and who asked, under the new DN. */
+    Request renamed(String newMember, String newRequesterDn) {
+      return new Request(id, definitionId, groupDn, groupName, requester, newRequesterDn, requesterName, newMember, reason, status, createdAt,
+          decidedAt, decidedBy, decidedByName, note, expiredAfterDays, until, grantedUntil, governanceId, governanceState);
+    }
+
     Request inGroup(String dn, String name) {
       return new Request(id, definitionId, dn, name, requester, requesterDn, requesterName, member, reason, status, createdAt, decidedAt,
           decidedBy, decidedByName, note, expiredAfterDays, until, grantedUntil, governanceId, governanceState);
@@ -370,6 +376,11 @@ public class AccessRequests {
   /** Forgets a request {@linkplain #SUBMITTING being submitted} that the console refused: it never was one. */
   public void discard(String id) {
     store.discard(id);
+  }
+
+  /** An open request of a person whose entry was renamed: it adds them, and names them, under the new DN; null when it is no longer open. */
+  public Request renamed(String id, String member, String requesterDn) {
+    return store.update(id, r -> r.renamed(member, requesterDn), "member = ?, requester_dn = ?", member, requesterDn);
   }
 
   /** Moves the open requests for a group to its new DN (and name) after a rename; returns how many. */

@@ -57,23 +57,45 @@ public class MembershipExpiries {
   static final String FILE = "group-membership-expiries.json";
   /** The shared document that says the file was imported into the table. */
   static final String IMPORTED = "group-membership-expiries-imported";
-  private static final String COLUMNS = "definition_id, group_dn, group_name, member, expires_on, granted_by, granted_at, last_attempt";
+  private static final String COLUMNS = "definition_id, group_dn, group_name, member, expires_on, granted_by, granted_at, last_attempt, member_id";
 
   /**
    * {@code member} (the value the group's member attribute holds) belongs to {@code groupDn} until
    * the end of {@code until} (a day, UTC, as {@code yyyy-MM-dd}). {@code grantedBy}: who set the
-   * date; {@code lastAttempt}: when removing the member last failed.
+   * date; {@code lastAttempt}: when removing the member last failed; {@code memberId}: the
+   * member's stable id in the directory ("attribute=value": entryUUID, nsUniqueId or objectGUID),
+   * by which the end date follows a member renamed or moved outside the portal (P2-GRP-05; null
+   * when not known, or the member value is not a DN).
    */
   @JsonInclude(JsonInclude.Include.NON_NULL)
   public record Expiry(String definitionId, String groupDn, String groupName, String member, String until, String grantedBy, String grantedAt,
-      String lastAttempt) {
+      String lastAttempt, String memberId) {
+
+    public Expiry(String definitionId, String groupDn, String groupName, String member, String until, String grantedBy, String grantedAt,
+        String lastAttempt) {
+      this(definitionId, groupDn, groupName, member, until, grantedBy, grantedAt, lastAttempt, null);
+    }
 
     public LocalDate untilDate() {
       return LocalDate.parse(until);
     }
 
     Expiry attempted(String at) {
-      return new Expiry(definitionId, groupDn, groupName, member, until, grantedBy, grantedAt, at);
+      return new Expiry(definitionId, groupDn, groupName, member, until, grantedBy, grantedAt, at, memberId);
+    }
+
+    /** The same end date for the member under another value (their entry was renamed). */
+    public Expiry withMember(String value) {
+      return new Expiry(definitionId, groupDn, groupName, value, until, grantedBy, grantedAt, lastAttempt, memberId);
+    }
+
+    /** The same end date in the group under another DN (it, or an entry above it, was renamed). */
+    public Expiry withGroup(String dn, String name) {
+      return new Expiry(definitionId, dn, name, member, until, grantedBy, grantedAt, lastAttempt, memberId);
+    }
+
+    public Expiry withMemberId(String id) {
+      return new Expiry(definitionId, groupDn, groupName, member, until, grantedBy, grantedAt, lastAttempt, id);
     }
   }
 
@@ -203,11 +225,14 @@ public class MembershipExpiries {
 
   private static Expiry row(ResultSet rs, int i) throws SQLException {
     return new Expiry(rs.getString("definition_id"), rs.getString("group_dn"), rs.getString("group_name"), rs.getString("member"),
-        rs.getDate("expires_on").toLocalDate().toString(), rs.getString("granted_by"), instant(rs, "granted_at"), instant(rs, "last_attempt"));
+        rs.getDate("expires_on").toLocalDate().toString(), rs.getString("granted_by"), instant(rs, "granted_at"), instant(rs, "last_attempt"),
+        rs.getString("member_id"));
   }
 
+  // A record written without the member's stable id (an end date changed) keeps the one already stored.
   private static final String UPSERT = "DO UPDATE SET group_dn = EXCLUDED.group_dn, group_name = EXCLUDED.group_name, member = EXCLUDED.member, "
-      + "expires_on = EXCLUDED.expires_on, granted_by = EXCLUDED.granted_by, granted_at = EXCLUDED.granted_at, last_attempt = EXCLUDED.last_attempt";
+      + "expires_on = EXCLUDED.expires_on, granted_by = EXCLUDED.granted_by, granted_at = EXCLUDED.granted_at, last_attempt = EXCLUDED.last_attempt, "
+      + "member_id = COALESCE(EXCLUDED.member_id, dsp_group_membership_expiry.member_id)";
 
   /** Writes the records in one batch and one transaction ({@code onConflict}: what an existing row gets). */
   private void insert(Collection<Expiry> records, String onConflict) {
@@ -215,10 +240,10 @@ public class MembershipExpiries {
     for (Expiry e : records) {
       rows.add(new Object[] {id(e.definitionId(), e.groupDn(), e.member()), groupKey(e.definitionId(), e.groupDn()),
           memberKey(e.definitionId(), e.member()), e.definitionId(), e.groupDn(), e.groupName(), e.member(), Date.valueOf(e.untilDate()),
-          e.grantedBy(), ts(e.grantedAt()), ts(e.lastAttempt())});
+          e.grantedBy(), ts(e.grantedAt()), ts(e.lastAttempt()), e.memberId()});
     }
     tx.executeWithoutResult(status -> jdbc.batchUpdate("INSERT INTO dsp_group_membership_expiry (id, group_key, member_key, " + COLUMNS
-        + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) " + onConflict, rows));
+        + ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) " + onConflict, rows));
   }
 
   /** Imports the file of an installation that ran alone before, once (recorded in a shared document). */
@@ -260,12 +285,37 @@ public class MembershipExpiries {
     change(list -> {
       Index in = indexOf(list);
       List<Expiry> replaced = new ArrayList<>();
-      for (String key : incoming.keySet()) {
-        Expiry old = in.byRecord().get(key);
-        if (old != null) replaced.add(old);
+      for (Map.Entry<String, Expiry> e : incoming.entrySet()) {
+        Expiry old = in.byRecord().get(e.getKey());
+        if (old == null) continue;
+        replaced.add(old);
+        // A record written without the member's stable id (an end date changed) keeps the one already stored.
+        if (e.getValue().memberId() == null && old.memberId() != null) e.setValue(e.getValue().withMemberId(old.memberId()));
       }
       removeAll(list, replaced);
       list.addAll(incoming.values());
+    });
+  }
+
+  /** Stores the members' stable ids ({@link Expiry#memberId}) with the records that are still there, as given. */
+  public void identify(Map<Expiry, String> ids) {
+    if (ids.isEmpty()) return;
+    if (jdbc != null) {
+      List<Object[]> rows = new ArrayList<>(ids.size());
+      ids.forEach((e, id) -> rows.add(new Object[] {id, id(e.definitionId(), e.groupDn(), e.member())}));
+      tx.executeWithoutResult(status -> jdbc.batchUpdate("UPDATE dsp_group_membership_expiry SET member_id = ? WHERE id = ?", rows));
+      return;
+    }
+    Map<String, String> byKey = new HashMap<>();
+    ids.forEach((e, id) -> byKey.put(recordKey(e.definitionId(), e.groupDn(), e.member()), id));
+    change(list -> {
+      Index in = indexOf(list);
+      Map<Expiry, Expiry> changed = new IdentityHashMap<>();
+      byKey.forEach((key, id) -> {
+        Expiry current = in.byRecord().get(key);
+        if (current != null && !id.equals(current.memberId())) changed.put(current, current.withMemberId(id));
+      });
+      if (!changed.isEmpty()) list.replaceAll(x -> changed.getOrDefault(x, x));
     });
   }
 

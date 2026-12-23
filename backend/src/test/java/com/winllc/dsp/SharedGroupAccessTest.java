@@ -254,6 +254,25 @@ class SharedGroupAccessTest extends ApiTestSupport {
     assertThat(new MembershipExpiries(moved, mapper, otherReplica()).all()).isEmpty();
   }
 
+  /** P2-GRP-05: the member's stable id is a column of the table: kept through a change of the end date, set later by the hourly run. */
+  @Test
+  void theMembersStableIdIsKeptInTheTable() {
+    String at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();
+    MembershipExpiries.Expiry dave = new MembershipExpiries.Expiry("def-groups", SALES, "sales", DAVE, "2031-01-31", "admin", at, null);
+    expiries.set(List.of(dave.withMemberId("entryUUID=1b4e28ba-2fa1-11d2-883f-0016d3cca427")));
+    expiries.set(List.of(new MembershipExpiries.Expiry("def-groups", SALES, "sales", DAVE, "2031-02-28", "admin", at, null)));
+    MembershipExpiries.Expiry stored = expiries.find("def-groups", SALES, DAVE);
+    assertThat(stored.until()).isEqualTo("2031-02-28");
+    assertThat(stored.memberId()).isEqualTo("entryUUID=1b4e28ba-2fa1-11d2-883f-0016d3cca427");
+
+    MembershipExpiries.Expiry george = new MembershipExpiries.Expiry("def-groups", SALES, "sales", GEORGE, "2031-01-31", "admin", at, null);
+    expiries.set(List.of(george));
+    assertThat(expiries.find("def-groups", SALES, GEORGE).memberId()).isNull();
+    expiries.identify(Map.of(george, "objectGUID=3q2+7w=="));
+    assertThat(expiries.find("def-groups", SALES, GEORGE).memberId()).isEqualTo("objectGUID=3q2+7w==");
+    assertThat(expiries.ofGroup("def-groups", SALES)).extracting(MembershipExpiries.Expiry::memberId).doesNotContainNull();
+  }
+
   @Test
   void endDatesAreWrittenTogetherOrNotAtAll() {
     String at = Instant.now().truncatedTo(ChronoUnit.MILLIS).toString();

@@ -46,9 +46,11 @@ public class AdminFormsController {
 
   private final DirectoryOptions options;
   private final com.winllc.dsp.ldap.Directories directories;
+  private final com.winllc.dsp.service.SelfMatchWriters selfMatchWriters;
 
   public AdminFormsController(ConfigStore store, SchemaService schema, AuditLog audit, DirectoryOptions options,
-      com.winllc.dsp.ldap.Directories directories) {
+      com.winllc.dsp.ldap.Directories directories, com.winllc.dsp.service.SelfMatchWriters selfMatchWriters) {
+    this.selfMatchWriters = selfMatchWriters;
     this.options = options;
     this.directories = directories;
     this.store = store;
@@ -67,8 +69,10 @@ public class AdminFormsController {
   private FormLinter.Lint lint(String id, FormInput in) {
     var index = schema.mergedIndex();
     FormLinter.Lint lint = FormLinter.lint(in.name(), in.objectClasses(), in.rdnAttribute(), in.fields(), index);
+    var config = store.snapshot();
     List<String> selfMatch = in.fields() == null ? List.of()
-        : com.winllc.dsp.schema.SelfMatchCheck.lintWarnings(id, in.fields(), store.snapshot().definitions, index);
+        : com.winllc.dsp.schema.SelfMatchCheck.lintWarnings(id, in.rdnAttribute(), in.fields(), config.definitions, config.forms, index,
+            selfMatchWriters.of(config));
     if (selfMatch.isEmpty()) return lint;
     List<String> warnings = new java.util.ArrayList<>(lint.warnings());
     warnings.addAll(selfMatch);

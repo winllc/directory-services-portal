@@ -67,6 +67,51 @@ Each package has its own README (`deploy/package/docker/README.md`,
 installers verify. Building from source, the demo compose stack in this repository and
 `docker build` are for development only (see [Development](#development)).
 
+### Upgrade notes: who the API believes, self service, group access and tokens
+
+- **A proxy of your own in front of the API** (not the portal's web tier) must now either send
+  the proxy secret (`X-DSP-Proxy-Secret`) or be listed in `API_TRUSTED_PROXIES` (Helm
+  `api.trustedProxies`); otherwise its `X-Forwarded-*` headers are ignored and the API logs a
+  warning naming the address. The release packages and the Helm chart set this up for the
+  portal's own web tier. During a Helm rolling upgrade, web pods of the previous release don't
+  send the secret yet: for those minutes the API sees their requests as coming from the web
+  pod's address (sign-in limits count per web pod, audit events name it). A chart rendered with
+  `helm template` or by a GitOps tool gets no generated secret: set
+  `x509.proxySecret.existingSecret`. The demo `docker-compose.yml` in the source tree sets no
+  secret, so the API warns there
+  ([Security headers and cookies](#security-headers-and-cookies)).
+- **Helm: the metrics port left the API Service.** Prometheus scrapes the new headless Service
+  `<release>-directory-services-portal-api-metrics`; the chart's ServiceMonitor already points
+  at it. A scrape configuration of your own that named the API Service's `management` port needs
+  the new name. While the NetworkPolicy is off (the default), the install notes say which pods
+  can reach the API.
+- **Self service by an attribute may now be refused.** Where people with a write grant on a
+  definition (a help desk, say) can change the attribute another definition finds a user's own
+  entry by, one of them could make someone else's entry count as their own. Such a definition no
+  longer matches anyone: its page in *My profile* is gone until an administrator matches by the
+  DN or `entryUUID`, or makes the field read-only in the form those people write with. The API
+  logs each affected definition at startup (`Self service in "…" is REFUSED: …`), and the form
+  editor warns. `SELF_MATCH_TRUST_WRITERS=true` keeps the previous behaviour for an installation
+  that trusts everyone with such a grant ([End users](#end-users)).
+- **A group nested in an administrators' group is guarded like one.** Owners who are not
+  administrators can no longer add members or owners to it, approve its requests or change its
+  end dates (403), and it is never open to join. `PROTECTED_GROUPS` names further groups to
+  guard ([Group access](#group-access)).
+- **Time-limited memberships follow a renamed member.** With the shared database, migration V17
+  adds a column to `dsp_group_membership_expiry` (the member's `entryUUID`, `nsUniqueId` or
+  `objectGUID`); it is filled in by the hourly run. A release before this one neither reads nor
+  writes it, so a rolling upgrade and a rollback are safe. An end date that is dropped because
+  the member left the group another way is now audited.
+- **A server that loses the database stops accepting API tokens after 5 minutes.** With several
+  API instances, one that cannot check the shared database answers requests that carry a valid
+  API token or audit pull token with `503` (`code` `store_unavailable`, `Retry-After: 30`) once
+  its copy of the tokens is older than `DSP_TOKEN_OUTAGE_LIMIT` (default `5m`), instead of
+  accepting them for as long as the outage lasts. Integrations should retry on 503. `0` keeps
+  the previous behaviour ([High availability](#high-availability-several-api-instances)).
+- **Sign out says when it failed.** If the request does not reach the API, the browser stays
+  signed in and shows "You are still signed in" with *Try again*, instead of the sign-in page
+  over a session that still works.
+
 ### Upgrade notes: sign-in, web tier and deployment fixes
 
 - **Client addresses behind a proxy in front of the web tier**: new `WEB_TRUSTED_PROXIES` (Helm
@@ -527,6 +572,8 @@ why at ERROR.
 | `LDAP_USERNAME_ATTRIBUTE` | login name attribute (`uid`, `sAMAccountName`, …) |
 | `LDAP_GROUP_SEARCH_BASE`, `LDAP_GROUP_FILTER` | group lookup (`{{dn}}`, `{{username}}`); `memberOf` is also used |
 | `ADMIN_USERS`, `ADMIN_GROUPS` | portal administrators, separated by `;` |
+| `PROTECTED_GROUPS` | further groups (DNs separated by `;`) that group owners who are not administrators may not add members or owners to, as for the administrators' groups; see [Group access](#group-access). Helm: `api.extraEnv` |
+| `SELF_MATCH_TRUST_WRITERS` | `false` (default): self service that finds a user's entry by an attribute is refused while people with a write grant on another definition can change that attribute. `true`: allowed, as before; see [End users](#end-users). Helm: `api.extraEnv` |
 | `DATA_DIR` | where `portal-config.json` (forms, definitions, grants, custom schema) and the audit log are stored. Each save keeps the previous version as `portal-config.json.bak`; if `portal-config.json` can't be read at start (a write cut short, a typo in a hand edit), the API starts from the backup, logs a warning and keeps the unreadable file as `portal-config.json.unreadable` |
 | `AUDIT_DIR` | where the audit store goes (default `$DATA_DIR/audit`). `AUDIT_MEMORY_EVENTS` is still accepted but no longer used. Outputs and retention: `ENS_AUDIT_*`, see [Audit logging](#audit-logging) |
 | `PORT`, `ENS_COOKIE_SECURE`, `SERVER_FORWARD_HEADERS_STRATEGY` | HTTP settings (see [Security headers and cookies](#security-headers-and-cookies)); session timeouts and sign-in lockout are under [Sessions](#sessions) |
@@ -736,8 +783,18 @@ seconds after its check ends, so a hung directory never holds the probe past its
   attribute self-editable. It is also refused for a user who can change the user attribute on
   their own entry through an ordinary write grant on another definition (one holding their entry
   whose form lets them edit it), unless they may write the matching definition anyway: they would
-  otherwise be one `mail` change away from a colleague's entry. Prefer an attribute nobody can
-  change, such as the DN or `entryUUID`.
+  otherwise be one `mail` change away from a colleague's entry. And it is refused for everyone
+  while people who are not administrators can change a matched attribute with a write grant on
+  **another** definition of the same directory: the user's side of it on other people's entries
+  (they would set their colleague's `mail` on an account of theirs, or their own on a
+  colleague's), or the entry's side on entries the definition may match, where its form shows
+  or lets users edit something theirs does not. Matching by the user's DN is left alone (whoever
+  may write the naming attribute decides whose the entry is, as for devices assigned to a
+  person). The form editor warns when a form makes such a field writable, and the API logs each
+  definition it refuses at startup. `SELF_MATCH_TRUST_WRITERS=true` accepts the risk for an
+  installation where everyone with such a write grant is trusted with every self-service page,
+  and keeps matching as it was. Prefer an attribute nobody can change, such as the DN or
+  `entryUUID`.
 - **Export** a directory's entries, or the current search's, as CSV or LDIF; **import** CSV or LDIF
   (checked first) where the user may write; export and change a group's members in bulk. See
   [Import and export](#import-and-export).
@@ -800,7 +857,18 @@ seconds after its check ends, so a hung directory never holds the probe past its
     date clears it. A member removed anywhere in the portal (the directory editor, the bulk tool,
     the integration API, an import) loses the end date at once, so being added again later
     doesn't bring it back. Renaming a group or a member in the portal keeps the end dates with
-    them; deleting a group drops its end dates.
+    them, and so does renaming an organizational unit above them (the open requests for its
+    groups move too, and a request of someone renamed adds them under their new DN); deleting a
+    group drops its end dates.
+  - A member renamed or moved **outside** the portal (a move to another unit, say) keeps the end
+    date as well: the portal stores the member's stable id with it (`entryUUID`, `nsUniqueId` or
+    `objectGUID`, whichever the directory gives), and when the hourly run no longer finds the
+    recorded DN in the group it looks the entry up by that id and moves the end date to the DN
+    the group now holds (audited as `group.membership-end-date` by the system, with
+    `details.previousMember` and `details.why` "member renamed in the directory"). This needs a
+    directory that rewrites the group's reference to the member (referential integrity), and a
+    member value that is a DN. An end date that is dropped because the member really left the
+    group another way is audited too (`details.why` "member no longer in the group").
   - A group the directory definition no longer shows (its filter or base changed) keeps its end
     dates until it is back; they are dropped, and recorded as `group.membership-end-date` by the
     system with `details.why`, only when the group is gone from the directory, or when the
@@ -852,7 +920,16 @@ seconds after its check ends, so a hung directory never holds the probe past its
   only an administrator or someone who may edit the definition can approve a request for it, add
   members or owners, change an end date, or delete or create it as an owner of its unit (403 for
   anyone else). Requests can still be made, and removing members works as for other groups. If
-  the open-group filter matches such a group, the API logs a warning at startup.
+  the open-group filter matches such a group, the API logs a warning at startup. A group that is
+  itself a **member of** an administrators' group is guarded the same way, whether or not the
+  directory passes nested membership on at sign-in: where it does (Active Directory's chain
+  rule, `memberOf` on 389 Directory Server and FreeIPA) its members are administrators, and
+  where it does not they are one configuration change away. The portal asks the directory (the
+  group's `memberOf`, and the group filter with the group's DN) and keeps the answer for a
+  minute; when the directory can't say, the group's page shows it as guarded. `PROTECTED_GROUPS`
+  (DNs separated by `;`) names further groups to guard, for example groups that an
+  `SSO_*_ADMIN_GROUPS` entry names by a claim value rather than a DN, or ones that grant
+  administrator rights in other systems.
 - **My groups** lists the user's groups. Members can **leave** a group when its directory allows
   it; otherwise they ask the owners.
 - **Settings** (per definition): the member field (automatic: member, uniqueMember or memberUid),
@@ -1144,7 +1221,10 @@ curl -H "Authorization: Bearer $DSP_TOKEN" "https://portal.example.com/api/v1/di
   supports the assertion control ([End users](#end-users)).
 - **API tokens**: an administrator creates one with a name, scopes, an expiry (at most
   `API_TOKEN_MAX_DAYS`, default 365), optionally a list of directories and its own rate limit. The
-  value (`dspat_…`) is shown once; only its SHA-256 is kept. Tokens can be revoked at once; the
+  value (`dspat_…`) is shown once; only its SHA-256 is kept. Tokens can be revoked at once (with
+  several instances, the others see it within `DSP_CONFIG_REFRESH`; one that cannot reach the
+  database stops accepting tokens after `DSP_TOKEN_OUTAGE_LIMIT`, see
+  [High availability](#high-availability-several-api-instances)); the
   list shows each token's last use. Creating and revoking are audited (`api.token-created`,
   `api.token-revoked`).
 - **Never more than its creator**: a token acts as the administrator who created it, with their
@@ -1781,6 +1861,7 @@ later) database:
 | `DSP_DATABASE_PASSWORD_FILE` / `DSP_DATABASE_PASSWORD` | | prefer the file |
 | `DSP_DATABASE_POOL_SIZE` | `10` | connections per instance |
 | `DSP_CONFIG_REFRESH` | `2s` | how soon an instance sees a configuration change made on another |
+| `DSP_TOKEN_OUTAGE_LIMIT` | `5m` | how long an instance that cannot check the database goes on accepting API tokens and audit pull tokens from its own copy; after it, requests with a valid token get `503` (`code` `store_unavailable`, `Retry-After: 30`) until the database answers. A token revoked on another instance meanwhile works on the cut-off one for at most this long. `0`: no limit (as before). Helm: `api.extraEnv` |
 | `DSP_DATABASE_STATEMENT_TIMEOUT` | `30s` | longest a database statement may run before the database cancels it; a transaction left idle is ended after twice this, and the driver gives up on a database that stops answering 15 s after it. `0`: no limits (as before) |
 
 Every database connection is opened with those limits and with TCP keepalives (idle 30 s, then
@@ -1813,6 +1894,16 @@ upgrades its tables itself (Flyway, `backend/src/main/resources/db/migration`; t
   configuration stored by a newer release in a format the older one doesn't know is read but not
   changed there: configuration changes on the older instances fail (`409`, code
   `configuration_newer`) until they are upgraded.
+- **API tokens and audit pull tokens** are checked against a copy each instance keeps and
+  compares with the database every `DSP_CONFIG_REFRESH` while requests arrive (and every half
+  minute when none do). An instance that cannot reach the database, or cannot get a connection,
+  goes on with its copy for `DSP_TOKEN_OUTAGE_LIMIT` (default 5 minutes), so integrations keep
+  working through a failover; after that it answers requests that carry a valid token with
+  `503` until the database answers again, because a token revoked on another instance meanwhile
+  would otherwise go on working there for as long as the outage lasts. While the database is
+  away, a token's last use is not recorded. The configuration itself (grants, webhooks) stays in
+  use from the copy for the length of an outage: nothing in it is a credential, and a change
+  made elsewhere arrives when the database does.
 - **The audit store** is one hash chain in `dsp_audit_event` (appends are serialized by a database
   lock), with the same lines and verification as the files. Audit API tokens and forwarder
   cursors are shared too. The Splunk and syslog forwarders run on one elected instance (another
@@ -1931,6 +2022,11 @@ unattended tab still times out. An expired session answers `401` with `"code": "
 and the browser shows the sign-in page with the reason; each expiry is audited as
 `auth.session-expired` with the reason `idle`, `absolute`, `concurrent`, `account-removed` or `account-disabled`.
 
+**Sign out** ends the session on the server. If that request fails (the network dropped, the API
+is restarting), the browser does not pretend: the user stays signed in and a notice says the
+session is still open, with *Try again*. On a shared computer, sign out again or close the
+browser before leaving.
+
 ### Health and metrics
 The API uses Spring Boot's probes, which need no sign-in or license:
 
@@ -1949,8 +2045,10 @@ for restarts in Kubernetes).
 `MANAGEMENT_SERVER_PORT` (Spring Boot's setting, unset by default; `MANAGEMENT_SERVER_ADDRESS` to
 bind it, the native package uses `127.0.0.1`). Without it there is no Prometheus endpoint. On the
 management port, health and Prometheus are open without sign-in, and `/livez` and `/readyz`
-stay on the main port; never publish the management port to users. Metrics, besides the JVM's and
-Tomcat's:
+stay on the main port; never publish the management port to users. In the Helm chart the port is
+named `metrics` on a headless Service of its own, `<release>-directory-services-portal-api-metrics`
+(the chart's ServiceMonitor scrapes it), not on the API Service the web tier uses. Metrics, besides
+the JVM's and Tomcat's:
 
 | metric | |
 |---|---|
@@ -2013,7 +2111,8 @@ responses for anyone who reaches it directly:
 |---|---|---|
 | `ENS_CSP_REPORT_ONLY` | `false` | `true` sends `Content-Security-Policy-Report-Only` instead (API and web image): an escape hatch for a page the policy breaks. Report it, and turn this off again |
 | `ENS_COOKIE_SECURE` | `false` | Always mark the session cookie (`DSP_SESSION`) `Secure`, for TLS terminated at a proxy. Over direct TLS it is `Secure` anyway. `COOKIE_SECURE` is the older name and still works |
-| `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works |
+| `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works. With `framework`, the API believes `Forwarded` and `X-Forwarded-*` (the client's address, scheme and host) only from a request that carries the proxy secret (`X-DSP-Proxy-Secret`, the value of `X509_PROXY_SECRET_FILE` or `X509_PROXY_SECRET`, which the web tier sends with every request) or comes from an address in `API_TRUSTED_PROXIES`. From anyone else they are removed, the request counts as coming from the address it came from, and the API log says so (once in 10 minutes per address). With neither a secret nor a list set, they are believed from anyone who reaches the API port, as in earlier releases; the API warns when it starts |
+| `API_TRUSTED_PROXIES` | | addresses or CIDR ranges, separated by `;`, of proxies of your own in front of the API, other than the portal's web tier, whose `X-Forwarded-*` the API believes: for a proxy that cannot send the proxy secret. Normally empty. The API does not start with an entry that is not an address or a range. Helm: `api.trustedProxies` |
 | `WEB_TRUSTED_PROXIES` | | web tier (and the API, which only warns without it): addresses or CIDRs, comma-separated, of proxies in front of the web tier (an ingress controller's pod CIDR, a load balancer, a TLS proxy on the Docker host as the web container sees it) whose `X-Forwarded-For` names the client. nginx then takes the client's address from it (`set_real_ip_from`, `real_ip_recursive`) and forwards that to the API. Unset, everyone behind such a proxy has its address, for the per-address limits and the audit trail alike. List only proxies; `0.0.0.0/0` is refused. Helm: `web.trustedProxies`; native package: in `portal.env`, then run `install.sh` again |
 | `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |
 | `WEB_SSO_LIMIT_PER_MINUTE` | `1200` | web tier: single sign-on requests (`/api/auth/sso/`: starts, returns from the provider, the SAML endpoints) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it the browser is sent back to the login page (`sso_error=busy`) without reaching the API. `0` = no limit there. Keep it at least twice `SSO_START_LIMIT_PER_MINUTE` (a sign-on is a start and a return, which the API counts apart), so the API, which audits refusals, normally answers first. Helm: `web.ssoLimitPerMinute`; the native package's nginx site has 1200 written in |
@@ -2075,6 +2174,10 @@ either signature or both:
 - The web proxy overwrites `X-Forwarded-For` (clients can't spoof their address, which login
   throttling relies on; only the proxies in `WEB_TRUSTED_PROXIES` may name the client) and `X-DSP-Proxy-Secret`, and always replaces or removes the client
   certificate header. The API is not published in Docker Compose, so only the proxy can reach it.
+  Where something else can reach the API port (another pod in a cluster without a NetworkPolicy,
+  a process on the host of a native installation), the API does not take its word for the client's
+  address: `X-Forwarded-*` counts only with the proxy secret or from `API_TRUSTED_PROXIES` (see
+  `SERVER_FORWARD_HEADERS_STRATEGY` above).
 - Sessions are Spring Security `HttpSession`s in a `DSP_SESSION` cookie (`HttpOnly`,
   `SameSite=Strict`, `Secure` over TLS or when `ENS_COOKIE_SECURE=true`). The session ID is rotated at login,
   and every state-changing request must carry the `X-DSP-Request` header (CSRF defence).

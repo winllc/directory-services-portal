@@ -35,6 +35,26 @@ public class PortalProperties {
   /** Memory mode: how many embedded demo directories to run (1, or 2 for a second one, "lab"). */
   private int demoDirectories = 1;
 
+  /**
+   * Proxies of the installation's own in front of the API, other than the portal's web tier, whose
+   * {@code Forwarded} / {@code X-Forwarded-*} headers are honoured: addresses or CIDR ranges,
+   * separated by ";" (API_TRUSTED_PROXIES). The web tier needs no entry: it sends the proxy secret.
+   */
+  private String trustedProxies = "";
+  /**
+   * Self service that finds a user's entry by an attribute is refused while people with a write
+   * grant on another definition can change that attribute on other people's entries (they could
+   * make someone else's entry count as their own). true accepts that for this installation: its
+   * writers are trusted not to (SELF_MATCH_TRUST_WRITERS).
+   */
+  private boolean selfMatchTrustWriters;
+  /**
+   * Group DNs (";" between them) group access treats as administrators' groups besides
+   * ADMIN_GROUPS and single sign-on administrator groups given as DNs: the directory groups behind
+   * a single sign-on administrator group named by claim value, for example (PROTECTED_GROUPS).
+   */
+  private String protectedGroups = "";
+
   private final Ldap ldap = new Ldap();
   private final X509 x509 = new X509();
   private final Audit audit = new Audit();
@@ -431,6 +451,24 @@ public class PortalProperties {
   public boolean isDemoMode() { return demoMode; }
   public void setDemoMode(boolean demoMode) { this.demoMode = demoMode; }
   public void setDirectoryMode(String directoryMode) { this.directoryMode = directoryMode; }
+  public String getTrustedProxies() { return trustedProxies; }
+  public void setTrustedProxies(String trustedProxies) { this.trustedProxies = trustedProxies; }
+
+  public String getProtectedGroups() { return protectedGroups; }
+  public void setProtectedGroups(String protectedGroups) { this.protectedGroups = protectedGroups == null ? "" : protectedGroups; }
+  /** {@link #protectedGroups} as a list (";" between entries: DNs hold commas). */
+  public List<String> protectedGroupList() {
+    return java.util.Arrays.stream(protectedGroups.split(";")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+  }
+  public boolean isSelfMatchTrustWriters() { return selfMatchTrustWriters; }
+  public void setSelfMatchTrustWriters(boolean selfMatchTrustWriters) { this.selfMatchTrustWriters = selfMatchTrustWriters; }
+
+  /** {@link #trustedProxies} as a list (";", "," or white space between entries). */
+  public List<String> trustedProxyList() {
+    return trustedProxies == null ? List.of()
+        : Arrays.stream(trustedProxies.split("[;,\\s]+")).map(String::trim).filter(v -> !v.isEmpty()).toList();
+  }
+
   public Ldap getLdap() { return ldap; }
   public List<DirectoryProperties> getDirectories() { return directories; }
   public void setDirectories(List<DirectoryProperties> directories) { this.directories = directories; }

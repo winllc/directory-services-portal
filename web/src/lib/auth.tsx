@@ -18,7 +18,14 @@ interface AuthState {
   /** The notice-and-consent banner must be acknowledged before signing in (the server enforces it). */
   consentRequired: boolean;
   acknowledgeConsent(): Promise<void>;
+  /**
+   * Ends the session. Never rejects: when the server could not be told (the network dropped, a
+   * 502 during a restart), the user stays signed in here and `signOutError` says so (P2-FEC-06).
+   */
   logout(): Promise<void>;
+  /** Why the last sign-out did not happen; the session is still open. Null after a sign-out that worked, or when dismissed. */
+  signOutError: string | null;
+  dismissSignOutError(): void;
 }
 
 interface MeResponse {
@@ -45,6 +52,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [certificateError, setCertificateError] = useState<string | null>(null);
   const [consentRequired, setConsentRequired] = useState(false);
+  const [signOutError, setSignOutError] = useState<string | null>(null);
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const qc = useQueryClient();
 
@@ -118,16 +126,52 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const r = await api.post<{ consentRequired?: boolean; redirect?: string }>('/api/auth/logout');
       setConsentRequired(!!r.consentRequired);
       next = r.redirect;
-    } finally {
-      qc.clear();
-      setUser(null);
+    } catch (e) {
+      // P2-FEC-06: the login page used to appear whatever the answer. A request that never reached
+      // the API (the network dropped, a 502 or 503 during a restart) leaves the session and its
+      // cookie valid: the next person at this computer who reloaded the page was signed in as this
+      // user. Only an answer that says the session is over counts: success, or 401 (it was over
+      // already). Otherwise the user stays signed in here and is told.
+      if (!(e instanceof ApiError && e.status === 401)) {
+        setSignOutError(e instanceof ApiError ? e.message : 'The server could not be reached.');
+        return;
+      }
     }
+    setSignOutError(null);
+    qc.clear();
+    setUser(null);
     if (next && /^https?:\/\//i.test(next)) browser.leave(next);
   }, [qc]);
 
+  const dismissSignOutError = useCallback(() => setSignOutError(null), []);
+
   const value = useMemo(
-    () => ({ user, loading, login, loginWithCertificate, certificateError, sessionNotice, consentRequired, acknowledgeConsent, logout }),
-    [user, loading, login, loginWithCertificate, certificateError, sessionNotice, consentRequired, acknowledgeConsent, logout],
+    () => ({
+      user,
+      loading,
+      login,
+      loginWithCertificate,
+      certificateError,
+      sessionNotice,
+      consentRequired,
+      acknowledgeConsent,
+      logout,
+      signOutError,
+      dismissSignOutError,
+    }),
+    [
+      user,
+      loading,
+      login,
+      loginWithCertificate,
+      certificateError,
+      sessionNotice,
+      consentRequired,
+      acknowledgeConsent,
+      logout,
+      signOutError,
+      dismissSignOutError,
+    ],
   );
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 }

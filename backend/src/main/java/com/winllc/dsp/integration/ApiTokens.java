@@ -81,6 +81,8 @@ public class ApiTokens {
   }
 
   private final SharedJsonList<Token> tokens;
+  /** One request at a time records a token's last use; the others don't wait for it (P2-CLU-03). */
+  private final java.util.concurrent.locks.ReentrantLock recordingUse = new java.util.concurrent.locks.ReentrantLock();
   private final Clock clock;
 
   @org.springframework.beans.factory.annotation.Autowired
@@ -133,9 +135,30 @@ public class ApiTokens {
     return find(id);
   }
 
+  /** A token that matches, but can't be accepted: the copy of the tokens has gone unchecked against the database for too long. */
+  public static final String UNAVAILABLE = "unavailable";
+
+  /**
+   * With the shared database, the copy of the tokens is checked against the database when a
+   * request reads it. Checked here too, so that a quiet replica's copy is never much older than
+   * the start of an outage, and {@code DSP_TOKEN_OUTAGE_LIMIT} counts from about then
+   * (P2-CLU-03): one query for a version every half minute.
+   */
+  @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
+  void keepFresh() {
+    tokens.list();
+  }
+
   /**
    * Checks a presented token (the value after {@code Bearer }), recording its use when it is valid.
    * Compared by hash in constant time; the value itself is never logged or kept.
+   *
+   * <p>P2-CLU-03: a replica that could not reach the database went on accepting a token revoked on
+   * another one for as long as that lasted (a failed check left the old copy in use, as good as
+   * new). Now a token that would be accepted is refused ({@link #UNAVAILABLE}: 503, not 401) once
+   * the copy has gone unchecked for longer than {@code DSP_TOKEN_OUTAGE_LIMIT}. And recording the
+   * last use no longer queues every request behind a database that doesn't answer: it is left for
+   * later while the checks fail, and one request at a time does it.
    */
   public Check check(String presented) {
     if (presented == null || !presented.startsWith(PREFIX) || presented.length() > 200) return new Check(null, "unknown");
@@ -145,13 +168,16 @@ public class ApiTokens {
       if (!MessageDigest.isEqual(hash, t.hash().getBytes(StandardCharsets.US_ASCII))) continue;
       if (t.revokedAt() != null) return new Check(t, "revoked");
       if (t.expired(now)) return new Check(t, "expired");
+      if (tokens.unconfirmedTooLong()) return new Check(t, UNAVAILABLE);
       boolean stale = t.lastUsedAt() == null || Duration.between(Instant.parse(t.lastUsedAt()), now).compareTo(LAST_USED_RESOLUTION) >= 0;
-      if (stale) {
+      if (stale && !tokens.lastCheckFailed() && recordingUse.tryLock()) {
         String at = now();
         try {
           tokens.change(list -> list.replaceAll(x -> x.id().equals(t.id()) ? x.used(at) : x));
         } catch (IOException e) {
           log.warn("Could not record the last use of API token {}: {}", LogSafe.of(t.name()), LogSafe.of(e.getMessage()));
+        } finally {
+          recordingUse.unlock();
         }
       }
       return new Check(t, null);

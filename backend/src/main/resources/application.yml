@@ -101,6 +101,19 @@ portal:
   # and the chart set DIRECTORY_MODE themselves.
   directory-mode: ${DIRECTORY_MODE:memory}
   demo-mode: ${DEMO_MODE:false}
+  # With SERVER_FORWARD_HEADERS_STRATEGY=framework, Forwarded / X-Forwarded-* are honoured only
+  # from the portal's web tier (it sends the proxy secret, X509_PROXY_SECRET_FILE / X509_PROXY_SECRET)
+  # and from these addresses or CIDR ranges (";" between them): another proxy of yours in front of
+  # the API that cannot send the secret. With neither a secret nor a list, from anyone (warned about).
+  trusted-proxies: ${API_TRUSTED_PROXIES:}
+  # Self service that finds a user's entry by an attribute (not the DN) is refused while people
+  # with a write grant on another definition can change that attribute through its form. true:
+  # this installation trusts them not to make another person's entry count as their own.
+  self-match-trust-writers: ${SELF_MATCH_TRUST_WRITERS:false}
+  # Group DNs (";" between them) that group access treats as administrators' groups besides
+  # ADMIN_GROUPS: owners, joining and approvals never change their members. For the directory
+  # groups behind a single sign-on administrators' group that is named by claim value.
+  protected-groups: ${PROTECTED_GROUPS:}
   # One directory (id "default") from the LDAP_* settings below; LDAP_URL may list several servers
   # of one replica set, separated by commas or spaces: they are tried in order (failover), or in turn
   # with LDAP_SERVER_SELECTION=round-robin. Several directories: PORTAL_DIRECTORIES_<n>_* instead
@@ -185,6 +198,10 @@ portal:
     password-file: ${DSP_DATABASE_PASSWORD_FILE:}
     pool-size: ${DSP_DATABASE_POOL_SIZE:10}
     config-refresh: ${DSP_CONFIG_REFRESH:2s}
+    # A replica that has not been able to check the database for this long stops accepting API
+    # tokens and audit pull tokens from its own copy (503 until the database answers), so that one
+    # revoked on another replica is not honoured for as long as an outage lasts. 0: no limit.
+    token-outage-limit: ${DSP_TOKEN_OUTAGE_LIMIT:5m}
     # PostgreSQL cancels a statement running longer than this; a transaction left idle twice as
     # long is ended, and an answer awaited 15 s longer than this gives up the connection (a dead
     # or partitioned server no longer hangs requests). 0 turns these off. See README.

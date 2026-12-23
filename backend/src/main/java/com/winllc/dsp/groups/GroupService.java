@@ -34,9 +34,11 @@ import java.time.ZoneOffset;
 import java.time.format.DateTimeParseException;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -275,20 +277,109 @@ public class GroupService {
     this.sso = sso;
   }
 
+  /** Portal settings, for PROTECTED_GROUPS; none in tests that build the service by hand. */
+  private com.winllc.dsp.config.PortalProperties portal;
+
+  @org.springframework.beans.factory.annotation.Autowired(required = false)
+  void setPortal(com.winllc.dsp.config.PortalProperties portal) {
+    this.portal = portal;
+  }
+
   /**
-   * Whether membership of {@code groupDn} makes a portal administrator: an administrators' group of
-   * a configured directory ({@code ADMIN_GROUPS}), or a single sign-on administrators' group given
-   * as a DN.
+   * The groups whose members are portal administrators, as DNs: every configured directory's
+   * {@code ADMIN_GROUPS}, the single sign-on administrators' groups given as DNs, and
+   * {@code PROTECTED_GROUPS}.
+   */
+  private List<String> administratorGroups() {
+    List<String> out = new ArrayList<>();
+    for (Directories.Directory d : directories.all()) d.config().adminGroupList().stream().filter(Dns::isValid).forEach(out::add);
+    if (sso != null) {
+      for (com.winllc.dsp.sso.SsoProperties.Provider p : List.of(sso.getOidc(), sso.getSaml())) {
+        p.adminGroupList().stream().filter(Dns::isValid).forEach(out::add);
+      }
+    }
+    if (portal != null) portal.protectedGroupList().stream().filter(Dns::isValid).forEach(out::add);
+    return out;
+  }
+
+  /**
+   * Whether membership of {@code groupDn} itself makes a portal administrator: an administrators'
+   * group of a configured directory ({@code ADMIN_GROUPS}), a single sign-on administrators' group
+   * given as a DN, or one of {@code PROTECTED_GROUPS}. Groups nested in one: {@link #privileged(DirectoryDefinition, String)}.
    */
   boolean privileged(String groupDn) {
-    for (Directories.Directory d : directories.all()) {
-      if (d.config().adminGroupList().stream().anyMatch(g -> Dns.isValid(g) && Dns.equal(g, groupDn))) return true;
+    return administratorGroups().stream().anyMatch(g -> Dns.equal(g, groupDn));
+  }
+
+  /*
+   * P2-GRP-06: a user is an administrator when one of their groups is an administrators' group, and
+   * their groups are their memberOf values plus what LDAP_GROUP_FILTER finds. Where either follows
+   * nesting (389 Directory Server and FreeIPA memberOf; a chain rule in the filter on Active
+   * Directory), the members of a group nested in an administrators' group are administrators too,
+   * and the guard compared the group's DN with the configured list only. It now asks the directory
+   * about the group what sign-in asks about a user: the group's memberOf values, and the group
+   * filter with the group's DN. An answer is kept for a minute.
+   */
+  static final long NESTED_TTL_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
+  static final int MAX_NESTED = 10_000;
+  /** Directory id | normalized group DN to {when the answer lapses (nanoTime), 1 when nested}. */
+  private final java.util.concurrent.ConcurrentHashMap<String, long[]> nested = new java.util.concurrent.ConcurrentHashMap<>();
+
+  /** Forgets which groups are nested in an administrators' group (tests change that in the directory). */
+  public void forgetNestedGroups() {
+    nested.clear();
+  }
+
+  /** Whether one of {@code groups} (the groups an entry belongs to) is an administrators' group. */
+  private static boolean anyAdministrators(Collection<String> groups, List<String> administrators) {
+    return groups.stream().anyMatch(g -> administrators.stream().anyMatch(a -> Dns.equal(a, g)));
+  }
+
+  /**
+   * Whether the directory reports {@code groupDn} as a member of an administrators' group, as
+   * sign-in would for a user. The directory not answering is the caller's to handle.
+   */
+  private boolean nestedInAdministrators(DirectoryDefinition def, String groupDn, List<String> administrators) {
+    Directories.Directory dir = directories.forDefinition(def);
+    String key = dir.id() + "|" + normal(groupDn);
+    long now = System.nanoTime();
+    long[] kept = nested.get(key);
+    if (kept != null && kept[0] - now > 0) return kept[1] == 1;
+    Set<String> groups = new LinkedHashSet<>();
+    DirectoryEntry entry = dir.ldap().get(groupDn, List.of("memberOf"));
+    if (entry != null) groups.addAll(entry.values("memberOf"));
+    String filter = dir.config().getGroupFilter();
+    // Only a filter that finds groups by their member's DN can find a group's groups.
+    if (!anyAdministrators(groups, administrators) && filter != null && filter.contains("{{dn}}")) {
+      Filter f = com.winllc.dsp.service.AuthService.template(filter, Map.of("dn", groupDn));
+      dir.ldap().search(dir.config().effectiveGroupSearchBase(), SearchScope.SUB, f, 1000, List.of("1.1")).entries().forEach(g -> groups.add(g.dn()));
     }
-    if (sso == null) return false;
-    for (com.winllc.dsp.sso.SsoProperties.Provider p : List.of(sso.getOidc(), sso.getSaml())) {
-      if (p.adminGroupList().stream().anyMatch(g -> Dns.isValid(g) && Dns.equal(g, groupDn))) return true;
+    boolean answer = anyAdministrators(groups, administrators);
+    if (nested.size() >= MAX_NESTED) nested.clear();
+    nested.put(key, new long[] {now + NESTED_TTL_NANOS, answer ? 1 : 0});
+    return answer;
+  }
+
+  /**
+   * Whether membership of {@code groupDn} makes a portal administrator: an administrators' group
+   * ({@link #privileged(String)}), or a group the directory reports as nested in one. Throws what
+   * the directory throws when it cannot say.
+   */
+  boolean privileged(DirectoryDefinition def, String groupDn) {
+    List<String> administrators = administratorGroups();
+    if (administrators.isEmpty()) return false;
+    if (administrators.stream().anyMatch(g -> Dns.equal(g, groupDn))) return true;
+    return nestedInAdministrators(def, groupDn, administrators);
+  }
+
+  /** As {@link #privileged(DirectoryDefinition, String)}, for what a page offers: a directory that cannot say counts as yes. */
+  private boolean privilegedOrUnknown(DirectoryDefinition def, String groupDn) {
+    try {
+      return privileged(def, groupDn);
+    } catch (RuntimeException e) {
+      log.debug("Could not tell whether {} is nested in an administrators' group: {}", LogSafe.of(groupDn), LogSafe.of(String.valueOf(e.getMessage())));
+      return true;
     }
-    return false;
   }
 
   /**
@@ -344,11 +435,12 @@ public class GroupService {
 
   /**
    * Group access (owners, joining, approving requests, end dates) never decides who administers the
-   * portal: on an administrators' group ({@link #privileged}) only an administrator, or someone who
-   * may write the group's directory anyway, makes those changes.
+   * portal: on an administrators' group, or a group nested in one ({@link #privileged(DirectoryDefinition, String)}),
+   * only an administrator, or someone who may write the group's directory anyway, makes those changes.
    */
   private void requireUnprivileged(SessionUser user, DirectoryDefinition def, String groupDn) {
-    if (!privileged(groupDn) || (user != null && (user.isAdmin() || canEdit(user, def)))) return;
+    if (user != null && (user.isAdmin() || canEdit(user, def))) return;
+    if (!privileged(def, groupDn)) return;
     throw ApiException.forbidden("This group makes its members portal administrators: only an administrator can add members to it,"
         + " change its owners or its members' end dates");
   }
@@ -585,6 +677,9 @@ public class GroupService {
     Map<String, String> pending = myPending(user);
     List<GroupSummary> out = new ArrayList<>();
     boolean truncated = false;
+    // A group nested in an administrators' group is not offered for joining either: by its memberOf
+    // here (read with the list, no further search); joining asks the directory in full.
+    List<String> administrators = administratorGroups();
     for (DirectoryDefinition def : defs) {
       FormField member = memberField(def);
       Map<String, String> until = new HashMap<>();
@@ -592,7 +687,12 @@ public class GroupService {
       boolean editor = canEdit(user, def);
       String system = governedSystem(def);
       boolean governed = system != null;
-      var found = entries.searchInNamespace(def, q, onlyMine ? memberFilter(user, member) : null, SEARCH_LIMIT, displayAttributes(def));
+      List<String> wanted = displayAttributes(def);
+      if (!administrators.isEmpty()) {
+        wanted = new ArrayList<>(wanted);
+        wanted.add("memberOf");
+      }
+      var found = entries.searchInNamespace(def, q, onlyMine ? memberFilter(user, member) : null, SEARCH_LIMIT, wanted);
       truncated |= found.truncated();
       // Membership and the request and open-group filters, for the groups shown only (GRP-14).
       List<String> shown = found.entries().stream().map(DirectoryEntry::dn).toList();
@@ -614,7 +714,8 @@ public class GroupService {
         boolean allowed = isMember || !governed || (governance.containsKey(e.dn()) && governance.get(e.dn()).requestable());
         boolean takesRequests = (requestable == null || requestable.contains(key)) && allowed;
         out.add(new GroupSummary(def.id(), def.name(), e.dn(), title(def, e), e.first("description"), isMember, owner, owner || editor,
-            takesRequests, takesRequests && !governed && open.contains(key) && !privileged(e.dn()), pending.get(def.id() + "|" + key),
+            takesRequests, takesRequests && !governed && open.contains(key) && !privileged(e.dn())
+                && !anyAdministrators(e.values("memberOf"), administrators), pending.get(def.id() + "|" + key),
             isMember ? until.get(key) : null));
       }
     }
@@ -647,8 +748,8 @@ public class GroupService {
     boolean requestable = (rf == null || entries.matchesInNamespace(def, e.dn(), rf)) && (isMember || governanceAllows(def, e.dn()));
     Filter of = openFilter(def);
     // An administrators' group is never joined at once, whatever the open-group filter says.
-    boolean joinable = requestable && governedSystem(def) == null && of != null && !privileged(e.dn())
-        && entries.matchesInNamespace(def, e.dn(), of);
+    boolean joinable = requestable && governedSystem(def) == null && of != null && entries.matchesInNamespace(def, e.dn(), of)
+        && !privilegedOrUnknown(def, e.dn());
     String pending = myPending(user).get(def.id() + "|" + normal(e.dn()));
     int open = canManage ? requests.pendingIn(def.id(), e.dn()).size() : 0;
     MembershipExpiries.Expiry ends = isMember ? expiries.find(def.id(), e.dn(), mine) : null;
@@ -656,7 +757,7 @@ public class GroupService {
         requestable, joinable, pending, ends == null ? null : ends.until());
     List<Person> ownerList = people(def, owners.stream().limit(MAX_OWNERS_SHOWN).toList(), true);
     // What requireUnprivileged refuses isn't offered either.
-    boolean guarded = privileged(e.dn()) && !(user.isAdmin() || canEdit(user, def));
+    boolean guarded = !(user.isAdmin() || canEdit(user, def)) && privilegedOrUnknown(def, e.dn());
     return new GroupDetail(summary, ownerList, owners.size() > MAX_OWNERS_SHOWN, partial ? null : values.size(), member.attribute(),
         def.groups().requireReason(), def.groups().allowLeave(), open, canManage && def.groups().ownersManage() && !guarded, maxDays(def),
         ownsContainer(user, def, parentOf(e.dn())) && !guarded);
@@ -808,7 +909,7 @@ public class GroupService {
         .target("group", e.dn(), title(def, e)).detail("member", value)
         .changes(List.of(new AuditEvent.Change("until", old == null ? List.of() : List.of(old.until()), ends == null ? List.of() : List.of(ends.toString()))));
     if (ends == null) expiries.clear(def.id(), e.dn(), value);
-    else expiries.set(List.of(record(def, e.dn(), title(def, e), value, ends, user)));
+    else expiries.set(identified(def, List.of(record(def, e.dn(), title(def, e), value, ends, user))));
     event.success();
     return new Member(value, null, value, ends == null ? null : ends.toString());
   }
@@ -817,6 +918,122 @@ public class GroupService {
       SessionUser by) {
     return new MembershipExpiries.Expiry(def.id(), groupDn, groupName, member, until.toString(), by == null ? null : by.key(),
         Instant.now().truncatedTo(ChronoUnit.MILLIS).toString(), null);
+  }
+
+  /*
+   * P2-GRP-05: an end date is kept by the member's DN. A member renamed or moved outside the portal
+   * (a move between organizational units after a change of department is routine) has a new DN, a
+   * directory with referential integrity writes it into the group, and the hourly run then found
+   * the recorded DN gone and forgot the end date without a word: the membership never ended. The
+   * member's stable id (the first of these the directory gives) is now kept with the end date, so
+   * the run finds the entry under its new DN and moves the end date; an end date that is forgotten
+   * all the same is audited.
+   */
+  static final List<String> STABLE_IDS = List.of("entryUUID", "nsUniqueId", "objectGUID");
+
+  /** "attribute=value" of the first stable id the entry carries (objectGUID base64, as it is read); null without one. */
+  private static String stableId(DirectoryEntry e) {
+    if (e == null) return null;
+    for (String a : STABLE_IDS) {
+      String v = e.first(a);
+      if (v != null && !v.isBlank()) return a + "=" + v;
+    }
+    return null;
+  }
+
+  /** The stable ids of those of {@code members} that are entries, by normalized DN; none when the directory doesn't answer. */
+  private Map<String, String> stableIds(DirectoryDefinition def, Collection<String> members) {
+    List<String> dns = members.stream().filter(Dns::isValid).toList();
+    if (dns.isEmpty()) return Map.of();
+    try {
+      Map<String, String> out = new HashMap<>();
+      directories.forDefinition(def).ldap().findByDn(dns, null, STABLE_IDS).forEach((key, entry) -> {
+        String id = stableId(entry);
+        if (id != null) out.put(key, id);
+      });
+      return out;
+    } catch (RuntimeException e) {
+      log.debug("Could not read the stable ids of {} members of a group in {}: {}", dns.size(), def.name(), LogSafe.of(String.valueOf(e.getMessage())));
+      return Map.of();
+    }
+  }
+
+  /** The records with their members' stable ids, where the directory gives them (the hourly run adds those missing). */
+  private List<MembershipExpiries.Expiry> identified(DirectoryDefinition def, List<MembershipExpiries.Expiry> records) {
+    Map<String, String> ids = stableIds(def, records.stream().filter(x -> x.memberId() == null).map(MembershipExpiries.Expiry::member).toList());
+    if (ids.isEmpty()) return records;
+    return records.stream().map(x -> {
+      String id = x.memberId() == null ? ids.get(normal(x.member())) : null;
+      return id == null ? x : x.withMemberId(id);
+    }).toList();
+  }
+
+  /** The DN of the one entry with this stable id ("attribute=value") in the definition's directory; null when none, several, or it can't be asked. */
+  private String currentDn(DirectoryDefinition def, String memberId) {
+    int eq = memberId.indexOf('=');
+    if (eq < 1 || memberId.startsWith(PORTAL_ID)) return null;
+    String attribute = memberId.substring(0, eq);
+    String value = memberId.substring(eq + 1);
+    try {
+      Directories.Directory dir = directories.forDefinition(def);
+      Filter f = "objectGUID".equalsIgnoreCase(attribute) ? Filter.createEqualityFilter(attribute, java.util.Base64.getDecoder().decode(value))
+          : Filter.createEqualityFilter(attribute, value);
+      List<DirectoryEntry> found = dir.ldap().search(dir.config().getBaseDn(), SearchScope.SUB, f, 2, List.of("1.1")).entries();
+      return found.size() == 1 ? found.get(0).dn() : null;
+    } catch (RuntimeException e) {
+      log.debug("Could not look an entry up by {}: {}", LogSafe.of(attribute), LogSafe.of(String.valueOf(e.getMessage())));
+      return null;
+    }
+  }
+
+  /**
+   * An id the portal gives a time-limited membership it could read no stable id for when the
+   * member was renamed here, so that the two records a rename leaves (old and new DN) are known as
+   * one grant. Not an attribute: nothing is looked up by it, and a stable id replaces it once the
+   * group holds one of the two.
+   */
+  private static final String PORTAL_ID = "portal=";
+
+  /** Whether two records of one group are one grant under two member values: what a rename in the portal leaves behind. */
+  private static boolean sameGrant(MembershipExpiries.Expiry a, MembershipExpiries.Expiry b) {
+    return a.memberId() != null && a.memberId().equals(b.memberId());
+  }
+
+  /**
+   * A record whose member value the group no longer holds. The other half of a rename the portal
+   * followed (it keeps the end date under both DNs) just goes. A member whose entry was renamed
+   * or moved outside the portal is found by its stable id: the end date moves to the DN the group
+   * holds now and is returned. Otherwise the member was removed elsewhere: the end date is dropped,
+   * audited. Null unless the end date moved.
+   */
+  private MembershipExpiries.Expiry followMember(DirectoryDefinition def, MembershipExpiries.Expiry x, Set<String> present,
+      List<MembershipExpiries.Expiry> records) {
+    if (records.stream().anyMatch(y -> y != x && present.contains(normal(y.member())) && sameGrant(x, y))) {
+      expiries.remove(x);
+      return null;
+    }
+    String now = x.memberId() == null ? null : currentDn(def, x.memberId());
+    if (now == null || Dns.equal(now, x.member()) || !present.contains(normal(now))) {
+      drop(def, x, "member no longer in the group");
+      return null;
+    }
+    // An end date set for the new DN meanwhile is the one that counts.
+    if (expiries.find(def.id(), x.groupDn(), now) != null) {
+      expiries.remove(x);
+      return null;
+    }
+    MembershipExpiries.Expiry moved = x.withMember(now);
+    expiries.set(List.of(moved));
+    expiries.remove(x);
+    try {
+      audit.event("group.membership-end-date").system().definition(def.id()).directory(entries.directoryId(def))
+          .target("group", x.groupDn(), x.groupName()).detail("member", now).detail("previousMember", x.member())
+          .detail("why", "member renamed in the directory").detail("until", x.until()).success();
+    } catch (RuntimeException e) {
+      log.warn("Moved the end date of {} in {} to {}, but could not audit it: {}", LogSafe.of(x.member()), LogSafe.of(x.groupDn()), LogSafe.of(now),
+          LogSafe.of(e.getMessage()));
+    }
+    return moved;
   }
 
   /**
@@ -842,7 +1059,7 @@ public class GroupService {
     }
     Map<String, MembershipExpiries.Expiry> before = new HashMap<>();
     for (MembershipExpiries.Expiry x : expiries.ofGroup(def.id(), groupDn)) before.put(normal(x.member()), x);
-    expiries.set(adding.stream().map(v -> record(def, groupDn, groupName, v, until, user)).toList());
+    expiries.set(identified(def, adding.stream().map(v -> record(def, groupDn, groupName, v, until, user)).toList()));
     Memberships.Change change;
     try {
       change = memberships.change(user, def, groupDn, attribute, add, remove, via);
@@ -1857,19 +2074,43 @@ public class GroupService {
       log.warn("Could not read {} to end its time-limited memberships: {}", LogSafe.of(first.groupDn()), LogSafe.of(e.getMessage()));
       return 0;
     }
+    // The stable ids of members recorded without one (before ids were kept, or while the directory didn't give them).
+    if (Memberships.dnValued(field)) {
+      Map<String, Long> shared = new HashMap<>();
+      for (MembershipExpiries.Expiry x : records) if (x.memberId() != null) shared.merge(x.memberId(), 1L, Long::sum);
+      List<MembershipExpiries.Expiry> unidentified = records.stream()
+          .filter(x -> x.memberId() == null || (x.memberId().startsWith(PORTAL_ID) && shared.get(x.memberId()) == 1))
+          .filter(x -> present == null || present.contains(normal(x.member()))).toList();
+      if (!unidentified.isEmpty()) {
+        Map<String, String> ids = stableIds(def, unidentified.stream().map(MembershipExpiries.Expiry::member).toList());
+        Map<MembershipExpiries.Expiry, String> found = new LinkedHashMap<>();
+        for (MembershipExpiries.Expiry x : unidentified) {
+          String id = ids.get(normal(x.member()));
+          if (id != null) found.put(x, id);
+        }
+        try {
+          expiries.identify(found);
+        } catch (RuntimeException e) {
+          log.debug("Could not keep the stable ids of the members of {}: {}", LogSafe.of(first.groupDn()), LogSafe.of(String.valueOf(e.getMessage())));
+        }
+      }
+    }
     int removed = 0;
-    for (MembershipExpiries.Expiry x : records) {
+    for (MembershipExpiries.Expiry recorded : records) {
+      MembershipExpiries.Expiry x = recorded;
       try {
         boolean due = x.untilDate().isBefore(today);
         if (present != null && !present.contains(normal(x.member()))) {
           // A record just written waits for its membership (it is recorded first).
-          if (due || x.grantedAt() == null || Instant.parse(x.grantedAt()).isBefore(now.minus(EXPIRY_GRACE))) expiries.remove(x);
-          continue;
+          if (!due && x.grantedAt() != null && !Instant.parse(x.grantedAt()).isBefore(now.minus(EXPIRY_GRACE))) continue;
+          // Renamed or moved outside the portal: the end date follows; removed elsewhere: dropped, audited (P2-GRP-05).
+          x = followMember(def, x, present, records);
+          if (x == null) continue;
         }
         if (!due || (x.lastAttempt() != null && Instant.parse(x.lastAttempt()).isAfter(now.minus(EXPIRY_RETRY)))) continue;
         if (expire(def, field, x, now)) removed++;
       } catch (RuntimeException e) {
-        log.warn("Could not act on the end date of {} in {}: {}", LogSafe.of(x.member()), LogSafe.of(x.groupDn()), LogSafe.of(e.toString()));
+        log.warn("Could not act on the end date of {} in {}: {}", LogSafe.of(recorded.member()), LogSafe.of(recorded.groupDn()), LogSafe.of(e.toString()));
       }
     }
     return removed;
@@ -1930,42 +2171,59 @@ public class GroupService {
     boolean deleted = EntryChanged.DELETE.equals(c.operation());
     boolean renamed = c.previousDn() != null && !c.previousDn().isBlank() && !Dns.equal(c.previousDn(), c.dn());
     if (!deleted && !renamed) return;
-    String gone = deleted ? c.dn() : c.previousDn();
-    List<AccessRequests.Request> open = requests.pendingInGroup(gone);
+    if (renamed) {
+      rebaseRequests(c);
+      return;
+    }
+    List<AccessRequests.Request> open = requests.pendingInGroup(c.dn());
     if (open.isEmpty()) return;
     Set<String> defIds = new java.util.HashSet<>(open.stream().map(AccessRequests.Request::definitionId).toList());
     for (DirectoryDefinition def : store.snapshot().definitions) {
       if (!defIds.contains(def.id()) || def.groups() == null) continue;
       if (!def.id().equals(c.definitionId()) && !Objects.equals(entries.directoryId(def), c.directory())) continue;
-      if (renamed) {
-        int moved = requests.regroup(def.id(), c.previousDn(), c.dn(), c.name());
-        if (moved > 0) log.info("Moved {} open request(s) for {} to its new name {}", moved, LogSafe.of(c.previousDn()), LogSafe.of(c.dn()));
-      } else if (!deleting.contains(def.id() + "|" + normal(c.dn()))) {
-        closeRequestsOf(def, c.dn(), c.name(), null, GROUP_DELETED, VIA_GROUP_CHANGE);
+      if (!deleting.contains(def.id() + "|" + normal(c.dn()))) closeRequestsOf(def, c.dn(), c.name(), null, GROUP_DELETED, VIA_GROUP_CHANGE);
+    }
+  }
+
+  /**
+   * An entry was renamed or moved in the portal: the open requests for the groups at or below it
+   * move to their new DNs, and those of the people at or below it will add them under theirs
+   * (P2-GRP-05; before, only the requests for a renamed group itself moved, so one for a group in
+   * a renamed organizational unit waited for a group that was "gone", and approving one of a
+   * renamed person tried to add the DN they no longer have).
+   */
+  private void rebaseRequests(EntryChanged c) {
+    Map<String, DirectoryDefinition> defs = new HashMap<>();
+    for (DirectoryDefinition d : store.snapshot().definitions) {
+      if (d.groups() != null && (d.id().equals(c.definitionId()) || Objects.equals(entries.directoryId(d), c.directory()))) defs.put(d.id(), d);
+    }
+    if (defs.isEmpty()) return;
+    // Each group once, by the DN its requests carry.
+    Map<String, AccessRequests.Request> groups = new LinkedHashMap<>();
+    for (AccessRequests.Request r : requests.pending()) {
+      if (!defs.containsKey(r.definitionId())) continue;
+      String member = r.member() != null && Dns.isValid(r.member()) ? Dns.rebase(r.member(), c.previousDn(), c.dn()) : null;
+      String requesterDn = r.requesterDn() != null ? Dns.rebase(r.requesterDn(), c.previousDn(), c.dn()) : null;
+      if (member != null || requesterDn != null) {
+        requests.renamed(r.id(), member != null ? member : r.member(), requesterDn != null ? requesterDn : r.requesterDn());
       }
+      if (Dns.rebase(r.groupDn(), c.previousDn(), c.dn()) != null) groups.putIfAbsent(r.definitionId() + "\n" + normal(r.groupDn()), r);
+    }
+    for (AccessRequests.Request r : groups.values()) {
+      String to = Dns.rebase(r.groupDn(), c.previousDn(), c.dn());
+      int moved = requests.regroup(r.definitionId(), r.groupDn(), to, Dns.equal(r.groupDn(), c.previousDn()) ? c.name() : r.groupName());
+      if (moved > 0) log.info("Moved {} open request(s) for {} to its new name {}", moved, LogSafe.of(r.groupDn()), LogSafe.of(to));
     }
   }
 
   void followEndDates(EntryChanged c) {
     boolean renamed = c.previousDn() != null && !c.previousDn().isBlank() && !Dns.equal(c.previousDn(), c.dn());
-    if (renamed) {
-      List<MembershipExpiries.Expiry> theirs = expiries.ofMemberAnywhere(c.previousDn());
-      expiries.set(theirs.stream().map(x -> new MembershipExpiries.Expiry(x.definitionId(), x.groupDn(), x.groupName(), c.dn(), x.until(),
-          x.grantedBy(), x.grantedAt(), x.lastAttempt())).toList());
-    }
+    if (renamed) rebaseEndDates(c);
     DirectoryDefinition def = store.snapshot().definitions.stream().filter(d -> d.id().equals(c.definitionId())).findFirst().orElse(null);
     if (def == null || def.groups() == null) return;
     if (EntryChanged.DELETE.equals(c.operation())) {
       expiries.clear(def.id(), c.dn(), expiries.ofGroup(def.id(), c.dn()).stream().map(MembershipExpiries.Expiry::member).toList());
       return;
-    }
-    if (renamed) {
-      List<MembershipExpiries.Expiry> moved = expiries.ofGroup(def.id(), c.previousDn());
-      if (!moved.isEmpty()) {
-        expiries.set(moved.stream().map(x -> new MembershipExpiries.Expiry(x.definitionId(), c.dn(), c.name() != null ? c.name() : x.groupName(),
-            x.member(), x.until(), x.grantedBy(), x.grantedAt(), x.lastAttempt())).toList());
-        expiries.clear(def.id(), c.previousDn(), moved.stream().map(MembershipExpiries.Expiry::member).toList());
-      }
     }
     String attribute;
     try {
@@ -1979,6 +2237,77 @@ public class GroupService {
       Set<String> after = new TreeSet<>(ch.after().stream().map(GroupService::normal).toList());
       List<String> gone = ch.before().stream().filter(v -> !after.contains(normal(v))).toList();
       expiries.clear(def.id(), c.dn(), gone);
+    }
+  }
+
+  /**
+   * An entry was renamed or moved in the portal: the end dates of the groups and of the members at
+   * or below it follow (P2-GRP-05; before, only the entry itself, and a group only through the
+   * definition it was renamed in). A group's records move to its new DN. A member's are kept under
+   * both DNs, as one grant ({@link #sameGrant}): whether the directory rewrites the groups'
+   * references to them or not, the hourly run lets go of the one the group doesn't hold.
+   */
+  private void rebaseEndDates(EntryChanged c) {
+    Map<String, DirectoryDefinition> defs = new HashMap<>();
+    for (DirectoryDefinition d : store.snapshot().definitions) {
+      if (d.id().equals(c.definitionId()) || Objects.equals(entries.directoryId(d), c.directory())) defs.put(d.id(), d);
+    }
+    // Most renames are of a person or a group, with nothing below: their records are found by key. Only an entry with
+    // entries below it (an organizational unit) takes a pass over every record.
+    List<MembershipExpiries.Expiry> candidates;
+    if (mayHaveEntriesBelow(c)) {
+      candidates = expiries.all();
+    } else {
+      candidates = new ArrayList<>(expiries.ofMemberAnywhere(c.previousDn()));
+      for (DirectoryDefinition d : defs.values()) if (d.groups() != null) candidates.addAll(expiries.ofGroup(d.id(), c.previousDn()));
+    }
+    List<MembershipExpiries.Expiry> add = new ArrayList<>();
+    List<MembershipExpiries.Expiry> gone = new ArrayList<>();
+    // The two records of a renamed member, where no id says yet that they are one grant: [the old one, the new one].
+    List<MembershipExpiries.Expiry[]> pairs = new ArrayList<>();
+    for (MembershipExpiries.Expiry x : candidates) {
+      if (!defs.containsKey(x.definitionId())) continue;
+      String group = Dns.rebase(x.groupDn(), c.previousDn(), c.dn());
+      String member = Dns.isValid(x.member()) ? Dns.rebase(x.member(), c.previousDn(), c.dn()) : null;
+      if (group == null && member == null) continue;
+      MembershipExpiries.Expiry here = group == null ? x
+          : x.withGroup(group, Dns.equal(x.groupDn(), c.previousDn()) && c.name() != null ? c.name() : x.groupName());
+      if (group != null) gone.add(x);
+      if (member == null) {
+        add.add(here);
+      } else if (x.memberId() != null) {
+        if (group != null) add.add(here);
+        add.add(here.withMember(member));
+      } else {
+        pairs.add(new MembershipExpiries.Expiry[] {here, here.withMember(member)});
+      }
+    }
+    if (!pairs.isEmpty()) {
+      // The member's stable id under the new DN, or one of the portal's own where the directory gives none.
+      Map<String, Map<String, String>> ids = new HashMap<>();
+      for (MembershipExpiries.Expiry[] pair : pairs) {
+        Map<String, String> known = ids.computeIfAbsent(pair[1].definitionId(), id -> stableIds(defs.get(id),
+            pairs.stream().filter(q -> q[1].definitionId().equals(id)).map(q -> q[1].member()).toList()));
+        String id = known.get(normal(pair[1].member()));
+        if (id == null) id = PORTAL_ID + java.util.UUID.randomUUID();
+        add.add(pair[0].withMemberId(id));
+        add.add(pair[1].withMemberId(id));
+      }
+    }
+    if (add.isEmpty()) return;
+    expiries.set(add);
+    for (MembershipExpiries.Expiry x : gone) expiries.clear(x.definitionId(), x.groupDn(), x.member());
+    log.info("{} was renamed to {}: the end dates of {} time-limited membership(s) at or below it follow", LogSafe.of(c.previousDn()),
+        LogSafe.of(c.dn()), add.size());
+  }
+
+  /** Whether the renamed entry has entries below it; true when the directory can't say. */
+  private boolean mayHaveEntriesBelow(EntryChanged c) {
+    try {
+      return !directories.require(c.directory()).ldap().search(c.dn(), SearchScope.ONE, Filter.createPresenceFilter("objectClass"), 1, List.of("1.1"))
+          .entries().isEmpty();
+    } catch (RuntimeException e) {
+      return true;
     }
   }
 

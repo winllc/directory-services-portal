@@ -95,6 +95,9 @@ public class AuditTokens {
    */
   private volatile List<Token> current = List.of();
   private volatile long checkedAt;
+  /** When the tokens were last read from the database or found current there (P2-CLU-03); a failed check leaves it. */
+  private volatile long confirmedAt = System.currentTimeMillis();
+  private volatile boolean lastCheckFailed;
   private final long refreshMillis;
   private final java.util.concurrent.locks.ReentrantLock checking = new java.util.concurrent.locks.ReentrantLock();
 
@@ -155,6 +158,8 @@ public class AuditTokens {
     giveExpiries();
     publish();
     checkedAt = System.currentTimeMillis();
+    confirmedAt = checkedAt;
+    lastCheckFailed = false;
   }
 
   /**
@@ -207,7 +212,11 @@ public class AuditTokens {
                 if (doc.version() > version || (stored < known && version == known)) use(doc);
               }
             }
+            confirmedAt = System.currentTimeMillis();
+            lastCheckFailed = false;
           } catch (RuntimeException e) {
+            // The copy in hand is used on, unconfirmed: see authenticate.
+            lastCheckFailed = true;
             log.warn("Could not check the shared audit API tokens for changes: {}", LogSafe.of(e.getMessage()));
           }
           checkedAt = System.currentTimeMillis();
@@ -289,10 +298,27 @@ public class AuditTokens {
     return null;
   }
 
+  /** As for the API tokens: a quiet replica's copy is checked every half minute, so the outage limit counts from about an outage's start. */
+  @org.springframework.scheduling.annotation.Scheduled(fixedDelay = 30_000, initialDelay = 30_000)
+  void keepFresh() {
+    tokens();
+  }
+
+  /** A token matched, but the copy of the tokens has gone unchecked against the shared database for longer than the limit. */
+  public static class Unavailable extends RuntimeException {
+    Unavailable() {
+      super("audit API tokens unconfirmed for too long");
+    }
+  }
+
   /**
    * The active token matching an {@code Authorization: Bearer} value, recording its use; else null
    * (unknown, revoked or expired). Whether its creator may still read the audit trail is for the
    * caller to check.
+   *
+   * @throws Unavailable when the token would be accepted, but the tokens could not be checked
+   *     against the shared database for longer than {@code DSP_TOKEN_OUTAGE_LIMIT} (P2-CLU-03: it
+   *     may have been revoked on another replica meanwhile)
    */
   public Token authenticate(String presented) {
     if (presented == null || !presented.startsWith(PREFIX) || presented.length() > 200) return null;
@@ -301,6 +327,12 @@ public class AuditTokens {
       if (!MessageDigest.isEqual(hash, t.hash().getBytes(StandardCharsets.US_ASCII))) continue;
       Instant now = Instant.now();
       if (t.revokedAt() != null || t.expired(now)) return null;
+      if (shared != null) {
+        long limit = shared.outageLimit().toMillis();
+        if (limit > 0 && System.currentTimeMillis() - confirmedAt > limit) throw new Unavailable();
+        // The use is recorded when the database answers again: no pull waits for it meanwhile.
+        if (lastCheckFailed) return t;
+      }
       return stale(t, now) ? recordUse(t) : t;
     }
     return null;

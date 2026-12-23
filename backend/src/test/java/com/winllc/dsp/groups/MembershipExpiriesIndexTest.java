@@ -60,6 +60,31 @@ class MembershipExpiriesIndexTest {
     assertThat(store.ofMember("def-other", dave)).isEmpty();
   }
 
+  /** P2-GRP-05: the member's stable id stays with the record through a change of its end date, and survives a restart. */
+  @Test
+  void theMembersStableIdIsKeptWithTheRecord() {
+    MembershipExpiries store = open();
+    String group = "cn=sales,ou=groups," + B;
+    String bob = "uid=bob,ou=people," + B;
+    store.set(List.of(expiry("def-groups", group, bob, "2031-01-31").withMemberId("entryUUID=1b4e28ba-2fa1-11d2-883f-0016d3cca427")));
+    // A new end date, written without the id (as the editor does when the directory didn't give it).
+    store.set(List.of(expiry("def-groups", group, bob, "2031-02-28")));
+    assertThat(store.find("def-groups", group, bob).memberId()).isEqualTo("entryUUID=1b4e28ba-2fa1-11d2-883f-0016d3cca427");
+    assertThat(store.find("def-groups", group, bob).until()).isEqualTo("2031-02-28");
+
+    // The hourly run gives a record its id later; one that went meanwhile is left alone.
+    MembershipExpiries.Expiry dave = expiry("def-groups", group, "uid=dave,ou=people," + B, "2031-01-31");
+    MembershipExpiries.Expiry gone = expiry("def-groups", group, "uid=george,ou=people," + B, "2031-01-31");
+    store.set(List.of(dave));
+    store.identify(java.util.Map.of(dave, "nsUniqueId=7c1b2a80-11e9-a2f3-b8e9c4d5", gone, "nsUniqueId=0"));
+    assertThat(store.find("def-groups", group, dave.member()).memberId()).isEqualTo("nsUniqueId=7c1b2a80-11e9-a2f3-b8e9c4d5");
+    assertThat(store.all()).hasSize(2);
+    assertThat(open().find("def-groups", group, "UID=Dave,ou=people," + B).memberId()).isEqualTo("nsUniqueId=7c1b2a80-11e9-a2f3-b8e9c4d5");
+
+    // The same end date under the member's new DN keeps it.
+    assertThat(store.find("def-groups", group, bob).withMember("uid=bob.b,ou=people," + B).memberId()).startsWith("entryUUID=");
+  }
+
   @Test
   void ofTwoRecordsForOneMembershipInOneChangeTheLastCounts() {
     MembershipExpiries store = open();

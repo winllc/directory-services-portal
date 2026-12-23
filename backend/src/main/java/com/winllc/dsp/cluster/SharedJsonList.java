@@ -49,6 +49,13 @@ public final class SharedJsonList<T> {
   private final long refreshMillis;
   private final AtomicReference<Snapshot<T>> snapshot = new AtomicReference<>(new Snapshot<>(List.of(), 0, 0));
   private final ReentrantLock checking = new ReentrantLock();
+  /**
+   * When the copy was last read from the database or found to be its current version there
+   * (P2-CLU-03). A check that fails leaves it as it was: the copy is used on, but is no longer
+   * known to be what the database holds.
+   */
+  private volatile long confirmedAt = System.currentTimeMillis();
+  private volatile boolean lastCheckFailed;
 
   public SharedJsonList(String document, Path file, JsonMapper mapper, Cluster cluster, TypeReference<List<T>> type) {
     this(document, file, mapper, cluster, type, UnknownFields.DEFAULT_KEYS);
@@ -80,6 +87,7 @@ public final class SharedJsonList<T> {
         }
       }
       use(doc);
+      confirmed();
       return;
     }
     if (!Files.exists(file)) return;
@@ -121,12 +129,37 @@ public final class SharedJsonList<T> {
       } else {
         snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
       }
+      confirmed();
     } catch (RuntimeException e) {
       // The copy in hand is used; checked again after the refresh interval, not on every read.
+      // It is not confirmed: see unconfirmedTooLong.
       snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
+      lastCheckFailed = true;
       log.warn("Could not check the shared {} for changes: {}", document, LogSafe.of(e.getMessage()));
     }
     return snapshot.get();
+  }
+
+  private void confirmed() {
+    confirmedAt = System.currentTimeMillis();
+    lastCheckFailed = false;
+  }
+
+  /**
+   * With the shared database: whether the copy has gone without a successful check against the
+   * database for longer than {@link SharedDocuments#outageLimit} (P2-CLU-03). What is decided from
+   * the list and can be undone on another replica (a token revoked there) must not be trusted then.
+   * Never without the shared database, or with the limit at zero.
+   */
+  public boolean unconfirmedTooLong() {
+    if (shared == null) return false;
+    long limit = shared.outageLimit().toMillis();
+    return limit > 0 && System.currentTimeMillis() - confirmedAt > limit;
+  }
+
+  /** Whether the latest check against the database failed (a write that can wait should). */
+  public boolean lastCheckFailed() {
+    return lastCheckFailed;
   }
 
   /** Where the list is kept, for messages: the file, or the shared database's document. */
@@ -156,6 +189,7 @@ public final class SharedJsonList<T> {
           change.accept(list);
           return UnknownFields.keep(mapper, javaType, keys, current, mapper.writeValueAsString(list));
         }));
+        confirmed();
       } catch (RuntimeException e) {
         throw new IOException("Could not store " + document + ": " + e.getMessage(), e);
       }

@@ -23,6 +23,7 @@ public class GatedDocuments extends SharedDocuments {
   private final Map<String, Doc> docs = new ConcurrentHashMap<>();
   private final Map<Call, CountDownLatch> gates = new ConcurrentHashMap<>();
   private final Map<Call, CountDownLatch> arrived = new ConcurrentHashMap<>();
+  private volatile boolean down;
   public final AtomicInteger versions = new AtomicInteger();
   public final AtomicInteger updates = new AtomicInteger();
 
@@ -54,7 +55,17 @@ public class GatedDocuments extends SharedDocuments {
     if (!arrived.get(call).await(5, TimeUnit.SECONDS)) throw new AssertionError("No " + call + " call arrived");
   }
 
+  /** The database is away: every call fails at once, as with no connection to be had, until {@link #up}. */
+  public void down() {
+    down = true;
+  }
+
+  public void up() {
+    down = false;
+  }
+
   private void pass(Call call) {
+    if (down) throw new IllegalStateException("database unavailable (test)");
     CountDownLatch gate = gates.get(call);
     if (gate == null) return;
     arrived.get(call).countDown();

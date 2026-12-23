@@ -189,8 +189,10 @@ secretKeyRef:
 {{- end -}}
 
 {{/*
-The X.509 proxy secret, which the web pods send to the API with every request: the Secret and
-key holding it. Mounted into both pods at /etc/dsp/x509-proxy/proxy-secret.
+The proxy secret, which the web pods send to the API with every request: the Secret and key
+holding it. Mounted into both pods at /etc/dsp/x509-proxy/proxy-secret. The API honours
+X-Forwarded-* (the client's address) and, with x509.enabled, the certificate header only from a
+request that carries it.
 */}}
 {{- define "dsp.x509ProxySecretName" -}}
 {{- .Values.x509.proxySecret.existingSecret | default (printf "%s-x509-proxy" (include "dsp.fullname" .)) -}}
@@ -215,6 +217,16 @@ else a new random one. Without access to the cluster (helm template) it is new o
 {{- else -}}
 {{- randAlphaNum 64 | b64enc -}}
 {{- end -}}
+{{- end -}}
+
+{{/*
+"true" when both pods get the proxy secret: always with x509.enabled or an existing Secret;
+otherwise when this render can see the cluster, so that a generated secret is kept by the next
+upgrade. Rendered without the cluster (helm template, Argo CD) a new one would be generated on
+every render and restart the pods each time: there the secret needs x509.proxySecret.existingSecret.
+*/}}
+{{- define "dsp.proxySecretEnabled" -}}
+{{- if or .Values.x509.enabled .Values.x509.proxySecret.existingSecret (include "dsp.clusterVisible" .) }}true{{ end }}
 {{- end -}}
 
 {{/*

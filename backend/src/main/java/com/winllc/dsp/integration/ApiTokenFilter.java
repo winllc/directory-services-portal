@@ -60,6 +60,13 @@ public class ApiTokenFilter extends OncePerRequestFilter {
       return;
     }
     ApiTokens.Check check = tokens.check(header.substring(7).trim());
+    if (ApiTokens.UNAVAILABLE.equals(check.problem())) {
+      // Not the client's doing, and not a refusal of the token: nothing is counted against the address (P2-CLU-03).
+      response.setHeader("Retry-After", "30");
+      write(response, 503, "API tokens can't be checked right now: the portal's database has not answered for too long. Try again shortly.",
+          "store_unavailable");
+      return;
+    }
     if (!check.ok()) {
       // Failures only are counted, per client address (the address Spring resolved from the web
       // tier's X-Forwarded-For, as for sign-in throttling) and across replicas with the shared

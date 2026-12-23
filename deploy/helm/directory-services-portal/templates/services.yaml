@@ -18,16 +18,33 @@ spec:
       port: {{ $v.api.service.port }}
       targetPort: http
       protocol: TCP
-    {{- if $v.metrics.enabled }}
-    # Health and Prometheus (MANAGEMENT_SERVER_PORT); never route an ingress to it.
+  selector:
+    {{- include "dsp.selectorLabels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+{{- if $v.metrics.enabled }}
+---
+# Health and Prometheus (MANAGEMENT_SERVER_PORT), on a Service of their own: the port is open
+# without sign-in, so it is not on the Service the web tier uses. Headless: a scrape reaches every
+# API pod. Never route an ingress to it.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "dsp.apiName" . }}-metrics
+  labels:
+    {{- include "dsp.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api-metrics
+spec:
+  type: ClusterIP
+  clusterIP: None
+  ports:
     - name: metrics
       port: {{ $v.metrics.port }}
       targetPort: metrics
       protocol: TCP
-    {{- end }}
   selector:
     {{- include "dsp.selectorLabels" . | nindent 4 }}
     app.kubernetes.io/component: api
+{{- end }}
 ---
 # The portal (web tier): what users, the Ingress and the Route reach.
 apiVersion: v1

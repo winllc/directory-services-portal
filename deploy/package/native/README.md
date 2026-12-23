@@ -75,6 +75,15 @@ no `NGINX_LISTEN` and keeps listening on every interface, as before (the install
   127.0.0.1:3001 too, which is why the address alone is not trusted. To change the secret, write a
   new value to `proxy-secret` and run `install.sh` again (it rewrites nginx's copy), then restart
   the API.
+- Client addresses: the API takes the client's address (for the per-address sign-in limit, the
+  lockout and the audit trail) from `X-Forwarded-For` only when the request carries the proxy
+  secret, which the packaged nginx site sends
+  (`include /etc/directory-services-portal/nginx-proxy-secret.conf;` in the location that proxies
+  `/api`). Other processes on the host can reach 127.0.0.1:3001 too; without the secret their
+  `X-Forwarded-For` is ignored. A web server of your own in front of the API must send the secret
+  as `X-DSP-Proxy-Secret` as well, or every user counts as 127.0.0.1 (the API log says so). If it
+  cannot, set `API_TRUSTED_PROXIES=127.0.0.1/32;::1/128` in `portal.env`: that trusts every
+  process on the host again, as releases before this check did.
 - Single sign-on: set `PORTAL_PUBLIC_URL` (e.g. `https://portal.example.com`) and `PUBLIC_HOST`
   (its host[:port]) in `portal.env` and run `install.sh` again: it writes `PUBLIC_HOST` into the
   nginx site as `X-Forwarded-Host`, so a client's `Host` header can't change the redirect URI or

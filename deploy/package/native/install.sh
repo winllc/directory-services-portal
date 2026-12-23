@@ -161,7 +161,9 @@ if command -v nginx >/dev/null; then
   fi
 else
   say "nginx is not installed: serve $PREFIX/web with your web server and proxy /api to 127.0.0.1:3001 (example: nginx/directory-services-portal.conf)"
-  echo "    For X.509 sign-in it must also send X-DSP-Proxy-Secret with the value in $ETC/proxy-secret."
+  echo "    It must also send X-DSP-Proxy-Secret with the value in $ETC/proxy-secret: the API takes the client's"
+  echo "    address from X-Forwarded-For (and, for X.509 sign-in, the certificate header) only with it. Or set"
+  echo "    API_TRUSTED_PROXIES=127.0.0.1/32;::1/128 in portal.env, which trusts every process on this host."
 fi
 if grep -q '^X509_SOURCE=header' "$ETC/portal.env"; then
   echo "    X.509 sign-in through nginx: the location that proxies /api in your HTTPS server must"

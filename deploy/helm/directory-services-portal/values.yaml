@@ -142,6 +142,13 @@ api:
     failureThreshold: 3
 
   # The API's own Service (ClusterIP, used by the web tier only).
+  # Proxies of your own in front of the API, other than the web tier, whose X-Forwarded-For names
+  # the client (API_TRUSTED_PROXIES): addresses or CIDR ranges. Normally empty: only the web tier
+  # reaches the API, and it proves itself with the proxy secret (x509.proxySecret) on every
+  # request. X-Forwarded-* from anyone else is ignored, so another pod that reaches the API port
+  # cannot choose the address the sign-in limits and the audit trail see.
+  trustedProxies: []
+
   service:
     port: 3001
     annotations: {}
@@ -509,8 +516,10 @@ server:
 # --- Metrics, analysis and background tasks ---------------------------------------------------
 metrics:
   # Prometheus metrics (ens_* and the JVM's) at /actuator/prometheus, and the health probes, on a
-  # management port of their own (MANAGEMENT_SERVER_PORT), named "metrics" on the API's Service.
-  # The ingress and route never publish it. false: no Prometheus endpoint, probes on port 3001.
+  # management port of their own (MANAGEMENT_SERVER_PORT). The port is named "metrics" on the
+  # headless Service <release>-directory-services-portal-api-metrics, not on the API Service the
+  # web tier uses: it is open without sign-in. The ingress and route never publish it.
+  # false: no Prometheus endpoint, probes on port 3001.
   enabled: true
   port: 9090
   # A Prometheus Operator ServiceMonitor (monitoring.coreos.com/v1) for the API's metrics port.
@@ -604,13 +613,15 @@ x509:
   header: ""
   # Peers allowed to send the header: the web pods' addresses (the pod network).
   trustedProxies: "10.0.0.0/8;172.16.0.0/12;192.168.0.0/16"
-  # The secret the web pods send to the API with every request (X509_PROXY_SECRET_FILE in both):
-  # the API accepts the certificate header only with it, so other pods that share the web pods'
-  # address range cannot sign in as anyone. Empty: generated into the Secret
+  # The secret the web pods send to the API with every request (X509_PROXY_SECRET_FILE in both),
+  # also without x509.enabled: the API takes the client's address from X-Forwarded-For, and the
+  # certificate header, only with it, so other pods that reach the API cannot choose the address
+  # the sign-in limits see, or sign in as anyone. Empty: generated into the Secret
   # <release>-directory-services-portal-x509-proxy and kept across upgrades. Or an existing Secret
   # (at least 32 letters and digits, e.g. openssl rand -hex 32); use one when the chart is
   # rendered without access to the cluster (helm template, Argo CD), where a new secret would be
-  # generated on every render.
+  # generated on every render: there, without x509.enabled, none is generated, and the API
+  # believes X-Forwarded-For from every pod that reaches it (it says so when it starts).
   proxySecret:
     existingSecret: ""
     existingSecretKey: proxy-secret
@@ -790,6 +801,10 @@ integrations:
     importMaxRows: 5000
     bulkMaxMembers: 5000
 
+# Off by default: turning it on can cut traffic an installation relies on (see egress below).
+# While it is off, any pod in the cluster can reach the API and its metrics port directly, past
+# the web tier's limits; the proxy secret (x509.proxySecret) keeps such a pod from choosing its
+# client address, and the release notes say so after every install or upgrade.
 networkPolicy:
   enabled: false
   # Who may reach the web tier (NetworkPolicy peers). Empty: anyone. With edge-terminated X.509
