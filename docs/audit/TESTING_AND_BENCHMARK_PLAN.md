@@ -984,3 +984,53 @@ To repeat: start the two servers as in §7.4 with the heap options above, run `p
 **How to repeat by hand.** P2-INF-01: with a proxy secret configured, `curl -H 'X-Forwarded-For: 203.0.113.9' http://<api>:8080/api/auth/login -d …` straight at the API port, then read `source.ip` of the `auth.login` event: it is the caller's address, not 203.0.113.9; the same request through the web tier keeps the client's. P2-CLU-03: with two replicas, stop PostgreSQL, wait past `DSP_TOKEN_OUTAGE_LIMIT`, call `/api/v1/…` with a valid token: 503 `store_unavailable`; start PostgreSQL: 200 within `DSP_CONFIG_REFRESH`. P2-GRP-05: give a member an end date, move the entry with `ldapmodrdn`/`ldapmodify` (`newsuperior`), run the hourly job (or wait): the end date is listed under the new DN and an event `group.membership-end-date` by `system` names the previous DN.
 
 **Suites.** Backend with PostgreSQL: 1000 tests, 0 failures, 0 errors, 1 skipped by design. Web: 261 tests, typecheck and build pass.
+
+### 7.11 Results after Batch P2-D (2026-12-23)
+
+Code commit `82b3e05`. Backend: `1056` tests, 0 failures, 1 skipped (as before), with the PostgreSQL tests against a local PostgreSQL 16. Web: `266` tests, typecheck and production build pass.
+
+**Regression tests added, and what each does on the code before the batch.** "Before" means the committed versions of the batch's changed production files put back in place, with the new tests; the run is `-Dtest=<classes>` as in §7.3.
+
+| Finding | Test | On the code before |
+|---|---|---|
+| P2-ENT-01 | `ldap/LostAnswerTest` (9, one from the review), `LostAnswerApiTest` (2, one from the review) | 1 failure and 5 errors of 8 (the change is sent twice; the second's refusal is the answer); the API test gets 503 for a change that was made |
+| P2-AUD-03, P2-FEP-03 | `AuditLogTest.anExportThatWasCutShortSaysSo`; two cases in `web/.../audit.test.tsx` | no header, no `-partial` name, no `truncated` detail; the page shows a success notice |
+| P2-JOB-04, P2-JOB-06 | `ScanLimitTest` (5); `web/.../compare-results.test.tsx` (2) | 4 failures and 1 error of 5 (keys of a cut source are "missing"; a source of exactly the limit is marked cut); 1 of 2 web cases fails |
+| P2-AUD-05, P2-AUD-08 | `audit/SplunkStallTest` (8) | 4 failures and 2 errors of 8: the two stalled sends run into the test's 30 s limit, stopping does not end a send, an endless answer is read on, the token's line break reaches the error text |
+| P2-AUD-06 | `audit/SharedAuditVerifyTest` (3, PostgreSQL) | cannot be compiled against the code before (it drives the paged walk); the finding's probe reproduced the false "broken at seq" |
+| P2-AUD-09 | `AuditChainTest.aForgedLineWithoutAPrevHashIsReportedAsBroken` | `StringIndexOutOfBoundsException` inside the check |
+| P2-AUD-07 | `FileAuditStoreFailureTest`, two cases (a third from the review, below) | `ClosedByInterruptException`, then `ClosedChannelException` for every later event |
+| P2-AUD-10 | `FileAuditStoreFailureTest.whenTheCutAfterAFailedSyncFailsTooNothingIsAppendedUntilItWorks` | cannot be compiled (it overrides the cut); the finding's probe shows sequence number 4 written twice |
+| P2-AUD-11 | `AuditGroupCommitTest.anErrorFromAnOutputDoesNotStopTheLinesAfterIt`; `.theOutputQueueSaysWhatWaitsAndWhatWasDropped`; `config/AuditHealthTest`; assertions in `AuditLogTest` | the first fails (the thread ends at the failing line); the status assertion fails (`dropped` missing); the others use new members |
+| P2-JOB-03 | `jobs/JobRetentionTest` (5); `jobs/JobHousekeepingTest.aJobAnsweredWithinItsRequestIsDroppedOnceNothingCanReuseIt` | all 5 fail: another user's result is gone ("Job not found") after 150 quick requests at a cap of 50 and after 520 at the default cap of 500; the user who fills the list evicts the other's two results; the key is the request text; an administrator's result is reused |
+| P2-JOB-05 | `JobsTest.aResultIsRecheckedWhenItsChartNamedTheDirectoryBySlug`; `.aMetricsResultComputedAsAnAdministratorIsForAdministratorsOnly` | `reads` is missing and the result is served after the grant is removed; 200 instead of 403 |
+| P2-JOB-07, P2-CLU-07 | `AnalysisRunsTest` (two cases); `SharedStoreTest.aTargetsRunsAreCancelledOnTheReplicaThatRunsThem`; one new case each in `AnalysisResultStoreTest` and `SharedAnalysisResultStoreTest` | both `AnalysisRunsTest` cases fail (the run succeeds and its result is stored under the deleted id); the others use new members |
+| P2-JOB-08 | `AnalysisRunsTest.aCheckWhosePatternIsSlowOnEveryValueStopsAtItsTimeAndSaysSo`; `JobHousekeepingTest.anAnalysisPastItsTimeLimitIsStoppedAndAnImportIsNot` | no warning after 2.2 s of matching (every value tried, 50 ms each); the second uses a new member |
+| P2-JOB-09 | `SharedStoreTest.joiningARunningJobRemovesNoSharedCopyUnderTheLock` (PostgreSQL) | `list` does not answer within 1 s while the delete waits for a locked row |
+
+**Tests for what the review of the batch found** (each fails with its fix switched off in place, and passes with it):
+
+| Review finding | Test | With the fix off |
+|---|---|---|
+| Interrupt during a write while another writer's event waits for its sync | `FileAuditStoreFailureTest.anInterruptDuringAWriteLeavesNoOtherWritersUnstoredEventInTheFile` | the other writer's line stays in the file although its append failed |
+| Missing required value not reported once the pattern's time is used up | `AnalysisRunsTest.aRequiredFieldIsStillReportedMissingOnceItsPatternUsedUpItsTime` | none of the five entries without a value is reported |
+| Time limit set so high that it overflows | `JobHousekeepingTest.aTimeLimitSetAbsurdlyHighStillLetsJobsRunAndEnd` | the limit is not capped; the job never ends |
+| Rename to another spelling reported as made without being sent | `LostAnswerTest.aRenameToAnotherSpellingThatWasNeverSentIsSentNotReportedAsMade` | the rename returns the new name with nothing sent again |
+| A send ended by stopping the output recorded as a failed delivery | `SplunkStallTest`, assertions in both stop cases | `failingSince` and `lastError` are set after the stop |
+| Unanswered rename after other changes reported as "not renamed" | `LostAnswerApiTest.aRenameWithoutAnAnswerAfterOtherChangesWereSavedIsReportedAsNotKnown` | the message says "was not renamed" and the event has no `outcome` |
+| Start-up sweep with no analysis defined | `AnalysisResultStoreTest`, new assertions | the stored result is removed |
+
+**Reproduce.**
+
+```
+cd backend
+DSP_TEST_DATABASE_URL='jdbc:postgresql://127.0.0.1:55432/postgres' DSP_TEST_DATABASE_USERNAME=dsp DSP_TEST_DATABASE_PASSWORD=x \
+  ./mvnw -B -o test -Dtest='LostAnswerTest,LostAnswerApiTest,ScanLimitTest,SplunkStallTest,SharedAuditVerifyTest,AuditChainTest,FileAuditStoreFailureTest,AuditGroupCommitTest,AuditHealthTest,AuditLogTest,JobRetentionTest,JobHousekeepingTest,JobsTest,AnalysisRunsTest,AnalysisResultStoreTest,SharedAnalysisResultStoreTest,SharedStoreTest'
+npm test -w web -- --run src/components/__tests__/audit.test.tsx src/components/__tests__/compare-results.test.tsx
+```
+
+**Acceptance criteria of the plan rows.** R2-3.1: each write reaches the directory once, and the response and the audit event match the directory (`LostAnswerTest`, `LostAnswerApiTest`). R2-3.2: the regression tests of the findings (above). R2-3.3: the probes of each finding as tests (above; P2-AUD-06 and P2-AUD-10 could not be run against the code before). R2-3.4: 520 quick requests leave another user's unsaved result readable (`JobRetentionTest.fiveHundredAndTwentyQuickRequestsAtTheDefaultCapLeaveAnotherUsersResult`), and the tests of the findings.
+
+**No benchmark was repeated:** the batch changes failure paths and housekeeping, not the measured paths of §7.2. The one added cost on a normal path is none; on an unanswered write it is one read of the entry.
+
+**Not measured or verified here:** how long a real directory takes to answer the read-back after a lost answer; the Splunk deadline against a real collector; the startup sweep on a store with many results (it lists the stored results once and reads no result).

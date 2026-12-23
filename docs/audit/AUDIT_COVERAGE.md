@@ -291,8 +291,8 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
-| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10) and P2-C (§10.11) done. P2-D to P2-F and the later batch not started |
-| 9 Final verification | Done for Batches P2-A, P2-B and P2-C (§10.9 to §10.11); the final pass over everything follows the last batch |
+| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11) and P2-D (§10.12) done. P2-E, P2-F and the later batch not started |
+| 9 Final verification | Done for Batches P2-A to P2-D (§10.9 to §10.12); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
 
@@ -442,3 +442,25 @@ Critical execution paths traced end to end in this pass: chart request → job �
 **Not run:** a cluster install or upgrade, kubeconform (not installed here), the accessibility suite, a demo server.
 
 **Side effects:** the throwaway PostgreSQL cluster of Batch P2-B was reused for the suite (migration V17 was applied to it by the tests); nothing outside the repository and the scratch directory was changed, and no outbound request was made.
+
+### 10.12 Batch P2-D (2026-12-23)
+
+**Scope.** R2-3.1, R2-3.2, R2-3.3 and R2-3.4 of the second-pass plan: 18 findings (P2-ENT-01; P2-AUD-03, P2-FEP-03, P2-JOB-04, P2-JOB-06; P2-AUD-05 to P2-AUD-11; P2-JOB-03, P2-JOB-05, P2-JOB-07, P2-JOB-08, P2-JOB-09, P2-CLU-07). Code commit `82b3e05`.
+
+**Files changed (production).** `ldap/LdapDirectory`, `ldap/DirectoryException`, `ldap/EmbeddedDirectory`, `service/EntryService`, `service/DataSources`; `audit/SplunkHecForwarder` (rewritten), `audit/AuditStore`, `audit/JdbcAuditStore`, `audit/FileAuditStore`, `audit/AuditEmitter`, `audit/AuditLog`, `audit/AuditDelivery`; `jobs/JobService`, `jobs/Job`, `jobs/JobMirror`; `analysis/AnalysisService`, `analysis/AnalysisResult`, `analysis/AnalysisFindings`, `analysis/AnalysisResultStore`, `analysis/AnalysisResultCleanup` (new); `cluster/SharedDocuments`; `config/PortalProperties`, `config/Observability`, `application.yml`; `web/AdminAuditController`, `web/AdminAnalysisController`, `web/JobsController`, `web/MetricsController`, `web/TransferController`; `shared/src/types.ts`, `web/src/api/hooks.ts`, `web/src/pages/admin/AuditPage.tsx`, `web/src/components/analysis/CompareResults.tsx`; `README.md` (upgrade notes and the affected sections).
+
+**Tests added.** `LostAnswerTest`, `LostAnswerApiTest`, `ScanLimitTest`, `SplunkStallTest`, `SharedAuditVerifyTest`, `FileAuditStoreFailureTest`, `AuditHealthTest`, `JobRetentionTest`, `JobHousekeepingTest`, `AnalysisRunsTest`, `compare-results.test.tsx` (new files); new cases in `AuditLogTest`, `AuditChainTest`, `AuditGroupCommitTest`, `JobsTest`, `SharedStoreTest`, `AnalysisResultStoreTest`, `SharedAnalysisResultStoreTest`, `audit.test.tsx`.
+
+**Tests and tools executed.** Full backend suite with a local PostgreSQL 16 (1056 tests, 0 failures, 1 skipped as before); web typecheck, 266 tests, production build; the new tests against the code before the batch (results in `TESTING_AND_BENCHMARK_PLAN.md` §7.11); an independent read of the batch's diff by a second reviewer, whose findings are in the implementation log.
+
+**Not reviewed or verified, and why.**
+- A real Splunk collector, or a load balancer that holds connections open in front of one: none here; the tests use local sockets that stop reading or never finish answering, plain and TLS.
+- A real directory losing an answer or failing over during a write: the tests use the embedded directory with an interceptor that drops the connection before or after the change is applied.
+- Network storage that fails a sync and then a cut: simulated by overriding those two calls.
+- Retention on one replica during an integrity check on another, on real hardware: tested with two stores on one database.
+- A container whose stdout is blocked: the output is replaced by one that blocks.
+- A rolling upgrade with both releases running: not run. By reading the code, a replica on the earlier release ignores the job view's new field (and drops it from a job it marks as seen or expired, so that result is not refused later, for the rest of its retention), does not cancel a deleted analysis's run and may store its result, which the upgraded replicas remove at their next start.
+- What the second reviewer could not determine without running against real systems: how the JDK HTTP client releases a connection the collector closes at the moment of a send; which result a real directory client gets for a write on a connection that is black-holed (not reset), and whether a bind or StartTLS time-out while a pooled connection is being made would be reported as "unconfirmed" for a write that was never sent; whether healthy patterns can use up the 10 s budget on scans far above the default limit; how promptly the phases of an analysis after the scan reach a check of the time limit.
+- The controller's audited failure of an integrity check that could not finish: no test.
+
+**Findings requiring further validation.** None new. The items above are the open validations.

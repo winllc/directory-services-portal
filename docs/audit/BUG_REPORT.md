@@ -506,6 +506,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-C (2026-12-23, code commits `94442fd` and `11fbba6`):** no finding of this report was in the batch (it fixed six findings of SECURITY_REPORT). P2-GRP-05, filed there, is also a correctness fix: a time-limited membership no longer becomes permanent without a record when the member or a unit above the group is renamed.
 
+**Batch P2-D (2026-12-23, code commit `82b3e05`):** fourteen findings of this report are fixed, each with regression tests that fail on the code before: P2-ENT-01 (a write is not re-sent blindly), P2-AUD-03 and P2-FEP-03 (a cut export is marked partial, in the file, the audit trail and the page), P2-JOB-04 and P2-JOB-06 (comparisons and the scan limit), P2-AUD-05, P2-AUD-06, P2-AUD-07, P2-AUD-09, P2-AUD-10 and P2-AUD-11 (audit delivery and the integrity check under failures), P2-JOB-03 (whose results the job cap removes), P2-JOB-07 and P2-CLU-07 (an analysis deleted while it runs).
+
 No functional finding of this pass is rated Critical or High. Fifteen are Medium. The ones with the widest effect:
 
 - **P2-GRP-03:** one stored access request with a NUL character in its reason stops `v0.0.14` and later from starting on the shared database, and any user of an older release can plant it.
@@ -604,6 +606,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Classification (lead):** severity **Medium**, confidence **Confirmed by code analysis (reviewer's probe)**, effort S. First-pass gap, easier to hit since Batch C.
 - **Status:** first-pass gap (the `truncated` flag of `matches()` was already unused at `5792c26`), made much easier to hit by the
   20 s budget added in Batch C (item 2.9).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): owner's decision of 2026-12-22: deliver, marked partial. `AdminAuditController.export` treats an export as partial when it reached its limit or the search was cut short (scan budget or time limit): the file is named `audit-<date>-partial.<format>`, the response carries `X-Audit-Truncated: true`, and `audit.exported` gets `details.truncated` and the severity `warning`. Test: `AuditLogTest.anExportThatWasCutShortSaysSo`.
 - **Category / Severity / Confidence:** Functional correctness (compliance export) / **Medium** / **Confirmed**: by code analysis
   that is conclusive (`Matches.truncated()` has no reader anywhere in `backend/src/main` or `web/src`), and `ProbeExportCut` shows
   the cut happening.
@@ -639,6 +642,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed (reviewer's probe); no real collector**, effort S. First-pass gap (AUD-05 was fixed for syslog only).
 - **Status:** first-pass gap (the code is older than `5792c26`; same class as AUD-05, which was fixed for syslog only).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `SplunkHecForwarder` sends through `java.net.http.HttpClient` with one deadline for the whole request (twice the forwarder's time-out: connecting, sending and the answer), so a collector that accepts the connection and stops reading fails the batch in time; stopping the output cancels a send in progress; at most 8 KB of an answer are read. Test: `SplunkStallTest` (8, plain and TLS).
 - **Category / Severity / Confidence:** Reliability / **Medium** / **Confirmed** by probe for the mechanism and the size threshold
   on this kernel; a real collector or load balancer was not available.
 - **Location:** `audit/SplunkHecForwarder.java:110-143` (`send`; timeouts at `:119-120`, the write at `:126-128`);
@@ -685,6 +689,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort M. First-pass gap.
 - **Status:** first-pass gap (code older than 5792c26: `git log -S` puts the retry setting in `cffdea8`). Batch C's health check decides when it happens, and Batch E's message ("so it was not saved") is what makes the answer false.
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): the pool retries only searches and compares (`LdapDirectory`: `setRetryFailedOperationsDueToInvalidConnections` for SEARCH and COMPARE). Every write goes through `write(what, dn, send, readBack)`: sent once; when no answer comes back (a time-out, a dropped connection) the entry is read to see what happened. The change is there: the request succeeds. It is not there and the connection was found dead (`SERVER_DOWN`, the stale pooled connection case): sent once more, and if that is refused the entry is read again, because the first may have arrived after all. Anything else: `DirectoryException.unconfirmed` (503, a message to look at the entry first), and `EntryService.audited` records `details.outcome` `unconfirmed` on the failed event. A refusal by the directory itself is reported as before. Tests: `LostAnswerTest` (8), `LostAnswerApiTest` (1).
 - **Category / Severity / Confidence:** Reliability, audit integrity / Medium / Confirmed by probe at the `LdapDirectory` level (`p1/RetryProbe2.java`); the audit and follow-up consequences in `EntryService` by conclusive code analysis.
 - **Location:** `backend/src/main/java/com/winllc/dsp/ldap/LdapDirectory.java:308` (`pool()`; the health check at 317-318), used by `add` (686), `modify` (698), `modifyValues` (727, 734), `rename` (963), `delete` (975); `service/EntryService.java:1405-1424` (`audited`), `1189-1202` (`writeAsRead`); `ldap/DirectoryException.java:67-69`.
 - **What happens:** The pool is told to retry every kind of operation on a new connection when the first connection turns out to be invalid. With the health check added in Batch C, "invalid" means: the operation ended with a result that marks the connection unusable (a client-side time-out, a dropped connection, or result codes 1, 2, 51, 52, 80) and the root DSE read on the same connection then also failed within `LDAP_TIMEOUT_MS`. A write the directory has already applied, whose answer did not arrive in time, is therefore sent again. Nobody needs to do anything unusual: any save, create, rename, delete, member change, import row or scheduled change made while a server stalls, restarts or fails over. The second request then fails because the first succeeded:
@@ -939,6 +944,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap on the page; the server half (no signal for a scan that stopped early, and the audit record of the export) belongs to the audit/back-end slice; reported here because the page presents the file as complete.
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): the export hook returns `{count, limited, truncated}` read from the response headers, and the audit page keeps a warning on screen ("The exported file is not complete", with how to narrow the search) instead of a success notice that disappears. Tests: two cases in `audit.test.tsx`.
 - **Category / Severity / Confidence:** Functional bug, compliance evidence / **Medium** / **Confirmed by code analysis** (conclusive: the header is never read; the second case sets no header at all).
 - **Location:** `web/src/api/hooks.ts:584-589` (`downloadAuditExport`); `web/src/pages/admin/AuditPage.tsx:344-353` (`exportAs`); backend `web/AdminAuditController.java:120-130`, `audit/AuditSearch.java` (`matches`, `record Matches(events, truncated, limited)`).
 - **What happens:** the export has two ways of being incomplete:
@@ -1085,6 +1091,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed (reviewer's run)**, effort S. First-pass gap.
 - **Status:** first-pass gap (the cap is older than `5792c26`; JOB-02 dealt with the size of results, not with whose results the cap removes).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): a job answered within its request (a quick chart) is kept only while the same request can reuse it (its reuse window, at least a minute), not for the retention time; a job that moved to the background keeps the retention. When the server holds its most jobs it drops finished foreground jobs first (oldest first), then the oldest finished background job of the owner who holds the most. The reuse key a job keeps is the SHA-256 of the request (64 characters) instead of the request text. Tests: `JobRetentionTest` (5, among them the plan's case: 520 quick requests at the default cap leave another user's result readable), `JobHousekeepingTest`.
 - **Category / Severity / Confidence:** reliability, and bounded memory waste / **Medium** / **Confirmed**, by a probe on `JobService` with default settings and end to end.
 - **Location:** `jobs/JobService.java:438-445` (`housekeeping`), `:177-205` (`runOrWait` keeps the job it started), `web/MetricsController.java:83-85` (`compute`).
 - **What happens:**
@@ -1122,6 +1129,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Medium**, confidence **Confirmed (reviewer's run)**, effort M. First-pass gap.
 - **Status:** first-pass gap (code older than `5792c26`).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `AnalysisService` remembers per source whether its scan was cut at the limit; a key that was not found in such a source is counted as `unchecked` (new field of the comparison summary) and its cell is "not checked", not "missing". The result's warnings, the saved analysis's last-run line, the CSV and the page (a "Not checked" figure) say so. Tests: `ScanLimitTest` (5, with P2-JOB-06), `compare-results.test.tsx` (2).
 - **Category / Severity / Confidence:** functional correctness (misleading findings) / **Medium** / **Confirmed**, end to end with the scan limit set to 5.
 - **Location:** `analysis/AnalysisService.java:284-300` (each source is read up to `maxEntries`), `:338-341` (a key absent from a source counts as missing), `:142-143` (a comparison result carries no warnings).
 - **What happens:**
@@ -1149,6 +1157,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe)**, effort S. Fix incomplete (AUD-10), shared database only.
 - **Status:** fix incomplete for AUD-10 in shared-database mode (the concurrent-append case is fixed; the concurrent-prune case
   is handled for the first row only), exposed further by AUD-15's chunked deletes.
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `AuditStore.verify` takes a gap at the start of what it walks for the new anchor when retention deleted those events during the walk (the pruned marker is read again), instead of reporting a broken chain; `JdbcAuditStore` walks in pages and re-anchors the same way. Test: `SharedAuditVerifyTest` (3, PostgreSQL).
 - **Category / Severity / Confidence:** Functional correctness (false security alert) / **Low** (needs the daily prune and a check
   to overlap) / **Confirmed** by probe (`ProbeVerifyPrune`, prune forced between two pages).
 - **Location:** `audit/AuditStore.java:242-245` and `:265-268` (`verify`); `audit/JdbcAuditStore.java:396-405` (`scanOldestFirst`,
@@ -1182,6 +1191,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe) for the mechanism**, effort S. Regression (Batch M).
 - **Status:** regression introduced by the AUD-09 fix (commit `dbeb315`, the persistent channel); before it each append opened and
   closed the file.
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `FileAuditStore` appends on an interrupted thread without closing the channel for everyone: the interrupt flag is cleared for the write and set again after it, and a channel that an interrupt did close (it arrived during the write itself) is reopened for the next append. In that last case the lines other writers had written and not yet synced fail with the interrupted one and are cut from the file, as after a failed sync; otherwise only the interrupted event can fail. Test: `FileAuditStoreFailureTest` (three of its five cases).
 - **Category / Severity / Confidence:** Reliability / **Low** as demonstrated (see triggers) / mechanism **Confirmed** by probe
   (`ProbeInterrupt`); triggers by code analysis.
 - **Location:** `audit/FileAuditStore.java:264-275` (`write`: the failure path keeps `channel`), `:299-300` (`isOpen` does not ask
@@ -1231,6 +1241,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe)**, effort S. First-pass gap.
 - **Status:** first-pass gap (the line is older than `5792c26`).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): a stored line must end in its `prevHash` field to be accepted by the check: a line cut short or forged without one is reported as the first broken sequence number instead of raising an error inside the check. `AdminAuditController.verify` audits a check that could not finish (`audit.verified`, failed) and passes the error on. Test: `AuditChainTest.aForgedLineWithoutAPrevHashIsReportedAsBroken`.
 - **Category / Severity / Confidence:** Functional correctness (tamper detection) / **Low** / **Confirmed** by probe (`ProbeVerifyShort`).
 - **Location:** `audit/AuditStore.java:218-219` (`verify`), `:176-185` (`parse`), `audit/AuditJson.bodyOf`.
 - **What happens:** someone with write access to the store replaces a line with
@@ -1260,6 +1271,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe with injected failures)**, effort S. New (Batch M).
 - **Status:** new, in Batch M code (the failed-sync handling of the AUD-09 fix).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): when the sync of an append fails, the store cuts the line off the file as before; if that cut fails too, the store now remembers it (`uncut`) and refuses every append until the cut works, so no event is written after a half-written line and no sequence number is used twice. Test: `FileAuditStoreFailureTest.whenTheCutAfterAFailedSyncFailsTooNothingIsAppendedUntilItWorks`.
 - **Category / Severity / Confidence:** Durability, data integrity / **Low** (needs two storage failures in a row, then recovery) /
   **Confirmed** by probe with injected failures (`ProbeForkedChain`: a `sync` override that fails once, and the append-only file
   attribute to make the cut fail).
@@ -1297,6 +1309,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. New (Batch M).
 - **Status:** new (Batch M's emitter; a consequence the documents do not state. The drop itself is a recorded trade-off).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `AuditEmitter` records when a line was last dropped and how many wait, and its thread survives an `Error` thrown by an output; `AuditLog.outputQueue()` exposes that; the delivery status rows for stdout and the file show the waiting lines as `backlog`, the number dropped as `dropped` (new field) and a `lastError` text with the time of the last drop; the readiness detail of `auditLog` carries `outputDropped` and a warning while staying up. Tests: `AuditGroupCommitTest` (two new cases), `AuditHealthTest`, assertions in `AuditLogTest`.
 - **Category / Severity / Confidence:** Observability / **Low** / High confidence (code analysis, not run).
 - **Location:** `audit/AuditDelivery.java:129-132` (`status`); `audit/AuditEmitter.java:47-64` (`submit`), `:82-98` (`run`).
 - **What happens:** when the emitter's 10,000-line queue is full, lines are dropped; the drop is counted
@@ -1448,6 +1461,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 - **Status:** fix incomplete for CLU-06. Batch F put `delete` under the document's lock so a concurrent `put` cannot
   interleave; a `put` that simply arrives later still recreates the document. (Mostly the analysis slice's code; reported
   here because CLU-06 is in this slice's list.)
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): as P2-JOB-07, and for what still slips through (a replica on an earlier release, a crash between the two steps): `AnalysisResultCleanup` removes, when the application is ready, stored results that are at least an hour old and whose analysis no longer exists (`AnalysisResultStore.removeOrphans`: files in file mode, `analysis-result/…` documents with the shared database, listed before the analyses are read). Tests: `AnalysisResultStoreTest` and `SharedAnalysisResultStoreTest` (one new case each).
 - **Category / Severity / Confidence:** Resource leak (database or disk) / **Low** / **Confirmed** by code analysis
 - **Location:** `web/AdminAnalysisController.java:159-170` (`delete`) and `:190-205` (`run`);
   `analysis/AnalysisResultStore.java:70-84` (`save`), `:113-121` (`delete`); `cluster/SharedDocuments.java:113-121` (`put`)
@@ -2104,6 +2118,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's run)**, effort S. First-pass gap.
 - **Status:** first-pass gap (the `max + 1` scan is older than `5792c26`; MET-13 changed the number in the warning, not the count).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `DataSources.scan` counts the entries it hands on and stops at the limit, so a source of exactly the limit is read whole and not marked as cut, and one entry more is. Test: in `ScanLimitTest`.
 - **Category / Severity / Confidence:** functional correctness at a boundary / **Low** / **Confirmed**, end to end with the limit set to 5.
 - **Location:** `service/DataSources.java:178` and `:198-201` (`scan`); `metrics/MetricEngine.java:224`; `analysis/AnalysisService.java:569` and `:661-663`.
 - **What happens:** `scan` asks the directory for `max + 1` entries "to leave room for the base entry". When the base entry is not among the results (a one-level definition, or a base entry the filter does not match), the consumer receives `max + 1` real entries, while the result says `min(delivered, max)`.
@@ -2130,6 +2145,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's run)**, effort S. First-pass gap.
 - **Status:** first-pass gap (code older than `5792c26`).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): deleting an analysis cancels its runs: `JobService.cancelTarget` on this replica and, through the shared job table, on the others (`JobMirror.requestCancelOf`), then removes the stored result. A run checks for cancellation before it saves, and after saving looks whether the analysis still exists; if not, it removes the result and fails with "The analysis was deleted while it ran; its result was not kept". Tests: `AnalysisRunsTest` (two cases), `SharedStoreTest.aTargetsRunsAreCancelledOnTheReplicaThatRunsThem`.
 - **Category / Severity / Confidence:** data left behind (directory data on disk or in the shared database) / **Low** / **Confirmed**, end to end.
 - **Location:** `web/AdminAnalysisController.java:159-170` (`delete`) and `:189-205` (`run`).
 - **What happens:** `delete` removes the definition and its stored result, but not the run. The run's work captured the definition when it was requested; when it finishes it saves the result under the deleted id and updates nothing else (the `replaceAll` finds no analysis). The job reports "succeeded". Nothing lists or removes results without a definition, and the ids are random, so the file (`analysis-results/<id>.json`) or shared document stays until someone removes it by hand.

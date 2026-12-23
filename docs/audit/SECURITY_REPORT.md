@@ -355,6 +355,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-C (2026-12-23, code commits `94442fd` and `11fbba6`):** the six Medium findings of plan items R2-1.6 and R2-1.7 are fixed, each with regression tests: P2-INF-01 (forwarded headers are believed only from the web tier or a listed proxy), P2-ENT-02 (self-service matching refused while a non-administrator can write a matched attribute; opt-out `SELF_MATCH_TRUST_WRITERS`), P2-GRP-06 (groups nested in an administrators' group are guarded; `PROTECTED_GROUPS`), P2-GRP-05 (end dates and open requests follow renames; drops are audited), P2-CLU-03 (a replica without the database stops accepting tokens after `DSP_TOKEN_OUTAGE_LIMIT`, 5 minutes by default) and P2-FEC-06 (a failed sign-out is shown as failed). Each carries a Remediation line below. Three of them change behaviour for some installations; the README's newest "Upgrade notes" section lists what an operator has to check. All four High and both Critical findings of the second pass were fixed in Batches P2-A and P2-B; with this batch every finding of Phase 1 of the second-pass plan is fixed. An independent review of the first commit found 14 points; 11 are fixed in the second commit, 2 are documented limits, and one is an **open decision for the owner** (self service that matches by the user's DN is warned about, not refused); see REMEDIATION_PLAN, "Batch P2-C".
 
+**Batch P2-D (2026-12-23, code commit `82b3e05`):** two Low findings of this report are fixed with regression tests: P2-AUD-08 (a Splunk token with a line break is not used and never shown) and P2-JOB-05 (a chart result is re-checked when its chart named the directory by slug, and one computed with administrator rights is refused once the user is no longer an administrator).
+
 ### P2.1 Summary
 
 | ID | Finding | Severity | Confidence | Against the first audit | Effort |
@@ -1071,6 +1073,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's probe, dummy value)**, effort S. First-pass gap.
 - **Status:** first-pass gap (code older than `5792c26`).
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): a token with white space, a line break, a control character or a character that cannot be sent in a header is not used: one error is logged that names the settings and not the value, and sends fail with "No usable HEC token" (shown on the delivery status) until it is corrected. The HTTP client's own message, which quoted the value, can no longer reach the log, the status page or an audit event. Test: `SplunkStallTest.aTokenWithALineBreakIsNotUsedAndNeverShown`.
 - **Category / Severity / Confidence:** Security, secret disclosure / **Low** (needs a malformed token file) / **Confirmed** by
   probe (`ProbeSplunkToken`, dummy value).
 - **Location:** `audit/SplunkHecForwarder.java:62-71` (`readToken` trims only the ends), `:123` (`setRequestProperty`);
@@ -1330,6 +1333,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed (reviewer's run)**, effort S. Fix incomplete (MET-15).
 - **Status:** fix incomplete for MET-15.
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `MetricsController.readableOf` resolves each widget's directory by id or by slug and records the definition ids, so a result computed for a chart that named its directory by slug is re-checked like any other. A job also records that it was computed with administrator rights (`asAdmin` in the job view, kept in the shared table), the role is part of the reuse key, and `JobsController` refuses such a metrics result (403, "computed with administrator rights you no longer have") to a user who is no longer an administrator. Tests: two new cases in `JobsTest`, one in `JobRetentionTest`, one in `JobHousekeepingTest`.
 - **Category / Severity / Confidence:** authorization (a revoked user keeps a result they computed while allowed) / **Low** / **Confirmed**, end to end.
 - **Location:** `web/MetricsController.java:89-99` (`readableOf`), `web/JobsController.java:93-104` (`requireStillAllowed`), `service/EntryService.java:152-157` (`definition` accepts an id or a slug).
 - **What happens:**

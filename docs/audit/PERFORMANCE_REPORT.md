@@ -554,6 +554,8 @@ Sections 1 to 8 above describe revision `5792c26` and the fixes made since. This
 
 **Batch P2-C (2026-12-23, code commits `94442fd` and `11fbba6`):** no finding of this report was in the batch. Two of its changes add directory reads and were kept small: a write of a time-limited membership reads the members' stable ids in one batched search, and the administrators' group guard reads a group's nesting once a minute per group.
 
+**Batch P2-D (2026-12-23, code commit `82b3e05`):** two Low findings of this report are fixed with regression tests: P2-JOB-08 (a time limit for analyses and a time budget per pattern check) and P2-JOB-09 (no database call under the job lock). No benchmark of this report changes: the batch's other changes are on failure paths. One cost was added on purpose: an unanswered directory write is followed by one read of the entry.
+
 ### P2.1 Measurement environment and its limits
 
 - One cloud VM: 4 vCPUs, 15 GB RAM, Linux 6.18, JDK 21.0.13, no Docker. Load generator, servers and the embedded directory share the machine, so absolute numbers are low and noisy; ratios between two revisions run side by side are the result.
@@ -1675,6 +1677,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **High confidence**, effort S. First-pass gap.
 - **Status:** first-pass gap. The budgets added for MET-02 (2 s of regex per chart, 10 minutes per job, two jobs per user on the pool) apply to metrics jobs only.
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): jobs on the analysis pool stop after `JOBS_ANALYSIS_TIMEOUT_MINUTES` (new, default 60) with a message that names the setting; imports are exempt (see the deviation in the implementation log). In a quality analysis, each pattern check (a pattern rule, or a form field's pattern) may spend `ANALYSIS_PATTERN_SECONDS` (new, default 10) matching in one run; after that it is skipped on the remaining entries, cancellation is checked at least every 100 ms of matching, and the result warns on how many entries it was not checked. Tests: `JobHousekeepingTest.anAnalysisPastItsTimeLimitIsStoppedAndAnImportIsNot`, `AnalysisRunsTest.aCheckWhosePatternIsSlowOnEveryValueStopsAtItsTimeAndSaysSo`.
 - **Category / Severity / Confidence:** resource use by administrators (and by importers, who share the pool) / **Low** / **High confidence**: code reading, with the 50 ms per match measured; no end-to-end run of a slow analysis.
 - **Location:** `jobs/JobService.java:293` (`start`: `running.future = analysis.submit(() -> execute(running, work, null));`, where the last argument is the time budget); `analysis/AnalysisService.java:745-760` (the `pattern` rule); `jobs/JobContext.java` (`entryRead`: a check every 32 entries).
 - **What happens:** a quality analysis with a pattern (or a form field pattern with "form rules" on) matches every value of every entry. A value that hits the 50 ms limit is recorded as "Could not be checked" and the run goes on. In the worst case that is 50 ms × all values: 100,000 values take 83 minutes on one of the two analysis threads. Cancellation is checked between entries, so one entry with 5,000 values of the checked attribute cannot be interrupted for up to 250 s. Imports run on the same two threads and wait behind such runs.
@@ -1701,6 +1704,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed by code analysis**, effort S. Fix incomplete (JOB-01).
 - **Status:** fix incomplete for JOB-01.
+- **Remediation:** **Fixed in Batch P2-D** (`82b3e05`): `JobService.start` takes its decisions (join a running job, refuse, replace a draft) under the lock and removes the replaced runs' shared copies after releasing it, on every path. Test: `SharedStoreTest.joiningARunningJobRemovesNoSharedCopyUnderTheLock` (a locked row holds the delete; `list` and a new `submit` answer within a second).
 - **Category / Severity / Confidence:** concurrency (database call under a global lock) / **Low** / **Confirmed by code analysis** (the two calls are inside the `synchronized` block; not run, since it needs the shared mode and a slow database).
 - **Location:** `jobs/JobService.java:245-260` (`start`), `:450-462` (`unshare` → `JobMirror.delete`).
 - **What happens:** `housekeeping()` returns the ids of replaced unsaved analysis runs "for `unshare` after it", outside the lock. The normal path does that. The path that joins a running job and the path that refuses with "too many" call `unshare(unshare)` before they leave the block, so one `DELETE FROM dsp_job` per id runs under the lock that every job request and every finished metrics job needs.
