@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { ArrowLeft, Compass, LayoutDashboard, Link2 } from 'lucide-react';
 import type { MetricWidget } from '@dsp/shared';
@@ -94,10 +94,31 @@ export function ExplorerPage() {
   const returnTo = debounced ? `/metrics/explore?w=${encodeWidget(debounced)}` : undefined;
   const result = useEvaluate(evaluated, evaluated.length > 0 && !!evaluated[0].title, returnTo);
 
+  // The chart in the address as this page last showed or wrote it. Another one there came from
+  // outside: the "View" link of a chart that became ready, Back or Forward. The page then shows
+  // that chart (P2-FEP-11): it kept its own and put it back in the address, so the result one was
+  // told is ready could not be opened without leaving the page first.
+  const inAddress = useRef(params.get('w'));
+  // The settings form keeps what was typed into it (a title of one's own, the open filter): a chart
+  // that arrives by the address gets a new form.
+  const [arrivals, setArrivals] = useState(0);
   useEffect(() => {
+    const w = params.get('w');
+    if (w !== inAddress.current) {
+      inAddress.current = w;
+      const arrived = decodeWidget(w);
+      if (arrived) {
+        setWidget(arrived);
+        setArrivals((n) => n + 1);
+        return;
+      }
+    }
     if (!debounced) return;
     const next = encodeWidget(debounced);
-    if (params.get('w') !== next) setParams({ w: next }, { replace: true });
+    if (w !== next) {
+      inAddress.current = next;
+      setParams({ w: next }, { replace: true });
+    }
   }, [debounced, params, setParams]);
 
   if (sources.isLoading) return <Spinner label="Loading…" />;
@@ -140,7 +161,7 @@ export function ExplorerPage() {
       {result.job && <JobProgress job={result.job} label="This chart reads a lot of entries" />}
       <div className="explorer">
         <Card title="Chart settings">
-          <WidgetEditor value={widget} onChange={setWidget} sources={sources.data} errors={outcome?.details} showLayout={false} />
+          <WidgetEditor key={arrivals} value={widget} onChange={setWidget} sources={sources.data} errors={outcome?.details} showLayout={false} />
         </Card>
         <div className="explorer-preview">
           <MetricCard
