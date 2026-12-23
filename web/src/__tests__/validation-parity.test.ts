@@ -87,7 +87,9 @@ describe('trimming as Java does', () => {
     const value = 'x' + ' '.repeat(60_000) + 'x';
     const started = performance.now();
     expect(validateFieldValues(field('date'), [value])).toBeDefined();
-    expect(performance.now() - started).toBeLessThan(250);
+    // Linear work is a few milliseconds and the quadratic pattern took seconds: a second leaves
+    // room for a worker that shares its cores with others.
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 
@@ -252,7 +254,9 @@ describe('e-mail and phone checks', () => {
     expect(accepted('email', 'a@' + '.'.repeat(50_000) + '@')).toBe(false);
     expect(accepted('phone', '1' + spaces + '!')).toBe(false);
     expect(accepted('phone', '1' + spaces + 'x!')).toBe(false);
-    expect(performance.now() - started).toBeLessThan(250);
+    // The patterns these checks replaced took 4.4 s on these values: a second separates the two
+    // on a busy worker as well.
+    expect(performance.now() - started).toBeLessThan(1000);
   });
 });
 

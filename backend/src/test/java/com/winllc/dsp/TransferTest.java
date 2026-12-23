@@ -403,7 +403,7 @@ class TransferTest extends ApiTestSupport {
   void refusesLdifValuesGivenAsUrls() throws Exception {
     Client admin = login("admin");
     int importsBefore = actions(admin, "data.imported").size();
-    java.nio.file.Path secret = java.nio.file.Files.createTempFile("dsp-secret", ".txt");
+    java.nio.file.Path secret = TestDirs.file("dsp-secret", ".txt");
     java.nio.file.Files.writeString(secret, "TOP-SECRET-CONTENT");
     for (String value : List.of("description:< " + secret.toUri(), "description:\n < " + secret.toUri(), "description:< https://example.com/x")) {
       String ldif = "dn: cn=LT-6666,ou=devices,dc=example,dc=com\ncn: LT-6666\nacmeDeviceSerial: SN-6666\nacmeDeviceType: Laptop\n"

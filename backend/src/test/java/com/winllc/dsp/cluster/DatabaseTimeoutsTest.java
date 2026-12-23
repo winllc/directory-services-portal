@@ -199,8 +199,16 @@ class DatabaseTimeoutsTest {
     } finally {
       leader.stop();
     }
-    // Stopped: the session, and the lock with it, is gone.
-    Integer locks = new JdbcTemplate(ds).queryForObject("SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND " + THIS_DATABASE, Integer.class);
+    // Stopped: the session, and the lock with it, is gone. The server ends a session a moment
+    // after its client closed the connection, so this asks until it has (asked once, at once, the
+    // lock was still listed on a busy machine).
+    String left = "SELECT count(*) FROM pg_locks l WHERE l.locktype = 'advisory' AND " + THIS_DATABASE;
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(10);
+    Integer locks = new JdbcTemplate(ds).queryForObject(left, Integer.class);
+    while (locks != null && locks != 0 && System.nanoTime() < deadline) {
+      Thread.sleep(20);
+      locks = new JdbcTemplate(ds).queryForObject(left, Integer.class);
+    }
     assertThat(locks).isZero();
   }
 

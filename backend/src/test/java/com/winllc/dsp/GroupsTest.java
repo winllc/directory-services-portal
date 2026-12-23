@@ -1211,7 +1211,7 @@ class GroupsTest extends ApiTestSupport {
     // Rejecting together: the administrator decides any group's requests, but not without rights or beyond the limit.
     MvcResult none = login("bob").post("/api/groups/requests/decide", Map.of("ids", List.of(georges, fatimas), "approve", false));
     assertThat(body(none).get("decided").asInt()).isZero();
-    body(none).get("results").forEach(x -> assertThat(x.get("code").asInt()).isEqualTo(404));
+    assertThat(body(none).get("results")).hasSize(2).allSatisfy(x -> assertThat(x.get("code").asInt()).isEqualTo(404));
     MvcResult rejected = admin.post("/api/groups/requests/decide", Map.of("ids", List.of(georges, fatimas, carols), "approve", false, "note", "Not this quarter"));
     assertThat(body(rejected).get("decided").asInt()).isEqualTo(3);
     assertThat(requests.find(fatimas).status()).isEqualTo(AccessRequests.REJECTED);
@@ -1807,7 +1807,7 @@ class GroupsTest extends ApiTestSupport {
   @Test
   void readsRequestsAndSettingsStoredBeforeTheNewFields() throws Exception {
     // Exactly what the first release wrote.
-    java.nio.file.Path dir = java.nio.file.Files.createTempDirectory("dsp-requests");
+    java.nio.file.Path dir = TestDirs.dir("dsp-requests");
     java.nio.file.Files.writeString(dir.resolve("group-access-requests.json"), """
         [{"id":"req-1","definitionId":"def-groups","groupDn":"cn=engineering,ou=groups,dc=example,dc=com","groupName":"engineering",
           "requester":"dave","requesterDn":"uid=dave,ou=people,dc=example,dc=com","requesterName":"Dave Diaz",

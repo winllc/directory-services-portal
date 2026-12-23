@@ -60,7 +60,43 @@ class SharedAuditAppendTest {
     Cluster cluster = new Cluster(beans.getBeanProvider(JdbcTemplate.class), beans.getBeanProvider(TransactionTemplate.class),
         beans.getBeanProvider(SharedDocuments.class), beans.getBeanProvider(net.javacrumbs.shedlock.core.LockProvider.class));
     store = new JdbcAuditStore(cluster, dir.resolve("audit"));
-    pool = Executors.newFixedThreadPool(12);
+    pool = Executors.newFixedThreadPool(12, r -> {
+      Thread t = new Thread(r, "audit-writer");
+      t.setDaemon(true);
+      writers.add(t);
+      return t;
+    });
+  }
+
+  private final List<Thread> writers = new java.util.concurrent.CopyOnWriteArrayList<>();
+
+  /**
+   * Waits until {@code n} writers are where the test wants them: one waiting for the chain's lock
+   * in the database, the others parked in memory behind it.
+   */
+  private void awaitWritersWaiting(int n) throws Exception {
+    String sql = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event = 'advisory'";
+    long deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30);
+    // Not from the pool, whose connections the test counts.
+    try (Connection watch = java.sql.DriverManager.getConnection(ds.getJdbcUrl(), ds.getUsername(), ds.getPassword());
+        PreparedStatement s = watch.prepareStatement(sql)) {
+      while (true) {
+        long parked = writers.stream().filter(t -> switch (t.getState()) {
+          case WAITING, TIMED_WAITING, BLOCKED -> true;
+          default -> false;
+        }).count();
+        long inDatabase;
+        try (java.sql.ResultSet rs = s.executeQuery()) {
+          rs.next();
+          inDatabase = rs.getLong(1);
+        }
+        if (writers.size() == n && inDatabase == 1 && parked == n - 1) return;
+        if (System.nanoTime() > deadline) {
+          throw new AssertionError("writers started " + writers.size() + ", waiting in the database " + inDatabase + ", parked " + parked);
+        }
+        Thread.sleep(20);
+      }
+    }
   }
 
   @AfterEach
@@ -91,7 +127,7 @@ class SharedAuditAppendTest {
     List<Future<AuditStore.Stored>> writes = new ArrayList<>();
     try (Connection other = holdLock()) {
       for (int i = 0; i < 10; i++) writes.add(write(i));
-      Thread.sleep(1500);
+      awaitWritersWaiting(10);
       // One writer waits for the lock in the database; the others wait in memory. The rest of the
       // pool stays free for requests.
       assertThat(ds.getHikariPoolMXBean().getActiveConnections()).isEqualTo(1);

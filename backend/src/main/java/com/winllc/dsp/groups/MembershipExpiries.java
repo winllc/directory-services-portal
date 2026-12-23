@@ -146,9 +146,11 @@ public class MembershipExpiries {
   private final JdbcTemplate jdbc;
   private final TransactionTemplate tx;
   private final SharedJsonList<Expiry> file;
+  private final Cluster cluster;
   private volatile Index index = Index.EMPTY;
 
   public MembershipExpiries(PortalProperties props, JsonMapper mapper, Cluster cluster) {
+    this.cluster = cluster;
     Path path = Path.of(props.getDataDir()).toAbsolutePath().resolve(FILE);
     if (cluster.shared()) {
       this.jdbc = cluster.jdbc();
@@ -359,6 +361,19 @@ public class MembershipExpiries {
       removed[0] = current != null && current.until().equals(e.until()) && removeAll(list, List.of(current));
     });
     return removed[0];
+  }
+
+  /**
+   * Runs {@code task} as the only replica acting on this record now: false, without running it,
+   * when another replica is. The task reads the record again before it acts, so one that finds
+   * the record gone or changed does nothing (P2-GRP-18).
+   */
+  public boolean exclusively(Expiry e, Runnable task) {
+    if (jdbc == null) {
+      task.run();
+      return true;
+    }
+    return cluster.runExclusively("dsp-membership-end:" + id(e.definitionId(), e.groupDn(), e.member()), task);
   }
 
   /** Notes that removing the member failed at {@code at} (it is tried again later). */

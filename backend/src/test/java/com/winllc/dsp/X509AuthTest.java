@@ -42,7 +42,7 @@ class X509AuthTest extends ApiTestSupport {
   static void createCas() throws Exception {
     ca = TestCertificates.ca("CN=Example Users CA,O=Example Corp");
     rogueCa = TestCertificates.ca("CN=Rogue CA");
-    caFile = Files.createTempFile("trusted-ca", ".pem");
+    caFile = TestDirs.file("trusted-ca", ".pem");
     Files.writeString(caFile, TestCertificates.pem(ca.cert()));
   }
 
@@ -333,7 +333,7 @@ class X509AuthTest extends ApiTestSupport {
   @Test
   void acceptsTheProxySecretFromAFile() throws Exception {
     props.getX509().setSource("header");
-    Path secretFile = Files.createTempFile("proxy-secret", "");
+    Path secretFile = TestDirs.file("proxy-secret", "");
     Files.writeString(secretFile, PROXY_SECRET + "\n");
     props.getX509().setProxySecret("not-the-one-sent-by-the-proxy-0123456789");
     props.getX509().setProxySecretFile(secretFile.toString());

@@ -52,7 +52,7 @@ class ForwardedHeadersTest {
 
   @DynamicPropertySource
   static void settings(DynamicPropertyRegistry registry) throws IOException {
-    String dir = Files.createTempDirectory("dsp-forwarded-test").toString();
+    String dir = TestDirs.dir("dsp-forwarded-test").toString();
     registry.add("portal.directory-mode", () -> "memory");
     registry.add("portal.data-dir", () -> dir);
   }

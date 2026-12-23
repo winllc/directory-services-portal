@@ -17,9 +17,11 @@ class A11yDemoServerTest {
   @Test
   void theDemoWritesIntoATemporaryDirectory() throws Exception {
     Path workingCopyData = Path.of("data").toAbsolutePath();
-    boolean existedBefore = Files.exists(workingCopyData);
+    Path demoData = null;
+    java.util.List<String> before = listing(workingCopyData);
     try (ConfigurableApplicationContext ctx = A11yDemoServer.start("--server.port=0")) {
       Path dataDir = Path.of(ctx.getBean(PortalProperties.class).getDataDir()).toAbsolutePath().normalize();
+      demoData = dataDir;
       assertThat(dataDir).isNotEqualTo(workingCopyData.normalize());
       assertThat(dataDir.toString()).startsWith(Path.of(System.getProperty("java.io.tmpdir")).toAbsolutePath().normalize().toString());
       // The demo configuration was written there.
@@ -27,7 +29,25 @@ class A11yDemoServerTest {
         assertThat(files.toList()).isNotEmpty();
       }
     }
-    if (!existedBefore) assertThat(workingCopyData).doesNotExist();
+    // Nothing was added to the working copy, also where an earlier start of the API left a data
+    // directory there (then "it does not exist" could not be asked).
+    assertThat(listing(workingCopyData)).isEqualTo(before);
+    // The demo keeps its directory for as long as it runs; this test's start of it is over.
+    if (demoData != null) TestDirs.delete(demoData);
+  }
+
+  /** Every file under {@code dir} with its size and time of last change; empty when there is none. */
+  private static java.util.List<String> listing(Path dir) throws java.io.IOException {
+    if (!Files.exists(dir)) return java.util.List.of();
+    try (var files = Files.walk(dir)) {
+      return files.filter(Files::isRegularFile).map(f -> {
+        try {
+          return dir.relativize(f) + " " + Files.size(f) + " " + Files.getLastModifiedTime(f).toMillis();
+        } catch (java.io.IOException e) {
+          throw new java.io.UncheckedIOException(e);
+        }
+      }).sorted().toList();
+    }
   }
 
   @Test

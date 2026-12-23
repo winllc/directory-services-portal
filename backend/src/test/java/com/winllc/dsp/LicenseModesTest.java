@@ -89,7 +89,8 @@ class LicenseModesTest extends ApiTestSupport {
       JsonNode status = body(admin.get("/api/license"));
       assertThat(status.get("mode").asString()).isEqualTo("UNLICENSED");
       assertThat(status.get("details").get("installationId").asString()).matches("DP-[0-9A-Z]{4}-[0-9A-Z]{4}");
-      status.get("features").forEach(f -> assertThat(f.get("enabled").asBoolean()).isFalse());
+      // Every feature is listed, each one off.
+      assertThat(status.get("features")).isNotEmpty().allSatisfy(f -> assertThat(f.get("enabled").asBoolean()).isFalse());
       assertThat(status(admin.post("/api/auth/logout", null))).isEqualTo(200);
     }
 

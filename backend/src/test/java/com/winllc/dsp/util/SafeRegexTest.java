@@ -116,12 +116,35 @@ class SafeRegexTest {
     }
   }
 
-  /** Java's engine recurses once per repetition of some loops: a long value overflowed the stack, an Error no caller caught. */
+  /**
+   * Java's engine recurses once per repetition of some loops: a long value overflowed the stack, an
+   * Error no caller caught. Whether this value overflows depends on the thread's stack (it does with
+   * 1 MB, it does not with 4 MB), so the test runs it on a thread with a stack it chose: small enough
+   * to overflow whatever -Xss the JVM was started with.
+   */
   @Test
-  void aPatternTooDeepForTheValueFailsAsALimit() {
+  void aPatternTooDeepForTheValueFailsAsALimit() throws Exception {
     SafeRegex re = SafeRegex.compile("(a|a)*b", false, false);
-    assertThatThrownBy(() -> re.extract("a".repeat(SafeRegex.MAX_INPUT_LENGTH))).isInstanceOf(SafeRegex.TooComplexException.class)
-        .isInstanceOf(SafeRegex.LimitException.class).hasMessageContaining("too complex");
+    String value = "a".repeat(SafeRegex.MAX_INPUT_LENGTH);
+    java.util.concurrent.atomic.AtomicReference<Throwable> thrown = new java.util.concurrent.atomic.AtomicReference<>();
+    Thread small = new Thread(null, () -> {
+      try {
+        re.extract(value);
+      } catch (Throwable t) {
+        thrown.set(t);
+      }
+    }, "small-stack", 256 * 1024);
+    small.start();
+    small.join(10_000);
+    assertThat(small.isAlive()).as("the match ended").isFalse();
+    assertThat(thrown.get()).isInstanceOf(SafeRegex.TooComplexException.class).isInstanceOf(SafeRegex.LimitException.class)
+        .hasMessageContaining("too complex");
+    // On this thread, whatever its stack: the value is answered or refused as a limit, never an Error.
+    try {
+      assertThat(re.extract(value)).isNull();
+    } catch (SafeRegex.LimitException expected) {
+      // A stack too small for it, or the time budget spent.
+    }
     assertThat(re.extract("aab")).isEqualTo("a");
   }
 

@@ -78,7 +78,7 @@ class SsoSamlTest extends ApiTestSupport {
 
   @DynamicPropertySource
   static void saml(DynamicPropertyRegistry registry) throws Exception {
-    Path metadata = Files.createTempFile("idp-metadata", ".xml");
+    Path metadata = TestDirs.file("idp-metadata", ".xml");
     String cert = Base64.getEncoder().encodeToString(SIGNER.cert().getEncoded());
     Files.writeString(metadata, """
         <md:EntityDescriptor xmlns:md="urn:oasis:names:tc:SAML:2.0:metadata" xmlns:ds="http://www.w3.org/2000/09/xmldsig#" entityID="%s">

@@ -114,6 +114,9 @@ public class WebhookService {
   private final JsonMapper mapper;
   private volatile UrlGuard guard;
   private volatile WebhookSender sender;
+  /** The two as the settings made them, for {@link #useConfigured()}. */
+  private final UrlGuard configuredGuard;
+  private final WebhookSender configuredSender;
   private final ScheduledExecutorService worker;
   /** The run's other senders: with the run's own thread, {@value #PARALLEL_WEBHOOKS} webhooks at once. */
   private final ExecutorService senders;
@@ -163,6 +166,8 @@ public class WebhookService {
     } catch (NoSuchAlgorithmException e) {
       throw new IllegalStateException("TLS is not available", e);
     }
+    this.configuredGuard = this.guard;
+    this.configuredSender = this.sender;
     this.worker = Executors.newSingleThreadScheduledExecutor(r -> {
       Thread t = new Thread(r, "dsp-webhooks");
       t.setDaemon(true);
@@ -257,6 +262,16 @@ public class WebhookService {
   public void use(UrlGuard guard, WebhookSender sender) {
     this.guard = guard;
     this.sender = sender;
+  }
+
+  /**
+   * For tests: back to the guard and sender the settings made, after {@link #use(UrlGuard,
+   * WebhookSender)}. The service is one bean for every test that shares a context: a test that
+   * leaves its own in place decides what the tests after it send to.
+   */
+  public void useConfigured() {
+    this.guard = configuredGuard;
+    this.sender = configuredSender;
   }
 
   /** For tests: another outbox (e.g. one that fails like an unreachable database); returns the one in use. */

@@ -101,6 +101,8 @@ class WebhooksTest extends ApiTestSupport {
     server.stop(0);
     props.getWebhooks().setAllowedHosts("");
     props.getWebhooks().setMaxAttempts(8);
+    // The service is shared with every class in this context: the next one gets the configured sending.
+    service.useConfigured();
   }
 
   private String url(String path) {
@@ -400,21 +402,27 @@ class WebhooksTest extends ApiTestSupport {
   @Test
   void savingAWebhookDoesNotWaitForeverOnANameServer() throws Exception {
     Client admin = login("admin");
+    // The name server that never answers, until the test is over (its thread slept on for a minute).
+    java.util.concurrent.CountDownLatch over = new java.util.concurrent.CountDownLatch(1);
     UrlGuard silent = new UrlGuard(List.of(), host -> {
       try {
-        Thread.sleep(60_000);
+        over.await(60, java.util.concurrent.TimeUnit.SECONDS);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
       }
       throw new UnknownHostException(host);
     });
     service.use(silent, new WebhookSender(clientTls, Duration.ofSeconds(2), Duration.ofSeconds(5)));
-    long start = System.nanoTime();
-    MvcResult r = admin.post("/api/admin/webhooks", Map.of("name", "slow", "url", "https://slow-dns.example/hook", "events", List.of("entry.changed")));
-    long millis = (System.nanoTime() - start) / 1_000_000;
-    assertThat(status(r)).isEqualTo(400);
-    assertThat(body(r).get("details").get("url").asString()).contains("did not resolve within");
-    assertThat(millis).isLessThan(15_000);
+    try {
+      long start = System.nanoTime();
+      MvcResult r = admin.post("/api/admin/webhooks", Map.of("name", "slow", "url", "https://slow-dns.example/hook", "events", List.of("entry.changed")));
+      long millis = (System.nanoTime() - start) / 1_000_000;
+      assertThat(status(r)).isEqualTo(400);
+      assertThat(body(r).get("details").get("url").asString()).contains("did not resolve within");
+      assertThat(millis).isLessThan(15_000);
+    } finally {
+      over.countDown();
+    }
   }
 
   @Test

@@ -46,7 +46,7 @@ class SsoRedirectsTest {
 
   @DynamicPropertySource
   static void props(DynamicPropertyRegistry registry) throws IOException {
-    String dir = Files.createTempDirectory("dsp-redirects-test").toString();
+    String dir = TestDirs.dir("dsp-redirects-test").toString();
     registry.add("portal.directory-mode", () -> "memory");
     registry.add("portal.data-dir", () -> dir);
     registry.add("portal.sso.public-url", () -> "http://localhost:9443");

@@ -160,11 +160,16 @@ class AggregatorTest {
     t.accept(entry(1, Map.of("t", List.of("99991231000000Z"))));
     t.accept(entry(2, Map.of("t", List.of("99991230000000Z"))));
     t.accept(entry(3, Map.of("t", List.of("20260101000000Z"))));
+    // What the result costs is measured as memory, which does not depend on how busy the machine
+    // is: a period for each of the three million days between the dates is hundreds of megabytes.
+    com.sun.management.ThreadMXBean threads = (com.sun.management.ThreadMXBean) java.lang.management.ManagementFactory.getThreadMXBean();
+    long allocatedBefore = threads.getCurrentThreadAllocatedBytes();
     long t0 = System.nanoTime();
     MetricResult r = t.finish(false);
     Duration took = Duration.ofNanos(System.nanoTime() - t0);
-    System.out.printf("AggregatorTest: 1601-9999 day timeline finished in %d ms%n", took.toMillis());
-    assertThat(took).isLessThan(Duration.ofMillis(500));
+    long allocated = threads.getCurrentThreadAllocatedBytes() - allocatedBefore;
+    System.out.printf("AggregatorTest: 1601-9999 day timeline finished in %d ms, %d kB allocated%n", took.toMillis(), allocated >> 10);
+    assertThat(allocated).as("bytes allocated for the result").isLessThan(16L << 20);
     assertThat(r.rows()).hasSize(Aggregator.MAX_TIMELINE_BUCKETS);
     assertThat(r.rows().get(r.rows().size() - 1).key()).isEqualTo("9999-12-31");
     assertThat(r.rows().get(0).key()).isEqualTo(LocalDate.of(9999, 12, 31).minusDays(999).toString());

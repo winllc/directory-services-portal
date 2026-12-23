@@ -212,7 +212,8 @@ class MetricsTest extends ApiTestSupport {
     results.forEach(o -> assertThat(o.has("result")).isTrue());
     Client bob = login("bob");
     JsonNode bobs = awaitResult(bob, bob.get("/api/metrics/dashboards/" + id + "/results")).get("results");
-    bobs.forEach(o -> assertThat(o.get("forbidden").asBoolean()).isTrue());
+    // bob gets an answer for each chart, and each says he may not read it.
+    assertThat(bobs).hasSize(2).allSatisfy(o -> assertThat(o.get("forbidden").asBoolean()).isTrue());
 
     Map<String, Object> unknown = Map.of("name", "Bad", "widgets", List.of(widget("w", "def-nope", "count")));
     MvcResult bad = admin.post("/api/admin/dashboards", unknown);

@@ -104,7 +104,10 @@ abstract class ApiTestSupport {
   @DynamicPropertySource
   static void props(DynamicPropertyRegistry registry) throws IOException {
     registry.add("portal.directory-mode", () -> "memory");
-    registry.add("portal.data-dir", () -> tempDir());
+    // One directory for the context. The supplier is asked every time the property is read: a
+    // new directory per read gave the data directory and the disk-space check different ones.
+    String dataDir = tempDir();
+    registry.add("portal.data-dir", () -> dataDir);
     registry.add("portal.seed-demo-config", () -> "true");
     // As deployed behind the web proxy: X-Forwarded-* handled by Spring's ForwardedHeaderFilter.
     registry.add("server.forward-headers-strategy", () -> "framework");
@@ -113,7 +116,7 @@ abstract class ApiTestSupport {
 
   private static String tempDir() {
     try {
-      return Files.createTempDirectory("dsp-test").toString();
+      return TestDirs.dir("dsp-test").toString();
     } catch (IOException e) {
       throw new IllegalStateException(e);
     }

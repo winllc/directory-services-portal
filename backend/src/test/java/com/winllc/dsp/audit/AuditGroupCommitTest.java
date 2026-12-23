@@ -240,6 +240,7 @@ class AuditGroupCommitTest {
     blocked.countDown();
     assertThat(outputs.flush(Duration.ofSeconds(10))).isTrue();
     assertThat(outputs.queued()).isZero();
+    outputs.close(Duration.ofSeconds(5));
   }
 
   /** P2-AUD-11: an Error from an appender ended the writing thread; every later line was then dropped. */
@@ -254,6 +255,54 @@ class AuditGroupCommitTest {
     // Before: the thread ended at line 2, and the flush timed out.
     assertThat(outputs.flush(Duration.ofSeconds(5))).isTrue();
     assertThat(written).containsExactly("1", "3", "4");
+    assertThat(outputs.dropped()).isZero();
+    outputs.close(Duration.ofSeconds(5));
+  }
+
+  /**
+   * P2-TEST-14: an application that closes ends its output thread (each context closed in a JVM
+   * left one behind). What was queued is written first, and a line audited later in the shutdown
+   * is written by its caller, as before.
+   */
+  @Test
+  void closingEndsTheThreadAfterWhatIsQueuedAndLaterLinesAreStillWritten() throws Exception {
+    java.util.function.Supplier<Long> threads = () -> Thread.getAllStackTraces().keySet().stream()
+        .filter(t -> t.getName().equals("ens-audit-output") && t.isAlive()).count();
+    long before = threads.get();
+    CountDownLatch taken = new CountDownLatch(1);
+    CountDownLatch slow = new CountDownLatch(1);
+    List<String> written = new CopyOnWriteArrayList<>();
+    List<String> writers = new CopyOnWriteArrayList<>();
+    AuditEmitter outputs = new AuditEmitter(line -> {
+      taken.countDown();
+      if (line.equals("1")) {
+        try {
+          slow.await(30, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+          Thread.currentThread().interrupt();
+        }
+      }
+      written.add(line);
+      writers.add(Thread.currentThread().getName());
+    }, () -> {}, 10);
+    assertThat(threads.get()).isEqualTo(before + 1);
+    outputs.submit("1");
+    assertThat(taken.await(10, TimeUnit.SECONDS)).isTrue();
+    outputs.submit("2");
+    outputs.submit("3");
+    // Closing while line 1 is being written and two wait: all three are written, then the thread ends.
+    Thread closer = new Thread(() -> outputs.close(Duration.ofSeconds(10)));
+    closer.start();
+    slow.countDown();
+    closer.join(15_000);
+    assertThat(closer.isAlive()).isFalse();
+    assertThat(written).containsExactly("1", "2", "3");
+    assertThat(threads.get()).isEqualTo(before);
+
+    outputs.submit("4");
+    assertThat(written).containsExactly("1", "2", "3", "4");
+    assertThat(writers.get(3)).isEqualTo(Thread.currentThread().getName());
+    assertThat(outputs.flush(Duration.ofSeconds(1))).isTrue();
     assertThat(outputs.dropped()).isZero();
   }
 }

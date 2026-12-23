@@ -2,6 +2,7 @@ package com.winllc.dsp.config;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+import com.winllc.dsp.TestDirs;
 import jakarta.servlet.http.HttpServletRequest;
 import java.io.UncheckedIOException;
 import java.util.List;
@@ -74,7 +75,7 @@ class TrustedForwardedHeaderFilterTest {
    */
   @Test
   void anEmptySecretFileTrustsNobody() throws Exception {
-    java.nio.file.Path empty = java.nio.file.Files.createTempFile("proxy-secret", "");
+    java.nio.file.Path empty = TestDirs.file("proxy-secret", "");
     try {
       PortalProperties.X509 x509 = new PortalProperties.X509();
       x509.setProxySecretFile(empty.toString());

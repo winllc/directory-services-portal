@@ -32,6 +32,12 @@ import org.springframework.beans.factory.annotation.Autowired;
  */
 class WebhookThroughputTest extends ApiTestSupport {
   @Autowired WebhookService service;
+
+  /** The service is shared with every class in this context: the tests here point it at local receivers. */
+  @org.junit.jupiter.api.AfterEach
+  void sendAsConfiguredAgain() {
+    service.useConfigured();
+  }
   @Autowired Webhooks webhooks;
   @Autowired IntegrationProperties props;
 
@@ -154,9 +160,10 @@ class WebhookThroughputTest extends ApiTestSupport {
           assertThat(receiver.hits(path)).isEqualTo(3);
           assertThat(receiver.mostAtOnce(path)).as("requests to %s at once", path).isEqualTo(1);
         }
+        // Sent to at once: the receiver saw requests to different webhooks at the same moment. The
+        // time is printed and not asserted: one after the other is 9 × 300 ms, and 9 first
+        // connections on a cold or busy machine left too little room below that for a bound.
         assertThat(receiver.mostAtOnceAll.get()).isGreaterThan(1);
-        // One after the other: 9 × 300 ms.
-        assertThat(took).isLessThan(Duration.ofMillis(2_200));
       } finally {
         remove(a, b, c);
       }

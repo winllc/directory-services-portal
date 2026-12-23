@@ -85,7 +85,7 @@ class IntegrationApiTest extends ApiTestSupport {
     body(dirs).forEach(d -> slugs.add(d.get("slug").asString()));
     assertThat(slugs).contains("staff", "groups");
     // A read-only token sees read access even where its creator could write.
-    body(dirs).forEach(d -> assertThat(d.get("access").asString()).isEqualTo("read"));
+    assertThat(body(dirs)).isNotEmpty().allSatisfy(d -> assertThat(d.get("access").asString()).isEqualTo("read"));
     // Stateless: no session is created and no cookie set.
     assertThat(dirs.getRequest().getSession(false)).isNull();
     assertThat(dirs.getResponse().getHeader("Set-Cookie")).isNull();
@@ -318,8 +318,10 @@ class IntegrationApiTest extends ApiTestSupport {
     assertThat(status(r)).isEqualTo(401);
     assertThat(body(r).get("code").asString()).isEqualTo("token_revoked");
     JsonNode listed = body(admin.get("/api/admin/api-tokens"));
-    listed.forEach(v -> {
-      if (v.get("id").asString().equals(t.id())) assertThat(v.get("status").asString()).isEqualTo("revoked");
+    // The revoked token is still listed, as revoked.
+    assertThat(listed).anySatisfy(v -> {
+      assertThat(v.get("id").asString()).isEqualTo(t.id());
+      assertThat(v.get("status").asString()).isEqualTo("revoked");
     });
     assertThat(events(admin, "api.token-revoked").get(0).get("target").get("id").asString()).isEqualTo(t.id());
     assertThat(events(admin, "access.denied").stream().anyMatch(e -> e.get("details").get("reasonCode").asString().equals("api_token_revoked"))).isTrue();

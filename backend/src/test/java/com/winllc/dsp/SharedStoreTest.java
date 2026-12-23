@@ -236,19 +236,24 @@ class SharedStoreTest extends ApiTestSupport {
   @Test
   void theLockoutHoldsOnEveryReplica() throws Exception {
     int max = props.getLogin().getMaxFailures();
-    for (int i = 0; i < max; i++) {
-      MvcResult r = mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "wrong"))).andReturn();
-      assertThat(status(r)).isEqualTo(401);
+    try {
+      for (int i = 0; i < max; i++) {
+        MvcResult r = mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "wrong"))).andReturn();
+        assertThat(status(r)).isEqualTo(401);
+      }
+      assertThat(status(mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "password"))).andReturn())).isEqualTo(429);
+      LoginThrottle elsewhere = new LoginThrottle(otherReplica());
+      // Counted per client, directory and username (AuthService): grace signed in to the default directory.
+      String key = "127.0.0.1|default|grace";
+      assertThat(elsewhere.recordFailure(key, props.getLogin().getLockoutWindow().toMillis())).as("the count another replica sees: past the limit").isGreaterThan(max);
+      elsewhere.undo(key);
+      assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_login_failure WHERE throttle_key LIKE '%grace%'", Long.class))
+          .as("only hashes are stored").isZero();
+    } finally {
+      // Also when a check above fails: lockouts left behind fail the sign-ins of the tests after
+      // this one, and hide which test broke.
+      jdbc.update("DELETE FROM dsp_login_failure");
     }
-    assertThat(status(mvc.perform(json(post("/api/auth/login"), Map.of("username", "grace", "password", "password"))).andReturn())).isEqualTo(429);
-    LoginThrottle elsewhere = new LoginThrottle(otherReplica());
-    // Counted per client, directory and username (AuthService): grace signed in to the default directory.
-    String key = "127.0.0.1|default|grace";
-    assertThat(elsewhere.recordFailure(key, props.getLogin().getLockoutWindow().toMillis())).as("the count another replica sees: past the limit").isGreaterThan(max);
-    elsewhere.undo(key);
-    assertThat(jdbc.queryForObject("SELECT count(*) FROM dsp_login_failure WHERE throttle_key LIKE '%grace%'", Long.class))
-        .as("only hashes are stored").isZero();
-    jdbc.update("DELETE FROM dsp_login_failure");
   }
 
   @Test
@@ -314,11 +319,8 @@ class SharedStoreTest extends ApiTestSupport {
   }
 
   /** Puts the service's guard and sender back as configured (a test points them at local receivers). */
-  private void restoreWebhookSending() throws Exception {
-    var w = integration.getWebhooks();
-    webhookService.use(new com.winllc.dsp.webhooks.UrlGuard(w.allowedHostList(), java.net.InetAddress::getAllByName),
-        new com.winllc.dsp.webhooks.WebhookSender(javax.net.ssl.SSLContext.getDefault(), w.getConnectTimeout(), w.getReadTimeout(),
-            w.getSendTimeout()));
+  private void restoreWebhookSending() {
+    webhookService.useConfigured();
   }
 
   @Test
@@ -557,7 +559,7 @@ class SharedStoreTest extends ApiTestSupport {
 
   @Test
   void replicasAppendToOneVerifiableAuditChain() throws Exception {
-    JdbcAuditStore other = new JdbcAuditStore(otherReplica(), Files.createTempDirectory("dsp-replica"));
+    JdbcAuditStore other = new JdbcAuditStore(otherReplica(), TestDirs.dir("dsp-replica"));
     for (int i = 0; i < 5; i++) {
       signIn("alice");
       other.append(new AuditEvent(java.util.UUID.randomUUID().toString(), 0, java.time.Instant.now().toString(), "directory-portal", "test", "replica-b", null,
@@ -647,11 +649,11 @@ class SharedStoreTest extends ApiTestSupport {
         // The job ends: writing its end waits for the row.
         finish.countDown();
         deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
-        while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+        while (jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
             Long.class) == 0 && System.nanoTime() < deadline) {
           Thread.sleep(20);
         }
-        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
+        assertThat(jdbc.queryForObject("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%INSERT INTO dsp_job%'",
             Long.class)).as("the write is waiting").isEqualTo(1);
 
         Duration quick = Duration.ofSeconds(1);
@@ -714,7 +716,7 @@ class SharedStoreTest extends ApiTestSupport {
         }
         // The same request again joins the running job; removing the replaced run's shared copy waits for the row.
         java.util.concurrent.Future<Job> joined = joiner.submit(() -> other.submit(frank, keyed, () -> "again"));
-        String waiting = "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%DELETE FROM dsp_job%'";
+        String waiting = "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%DELETE FROM dsp_job%'";
         deadline = System.nanoTime() + Duration.ofSeconds(5).toNanos();
         while (jdbc.queryForObject(waiting, Long.class) == 0 && System.nanoTime() < deadline) Thread.sleep(20);
         assertThat(jdbc.queryForObject(waiting, Long.class)).as("the delete is waiting").isEqualTo(1);

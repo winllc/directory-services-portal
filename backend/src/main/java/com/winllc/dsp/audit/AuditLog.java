@@ -501,6 +501,8 @@ public class AuditLog {
     if (!outputs.flush(java.time.Duration.ofSeconds(5))) {
       log.warn("Not every audit event was written to the outputs before shutdown; they are all stored");
     }
+    // The output thread ends here; an event audited later in the shutdown is written by its caller.
+    outputs.close(java.time.Duration.ofSeconds(1));
     files.close();
   }
 

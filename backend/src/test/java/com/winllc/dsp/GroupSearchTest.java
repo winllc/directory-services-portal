@@ -91,7 +91,9 @@ class GroupSearchTest extends ApiTestSupport {
 
       // Once those lookups have timed out, they are remembered as failed: searches and the group's
       // page don't wait for the console at all, and ask it nothing.
-      Thread.sleep(4_500); // GovernanceClient.LOOKUP_TIMEOUT (4 s) and a little
+      // GovernanceClient.LOOKUP_TIMEOUT (4 s) and two more: the failures are remembered for a
+      // minute, so waiting longer costs nothing but the time.
+      Thread.sleep(6_000);
       list(dave, "/api/groups?q=s", Duration.ofSeconds(1));
       list(dave, "/api/groups?q=sa", Duration.ofSeconds(1));
       long t0 = System.nanoTime();

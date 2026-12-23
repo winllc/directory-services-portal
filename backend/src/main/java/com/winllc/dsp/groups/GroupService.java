@@ -2270,22 +2270,22 @@ public class GroupService {
     }
     int removed = 0;
     for (MembershipExpiries.Expiry recorded : records) {
-      MembershipExpiries.Expiry x = recorded;
       try {
-        boolean due = x.untilDate().isBefore(today);
-        if (present != null && !present.contains(normal(x.member()))) {
-          // A record just written waits for its membership (it is recorded first).
-          if (!due && x.grantedAt() != null && !Instant.parse(x.grantedAt()).isBefore(now.minus(EXPIRY_GRACE))) continue;
-          // Renamed or moved outside the portal: the end date follows; removed elsewhere: dropped, audited (P2-GRP-05).
-          x = followMember(def, x, present, records);
-          if (x == null) continue;
-        }
-        if (!due || (x.lastAttempt() != null && Instant.parse(x.lastAttempt()).isAfter(now.minus(EXPIRY_RETRY)))) continue;
-        Expired outcome = expire(def, field, x, now);
-        if (outcome == Expired.REMOVED) removed++;
+        boolean due = recorded.untilDate().isBefore(today);
+        boolean absent = present != null && !present.contains(normal(recorded.member()));
+        // A record just written waits for its membership (it is recorded first).
+        if (absent && !due && recorded.grantedAt() != null && !Instant.parse(recorded.grantedAt()).isBefore(now.minus(EXPIRY_GRACE))) continue;
+        if (!absent && (!due || triedLately(recorded, now))) continue;
+        // One replica at a time acts on a record, and reads it again first (P2-GRP-18). The job's
+        // lock is freed after half an hour, so a run that takes longer is joined by the next
+        // replica's: both then removed the member (the directory accepts removing a value that has
+        // just gone), and the end of one membership was audited and sent to webhooks twice.
+        Expired[] outcome = {Expired.KEPT};
+        if (!expiries.exclusively(recorded, () -> outcome[0] = act(def, field, recorded, absent, present, records, due, now))) continue;
+        if (outcome[0] == Expired.REMOVED) removed++;
         // The directory or the audit store did not answer: the group's other members would each wait
         // for the same time-out. They are all tried again at the next run (P2-GRP-08).
-        if (outcome == Expired.LATER) break;
+        if (outcome[0] == Expired.LATER) break;
       } catch (CannotTell e) {
         log.warn("Kept the end date of {} in {} as it is, to look again at the next run: the group no longer holds that member, and {}",
             LogSafe.of(recorded.member()), LogSafe.of(recorded.groupDn()), LogSafe.of(e.getMessage()));
@@ -2294,6 +2294,26 @@ public class GroupService {
       }
     }
     return removed;
+  }
+
+  private static boolean triedLately(MembershipExpiries.Expiry x, Instant now) {
+    return x.lastAttempt() != null && Instant.parse(x.lastAttempt()).isAfter(now.minus(EXPIRY_RETRY));
+  }
+
+  /** What {@link #expireMemberships} does with one record that needs something done, as the only replica acting on it. */
+  private Expired act(DirectoryDefinition def, FormField field, MembershipExpiries.Expiry recorded, boolean absent, Set<String> present,
+      List<MembershipExpiries.Expiry> records, boolean due, Instant now) {
+    MembershipExpiries.Expiry x = recorded;
+    if (absent) {
+      // Another replica acted on it since this run read the records: nothing is left to do here.
+      MembershipExpiries.Expiry current = expiries.find(x.definitionId(), x.groupDn(), x.member());
+      if (current == null || !current.until().equals(x.until())) return Expired.KEPT;
+      // Renamed or moved outside the portal: the end date follows; removed elsewhere: dropped, audited (P2-GRP-05).
+      x = followMember(def, x, present, records);
+      if (x == null) return Expired.KEPT;
+    }
+    if (!due || triedLately(x, now)) return Expired.KEPT;
+    return expire(def, field, x, now);
   }
 
   /**

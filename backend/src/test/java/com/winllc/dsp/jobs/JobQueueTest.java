@@ -79,7 +79,11 @@ class JobQueueTest {
     return new Holding(jobs.submit(user, spec, () -> payload.length), ref);
   }
 
+  /** Asks for collections until the payload is gone: only meaningful where the JVM honours the request. */
   private static boolean released(WeakReference<?> ref) throws InterruptedException {
+    org.junit.jupiter.api.Assumptions.assumeFalse(
+        java.lang.management.ManagementFactory.getRuntimeMXBean().getInputArguments().contains("-XX:+DisableExplicitGC"),
+        "System.gc() is switched off in this JVM");
     for (int i = 0; i < 50 && ref.get() != null; i++) {
       System.gc();
       Thread.sleep(20);

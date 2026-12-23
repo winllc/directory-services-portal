@@ -4,6 +4,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 import com.winllc.dsp.SharedDatabaseSupport;
 import com.winllc.dsp.SharedDatabaseTest;
+import com.winllc.dsp.TestDirs;
 import com.winllc.dsp.cluster.Cluster;
 import com.winllc.dsp.cluster.SharedDocuments;
 import com.winllc.dsp.config.PortalProperties;
@@ -59,7 +60,7 @@ class SharedAnalysisResultStoreTest {
     Cluster cluster = new Cluster(provider(JdbcTemplate.class, jdbc), provider(TransactionTemplate.class, tx),
         provider(SharedDocuments.class, new SharedDocuments(jdbc, tx)), provider(net.javacrumbs.shedlock.core.LockProvider.class, null));
     PortalProperties props = new PortalProperties();
-    props.setDataDir(Files.createTempDirectory("dsp-results").toString());
+    props.setDataDir(TestDirs.dir("dsp-results").toString());
     return new AnalysisResultStore(JsonMapper.builder().build(), props, cluster);
   }
 
