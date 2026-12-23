@@ -196,6 +196,74 @@ describe('audit log page', () => {
     expect(await screen.findByText('551+ events · page 2 of 12+')).toBeInTheDocument();
   });
 
+  it('continues a search the server cut short, below the last event it read', async () => {
+    const fetchMock = mockApi(admin, {
+      '/api/admin/audit': (url: URL) => {
+        const before = url.searchParams.get('beforeSeq');
+        // The first request stops at event 4,200; the continuation reaches the oldest event.
+        return new Response(
+          JSON.stringify(
+            before
+              ? { ...page([event(Number(before) - 5)], 1), scanned: 4_199, truncated: false, continueBefore: null }
+              : { ...page([event(9_000)], 1), scanned: 5_000, truncated: true, totalExact: false, continueBefore: 4_200 },
+          ),
+        );
+      },
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/audit?action=entry.delete&page=3');
+    expect(await screen.findByText(/stopped after reading the newest 5,000 events; older events have not been searched yet/)).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Search further back' }));
+
+    expect(await screen.findByText(/Showing matches among the events before event 4,200/)).toBeInTheDocument();
+    const continued = auditCalls(fetchMock).at(-1)!.searchParams;
+    expect(continued.get('beforeSeq')).toBe('4200');
+    expect(continued.get('action')).toBe('entry.delete');
+    expect(continued.get('page')).toBe('1');
+    expect(screen.queryByText(/stopped after reading/)).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Back to the newest events' }));
+    await waitFor(() => expect(screen.queryByText(/Showing matches among the events before/)).not.toBeInTheDocument());
+    expect(auditCalls(fetchMock).at(-1)!.searchParams.get('beforeSeq')).toBeNull();
+
+    // A changed filter starts again at the newest events.
+    await user.click(await screen.findByRole('button', { name: 'Search further back' }));
+    expect(await screen.findByText(/Showing matches among the events before event 4,200/)).toBeInTheDocument();
+    await user.selectOptions(screen.getByLabelText('Outcome'), 'failure');
+    await waitFor(() => expect(auditCalls(fetchMock).at(-1)!.searchParams.get('outcome')).toBe('failure'));
+    expect(auditCalls(fetchMock).at(-1)!.searchParams.get('beforeSeq')).toBeNull();
+  });
+
+  it('offers to search further back only once the matches found so far have been shown', async () => {
+    mockApi(admin, {
+      '/api/admin/audit': (url: URL) =>
+        new Response(
+          JSON.stringify({
+            ...page([event(9_000 - Number(url.searchParams.get('page') ?? 1))], 120),
+            scanned: 5_000,
+            truncated: true,
+            totalExact: true,
+            continueBefore: 4_200,
+          }),
+        ),
+    });
+    const user = userEvent.setup();
+    renderAt('/admin/audit?action=entry.delete');
+    // Three pages of matches among the events read so far: continuing from page 1 would skip two of them.
+    expect(await screen.findByText(/The matches found so far go on to page 3/)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Search further back' })).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /Next/ }));
+    await user.click(await screen.findByRole('button', { name: /Next/ }));
+    expect(await screen.findByRole('button', { name: 'Search further back' })).toBeInTheDocument();
+    expect(screen.queryByText(/The matches found so far go on/)).not.toBeInTheDocument();
+  });
+
+  it('says when the names of an entry could not all be read', async () => {
+    mockApi(admin, { '/api/admin/audit': { ...page([event(7)], 1), renamesIncomplete: true } });
+    renderAt('/admin/audit?target=uid%3Dbob%2Cdc%3Dx');
+    expect(await screen.findByText(/earlier and later names could not all be read in time/)).toBeInTheDocument();
+  });
+
   it('opens every field of an event, with its JSON, seq and hash', async () => {
     mockApi(admin, {
       '/api/admin/audit': page([event(7, { action: 'entry.update', category: 'data', details: { 'mail.old': 'a@x', 'mail.new': 'b@x', definitionId: 'def-staff' } })]),

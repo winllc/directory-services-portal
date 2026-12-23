@@ -435,7 +435,8 @@ public class EntryService {
     SearchScope scope = scope(def.scope());
 
     // A search the portal sorted keeps its order for the pages after the first.
-    EntryListCache.Key cacheKey = new EntryListCache.Key(user.key(), def, filter.toString(), sortAttr, desc ? "desc" : "asc");
+    // Not per user: the order depends on the search alone, and access was checked above (P2-ENT-08).
+    EntryListCache.Key cacheKey = new EntryListCache.Key(def, filter.toString(), sortAttr, desc ? "desc" : "asc");
     EntryListCache.Sorted kept = page > 1 ? lists.get(cacheKey) : null;
     if (kept == null && serverSort && !"dn".equals(sortAttr) && ldap.supportsSortedPages() && baseOutside(ldap, def, scope, filter)) {
       LdapDirectory.SortedPage sorted = ldap.sortedPage(def.baseDn(), scope, filter, sortAttr, desc, from, pageSize, wanted);
@@ -510,7 +511,8 @@ public class EntryService {
     boolean subtree = scope != SearchScope.ONE;
     List<Keyed> keyed = new ArrayList<>();
     // The scan may call back on the connection's reader thread.
-    boolean truncated = ldap.scan(def.baseDn(), scope, filter, List.of(byDn ? "1.1" : sortAttr), sortMax, e -> {
+    // Someone is waiting for the page: not in line behind metrics, analysis and export reads (P2-ENT-03).
+    boolean truncated = ldap.scanNow(def.baseDn(), scope, filter, List.of(byDn ? "1.1" : sortAttr), sortMax, e -> {
       if (subtree && Dns.equal(e.dn(), def.baseDn())) return;
       String tie = e.dn().toLowerCase(Locale.ROOT);
       Keyed k = new Keyed(e.dn(), byDn ? tie : sortKey(e.values(sortAttr), desc), tie);
@@ -577,6 +579,26 @@ public class EntryService {
   }
 
   /**
+   * Those of {@code dns} that are entries of the definition, with {@code attributes}, keyed by
+   * {@link LdapDirectory#normalDn}: what {@link #readInNamespace} reads for one, in a few searches
+   * ({@link LdapDirectory#findByDn}; P2-GRP-01). DNs outside the definition, invalid or missing
+   * are left out.
+   */
+  public Map<String, DirectoryEntry> readManyInNamespace(DirectoryDefinition def, Collection<String> dns, List<String> attributes) {
+    List<String> inside = dns.stream().filter(dn -> {
+      if (!Dns.isValid(dn)) return false;
+      int depth = Dns.depthBelow(dn, def.baseDn());
+      return depth >= 1 && !("one".equals(def.scope()) && depth != 1);
+    }).toList();
+    if (inside.isEmpty()) return Map.of();
+    List<String> wanted = attributes.stream().filter(a -> !isHidden(a)).toList();
+    Map<String, DirectoryEntry> out = new LinkedHashMap<>();
+    ldap(def).findByDn(inside, baseFilter(def, form(def)), wanted.isEmpty() ? List.of("1.1") : wanted)
+        .forEach((key, e) -> out.put(key, sanitize(e)));
+    return out;
+  }
+
+  /**
    * Entries of the definition matching {@code q} (as the directory's search box) and {@code extra},
    * without checking the user's access: for callers that apply rules of their own (group access).
    */
@@ -600,6 +622,32 @@ public class EntryService {
     return ldap(def).scan(def.baseDn(), scope(def.scope()), filter, attributes.stream().filter(a -> !isHidden(a)).toList(), max, e -> {
       if (!Dns.equal(e.dn(), def.baseDn())) consumer.accept(sanitize(e));
     });
+  }
+
+  /**
+   * What {@link #scanInNamespace} reads, for a caller a person is waiting for and that expects few
+   * matches: one plain search, which needs no scan permit, and the paged scan (with a permit kept
+   * for prompt scans) only when the directory cut that search short (P2-ENT-03).
+   */
+  public List<DirectoryEntry> fewInNamespace(DirectoryDefinition def, Filter extra, int max, List<String> attributes) {
+    Filter filter = searchFilter(def, form(def), null);
+    if (extra != null) filter = Filter.createANDFilter(filter, extra);
+    List<String> wanted = attributes.stream().filter(a -> !isHidden(a)).toList();
+    List<DirectoryEntry> out = new ArrayList<>();
+    LdapDirectory.Result plain = ldap(def).search(def.baseDn(), scope(def.scope()), filter, max, wanted);
+    if (!plain.truncated()) {
+      for (DirectoryEntry e : plain.entries()) if (!Dns.equal(e.dn(), def.baseDn())) out.add(sanitize(e));
+      return out;
+    }
+    ldap(def).scanNow(def.baseDn(), scope(def.scope()), filter, wanted, max, e -> {
+      if (Dns.equal(e.dn(), def.baseDn())) return;
+      synchronized (out) {
+        out.add(sanitize(e));
+      }
+    });
+    synchronized (out) {
+      return new ArrayList<>(out);
+    }
   }
 
   public DirectoryEntry get(SessionUser user, DirectoryDefinition def, String dn) {

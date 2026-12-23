@@ -123,7 +123,12 @@ export function EntryForm({ definitionId, form, mode, entry, submitLabel, submit
   const [initial, setInitial] = useState<Values>(() => initialValues(form, entry));
   const [values, setValues] = useState<Values>(initial);
   const latest = useMemo(() => initialValues(form, entry), [form, entry]);
-  const changedElsewhere = mode !== 'create' && form.fields.some((f) => !sameValues(latest[f.attribute.toLowerCase()] ?? [], initial[f.attribute.toLowerCase()] ?? []));
+  // Both comparisons read every value of every field: once per change of what they compare, not
+  // on every render (each keystroke in any field is one; P2-FEC-02).
+  const changedElsewhere = useMemo(
+    () => mode !== 'create' && form.fields.some((f) => !sameValues(latest[f.attribute.toLowerCase()] ?? [], initial[f.attribute.toLowerCase()] ?? [])),
+    [mode, form, latest, initial],
+  );
   const [clientErrors, setClientErrors] = useState<Record<string, string>>({});
   const [touched, setTouched] = useState(false);
 
@@ -136,7 +141,10 @@ export function EntryForm({ definitionId, form, mode, entry, submitLabel, submit
     return writable || !hideReadOnly;
   });
 
-  const dirty = form.fields.some((f) => !sameValues(values[f.attribute.toLowerCase()] ?? [], initial[f.attribute.toLowerCase()] ?? []));
+  const dirty = useMemo(
+    () => form.fields.some((f) => !sameValues(values[f.attribute.toLowerCase()] ?? [], initial[f.attribute.toLowerCase()] ?? [])),
+    [form, values, initial],
+  );
 
   const submit = (e: FormEvent) => {
     e.preventDefault();

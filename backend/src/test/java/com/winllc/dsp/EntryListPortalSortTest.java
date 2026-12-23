@@ -84,6 +84,36 @@ class EntryListPortalSortTest extends ApiTestSupport {
     assertThat(all).hasSize(2500).doesNotHaveDuplicates();
   }
 
+  /**
+   * P2-ENT-08: the kept order was per user, so each user paging the same list read and sorted every
+   * match again, and held a copy of the order.
+   */
+  @Test
+  void usersPagingTheSameListShareOneOrder() throws Exception {
+    List<Person> people = EntryListFixtures.addPeople(directory, 300);
+    EntryListFixtures.define(store, "def-bulk", EntryListFixtures.BULK, "one");
+    // Everyone may read it, so a second user can page it.
+    store.update(d -> {
+      d.definitions.replaceAll(x -> !x.id().equals("def-bulk") ? x : new com.winllc.dsp.model.DirectoryDefinition(x.id(), x.name(), x.slug(),
+          x.description(), x.formId(), x.baseDn(), x.scope(), x.filter(), x.mode(), true, x.listAttributes(), x.searchAttributes(),
+          x.titleAttribute(), x.createContainers(), x.selfMatch(), x.icon(), x.createdAt(), x.updatedAt(), x.directory(), x.groups(), x.expiry()));
+      return null;
+    });
+    String list = "/api/directories/def-bulk/entries?pageSize=25&sort=sn";
+    List<String> bySn = EntryListFixtures.sorted(people, Person::sn, false);
+    Client admin = login("admin");
+    Client alice = login("alice");
+    assertThat(EntryListSortTest.page(admin, list + "&page=1").dns()).isEqualTo(bySn.subList(0, 25));
+    long scans = operations("scan");
+    assertThat(EntryListSortTest.page(alice, list + "&page=2").dns()).isEqualTo(bySn.subList(25, 50));
+    assertThat(EntryListSortTest.page(admin, list + "&page=3").dns()).isEqualTo(bySn.subList(50, 75));
+    assertThat(operations("scan") - scans).as("scans for the pages after the first, by either user").isZero();
+    // Another search is another order.
+    assertThat(EntryListSortTest.page(alice, list + "&order=desc&page=2").dns())
+        .isEqualTo(EntryListFixtures.sorted(people, Person::sn, true).subList(25, 50));
+    assertThat(operations("scan") - scans).isEqualTo(1);
+  }
+
   @Test
   void laterPagesShowChangesAndKeepTheOrderUntilAChangeThroughThePortal() throws Exception {
     List<Person> people = EntryListFixtures.addPeople(directory, 100);

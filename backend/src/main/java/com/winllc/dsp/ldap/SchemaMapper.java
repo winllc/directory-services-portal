@@ -101,8 +101,14 @@ public final class SchemaMapper {
   /** A line of LDIF that holds schema: {@code olcAttributeTypes: ( ... )}, {@code attributeTypes: ...} or a {@code dn:}. */
   private static final Pattern LDIF = Pattern.compile("(?im)^(dn|olcAttributeTypes|olcObjectClasses|attributeTypes|objectClasses):");
 
+  /**
+   * The runs of white space are possessive: none can give characters back to the next (a colon, a
+   * brace and a parenthesis are not white space), so the matches are the same, and a keyword
+   * followed by a long run and no parenthesis is no longer tried at every split of the run, which
+   * took time cubic in its length (P2-ENT-05).
+   */
   private static final Pattern DEFINITION_START = Pattern.compile(
-      "(olcAttributeTypes|attributeTypes|attributetype|olcObjectClasses|objectClasses|objectclass)\\s*:?\\s*(\\{\\d+\\})?\\s*\\(",
+      "(olcAttributeTypes|attributeTypes|attributetype|olcObjectClasses|objectClasses|objectclass)\\s*+:?\\s*+(\\{\\d+\\})?\\s*+\\(",
       Pattern.CASE_INSENSITIVE);
 
   /**

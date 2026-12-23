@@ -48,10 +48,19 @@ class GroupsTest extends ApiTestSupport {
   @Autowired LoginThrottle throttle;
   @Autowired com.winllc.dsp.groups.GovernanceClient governance;
   @Autowired com.winllc.dsp.audit.AccessDenials denials;
+  @Autowired com.winllc.dsp.groups.GroupService groupService;
+  @Autowired io.micrometer.core.instrument.MeterRegistry meters;
+
+  long searches() {
+    return meters.find("ens.dsp.ldap.operation").tag("operation", "search").timers().stream()
+        .mapToLong(io.micrometer.core.instrument.Timer::count).sum();
+  }
 
   @BeforeEach
   void noRequests() {
     requests.clear();
+    // The owners kept for the navigation's counter (P2-GRP-01): tests change them in the directory.
+    groupService.forgetOpenOwners();
     // A user refused on more than a few paths within a minute is recorded once for the rest
     // (P2-AUD-01): each test starts with no such window open, as if a minute had passed.
     denials.closeWindows();
@@ -74,6 +83,135 @@ class GroupsTest extends ApiTestSupport {
 
   boolean member(Client c, String dn) throws Exception {
     return body(c.get("/api/groups/def-groups/group" + q(dn))).get("group").get("member").asBoolean();
+  }
+
+  /**
+   * P2-GRP-01: the navigation's counter read every open request and one group per request from
+   * the directory, for each user, once a minute per open page. It now counts in the store and
+   * reads the owners of the groups with open requests in a few searches, kept for all users.
+   */
+  @Test
+  void theRequestCounterReadsTheDirectoryOnceForEveryone() throws Exception {
+    String carolDn = "uid=carol,ou=people," + B;
+    String adminDn = "uid=admin,ou=people," + B;
+    List<String> made = new ArrayList<>();
+    try {
+      for (int i = 0; i < 60; i++) {
+        String dn = "cn=p2grp-" + i + "," + GROUPS_OU;
+        // Carol owns three of them directly and one through a group she is in (none of them: she is in no group).
+        directory.add(dn, Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of("p2grp-" + i), "member", List.of(ALICE),
+            "owner", List.of(i < 3 ? carolDn : adminDn)));
+        made.add(dn);
+        // Two requesters for the first group: its two requests are both counted.
+        for (String who : i == 0 ? List.of("p2-a", "p2-b") : List.of("p2-" + i)) {
+          requests.add("def-groups", dn, "p2grp-" + i, who, "uid=" + who + ",ou=people," + B, who, "uid=" + who + ",ou=people," + B, "please", 1_000);
+        }
+      }
+      // One whose group is gone, and one decided in the governance console: never counted.
+      requests.add("def-groups", "cn=p2grp-gone," + GROUPS_OU, "gone", "p2-gone", "uid=p2-gone,ou=people," + B, "x", "uid=p2-gone,ou=people," + B, "please", 1_000);
+      requests.add("def-groups", made.get(1), "p2grp-1", "p2-gov", "uid=p2-gov,ou=people," + B, "x", "uid=p2-gov,ou=people," + B, "please", null, 1_000,
+          "gov-1", "PENDING");
+      Client bob = login("bob");
+      Client carol = login("carol");
+      Client admin = login("admin");
+      Client dave = login("dave");
+      ask(dave, made.get(5), "mine");
+
+      // Someone who owns nothing: a few searches for all 62 groups, where there were 62.
+      long before = searches();
+      JsonNode none = body(bob.get("/api/groups/requests/summary"));
+      assertThat(none.get("toReview").asInt()).isZero();
+      assertThat(none.get("myPending").asInt()).isZero();
+      assertThat(searches() - before).as("searches of the first call").isLessThanOrEqualTo(2);
+
+      // Everyone after that, within the time the owners are kept: none.
+      before = searches();
+      assertThat(body(bob.get("/api/groups/requests/summary")).get("toReview").asInt()).isZero();
+      JsonNode owner = body(carol.get("/api/groups/requests/summary"));
+      assertThat(owner.get("toReview").asInt()).as("two requests for the first group, one each for the next two").isEqualTo(4);
+      JsonNode requester = body(dave.get("/api/groups/requests/summary"));
+      assertThat(requester.get("myPending").asInt()).isEqualTo(1);
+      assertThat(requester.get("toReview").asInt()).isZero();
+      assertThat(searches() - before).as("searches of the calls that follow").isZero();
+
+      // The counter says what the list shows, and the list no longer reads one group per request.
+      before = searches();
+      JsonNode review = body(carol.get("/api/groups/requests?scope=review"));
+      assertThat(review).hasSize(4);
+      assertThat(searches() - before).as("searches of the review list").isLessThanOrEqualTo(2);
+      // An editor of the definition decides all of them, without the directory being asked.
+      before = searches();
+      assertThat(body(admin.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(63);
+      assertThat(searches() - before).isZero();
+      assertThat(body(admin.get("/api/groups/requests?scope=review"))).hasSize(63);
+
+      // A decision shows at once: the requests are counted in the store on every call.
+      String first = review.get(0).get("request").get("id").asString();
+      assertThat(status(carol.post("/api/groups/requests/" + first + "/reject", Map.of("note", "no")))).isEqualTo(200);
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(3);
+
+      // A new request for a group that is not known yet is read at once.
+      String late = "cn=p2grp-late," + GROUPS_OU;
+      directory.add(late, Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of("p2grp-late"), "member", List.of(ALICE),
+          "owner", List.of(carolDn)));
+      made.add(late);
+      requests.add("def-groups", late, "p2grp-late", "p2-late", "uid=p2-late,ou=people," + B, "x", "uid=p2-late,ou=people," + B, "please", 1_000);
+      before = searches();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(4);
+      assertThat(searches() - before).isEqualTo(1);
+
+      // Owners changed outside the portal are followed once the kept ones are dropped (30 seconds, or a change made here).
+      directory.modify(late, List.of(new Modification(ModificationType.REPLACE, "owner", adminDn)));
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(4);
+      groupService.forgetOpenOwners();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(3);
+      // Deciding never uses what is kept: carol no longer owns the group.
+      String lateId = requests.pendingIn("def-groups", late).get(0).id();
+      assertThat(status(carol.post("/api/groups/requests/" + lateId + "/approve", Map.of()))).isEqualTo(404);
+    } finally {
+      for (String dn : made) directory.delete(dn);
+    }
+  }
+
+  /** P2-GRP-01: one group the directory refuses to read must not hide every other group's requests from their owners. */
+  @Test
+  void oneGroupThatCannotBeReadDoesNotHideTheOthersFromTheCounter() throws Exception {
+    String carolDn = "uid=carol,ou=people," + B;
+    List<String> made = new ArrayList<>();
+    try {
+      for (String name : List.of("p2ok-1", "p2ok-2", "p2bad-1")) {
+        String dn = "cn=" + name + "," + GROUPS_OU;
+        directory.add(dn, Map.of("objectClass", List.of("top", "groupOfNames"), "cn", List.of(name), "member", List.of(ALICE), "owner", List.of(carolDn)));
+        made.add(dn);
+        requests.add("def-groups", dn, name, "who-" + name, "uid=who-" + name + ",ou=people," + B, name, "uid=who-" + name + ",ou=people," + B, "please", 1_000);
+      }
+      Client carol = login("carol");
+      // The directory refuses every search that names the third group: the search for all three, and its own read.
+      embedded.intercept(new com.unboundid.ldap.listener.interceptor.InMemoryOperationInterceptor() {
+        @Override
+        public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request)
+            throws com.unboundid.ldap.sdk.LDAPException {
+          String asked = request.getRequest().getBaseDN() + " " + request.getRequest().getFilter();
+          if (asked.contains("p2bad-1")) {
+            throw new com.unboundid.ldap.sdk.LDAPException(com.unboundid.ldap.sdk.ResultCode.UNWILLING_TO_PERFORM, "refused for this entry");
+          }
+        }
+      });
+      groupService.forgetOpenOwners();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).as("the two groups that can be read").isEqualTo(2);
+      // The one that failed is not read again by every call that follows.
+      long before = searches();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(2);
+      assertThat(searches() - before).isZero();
+      // Readable again: counted once the kept owners are read again.
+      embedded.intercept(null);
+      groupService.forgetOpenOwners();
+      assertThat(body(carol.get("/api/groups/requests/summary")).get("toReview").asInt()).isEqualTo(3);
+    } finally {
+      embedded.intercept(null);
+      for (String dn : made) directory.delete(dn);
+      groupService.forgetOpenOwners();
+    }
   }
 
   @Test

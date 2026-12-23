@@ -517,9 +517,9 @@ why at ERROR.
 |---|---|
 | `LDAP_URL` | `ldap://` or `ldaps://` URL; `LDAP_STARTTLS=true` upgrades plain connections. Certificates are verified against the JVM trust store unless `LDAP_TLS_REJECT_UNAUTHORIZED=false`. Several servers of the same directory (replicas), separated by commas or spaces, are tried in order: the first that answers is used, and the pool returns to the first once it answers again |
 | `LDAP_SERVER_SELECTION` | `failover` (default: the servers of `LDAP_URL` in order) or `round-robin` (in turn; every URL must then use the same scheme) |
-| `LDAP_POOL_SIZE` | Connections the service account keeps open to the directory (default `10`). It is a limit: when all are in use, a request waits for one (at most `LDAP_TIMEOUT_MS`, default 10 s) rather than opening another. Long reads (exports, analyses, dashboards) use at most all but two of them, so page views and saves still get one. Idle connections are checked every minute and replaced after 10 minutes. Size it to the concurrent requests one API instance serves; `ens_dsp_ldap_pool_checkouts_waited_total` rising steadily means it is too small |
+| `LDAP_POOL_SIZE` | Connections the service account keeps open to the directory (default `10`). It is a limit: when all are in use, a request waits for one (at most `LDAP_TIMEOUT_MS`, default 10 s) rather than opening another. Long reads (exports, analyses, dashboards) use at most all but two of them, so page views and saves still get one. A list page the portal sorts itself is a long read someone is waiting for: it takes a free one of those at once, else one connection kept for such pages (with a pool of three or more), and gives up after `LDAP_TIMEOUT_MS` ("The directory is busy…") instead of queueing behind the background reads for up to a minute. Idle connections are checked every minute and replaced after 10 minutes. Size it to the concurrent requests one API instance serves; `ens_dsp_ldap_pool_checkouts_waited_total` rising steadily means it is too small |
 | `LIST_SERVER_SORT` | `true` (default): a directory whose root DSE offers server-side sort and the virtual list view (Active Directory, 389 Directory Server and Red Hat Directory Server, OpenLDAP with the `sssvlv` overlay) sorts each list view search and returns only the page shown, with its count of every match. `false`: the portal always sorts (below) |
-| `LIST_SORT_MAX_ENTRIES` | Most matches the portal reads and sorts itself for a list view, when the directory doesn't sort or refuses to for a search (default `10000`). It reads only the sort attribute of each match, keeps their order for a minute, and reads the entries of each page; with more matches the list says so ("10,000+ entries") |
+| `LIST_SORT_MAX_ENTRIES` | Most matches the portal reads and sorts itself for a list view, when the directory doesn't sort or refuses to for a search (default `10000`). It reads only the sort attribute of each match, keeps their order for a minute, and reads the entries of each page; with more matches the list says so ("10,000+ entries"). The order of a list as long as this setting is kept, whatever its value; above `100000` the API warns at startup that each kept order holds that many DNs (about 20 MB at 200,000, up to 20 orders) |
 | `DIRECTORY_NAME` | the directory's display name (default `Directory`); its id is `default` |
 | `LDAP_BIND_DN` / `LDAP_BIND_PASSWORD` | service account used for every read and write. `LDAP_BIND_PASSWORD_FILE` names a file holding the password instead (it wins when set and not empty; the Helm chart mounts it from a Secret, the native package uses `/etc/directory-services-portal/ldap-bind-password`) |
 | `LDAP_BASE_DN` | default suffix (used by the DN browser) |
@@ -665,7 +665,7 @@ seconds after its check ends, so a hung directory never holds the probe past its
   - **Match typed text against** several attributes (e.g. `cn`, `uid`, `mail`). Each typed
     word must match one of them. Matching can be *contains*, *starts with* or *exact*.
   - **Most options shown**, **Sort by**, a **second line** under each option (e.g. `title`
-    or `mail`), and a **label template** such as `{cn} ({uid})`.
+    or `mail`), and a **label template** such as `{cn} ({uid})` (a value longer than 500 characters is cut in a label, with "…").
   - How long loaded lists are reused, in seconds.
   - **Test search** tries the settings while you edit. It shows the matches, the timing, and
     the exact LDAP filter.
@@ -679,7 +679,16 @@ seconds after its check ends, so a hung directory never holds the probe past its
     directory's list, search and title attributes.
 - Each field can also be required, read-only or self-service. You can add a format
   (email/phone/url/number/DN), a regex pattern, a max length, a placeholder, help text and a
-  section. A live preview shows the result.
+  section. A live preview shows the result. The browser checks a pattern as values are typed
+  when it can read it as the server does and it cannot run long. The server stops a pattern
+  after 50 ms; a browser cannot, so it runs one only on values short enough that every way of
+  matching them can be tried in a bounded number of steps: any value up to 4,096 characters for
+  most patterns (`[A-Za-z]+`, `\d{1,3}(\.\d{1,3}){3}`), a few hundred characters for one with
+  three open counts (`[a-z]+@[a-z]+\.[a-z]+`), and none at all for a pattern with an open count
+  inside another or many in a row (`([A-Za-z]+ ?)+`, `[a-z0-9]+(-[a-z0-9]+)*`, `\d*\d*\d*\d*\d*x`).
+  What the browser does not check, the server checks when the entry is saved; the form editor
+  says which patterns that is, and up to which length a pattern is checked as it is typed when
+  that is under 256 characters.
 
 ### Directory definitions (namespaces)
 *Admin → Directory definitions*
@@ -755,7 +764,12 @@ seconds after its check ends, so a hung directory never holds the probe past its
 - **Owners approve.** A group's owner attribute (default `owner`) names its owners: people, or
   groups whose members all approve. Anyone who may edit the definition, administrators included,
   can approve too. *To review* lists the requests they can decide, and the menu shows how many
-  are waiting. Approving adds the requester to the group's member field (their DN, or their login
+  are waiting. For that count the portal reads the owners of the groups with open requests in
+  one search per directory and keeps them for 30 seconds on each API instance, for everyone: a
+  change made through the portal reads them again at once, and an owner changed in the directory
+  by other means shows in the count within those 30 seconds. The list reads the owners each
+  time it is opened (one search per directory, not one per request), and deciding a request
+  always reads the group itself. Approving adds the requester to the group's member field (their DN, or their login
   name for `memberUid`). Rejecting leaves the group as it is. Either way the requester sees the
   decision and the owner's note. Nobody decides their own request. Several requests can be
   ticked (or *Select all shown*) and approved or rejected together with one note, at most 50 at
@@ -950,7 +964,10 @@ the longest extension (default 180 days from today).
 - **Sponsors** see their entries under **Sponsored entries** (shown once they sponsor
   something) and move the end date out, never in, and at most the longest extension from
   today, without write access to the definition. The change is an `entry.update` with
-  `details.via = "sponsor-renewal"`.
+  `details.via = "sponsor-renewal"`. Every signed-in page asks which entries the person
+  sponsors, in one search with the ordinary time limit (`LDAP_TIMEOUT_MS`): index the sponsor
+  attribute for equality in the directory, or that search is slow on every page and fails
+  when it takes longer than the limit.
 - **Mail**: `SMTP_HOST`, `SMTP_PORT` (587), `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_STARTTLS`
   (true) and `MAIL_FROM`; with the Helm chart, in `api.extraEnv`. Without `SMTP_HOST` nothing is
   mailed; the notices are still audited and sent as webhook events. The mail server is not part
@@ -1301,7 +1318,9 @@ ok = hmac.compare_digest(expected, v1) and abs(time.time() - int(t)) < 300
   sorts, an account it doesn't let use the controls; the refusal is remembered for 10 minutes), the
   portal reads the sort attribute of up to `LIST_SORT_MAX_ENTRIES` matches (10,000), sorts them,
   and reads the entries of the page. Pages after the first keep that order for up to 60 seconds,
-  per user and per search and sort, and show their entries as they are now; a change made through
+  per search and sort (shared by everyone who may read that definition: the order holds only
+  DNs, and each page's entries are read for the person asking), and show their entries as they
+  are now; a change made through
   the portal to that directory, or page 1, reads the order again. With more matches the list shows
   "10,000+ entries" and says that it holds the first 10,000 the directory returned, sorted among
   themselves. When the portal sorts, values are compared without regard to case and spacing, and
@@ -1378,14 +1397,21 @@ nor is a save that changes nothing.
 - **The page** searches all retained history, newest first and paged, by time range, category,
   action, outcome, severity, actor, target, source IP and free text (over the JSON); a search
   reads at most `ENS_AUDIT_QUERY_MAX_SCAN` events (default 2,000,000) or for 20 seconds, and
-  says when it stopped. The page counts matches only up to ten pages past the one shown ("550+
+  says when it stopped. A search that stopped offers **Search further back** (on the last page
+  of the matches found so far), which continues
+  below the last event it read, so events however old can be reached (API: the page has
+  `continueBefore`; pass it as `beforeSeq` with the same filters. `beforeSeq` alone lists the
+  events before that seq). With a time range, the file store skips events outside it without
+  parsing them. The page counts matches only up to ten pages past the one shown ("550+
   events"); API clients get that with `exactTotal=false` on `GET /api/admin/audit` (the page then
   has `totalExact: false`), and an exact count without it, as before. Two searches or exports
   run at once per instance; a third waits up to 5 seconds, then gets 429. One integrity check
   runs at a time (409 while one runs). Retention pruning no longer holds up audited actions:
   they wait only for the moment the pruned files are swapped in.
   A row opens every field, the JSON, seq and hash. An entry's **History** button opens the page
-  filtered to that entry, including events from before a rename. **Export** writes the current
+  filtered to that entry, including events from before a rename (the renames are read once and
+  then only the new ones; if they could not all be read in time the page says so, and
+  `renamesIncomplete` is true). **Export** writes the current
   filter (up to 100,000 events) as CSV or NDJSON (`audit.exported`). **Verify integrity**
   recomputes the chain: intact, or the first broken seq; after pruning, the first retained
   event is the anchor, and it must be the event right after the last one retention deleted

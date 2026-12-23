@@ -4,7 +4,10 @@ import type {
   ObjectClassDef,
   SchemaSnapshot,
 } from './types';
-import { browserPattern } from './validation';
+import { browserPattern, browserPatternLimit } from './validation';
+
+/** A pattern the browser checks only on values shorter than this gets a note in the form editor. */
+const SHORT_PATTERN_LIMIT = 256;
 
 /** Fast, case-insensitive lookups over a schema snapshot. */
 export class SchemaIndex {
@@ -144,6 +147,10 @@ export function lintForm(form: Pick<FormDefinition, 'fields' | 'objectClasses' |
     // whether the browser can check it as values are typed (FE-04).
     if (f.pattern && !browserPattern(f.pattern)) {
       warnings.push(`Field "${f.label}": its pattern is checked when the entry is saved, not as it is typed`);
+    } else if (f.pattern && browserPatternLimit(f.pattern) < SHORT_PATTERN_LIMIT) {
+      warnings.push(
+        `Field "${f.label}": its pattern is checked as it is typed on values of up to ${browserPatternLimit(f.pattern)} characters; a longer value is checked when the entry is saved`,
+      );
     }
     if (index) {
       const at = index.attribute(f.attribute);

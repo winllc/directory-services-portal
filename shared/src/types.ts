@@ -752,6 +752,16 @@ export interface AuditPage {
    * is always exact.
    */
   totalExact?: boolean;
+  /**
+   * Set when `truncated`: the seq to pass as `beforeSeq` to search the next stretch of history
+   * (events below it). Missing from older servers.
+   */
+  continueBefore?: number | null;
+  /**
+   * True when a search by target DN could not read every recorded rename in time, so events under
+   * an earlier or later name of the entry may be missing; a later search has them.
+   */
+  renamesIncomplete?: boolean;
 }
 
 export interface AuditActions {

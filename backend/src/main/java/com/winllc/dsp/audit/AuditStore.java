@@ -106,7 +106,16 @@ public abstract class AuditStore {
   public abstract List<Stored> readAfter(long afterSeq, int limit);
 
   /** Visits stored events newest first; {@code monthFilter} skips months that cannot match. */
-  public abstract void scanNewestFirst(Predicate<YearMonth> monthFilter, Visitor visitor);
+  public void scanNewestFirst(Predicate<YearMonth> monthFilter, Visitor visitor) {
+    scanNewestFirst(monthFilter, Long.MAX_VALUE, visitor);
+  }
+
+  /**
+   * As {@link #scanNewestFirst(Predicate, Visitor)}, starting below {@code beforeSeq}: only events
+   * with a lower seq are visited, and the newer ones are not read (P2-AUD-02: a search cut by its
+   * budget is continued from where it stopped).
+   */
+  public abstract void scanNewestFirst(Predicate<YearMonth> monthFilter, long beforeSeq, Visitor visitor);
 
   /** Visits every stored line oldest first; unreadable lines are passed with seq -1. */
   public abstract void scanOldestFirst(Visitor visitor);

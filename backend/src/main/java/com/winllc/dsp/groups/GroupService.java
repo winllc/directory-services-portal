@@ -1467,10 +1467,41 @@ public class GroupService {
       store.snapshot().definitions.stream().filter(DirectoryDefinition::groupAccess).forEach(d -> defs.put(d.id(), d));
     }
 
+    boolean editor(DirectoryDefinition def) {
+      return editors.computeIfAbsent(def.id(), k -> canEdit(user, def));
+    }
+
+    /**
+     * Reads who owns the groups of {@code open} in a few searches, so {@link #canDecide} does not
+     * read one group per request (P2-GRP-01). A definition whose groups cannot be read this way is
+     * left to {@link #canDecide}, group by group.
+     */
+    void prepare(List<AccessRequests.Request> open) {
+      Map<String, List<String>> groups = new LinkedHashMap<>();
+      for (AccessRequests.Request r : open) {
+        if (r.governed() || r.requester().equals(user.key())) continue;
+        if (!owns.containsKey(r.definitionId() + "|" + normal(r.groupDn()))) groups.computeIfAbsent(r.definitionId(), k -> new ArrayList<>()).add(r.groupDn());
+      }
+      groups.forEach((id, dns) -> {
+        DirectoryDefinition def = defs.get(id);
+        if (def == null || !directories.available(def.directory()) || editor(def) || !directories.same(def.directory(), user.directory())) return;
+        String attr = def.groups().ownerAttributeOrDefault();
+        try {
+          Map<String, DirectoryEntry> read = entries.readManyInNamespace(def, dns, List.of(attr));
+          for (String dn : dns) {
+            DirectoryEntry e = read.get(normal(dn));
+            owns.put(def.id() + "|" + normal(dn), e != null && names(e.values(attr), user));
+          }
+        } catch (ApiException | DirectoryException e) {
+          // read one by one below
+        }
+      });
+    }
+
     boolean canDecide(AccessRequests.Request r) {
       DirectoryDefinition def = defs.get(r.definitionId());
       if (def == null || !directories.available(def.directory())) return false;
-      if (editors.computeIfAbsent(def.id(), k -> canEdit(user, def))) return true;
+      if (editor(def)) return true;
       if (!directories.same(def.directory(), user.directory())) return false;
       return owns.computeIfAbsent(def.id() + "|" + normal(r.groupDn()), k -> {
         String attr = def.groups().ownerAttributeOrDefault();
@@ -1502,7 +1533,9 @@ public class GroupService {
       }
       case "review" -> {
         // Governed requests are decided in the governance console, not by owners.
-        for (AccessRequests.Request r : requests.pending()) {
+        List<AccessRequests.Request> open = requests.pending();
+        reviewer.prepare(open);
+        for (AccessRequests.Request r : open) {
           if (r.governed() || r.requester().equals(user.key())) continue;
           if (reviewer.canDecide(r)) out.add(new RequestView(r, reviewer.name(r.definitionId()), true));
         }
@@ -1542,15 +1575,101 @@ public class GroupService {
     return new RequestHistory(items, closed.total(), p, HISTORY_PAGE);
   }
 
+  /**
+   * The navigation's counter, asked for by every signed-in page once a minute. The user's own open
+   * requests are counted without being read, the others' are read as groups with a number, and
+   * who owns those groups is read once for everyone and kept {@link #OWNERS_KEPT} (P2-GRP-01:
+   * every call loaded every open request and read one group per request from the directory, for
+   * each user). Who may decide is as {@link Reviewer#canDecide} says for each request.
+   */
   public Summary summary(SessionUser user) {
+    int mine = requests.countPendingOf(user.key());
+    Map<String, List<AccessRequests.OpenGroup>> byDefinition = new LinkedHashMap<>();
+    for (AccessRequests.OpenGroup g : requests.pendingOfOthers(user.key())) {
+      byDefinition.computeIfAbsent(g.definitionId(), k -> new ArrayList<>()).add(g);
+    }
+    if (byDefinition.isEmpty()) return new Summary(0, mine);
     Reviewer reviewer = new Reviewer(user);
     int review = 0;
-    int mine = 0;
-    for (AccessRequests.Request r : requests.pending()) {
-      if (r.requester().equals(user.key())) mine++;
-      else if (!r.governed() && reviewer.canDecide(r)) review++;
+    for (Map.Entry<String, List<AccessRequests.OpenGroup>> e : byDefinition.entrySet()) {
+      DirectoryDefinition def = reviewer.defs.get(e.getKey());
+      if (def == null || !directories.available(def.directory())) continue;
+      if (reviewer.editor(def)) {
+        for (AccessRequests.OpenGroup g : e.getValue()) review += g.count();
+        continue;
+      }
+      if (!directories.same(def.directory(), user.directory())) continue;
+      Map<String, List<String>> owners = ownersOfOpen(def, e.getValue());
+      for (AccessRequests.OpenGroup g : e.getValue()) {
+        List<String> named = owners.get(normal(g.groupDn()));
+        if (named != null && names(named, user)) review += g.count();
+      }
     }
     return new Summary(review, mine);
+  }
+
+  /** How long the owners of the groups with open requests are kept for the navigation's counter. */
+  static final Duration OWNERS_KEPT = Duration.ofSeconds(30);
+  /** Owner values kept per definition at most; with more they are read for each call. */
+  static final int MAX_OWNERS_KEPT = 50_000;
+
+  /** The owner values of a definition's groups with open requests, as read at {@code readAtNanos}. */
+  private record KnownOwners(long readAtNanos, DirectoryDefinition def, Map<String, List<String>> byGroup) {}
+
+  private final Map<String, KnownOwners> openOwners = new java.util.concurrent.ConcurrentHashMap<>();
+
+  /** Forgets the owners kept for the navigation's counter (tests change them in the directory). */
+  public void forgetOpenOwners() {
+    openOwners.clear();
+  }
+
+  /**
+   * The owner attribute's values of each of {@code groups} (by normalized DN; none for a group
+   * that is gone), read {@value LdapDirectory#DN_BATCH} groups a search and kept for
+   * {@link #OWNERS_KEPT}: shared by every user's counter, so the directory is asked once per
+   * definition in that time and not once per user. A group that is not known yet is read at once.
+   * Deciding a request reads the group itself, as before.
+   */
+  private Map<String, List<String>> ownersOfOpen(DirectoryDefinition def, List<AccessRequests.OpenGroup> groups) {
+    String attr = def.groups().ownerAttributeOrDefault();
+    long now = System.nanoTime();
+    KnownOwners known = openOwners.get(def.id());
+    if (known == null || now - known.readAtNanos() > OWNERS_KEPT.toNanos() || !known.def().equals(def)) {
+      known = new KnownOwners(now, def, Map.of());
+    }
+    List<String> missing = new ArrayList<>();
+    for (AccessRequests.OpenGroup g : groups) if (!known.byGroup().containsKey(normal(g.groupDn()))) missing.add(g.groupDn());
+    if (missing.isEmpty()) return known.byGroup();
+    Map<String, DirectoryEntry> read;
+    try {
+      read = entries.readManyInNamespace(def, missing, List.of(attr));
+    } catch (ApiException | DirectoryException e) {
+      if (unavailable(e)) return known.byGroup(); // the directory is down: nothing new is counted, and it is asked again next time
+      // One group that cannot be read (a referral, an access rule on it) fails the search for all of them: read them one
+      // by one, so the others are still counted. The one that fails counts for nobody until the kept owners are read again.
+      read = new HashMap<>();
+      for (String dn : missing) {
+        try {
+          read.put(normal(dn), entries.readInNamespace(def, dn, List.of(attr)));
+        } catch (ApiException | DirectoryException one) {
+          if (unavailable(one)) return known.byGroup();
+        }
+      }
+    }
+    Map<String, List<String>> next = new HashMap<>(known.byGroup());
+    for (String dn : missing) {
+      DirectoryEntry e = read.get(normal(dn));
+      next.put(normal(dn), e == null ? List.of() : List.copyOf(e.values(attr)));
+    }
+    long values = 0;
+    for (List<String> v : next.values()) values += v.size();
+    if (values <= MAX_OWNERS_KEPT) openOwners.put(def.id(), new KnownOwners(known.readAtNanos(), def, next));
+    else openOwners.remove(def.id());
+    return next;
+  }
+
+  private static boolean unavailable(RuntimeException e) {
+    return e instanceof DirectoryException d && d.code() == DirectoryException.Code.UNAVAILABLE;
   }
 
   /**
@@ -1767,6 +1886,8 @@ public class GroupService {
    */
   @EventListener
   public void onEntryChanged(EntryChanged change) {
+    // A change made through the portal may be to a group's owners: the counter reads them again.
+    openOwners.remove(change.definitionId());
     Runnable follow = () -> {
       try {
         followEndDates(change);

@@ -3,7 +3,11 @@
     "Values that the server (backend FormValidator) and the browser (shared/src/validation.ts) must judge alike.",
     "Read by backend/src/test/java/com/winllc/dsp/ValidationParityTest.java and web/src/__tests__/validation-parity.test.ts.",
     "patterns: 'checks' means the browser checks the pattern itself and must agree with the server on every value; 'skips' means the",
-    "browser can't read the pattern the way Java does, accepts every value and leaves the check to the server (which must still judge as listed)."
+    "browser can't read the pattern the way Java does, accepts every value and leaves the check to the server (which must still judge as listed).",
+    "A pattern with a repeated part that holds a choice or a count that is not fixed is one the browser 'skips' too: it has no time limit as the",
+    "server has, and such a pattern can take time that doubles with each character of a value it refuses (P2-FEC-03).",
+    "refused: patterns neither side runs: the server refuses them when a form is saved (and does not run a stored one), the browser leaves them be.",
+    "steps: the browser cannot stop a pattern, so it runs one only on values short enough that every way of matching them can be tried in a bounded number of steps; a pattern that would need more on a value of 32 characters is one it skips."
   ],
   "patterns": [
     {
@@ -514,6 +518,221 @@
       "reject": [
         "Ae"
       ]
+    },
+    {
+      "pattern": "([A-Za-z]+ ?)+",
+      "browser": "skips",
+      "accept": [
+        "Ada",
+        "Ada Lovelace"
+      ],
+      "reject": [
+        "Ada1",
+        "Ada-Lovelace"
+      ],
+      "why": "a repeated group that holds a repetition: no time limit in the browser"
+    },
+    {
+      "pattern": "(\\w+\\s?)+",
+      "browser": "skips",
+      "accept": [
+        "one two"
+      ],
+      "reject": [
+        "one-two"
+      ],
+      "why": "a repeated group that holds a repetition"
+    },
+    {
+      "pattern": "(a+)+",
+      "browser": "skips",
+      "accept": [
+        "aaa"
+      ],
+      "reject": [
+        "aab"
+      ],
+      "why": "a repeated group that holds a repetition"
+    },
+    {
+      "pattern": "(a|aa)+",
+      "browser": "skips",
+      "accept": [
+        "aaa"
+      ],
+      "reject": [
+        "ab"
+      ],
+      "why": "a repeated group that holds a choice"
+    },
+    {
+      "pattern": "(x+x+)+y",
+      "browser": "skips",
+      "accept": [
+        "xxy",
+        "xxxxy"
+      ],
+      "reject": [
+        "xx",
+        "xy"
+      ],
+      "why": "a repeated group that holds a repetition"
+    },
+    {
+      "pattern": "(?:ab?)+",
+      "browser": "skips",
+      "accept": [
+        "aab",
+        "ab"
+      ],
+      "reject": [
+        "b"
+      ],
+      "why": "a repeated group that holds an optional part"
+    },
+    {
+      "pattern": "[a-z0-9]+(-[a-z0-9]+)*",
+      "browser": "skips",
+      "accept": [
+        "web-01",
+        "web"
+      ],
+      "reject": [
+        "web--01",
+        "-web"
+      ],
+      "why": "harmless, but of the same shape: its check moves to the server"
+    },
+    {
+      "pattern": "(a{2}){3}",
+      "browser": "checks",
+      "accept": [
+        "aaaaaa"
+      ],
+      "reject": [
+        "aaaaa",
+        "aaaaaaa"
+      ],
+      "why": "fixed counts inside a repeated group are checked in the browser"
+    },
+    {
+      "pattern": "(?:[A-Z]\\d){1,4}",
+      "browser": "checks",
+      "accept": [
+        "A1",
+        "A1B2C3D4"
+      ],
+      "reject": [
+        "A",
+        "A1B2C3D4E5"
+      ],
+      "why": "a repeated group without a choice inside"
+    },
+    {
+      "pattern": "a(?<=a)b",
+      "browser": "checks",
+      "accept": [
+        "ab"
+      ],
+      "reject": [
+        "b",
+        "aab"
+      ],
+      "why": "a lookbehind of one length"
+    },
+    {
+      "pattern": "x{1,3}(?<=x{1,3})y",
+      "browser": "checks",
+      "accept": [
+        "xy",
+        "xxxy"
+      ],
+      "reject": [
+        "y",
+        "xxxxy"
+      ],
+      "why": "a lookbehind with a few lengths to try"
+    },
+    {
+      "pattern": "\\d*\\d*\\d*\\d*\\d*\\d*x",
+      "browser": "skips",
+      "accept": [
+        "x",
+        "123x"
+      ],
+      "reject": [
+        "123",
+        "x1"
+      ],
+      "why": "six open counts in a row: every split of the digits is tried"
+    },
+    {
+      "pattern": "\\w+\\s*\\w+\\s*\\w+\\s*\\w+",
+      "browser": "skips",
+      "accept": [
+        "abcd",
+        "a b c d"
+      ],
+      "reject": [
+        "abc",
+        "a b c!"
+      ],
+      "why": "seven open counts in a row"
+    },
+    {
+      "pattern": "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?b",
+      "browser": "skips",
+      "accept": [
+        "b",
+        "aab"
+      ],
+      "reject": [
+        "c",
+        "aac"
+      ],
+      "why": "twenty-five optional parts: two to the twenty-fifth ways"
+    },
+    {
+      "pattern": "\\d{1,3}(\\.\\d{1,3}){3}",
+      "browser": "checks",
+      "accept": [
+        "10.0.0.1",
+        "192.168.100.254"
+      ],
+      "reject": [
+        "10.0.0",
+        "1000.1.1.1",
+        "10.0.0.1."
+      ],
+      "why": "counts inside a count, all small: a few dozen ways"
+    },
+    {
+      "pattern": "(?:ab|cd){1,5}",
+      "browser": "checks",
+      "accept": [
+        "ab",
+        "abcdab"
+      ],
+      "reject": [
+        "",
+        "abc",
+        "abcdabcdabcd"
+      ],
+      "why": "a choice repeated a few times"
+    },
+    {
+      "pattern": "[a-z]+@[a-z]+\\.[a-z]+",
+      "browser": "checks",
+      "accept": [
+        "a@b.c",
+        "info@example.org"
+      ],
+      "reject": [
+        "a@b",
+        "@b.c",
+        "a@b.c1"
+      ],
+      "why": "three open counts: checked on values up to some two hundred characters"
     }
   ],
   "formats": {
@@ -808,5 +1027,47 @@
         "+002-12-31"
       ]
     }
-  }
+  },
+  "refused": [
+    {
+      "pattern": "(a*)*",
+      "why": "a repeated part that can match nothing"
+    },
+    {
+      "pattern": "(a?)+",
+      "why": "a repeated part that can match nothing"
+    },
+    {
+      "pattern": "(?:\\b)+",
+      "why": "a repeated part that reads nothing"
+    },
+    {
+      "pattern": "a{1001}",
+      "why": "a count above 1000"
+    },
+    {
+      "pattern": "(?:$|$)(?:$|$)(?:$|$)(?:$|$)(?:$|$)",
+      "why": "32 ways of matching nothing"
+    },
+    {
+      "pattern": "(?<=(?<=a)b)c",
+      "why": "a lookbehind inside another"
+    },
+    {
+      "pattern": "(?=(?<=a)b)b",
+      "why": "a lookbehind inside a lookahead"
+    },
+    {
+      "pattern": "(?<=a+)b",
+      "why": "a lookbehind without a longest length"
+    },
+    {
+      "pattern": "(?<=a{0,40})b",
+      "why": "a lookbehind with 41 lengths to try"
+    },
+    {
+      "pattern": "(?<=a{0,30})b(?<=a{0,30})c(?<=a{0,30})d",
+      "why": "lookbehinds with more than 64 lengths to try between them"
+    }
+  ]
 }

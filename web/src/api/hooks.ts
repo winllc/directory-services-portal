@@ -527,6 +527,8 @@ export interface AuditFilters {
 export interface AuditQuery extends AuditFilters {
   page?: number;
   pageSize?: number;
+  /** Search only the events below this seq (continuing a search the server cut short). */
+  beforeSeq?: number;
 }
 
 export const useAudit = (params: AuditQuery) =>

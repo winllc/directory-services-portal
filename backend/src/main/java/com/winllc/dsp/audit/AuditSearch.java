@@ -40,7 +40,7 @@ public class AuditSearch {
    * past this one and {@code total} is a lower bound ({@link #page(Query, int, int, boolean)}).
    */
   public record Page(List<JsonNode> events, long total, int page, int pageSize, long scanned, boolean truncated,
-      long headSeq, Long oldestSeq, String oldestTime, boolean totalExact) {}
+      long headSeq, Long oldestSeq, String oldestTime, boolean totalExact, Long continueBefore, boolean renamesIncomplete) {}
 
   /** With an estimated total, matches are counted up to this many pages past the one asked for. */
   static final int PAGES_AHEAD = 10;
@@ -50,12 +50,18 @@ public class AuditSearch {
   static final int CONCURRENT = 2;
   static final java.time.Duration BUSY_WAIT = java.time.Duration.ofSeconds(5);
 
-  public record Matches(List<AuditStore.Stored> events, boolean truncated, boolean limited) {}
+  /**
+   * {@code truncated}: the search stopped at its budget before the oldest event, so older matches
+   * may be missing. {@code renamesIncomplete}: not every recorded rename was known, so events under
+   * an earlier or later name of the target may be missing.
+   */
+  public record Matches(List<AuditStore.Stored> events, boolean truncated, boolean limited, boolean renamesIncomplete) {}
 
   private final AuditLog audit;
   private final AuditProperties props;
   private final JsonMapper mapper;
   private final java.util.concurrent.Semaphore running = new java.util.concurrent.Semaphore(CONCURRENT, true);
+  private final AuditRenames renames = new AuditRenames();
   /** {@link #TIME_BUDGET} in nanoseconds; tests shorten it. */
   long budgetNanos = TIME_BUDGET.toNanos();
   /** {@link #BUSY_WAIT} in milliseconds; tests shorten it. */
@@ -78,10 +84,22 @@ public class AuditSearch {
    * history is (AUD-02); {@code total} is then a lower bound and {@code totalExact} false.
    */
   public Page page(Query query, int page, int pageSize, boolean exactTotal) {
+    return page(query, page, pageSize, exactTotal, null);
+  }
+
+  /**
+   * As {@link #page(Query, int, int, boolean)}, reading only the events below {@code beforeSeq}
+   * (P2-AUD-02). A page that was cut by the budget names the seq to continue from in
+   * {@code continueBefore}; asking again with it as {@code beforeSeq} (and page 1) searches the
+   * next stretch of history, so events however old can be reached.
+   */
+  public Page page(Query query, int page, int pageSize, boolean exactTotal, Long beforeSeq) {
     return limited(() -> {
+      boolean[] renamesIncomplete = {false};
+      Predicate<JsonNode> match = matcher(query, renamesIncomplete);
       long deadline = System.nanoTime() + budgetNanos;
-      Predicate<JsonNode> match = matcher(query, deadline);
-      Predicate<String> rough = prefilter(query);
+      Predicate<String> rough = prefilter(query).and(timeFilter(query));
+      long[] last = {beforeSeq == null ? Long.MAX_VALUE : beforeSeq};
       int skip = (page - 1) * pageSize;
       long enough = exactTotal ? Long.MAX_VALUE : skip + (long) pageSize * PAGES_AHEAD;
       List<JsonNode> out = new ArrayList<>();
@@ -90,12 +108,13 @@ public class AuditSearch {
       boolean[] truncated = {false};
       boolean[] counted = {true};
       int max = Math.max(props.getQueryMaxScan(), 1);
-      audit.store().scanNewestFirst(monthFilter(query), s -> {
+      audit.store().scanNewestFirst(monthFilter(query), last[0], s -> {
         if (++scanned[0] > max || ((scanned[0] & 255) == 0 && System.nanoTime() > deadline)) {
           truncated[0] = true;
           scanned[0]--;
           return false;
         }
+        last[0] = s.seq();
         if (!rough.test(s.line())) return true;
         JsonNode n = parse(s.line());
         if (n == null || !match.test(n)) return true;
@@ -109,16 +128,18 @@ public class AuditSearch {
       });
       AuditStore.Stored first = audit.store().first();
       return new Page(out, total[0], page, pageSize, scanned[0], truncated[0], audit.store().headSeq(),
-          first == null ? null : first.seq(), first == null ? null : first.time(), counted[0] && !truncated[0]);
+          first == null ? null : first.seq(), first == null ? null : first.time(), counted[0] && !truncated[0],
+          truncated[0] && last[0] != Long.MAX_VALUE ? last[0] : null, renamesIncomplete[0]);
     });
   }
 
   /** Up to {@code limit} matching events, oldest first (for export). */
   public Matches matches(Query query, int limit) {
     return limited(() -> {
+      boolean[] renamesIncomplete = {false};
+      Predicate<JsonNode> match = matcher(query, renamesIncomplete);
       long deadline = System.nanoTime() + budgetNanos;
-      Predicate<JsonNode> match = matcher(query, deadline);
-      Predicate<String> rough = prefilter(query);
+      Predicate<String> rough = prefilter(query).and(timeFilter(query));
       List<AuditStore.Stored> out = new ArrayList<>();
       long[] scanned = {0};
       boolean[] truncated = {false};
@@ -140,7 +161,7 @@ public class AuditSearch {
         return true;
       });
       Collections.reverse(out);
-      return new Matches(out, truncated[0], limited[0]);
+      return new Matches(out, truncated[0], limited[0], renamesIncomplete[0]);
     });
   }
 
@@ -212,7 +233,50 @@ public class AuditSearch {
     return m -> m == null || !m.isBefore(from);
   }
 
-  private Predicate<JsonNode> matcher(Query q, long deadline) {
+  /**
+   * A cheap test of the stored time against {@code from} and {@code to}, before a line is parsed
+   * (P2-AUD-02): the portal writes times in one fixed-width form, which sorts as text. A line whose
+   * time is certainly outside fails; any other (also one with a time in another form) passes, and
+   * the parsed event is still checked in full.
+   */
+  static Predicate<String> timeFilter(Query q) {
+    String from = q.from() == null ? null : fixed(AuditLog.TIME.format(q.from()));
+    String to = q.to() == null ? null : fixed(AuditLog.TIME.format(q.to()));
+    if (from == null && to == null) return line -> true;
+    return line -> {
+      String t = fixed(AuditStore.timeOf(line));
+      if (t == null) return true;
+      // Both bounds are cut to the millisecond: a time below the cut `from` is before it, and a
+      // time above the cut `to` is not before it; the times in between are left to the full check.
+      if (from != null && t.compareTo(from) < 0) return false;
+      return to == null || t.compareTo(to) <= 0;
+    };
+  }
+
+  /**
+   * {@code time} when it is a date and time in the fixed form {@code yyyy-MM-ddTHH:mm:ss.SSSZ},
+   * else null (another form, or digits that are no date: the full check reads those its own way).
+   */
+  static String fixed(String time) {
+    if (time == null || time.length() != 24) return null;
+    for (int i = 0; i < 24; i++) {
+      char c = time.charAt(i);
+      char want = "0000-00-00T00:00:00.000Z".charAt(i);
+      if (want == '0' ? c < '0' || c > '9' : c != want) return null;
+    }
+    int year = two(time, 0) * 100 + two(time, 2);
+    int month = two(time, 5);
+    int day = two(time, 8);
+    if (month < 1 || month > 12 || day < 1 || day > java.time.YearMonth.of(year, month).lengthOfMonth()) return null;
+    if (two(time, 11) > 23 || two(time, 14) > 59 || two(time, 17) > 59) return null;
+    return time;
+  }
+
+  private static int two(String digits, int at) {
+    return (digits.charAt(at) - '0') * 10 + digits.charAt(at + 1) - '0';
+  }
+
+  private Predicate<JsonNode> matcher(Query q, boolean[] renamesIncomplete) {
     Predicate<JsonNode> p = n -> true;
     if (q.from() != null) p = p.and(n -> !time(n).isBefore(q.from()));
     if (q.to() != null) p = p.and(n -> time(n).isBefore(q.to()));
@@ -250,7 +314,9 @@ public class AuditSearch {
     if (notBlank(q.target())) {
       String t = q.target().trim();
       if (isDn(t)) {
-        java.util.Set<String> names = namesOf(t, deadline);
+        AuditRenames.Names known = renames.names(audit.store(), t, System.nanoTime() + budgetNanos, this::parse);
+        renamesIncomplete[0] = !known.complete();
+        java.util.Set<String> names = known.names();
         p = p.and(n -> {
           String id = text(n.get("target"), "id");
           return id != null && names.contains(nameKey(id));
@@ -260,40 +326,6 @@ public class AuditSearch {
       }
     }
     return p;
-  }
-
-  /**
-   * Every name a target has had ({@link #nameKey}s), following recorded renames
-   * ({@code details.previousDn}) both ways, so an entry's history includes what happened to it under
-   * earlier and later names. The renames are read within the search's budget, and followed in
-   * linear time (AUD-06: each rename was compared with every name, parsing both DNs, until nothing
-   * changed).
-   */
-  private java.util.Set<String> namesOf(String target, long deadline) {
-    java.util.Map<String, List<String>> renamed = new java.util.HashMap<>();
-    long[] read = {0};
-    int max = Math.max(props.getQueryMaxScan(), 1);
-    audit.store().scanNewestFirst(null, s -> {
-      if (++read[0] > max || ((read[0] & 255) == 0 && System.nanoTime() > deadline)) return false;
-      if (!s.line().contains("\"previousDn\":")) return true;
-      JsonNode n = parse(s.line());
-      String from = n == null ? null : text(n.get("details"), "previousDn");
-      String to = n == null ? null : text(n.get("target"), "id");
-      if (from != null && to != null) {
-        String a = nameKey(from);
-        String b = nameKey(to);
-        renamed.computeIfAbsent(a, k -> new ArrayList<>()).add(b);
-        renamed.computeIfAbsent(b, k -> new ArrayList<>()).add(a);
-      }
-      return true;
-    });
-    java.util.Set<String> names = new java.util.HashSet<>();
-    java.util.ArrayDeque<String> next = new java.util.ArrayDeque<>(List.of(nameKey(target)));
-    while (!next.isEmpty()) {
-      String name = next.poll();
-      if (names.add(name)) next.addAll(renamed.getOrDefault(name, List.of()));
-    }
-    return names;
   }
 
   /**

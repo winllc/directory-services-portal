@@ -603,21 +603,34 @@ public class FileAuditStore extends AuditStore {
 
   /**
    * Visits stored events newest first, file by file. {@code monthFilter} skips whole files (by
-   * their month) that cannot match.
+   * their month) that cannot match; files that start at or after {@code beforeSeq} are skipped
+   * too, and the file that holds it is read backwards from that event (found by bisection, so
+   * continuing deep in a long history does not re-read the newer events).
    */
   @Override
-  public void scanNewestFirst(Predicate<YearMonth> monthFilter, Visitor visitor) {
+  public void scanNewestFirst(Predicate<YearMonth> monthFilter, long beforeSeq, Visitor visitor) {
     lock.readLock().lock();
     try {
       List<Path> files = storeFiles();
+      boolean bounded = beforeSeq != Long.MAX_VALUE;
       for (int i = files.size() - 1; i >= 0; i--) {
         Path f = files.get(i);
         if (monthFilter != null && !monthFilter.test(monthOf(f))) continue;
-        try (ReverseLines lines = new ReverseLines(f)) {
-          String l;
-          while ((l = lines.previous()) != null) {
-            Stored s = parse(l);
-            if (s != null && !visitor.visit(s)) return;
+        try {
+          long end = -1;
+          if (bounded) {
+            Stored first = firstOf(f);
+            if (first == null || first.seq() >= beforeSeq) continue;
+            end = startOf(f, beforeSeq);
+            bounded = false; // older files lie wholly below it
+          }
+          try (ReverseLines lines = end < 0 ? new ReverseLines(f) : new ReverseLines(f, end)) {
+            String l;
+            while ((l = lines.previous()) != null) {
+              Stored s = parse(l);
+              if (s == null || s.seq() >= beforeSeq) continue;
+              if (!visitor.visit(s)) return;
+            }
           }
         } catch (IOException e) {
           log.warn("Could not read audit file {}: {}", f, e.getMessage());
@@ -626,6 +639,94 @@ public class FileAuditStore extends AuditStore {
     } finally {
       lock.readLock().unlock();
     }
+  }
+
+  /**
+   * Where to stop reading {@code f} backwards for the events below {@code seq}: a line start (or
+   * the file's length) with every event before it below {@code seq} and every event from it on at
+   * or above. Found by bisection, as a file's events are in seq order; lines that are not events
+   * are passed over.
+   */
+  static long startOf(Path f, long seq) throws IOException {
+    long lo = 0;
+    long hi;
+    try (RandomAccessFile file = new RandomAccessFile(f.toFile(), "r")) {
+      hi = file.length();
+      // Every event that starts before lo is below seq; every event that starts at hi or later is not.
+      while (hi - lo > BISECT_BELOW) {
+        long mid = lo + (hi - lo) / 2;
+        long start = lineStartAfter(file, mid, hi);
+        Stored event = null;
+        long at = start;
+        long next = start;
+        while (at < hi) {
+          RawLine l = lineAt(file, at);
+          next = at + l.bytes() + 1;
+          event = parse(l.text());
+          if (event != null) break;
+          at = next;
+        }
+        if (event == null) {
+          hi = mid; // no event starts in [mid, hi)
+        } else if (event.seq() >= seq) {
+          hi = start;
+        } else {
+          lo = next;
+        }
+      }
+    }
+    if (lo >= hi) return lo;
+    long end = hi;
+    long[] found = {-1};
+    readLines(f, lo, (l, offset) -> {
+      Stored s = offset >= end ? null : parse(l);
+      if (offset < end && (s == null || s.seq() < seq)) return true;
+      found[0] = offset;
+      return false;
+    });
+    return found[0] >= 0 ? found[0] : Files.size(f);
+  }
+
+  /** A range this small is read line by line instead of bisected further. */
+  private static final int BISECT_BELOW = 256 * 1024;
+
+  /** A line as read from a file offset: its text without the line break, and its bytes without the newline. */
+  private record RawLine(String text, long bytes) {}
+
+  /** The offset of the first line that starts at or after {@code from} and before {@code limit}, else {@code limit}. */
+  private static long lineStartAfter(RandomAccessFile file, long from, long limit) throws IOException {
+    if (from == 0) return 0;
+    byte[] buf = new byte[8 * 1024];
+    long at = from - 1; // a newline right before `from` makes `from` itself a line start
+    while (at < limit - 1) {
+      file.seek(at);
+      int n = file.read(buf, 0, (int) Math.min(buf.length, limit - 1 - at));
+      if (n <= 0) break;
+      for (int i = 0; i < n; i++) if (buf[i] == '\n') return at + i + 1;
+      at += n;
+    }
+    return limit;
+  }
+
+  /** The whole line that starts at {@code start}. */
+  private static RawLine lineAt(RandomAccessFile file, long start) throws IOException {
+    ByteArrayOutputStream line = new ByteArrayOutputStream(1024);
+    byte[] buf = new byte[8 * 1024];
+    long at = start;
+    file.seek(at);
+    int n;
+    read:
+    while ((n = file.read(buf, 0, buf.length)) > 0) {
+      for (int i = 0; i < n; i++) {
+        if (buf[i] == '\n') {
+          line.write(buf, 0, i);
+          break read;
+        }
+      }
+      line.write(buf, 0, n);
+    }
+    long bytes = line.size();
+    return new RawLine(text(line), bytes);
   }
 
   /** Visits every stored line oldest first; unreadable lines are passed with seq -1. */
@@ -758,51 +859,73 @@ public class FileAuditStore extends AuditStore {
     }
   }
 
-  /** A file's lines from the last to the first, read backwards in blocks. */
+  /**
+   * A file's lines from the last to the first, read backwards in blocks. Each line is cut out of
+   * the block it lies in and decoded once (P2-AUD-02: the lines were built a byte at a time through
+   * a synchronized stream and then reversed, 24 µs a line, which was four fifths of a deep search).
+   * The file's final newline is not a line; an empty line in the middle is.
+   */
   static final class ReverseLines implements Closeable {
+    private static final int BLOCK = 64 * 1024;
     private final RandomAccessFile file;
-    private final byte[] block = new byte[64 * 1024];
-    private final ByteArrayOutputStream reversed = new ByteArrayOutputStream();
+    private byte[] block = new byte[BLOCK];
+    /** The file offset of {@code block[0]}. */
     private long position;
-    private int index;
+    /** The bytes of the block not yet returned: {@code block[0, end)}. */
+    private int end;
+    private boolean first = true;
 
     ReverseLines(Path f) throws IOException {
       file = new RandomAccessFile(f.toFile(), "r");
       position = file.length();
     }
 
+    /** Reads the lines that end before {@code endOffset} (a line start, or the file's length). */
+    ReverseLines(Path f, long endOffset) throws IOException {
+      file = new RandomAccessFile(f.toFile(), "r");
+      position = Math.min(Math.max(endOffset, 0), file.length());
+    }
+
     /** The line before the last one returned, or null at the start of the file. */
     String previous() throws IOException {
-      reversed.reset();
-      boolean any = false;
       while (true) {
-        if (index == 0) {
-          if (position == 0) return any ? line() : null;
-          int n = (int) Math.min(block.length, position);
-          position -= n;
-          file.seek(position);
-          file.readFully(block, 0, n);
-          index = n;
+        int newline = -1;
+        for (int i = end - 1; i >= 0; i--) {
+          if (block[i] == '\n') {
+            newline = i;
+            break;
+          }
         }
-        byte b = block[--index];
-        if (b == '\n') {
-          if (any || position + index + 1 < file.length()) return line();
-          continue; // the file's final newline
+        if (newline >= 0) {
+          int from = newline + 1;
+          int length = end - from;
+          end = newline;
+          boolean last = first;
+          first = false;
+          if (length == 0 && last) continue; // the newline that ends the last line
+          return line(from, length);
         }
-        reversed.write(b);
-        any = true;
+        if (position == 0) {
+          if (end == 0) return null;
+          int length = end;
+          end = 0;
+          first = false;
+          return line(0, length);
+        }
+        // No newline in what is left: read the block before it in front of the partial line.
+        int n = (int) Math.min(BLOCK, position);
+        if (end + n > block.length) block = java.util.Arrays.copyOf(block, Math.max(block.length * 2, end + n));
+        System.arraycopy(block, 0, block, n, end);
+        position -= n;
+        file.seek(position);
+        file.readFully(block, 0, n);
+        end += n;
       }
     }
 
-    private String line() {
-      byte[] bytes = reversed.toByteArray();
-      for (int i = 0, j = bytes.length - 1; i < j; i++, j--) {
-        byte t = bytes[i];
-        bytes[i] = bytes[j];
-        bytes[j] = t;
-      }
-      String s = new String(bytes, StandardCharsets.UTF_8);
-      return s.endsWith("\r") ? s.substring(0, s.length() - 1) : s;
+    private String line(int from, int length) {
+      if (length > 0 && block[from + length - 1] == '\r') length--;
+      return new String(block, from, length, StandardCharsets.UTF_8);
     }
 
     @Override

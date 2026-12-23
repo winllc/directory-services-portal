@@ -148,4 +148,23 @@ class SharedAuditAppendTest {
     store.append(AuditChainTest.event("system.started", "2026-01-01T00:00:02.000Z"), s -> emitted.add(s.seq()));
     assertThat(emitted).containsExactly(1L, 2L);
   }
+
+  /** P2-AUD-02: a search that was cut short goes on below the last seq it read, in the table too. */
+  @Test
+  void aScanCanStartBelowAnySeq() throws Exception {
+    for (int i = 0; i < 25; i++) store.append(AuditChainTest.event("system.started", "2026-01-01T00:00:00.000Z"), null);
+    List<Long> all = new ArrayList<>();
+    store.scanNewestFirst(null, s -> all.add(s.seq()));
+    assertThat(all).hasSize(25).isSortedAccordingTo(java.util.Comparator.reverseOrder());
+    long middle = all.get(10);
+    List<Long> below = new ArrayList<>();
+    store.scanNewestFirst(null, middle, s -> below.add(s.seq()));
+    assertThat(below).as("only the events before it, newest first").isEqualTo(all.subList(11, 25));
+    List<Long> none = new ArrayList<>();
+    store.scanNewestFirst(null, all.get(24), s -> none.add(s.seq()));
+    assertThat(none).isEmpty();
+    List<Long> everything = new ArrayList<>();
+    store.scanNewestFirst(null, Long.MAX_VALUE, s -> everything.add(s.seq()));
+    assertThat(everything).isEqualTo(all);
+  }
 }

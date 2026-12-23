@@ -167,6 +167,10 @@ public class AccessRequests {
 
     List<Request> where(Predicate<Request> filter, String sql, Object... args);
 
+    int countPendingOf(String requester);
+
+    List<OpenGroup> pendingOfOthers(String requester);
+
     Request find(String id);
 
     void add(Request r, int maxPendingPerUser);
@@ -222,6 +226,26 @@ public class AccessRequests {
   /** The open requests, newest first. */
   public List<Request> pending() {
     return store.where(Request::pending, "status = 'pending'");
+  }
+
+  /**
+   * A group with open requests that are decided here (not in the governance console), and how
+   * many of them there are.
+   */
+  public record OpenGroup(String definitionId, String groupDn, int count) {}
+
+  /** How many open requests a requester has, without reading them (P2-GRP-01). */
+  public int countPendingOf(String requester) {
+    return store.countPendingOf(requester);
+  }
+
+  /**
+   * The groups with open requests of others that their owners decide (governed requests are left
+   * out), each with the number of such requests: what the navigation's counter needs, without the
+   * requests themselves (P2-GRP-01).
+   */
+  public List<OpenGroup> pendingOfOthers(String requester) {
+    return store.pendingOfOthers(requester);
   }
 
   /** The open requests of a requester ({@code SessionUser.key()}), newest first. */
@@ -390,6 +414,28 @@ public class AccessRequests {
     @Override
     public List<Request> where(Predicate<Request> filter, String sql, Object... args) {
       return all().stream().filter(filter).toList();
+    }
+
+    @Override
+    public int countPendingOf(String requester) {
+      int n = 0;
+      for (Request r : requests.list()) if (r.pending() && r.requester().equals(requester)) n++;
+      return n;
+    }
+
+    @Override
+    public List<OpenGroup> pendingOfOthers(String requester) {
+      java.util.Map<String, int[]> counts = new java.util.LinkedHashMap<>();
+      java.util.Map<String, Request> first = new java.util.HashMap<>();
+      for (Request r : requests.list()) {
+        if (!r.pending() || r.governed() || r.requester().equals(requester)) continue;
+        String key = r.definitionId() + "\u0000" + groupKey(r.groupDn());
+        counts.computeIfAbsent(key, k -> new int[1])[0]++;
+        first.putIfAbsent(key, r);
+      }
+      List<OpenGroup> out = new ArrayList<>(counts.size());
+      counts.forEach((key, n) -> out.add(new OpenGroup(first.get(key).definitionId(), first.get(key).groupDn(), n[0])));
+      return out;
     }
 
     @Override
@@ -793,6 +839,22 @@ public class AccessRequests {
     @Override
     public List<Request> where(Predicate<Request> filter, String sql, Object... args) {
       return query(sql, args);
+    }
+
+    @Override
+    public int countPendingOf(String requester) {
+      adopt();
+      Integer n = jdbc.queryForObject("SELECT count(*) FROM dsp_access_request WHERE status = 'pending' AND requester = ?", Integer.class,
+          text(requester));
+      return n == null ? 0 : n;
+    }
+
+    @Override
+    public List<OpenGroup> pendingOfOthers(String requester) {
+      adopt();
+      return jdbc.query("SELECT definition_id, min(group_dn), count(*) FROM dsp_access_request"
+          + " WHERE status = 'pending' AND governance_id IS NULL AND requester <> ? GROUP BY definition_id, group_key",
+          (rs, i) -> new OpenGroup(rs.getString(1), rs.getString(2), rs.getInt(3)), text(requester));
     }
 
     @Override

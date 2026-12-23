@@ -222,12 +222,14 @@ public class EntryExpiryService {
       // Only entries that end: a sponsor attribute alone (a manager) is not a sponsorship.
       Filter mine = Filter.createANDFilter(Filter.createEqualityFilter(x.sponsorAttribute(), user.dn()),
           Filter.createPresenceFilter(x.dateAttribute()));
-      // In pages, as the daily run reads them, so a directory's size limit doesn't hide some.
-      entries.scanInNamespace(def, mine, SCAN_LIMIT, List.of(def.titleAttribute(), x.dateAttribute()), e -> {
+      // One search for the few entries a person sponsors, and in pages (as the daily run reads
+      // them) only when the directory's size limit cut it short: every signed-in page asks for
+      // these, and a paged scan waited behind metrics, analysis and export reads (P2-ENT-03).
+      for (DirectoryEntry e : entries.fewInNamespace(def, mine, SCAN_LIMIT, List.of(def.titleAttribute(), x.dateAttribute()))) {
         LocalDate end = Dates.parse(e.first(x.dateAttribute()));
         out.add(new Sponsored(def.id(), def.name(), e.dn(), title(def, e), end == null ? null : end.toString(),
             end == null ? 0 : ChronoUnit.DAYS.between(today, end), today.plusDays(x.maxExtensionDaysOrDefault()).toString()));
-      });
+      }
     }
     out.sort(java.util.Comparator.comparing(Sponsored::daysLeft));
     return out;

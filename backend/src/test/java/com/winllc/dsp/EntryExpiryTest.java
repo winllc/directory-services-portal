@@ -51,6 +51,7 @@ class EntryExpiryTest extends ApiTestSupport {
   static final LocalDate TODAY = LocalDate.of(2026, 11, 25);
 
   @Autowired EntryExpiryService expiry;
+  @Autowired io.micrometer.core.instrument.MeterRegistry meters;
   @Autowired Mailer mailer;
   @Autowired com.winllc.dsp.service.LoginThrottle throttle;
   @Autowired EntryService entries;
@@ -241,7 +242,12 @@ class EntryExpiryTest extends ApiTestSupport {
 
     // Carol sponsors Alice; Alice sponsors nobody.
     Client carol = login("carol");
+    // One plain search, not a paged scan that waits behind long reads for a permit (P2-ENT-03).
+    long scans = meters.find("ens.dsp.ldap.operation").tag("operation", "scan").timers().stream()
+        .mapToLong(io.micrometer.core.instrument.Timer::count).sum();
     JsonNode mine = body(carol.get("/api/sponsored"));
+    assertThat(meters.find("ens.dsp.ldap.operation").tag("operation", "scan").timers().stream()
+        .mapToLong(io.micrometer.core.instrument.Timer::count).sum() - scans).isZero();
     assertThat(mine).hasSize(1);
     assertThat(mine.get(0).get("dn").asString()).isEqualToIgnoringCase(ALICE);
     assertThat(mine.get(0).get("daysLeft").asLong()).isEqualTo(3);

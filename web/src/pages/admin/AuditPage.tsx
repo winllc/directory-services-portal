@@ -288,6 +288,8 @@ function EventsTab() {
   const from = params.get('from') ?? '';
   const to = params.get('to') ?? '';
   const page = Math.max(Number(params.get('page')) || 1, 1);
+  // Set by "Search further back": only events below this seq are searched (P2-AUD-02).
+  const before = Number(params.get('before')) > 0 ? Math.floor(Number(params.get('before'))) : undefined;
 
   const setParam = (next: Record<string, string>) => {
     const p = new URLSearchParams(params);
@@ -296,6 +298,8 @@ function EventsTab() {
       else p.delete(k);
     }
     if (!('page' in next)) p.delete('page');
+    // A changed filter starts again at the newest events; paging stays where the search has got to.
+    if (!('before' in next) && !('page' in next)) p.delete('before');
     setParams(p, { replace: true });
   };
 
@@ -333,7 +337,7 @@ function EventsTab() {
     from: toApiTime(from),
     to: toApiTime(to),
   };
-  const audit = useAudit({ ...filters, page, pageSize: PAGE_SIZE });
+  const audit = useAudit({ ...filters, page, pageSize: PAGE_SIZE, beforeSeq: before });
   const data = audit.data;
   const pages = data ? Math.max(Math.ceil(data.total / data.pageSize), 1) : 1;
   // The server stopped counting a few pages ahead: there are at least this many.
@@ -502,9 +506,35 @@ function EventsTab() {
         </div>
       )}
 
+      {before !== undefined && (
+        <Alert tone="info">
+          Showing matches among the events before event {before.toLocaleString()}.{' '}
+          <Button size="sm" variant="ghost" onClick={() => setParam({ before: '' })}>
+            Back to the newest events
+          </Button>
+        </Alert>
+      )}
+
       {data?.truncated && (
         <Alert tone="info">
-          This search stopped after reading the newest {data.scanned.toLocaleString()} events. Narrow it with a start time to search further back.
+          This search stopped after reading {before === undefined ? 'the newest' : 'the next'} {data.scanned.toLocaleString()} events
+          {data.continueBefore ? '; older events have not been searched yet. ' : '. Narrow it with a start time to search further back. '}
+          {/* Searching further back starts below everything read so far: offered once the matches found there have all been shown. */}
+          {data.continueBefore &&
+            (page >= pages ? (
+              <Button size="sm" onClick={() => setParam({ before: String(data.continueBefore) })}>
+                Search further back
+              </Button>
+            ) : (
+              <span>The matches found so far go on to page {pages}; from there the search can be continued further back.</span>
+            ))}
+        </Alert>
+      )}
+
+      {data?.renamesIncomplete && (
+        <Alert tone="warning">
+          The entry&rsquo;s earlier and later names could not all be read in time, so events recorded under another name may be missing. Search again
+          in a moment.
         </Alert>
       )}
 

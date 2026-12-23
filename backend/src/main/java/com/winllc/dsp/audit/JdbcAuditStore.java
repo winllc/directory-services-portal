@@ -368,8 +368,8 @@ public class JdbcAuditStore extends AuditStore {
   }
 
   @Override
-  public void scanNewestFirst(Predicate<YearMonth> monthFilter, Visitor visitor) {
-    long before = Long.MAX_VALUE;
+  public void scanNewestFirst(Predicate<YearMonth> monthFilter, long beforeSeq, Visitor visitor) {
+    long before = beforeSeq;
     // Rows come newest seq first and their months only go back as seq falls (apart from a few
     // events written around a month boundary by replicas whose clocks differ). So once a whole
     // page of rows in a row has failed the month filter, everything older fails it too: stop

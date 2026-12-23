@@ -101,23 +101,43 @@ public class DirectoryOptions {
     return new ArrayList<>(out);
   }
 
-  /** "{cn} ({mail})": placeholders replaced by the first value; empty brackets and separators dropped. */
+  /** Most characters of a directory value a label shows; the rest is cut ("…"). */
+  static final int MAX_LABEL_VALUE = 500;
+
+  private static final java.util.regex.Pattern EMPTY_BRACKETS = java.util.regex.Pattern.compile("\\(\\s*\\)|\\[\\s*]|<\\s*>");
+  private static final java.util.regex.Pattern SPACES = java.util.regex.Pattern.compile("\\s{2,}");
+  private static final java.util.regex.Pattern SPACE_BEFORE_SEPARATOR = java.util.regex.Pattern.compile("\\s+([,;:])");
+  private static final java.util.regex.Pattern SEPARATOR_AT_END = java.util.regex.Pattern.compile("([,;:\\-–—|/])\\s*$");
+  private static final java.util.regex.Pattern SEPARATOR_AT_START = java.util.regex.Pattern.compile("^\\s*([,;:\\-–—|/])");
+
+  /**
+   * "{cn} ({mail})": placeholders replaced by the first value; empty brackets and separators dropped.
+   *
+   * <p>Runs of white space are made one space before the separators are tidied: "white space before
+   * a separator" was tried again from every character of a run, so a value holding a long run (a
+   * person can write one into their own name) cost time quadratic in its length for every option
+   * built from it (P2-ENT-04). The result is the same. A value longer than
+   * {@value #MAX_LABEL_VALUE} characters is cut: a label is to be read, not to carry the value.
+   */
   static String applyTemplate(String template, DirectoryEntry e) {
     var m = DropdownSource.Ldap.PLACEHOLDER.matcher(template);
     StringBuilder sb = new StringBuilder();
     while (m.find()) {
       String a = m.group(1).trim();
       String v = "dn".equalsIgnoreCase(a) ? e.dn() : e.first(a);
+      if (v != null && v.length() > MAX_LABEL_VALUE) {
+        int cut = Character.isHighSurrogate(v.charAt(MAX_LABEL_VALUE - 1)) ? MAX_LABEL_VALUE - 1 : MAX_LABEL_VALUE;
+        v = v.substring(0, cut) + "…";
+      }
       m.appendReplacement(sb, java.util.regex.Matcher.quoteReplacement(v == null ? "" : v));
     }
     m.appendTail(sb);
-    return sb.toString()
-        .replaceAll("\\(\\s*\\)|\\[\\s*]|<\\s*>", "")
-        .replaceAll("\\s+([,;:])", "$1")
-        .replaceAll("([,;:\\-–—|/])\\s*$", "")
-        .replaceAll("^\\s*([,;:\\-–—|/])", "")
-        .replaceAll("\\s{2,}", " ")
-        .trim();
+    String s = EMPTY_BRACKETS.matcher(sb).replaceAll("");
+    s = SPACES.matcher(s).replaceAll(" ");
+    s = SPACE_BEFORE_SEPARATOR.matcher(s).replaceAll("$1");
+    s = SEPARATOR_AT_END.matcher(s).replaceAll("");
+    s = SEPARATOR_AT_START.matcher(s).replaceAll("");
+    return SPACES.matcher(s).replaceAll(" ").trim();
   }
 
   private static List<OptionItem> options(DropdownSource.Ldap src, List<DirectoryEntry> entries) {

@@ -81,13 +81,15 @@ public class AdminAuditController {
       @RequestParam(required = false) String to,
       @RequestParam(required = false) Integer page,
       @RequestParam(required = false) Integer pageSize,
-      @RequestParam(required = false) Boolean exactTotal) {
+      @RequestParam(required = false) Boolean exactTotal,
+      @RequestParam(required = false) Long beforeSeq) {
     AuditSearch.Query query = query(q, category, action, outcome, severity, actor, target, ip, definitionId, from, to);
     if (page != null && (page < 1 || page > 100_000)) throw ApiException.badRequest("Invalid page");
+    if (beforeSeq != null && beforeSeq < 1) throw ApiException.badRequest("Invalid beforeSeq");
     if (pageSize != null && (pageSize < 1 || pageSize > 200)) throw ApiException.badRequest("Invalid page size");
     // exactTotal=false lets the count stop a few pages past the one asked for (the page says
     // totalExact=false); without it the whole history is counted, as before.
-    return search.page(query, page == null ? 1 : page, pageSize == null ? 50 : pageSize, exactTotal == null || exactTotal);
+    return search.page(query, page == null ? 1 : page, pageSize == null ? 50 : pageSize, exactTotal == null || exactTotal, beforeSeq);
   }
 
   /** The filter choices: categories, outcomes, severities and the known actions. */

@@ -136,6 +136,8 @@ public class LdapDirectory implements AutoCloseable {
    * page views and saves still get one. The others wait their turn.
    */
   private final java.util.concurrent.Semaphore scanPermits;
+  /** Permits only {@link #scanNow} takes: see {@link #promptPermits}. */
+  private final java.util.concurrent.Semaphore promptPermits;
 
   private record Failure(long at, DirectoryException error) {
     boolean recent() {
@@ -155,6 +157,7 @@ public class LdapDirectory implements AutoCloseable {
     this.settings = settings;
     this.meters = meters;
     this.scanPermits = new java.util.concurrent.Semaphore(scanPermits(settings.poolSize()), true);
+    this.promptPermits = new java.util.concurrent.Semaphore(promptPermits(settings.poolSize()), true);
     if (meters != null) {
       Gauge.builder("ens.dsp.ldap.pool.available", this, d -> d.pool == null ? 0 : Math.max(0, d.pool.getCurrentAvailableConnections()))
           .description("Idle connections in the LDAP connection pool").tag("directory", settings.id()).register(meters);
@@ -233,6 +236,16 @@ public class LdapDirectory implements AutoCloseable {
   static int scanPermits(int poolSize) {
     int size = Math.max(1, poolSize);
     return size <= 2 ? 1 : size - 2;
+  }
+
+  /**
+   * Scans a person is waiting for ({@link #scanNow}) that may run while every permit of
+   * {@link #scanPermits} is held by long reads: one of the connections those keep back, so that one
+   * is still left for reads and saves of single entries. None with a pool of one or two, where
+   * nothing is kept back to give.
+   */
+  static int promptPermits(int poolSize) {
+    return Math.max(0, Math.max(1, poolSize) - scanPermits(poolSize) - 1);
   }
 
   private void poolCounter(MeterRegistry registry, String name, String description,
@@ -410,6 +423,39 @@ public class LdapDirectory implements AutoCloseable {
    * ignore it (it is sent as non-critical) and answer in one response.
    */
   public ScanResult scan(String base, SearchScope scope, Filter filter, List<String> attributes, int max, Consumer<DirectoryEntry> consumer) {
+    return scan(base, scope, filter, attributes, max, consumer, false);
+  }
+
+  /**
+   * As {@link #scan}, for a scan a person is waiting for (the first page of a list the portal
+   * sorts, a user's sponsored entries). It takes a free permit of the long reads when there is one,
+   * else one of its own ({@link #promptPermits}), and waits for that no longer than the LDAP
+   * time-out: before, it queued behind metrics, analysis and export reads for six times as long and
+   * then failed (P2-ENT-03).
+   */
+  public ScanResult scanNow(String base, SearchScope scope, Filter filter, List<String> attributes, int max, Consumer<DirectoryEntry> consumer) {
+    return scan(base, scope, filter, attributes, max, consumer, true);
+  }
+
+  /** The permit a scan holds: of the long reads, or one kept for prompt scans. */
+  private java.util.concurrent.Semaphore permitFor(boolean prompt, int timeLimitSeconds) throws InterruptedException {
+    if (!prompt) return scanPermits.tryAcquire(timeLimitSeconds, TimeUnit.SECONDS) ? scanPermits : null;
+    // Not in line behind the long reads: a permit that is free now, else one of its own.
+    if (scanPermits.tryAcquire()) return scanPermits;
+    long wait = Math.max(1, settings.timeoutMs());
+    if (promptPermits(settings.poolSize()) == 0) return scanPermits.tryAcquire(wait, TimeUnit.MILLISECONDS) ? scanPermits : null;
+    long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(wait);
+    while (true) {
+      long left = deadline - System.nanoTime();
+      if (left <= 0) return null;
+      if (promptPermits.tryAcquire(Math.min(left, TimeUnit.MILLISECONDS.toNanos(50)), TimeUnit.NANOSECONDS)) return promptPermits;
+      // A long read may have finished meanwhile.
+      if (scanPermits.tryAcquire()) return scanPermits;
+    }
+  }
+
+  private ScanResult scan(String base, SearchScope scope, Filter filter, List<String> attributes, int max, Consumer<DirectoryEntry> consumer,
+      boolean prompt) {
     return timed("scan", () -> {
       String[] attrs = attributes == null || attributes.isEmpty() ? new String[0] : attributes.toArray(String[]::new);
       int[] seen = {0};
@@ -437,14 +483,14 @@ public class LdapDirectory implements AutoCloseable {
         public void searchReferenceReturned(SearchResultReference reference) {}
       };
       int timeLimit = Math.max(1, settings.timeoutMs() / 1000) * 6;
-      boolean permitted;
+      java.util.concurrent.Semaphore permit;
       try {
-        permitted = scanPermits.tryAcquire(timeLimit, TimeUnit.SECONDS);
+        permit = permitFor(prompt, timeLimit);
       } catch (InterruptedException e) {
         Thread.currentThread().interrupt();
         throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "Interrupted while waiting for the directory");
       }
-      if (!permitted) {
+      if (permit == null) {
         throw new DirectoryException(DirectoryException.Code.UNAVAILABLE, "The directory is busy with other long reads; try again shortly");
       }
       try {
@@ -462,7 +508,9 @@ public class LdapDirectory implements AutoCloseable {
             scanOnce(connection, base, scope, filter, attrs, listener, max, timeLimit, seen, over, failure);
             break;
           } catch (LDAPException e) {
-            if (attempt == 1 && seen[0] == 0 && !ResultCode.isConnectionUsable(e.getResultCode())) {
+            // Not after a time-out: the directory is slow, not the connection stale, and a second
+            // try would hold the permit for as long again (P2-ENT-03).
+            if (attempt == 1 && seen[0] == 0 && e.getResultCode() != ResultCode.TIMEOUT && !ResultCode.isConnectionUsable(e.getResultCode())) {
               log.debug("Scan of {} failed on a stale connection ({}); trying a new one", settings.id(), e.getMessage());
               continue;
             }
@@ -470,7 +518,7 @@ public class LdapDirectory implements AutoCloseable {
           }
         }
       } finally {
-        scanPermits.release();
+        permit.release();
       }
       if (failure[0] != null) throw failure[0];
       return new ScanResult(seen[0], over[0]);
