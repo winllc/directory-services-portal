@@ -1034,3 +1034,95 @@ npm test -w web -- --run src/components/__tests__/audit.test.tsx src/components/
 **No benchmark was repeated:** the batch changes failure paths and housekeeping, not the measured paths of §7.2. The one added cost on a normal path is none; on an unanswered write it is one read of the entry.
 
 **Not measured or verified here:** how long a real directory takes to answer the read-back after a lost answer; the Splunk deadline against a real collector; the startup sweep on a store with many results (it lists the stored results once and reads no result).
+
+### 7.12 Results after Batch P2-E (2026-12-23)
+
+Code commits `7cdfada`, `6dfe9d8` and `3d871d8`. Backend: `1085` tests, 0 failures, 1 skipped (as before), with the PostgreSQL tests against a local PostgreSQL 16. Web: `312` tests, typecheck and production build pass.
+
+**M-5 repeated (webhook backlog with the shared database).** Same data as the second-pass measurement: 200,000 deliveries waiting for one webhook whose receiver is down, 200 due deliveries for 20 healthy webhooks, PostgreSQL 16 on this machine (4 vCPUs, `fsync` off), statements timed with `EXPLAIN (ANALYZE, WAL)`.
+
+| Step | Before the batch | After |
+|---|---|---|
+| Claim the due deliveries | 146 ms; 200,000 rows read and removed by the filter | 5.9 ms; the held webhook is skipped through the index |
+| One failed attempt at the dead receiver | 3,037 ms; 1,215,152 WAL records, 478 MB of WAL (every waiting delivery rewritten) | hold 0.36 ms (3 WAL records, 551 bytes) + the delivery in place 0.16 ms (6 WAL records, 26.8 kB) |
+
+The "before" figures were measured again on this data and differ from the second-pass report's (2,753 ms and 222 MB for the reschedule, 584 ms for the claim): the table was rebuilt for this run, and the rewrite then logs whole pages. The comparison in the table is between two runs on the same data.
+
+**Printed by the tests (this machine, not a benchmark).**
+
+| What | Result |
+|---|---|
+| A send run with 50,000 deliveries waiting for a dead receiver, shared outbox | 1.03 s, of which 1 s is the send's own deadline; file outbox with 20,000: about 1.1 s |
+| Largest plan node of the claim with that backlog | 2 rows |
+| Cancelling 50,000 waiting deliveries: time until the request is answered | 51 ms (file outbox, 20,000: 11 ms) |
+| 12 webhooks failing at once: their holds end spread over | 4.3 s |
+| 100 lookups of a governance console that answers each in 20 ms | all 100 answered in about 0.43 s (before: 16 on the first view) |
+| The states of 10 requests of a console that answers each in 300 ms | about 0.32 s (one after the other: 3 s) |
+
+**Regression tests added, and what each does without its fix.** For this batch "without the fix" means the fix switched off in place (the one statement that carries it reverted) with the new tests; the file is restored afterwards and compared with the commit.
+
+| Finding | Test | Without the fix |
+|---|---|---|
+| P2-CLU-01 | `SharedStoreTest.theDeliveryTableSkipsWebhooksWhenClaimingAndHoldsAWebhookAsAWhole`, `.aLargeBacklogForADeadReceiverIsLeftAloneWithTheSharedOutbox`, `.deliveriesThatWaitedTooLongAreFailedAndAuditedWithTheSharedOutbox` (PostgreSQL) | with the hold moving the backlog again, the backlog test fails (the waiting rows changed); with expiry off, the expiry test fails |
+| P2-CLU-02 | `WebhookLimitsTest.theFileOutboxSharesItsRoomAmongWebhooks`, `.writingTheFileDoesNotHoldUpQueueing`, `.theFileOutboxSkipsWebhooksWhenClaimingAndHoldsAWebhookAsAWhole`; `WebhooksTest.oneWebhooksBacklogLeavesRoomForAnothers`, `.theDeliveryLogShowsTheHoldAndATestEventEndsIt`, `.deliveriesThatWaitedTooLongAreFailedAndAudited`, `.aLargeBacklogForADeadReceiverIsLeftAlone` | no sharing: the second webhook's event is refused; write under the lock: queueing waits for the write; hold moving the backlog: the backlog test fails |
+| P2-GRP-02 | `GovernanceClientTest.anAnswerThatStallsHalfWayFailsLikeAnyOther`, `.stalledLookupsOfAListGiveTheirPermitsBack`, `.aProbeWhoseAnswerStallsDoesNotKeepTheBreakerShut` | with the body deadline and the backstop off, the three run into the test's limit |
+| P2-GRP-04 | `GovernanceClientTest.aListOfAHundredGroupsAsksAboutThemAllWithinItsBudget`, `.aListWaitingForItsTurnStillEndsWithinItsBudget` | without waiting for a permit, 16 of 100 are answered |
+| P2-GRP-10 | `GovernanceClientTest.theStatesOfSeveralRequestsAreAskedForTogether`, `.statesTheConsoleDoesNotGiveInTimeAreLeftOut`; `GovernedRequestsTest.myRequestsDoesNotWaitForASlowConsole` | with a 30 s budget, "My requests" waits for the console |
+| P2-FEP-04 (server) | `AuditSearchTest.aNewerSearchOfTheSamePageReplacesTheOlderOne`; header assertions in `AuditLogTest` | with the replace check off, the third search gets 429 instead of replacing the first |
+| P2-FEC-07, P2-FEP-04 (web) | `web/src/api/__tests__/request-cancel.test.tsx` (11 at the first commit; 14 with the review's); `audit.test.tsx` "says when the search places are taken and offers to try again" | no signal passed to the request: 2 fail; no job cancel: 4; always cancel on leaving: 1; no retry of a busy answer: 3; no check that the chart is still shown: 1; finished jobs cancelled too: 1; no scope header: 1 |
+| P2-FEP-01 | `web/src/components/__tests__/editor-per-item.test.tsx` (3) | one analysis editor for every address: 2 fail (B's page shows A's name; Save would send it to B); creation not reported to the loader: 1; one dashboard editor: 1 |
+| P2-FEP-02 | `LicenseModesTest.namesTheDirectoriesForThePermissionsPageWithoutTheFormBuilder`; `permissions.test.tsx` "names the directories without the form builder", "says that the directories could not be read, not that there are none" | the page reading the form builder's list: all 6 page tests fail; the old empty state: "No directory definitions" is shown for a list that failed |
+| P2-FEP-05 | `permissions.test.tsx` "offers only people found in the directory now chosen", "does not search before it knows which directories there are" | previous list kept: the other directory's person is still offered; no wait: a search without a directory is sent |
+| P2-FEP-06 | `web/src/components/__tests__/form-editor.test.tsx`: "shows what the server warned about when the form was saved", "shows a new form's save warnings on the page it then opens", "says nothing more when the server has no warnings" | warnings dropped: the first fails; not handed to the new page: the second fails |
+| P2-FEC-01 | `form-editor.test.tsx`: "keeps the form when a directory search loses its search base or stored value", "reports a directory search without a search base or stored value instead of failing" | key removed when emptied: the saved form lacks the setting; `lintForm` not tolerant: `TypeError` |
+| P2-FEC-04 | eight patterns in `shared/fixtures/validation-parity.json`, run by `ValidationParityTest` (server) and `validation-parity.test.ts` (browser, 102 cases) | on the translator before: the server passes all eight, the browser fails all eight |
+| P2-FEC-05 | `web/src/components/__tests__/widget-editor.test.tsx` (3) | filter trimmed while typing: "(title=SoftwareEngineer)"; numbers brought into range per keystroke: "15" reads 25, and an emptied box snaps back to its default |
+
+**Tests for what the review found (follow-up commit), and what each does with its fix switched off.**
+
+| Review finding | Test | Without the fix |
+|---|---|---|
+| Cancelled backlog waits for the delivery thread | `WebhooksTest.aCancelledBacklogDoesNotWaitForTheDeliveryThread`, `SharedStoreTest.aCancelledBacklogDoesNotWaitForTheDeliveryThreadWithTheSharedOutbox` | both fail: the backlog is still waiting while the other receiver's deliveries go out |
+| Hold shortened by the attempt | `WebhooksTest.theHoldCountsFromTheEndOfTheAttempt`, `SharedStoreTest.theHoldCountsFromTheEndOfTheAttemptWithTheSharedOutbox` | both fail: the hold ends 2 s early (the test's send deadline) |
+| Expiry of a delivery being sent | `SharedStoreTest.expiryPassesOverADeliveryAnotherReplicaIsSending` | fails: the leased delivery is expired and its 204 is not recorded |
+| Claim waits for another replica's claim | `SharedStoreTest.aDeliveryBeingClaimedIsPassedOverByAnotherReplicaAtOnce` | without `SKIP LOCKED` the second claim waits for the first transaction |
+| Secret or URL change keeps the hold | `WebhooksTest.changingTheAddressOrTheSecretEndsTheHold` | fails for each of the two when switched off separately |
+| Scope key without the person | `AuditSearchScopeTest.thePagesIdIsScopedToThePerson` | fails |
+| Every search waits in steps | `AuditSearchTest.searchesWithoutAScopeAreServedInTheOrderTheyCame` | fails in 3 of 3 runs (served out of order); passes in 3 of 3 with the fix |
+| Carried warnings shown again | `form-editor.test.tsx` "shows carried warnings only for the form as that save left it" | fails |
+| Second tab's chart cancelled | `request-cancel.test.tsx` "is left running: the server gave both tabs the same job", "is cancelled when no other tab says it wants it", "this tab says so for the job it shows, and for no other" | cancelling without asking: the first fails; a tab that does not answer: the third fails |
+| Notice gone during a retry | `audit.test.tsx` "keeps the notice and the pressed button while trying again" | fails |
+| Number box drops -5, 3.5, 1e3, 12.0 | `widget-editor.test.tsx` "brings … into range when the box is left" (5 cases) | 4 fail (the fifth, 0, was handled before) |
+| Created analysis remembered | `editor-per-item.test.tsx` "goes on in the same editor when a new analysis is saved" (extended) | fails: the draft's name is shown under the created analysis's address |
+| Assertion that could not fail | `permissions.test.tsx` "keeps the people found while the next search of the same directory runs" | fails with the placeholder rule removed |
+
+**V18 index build, measured.** A scratch database with the delivery table of migration V3 filled with 2,000,000 finished and 20,000 waiting deliveries (600-character payloads; table 1,579 MB), PostgreSQL 16 on this machine (4 vCPUs, local NVMe, `fsync` off, 64 MB maintenance memory, 2 parallel workers): the migration's `CREATE INDEX` took 1,220 ms after a server restart with the operating system's cache dropped, and 312 ms with the table in memory. How long a concurrent writer waits was not timed (the build takes PostgreSQL's SHARE lock, so it waits for the build to end).
+
+**Reproduce.**
+
+```
+cd backend
+DSP_TEST_DATABASE_URL='jdbc:postgresql://127.0.0.1:55432/postgres' DSP_TEST_DATABASE_USERNAME=dsp DSP_TEST_DATABASE_PASSWORD=x \
+  ./mvnw -B -o test -Dtest='SharedStoreTest,SharedWebhookOutboxTest,WebhookThroughputTest,WebhooksTest,WebhookLimitsTest,GovernanceClientTest,GovernedRequestsTest,AuditSearchTest,AuditLogTest,ValidationParityTest,LicenseModesTest$Features'
+cd .. && npm test -w web -- --run src/api/__tests__/request-cancel.test.tsx src/components/__tests__/audit.test.tsx src/components/__tests__/editor-per-item.test.tsx src/components/__tests__/permissions.test.tsx src/components/__tests__/form-editor.test.tsx src/components/__tests__/widget-editor.test.tsx src/__tests__/validation-parity.test.ts
+```
+
+M-5, in a scratch database that holds the tables of migrations V3 and V18 (never a database in use):
+
+```sql
+INSERT INTO dsp_webhook_delivery (id, webhook_id, event_id, event_type, payload, status, attempts, next_attempt_at, created_at)
+SELECT gen_random_uuid()::text, 'dead0000-0000-0000-0000-000000000000', 'e' || g, 'entry.updated', repeat('x', 600), 'pending', 3,
+       now() - interval '1 minute', now() - g * interval '1 second'
+FROM generate_series(1, 200000) g;
+INSERT INTO dsp_webhook_delivery (id, webhook_id, event_id, event_type, payload, status, attempts, next_attempt_at, created_at)
+SELECT gen_random_uuid()::text, lpad((g % 20)::text, 8, '0') || '-0000-0000-0000-000000000000', 'h' || g, 'entry.updated', repeat('x', 600), 'pending', 0,
+       now() - interval '1 second', now() - interval '1 second'
+FROM generate_series(1, 200) g;
+ANALYZE dsp_webhook_delivery;
+```
+
+Then run, each under `EXPLAIN (ANALYZE, BUFFERS, WAL)` and inside a transaction that is rolled back: for "before", the previous release's claim (`UPDATE … WHERE id IN (SELECT id … WHERE status = 'pending' AND next_attempt_at <= now() AND webhook_id NOT IN (<the dead one>) ORDER BY next_attempt_at, created_at, id LIMIT 200 FOR UPDATE SKIP LOCKED)`) and its reschedule (`UPDATE dsp_webhook_delivery SET next_attempt_at = now() + interval '30 seconds' WHERE webhook_id = <the dead one> AND status = 'pending' AND next_attempt_at < now() + interval '30 seconds'`); for "after", the three statements of `JdbcDeliveries` (`hold`, `recordInPlace`, `claim`) with the same values.
+
+**Acceptance criteria of the plan rows.** R2-2.5: M-5's reschedule is constant in the backlog (met: 0.5 ms and 27 kB at 200,000 waiting, and the tests assert that the waiting rows are unchanged) and the claim does not read the backlog (met: 2 rows in its largest plan node). R2-2.6: a stalled body ends at the deadline and a list of 100 groups is answered whole within its budget (met, tests above). R2-2.7: five quick changes leave one computation running, and a replaced audit search frees its place (met, tests above). R2-3.5: the regression tests of the findings (above).
+
+**Not measured or verified here:** the V18 index build on a production database (the figure above is from local storage with the table in one piece); a backlog of millions on real storage; a receiver down for days in production; a real governance console; the audit search's replacement behind several replicas (it works per replica); browsers other than the test DOM for the editor fixes.

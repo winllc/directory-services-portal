@@ -291,8 +291,8 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
-| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11) and P2-D (§10.12) done. P2-E, P2-F and the later batch not started |
-| 9 Final verification | Done for Batches P2-A to P2-D (§10.9 to §10.12); the final pass over everything follows the last batch |
+| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12) and P2-E (§10.13) done. P2-F and the later batch not started |
+| 9 Final verification | Done for Batches P2-A to P2-E (§10.9 to §10.13); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
 
@@ -462,5 +462,27 @@ Critical execution paths traced end to end in this pass: chart request → job �
 - A rolling upgrade with both releases running: not run. By reading the code, a replica on the earlier release ignores the job view's new field (and drops it from a job it marks as seen or expired, so that result is not refused later, for the rest of its retention), does not cancel a deleted analysis's run and may store its result, which the upgraded replicas remove at their next start.
 - What the second reviewer could not determine without running against real systems: how the JDK HTTP client releases a connection the collector closes at the moment of a send; which result a real directory client gets for a write on a connection that is black-holed (not reset), and whether a bind or StartTLS time-out while a pooled connection is being made would be reported as "unconfirmed" for a write that was never sent; whether healthy patterns can use up the 10 s budget on scans far above the default limit; how promptly the phases of an analysis after the scan reach a check of the time limit.
 - The controller's audited failure of an integrity check that could not finish: no test.
+
+**Findings requiring further validation.** None new. The items above are the open validations.
+
+### 10.13 Batch P2-E (2026-12-23)
+
+**Scope.** R2-2.5, R2-2.6, R2-2.7 and R2-3.5 of the second-pass plan: 14 findings (P2-CLU-01, P2-CLU-02; P2-GRP-02, P2-GRP-04, P2-GRP-10; P2-FEC-07, P2-FEP-04; P2-FEP-01, P2-FEP-02, P2-FEP-05, P2-FEP-06, P2-FEC-01, P2-FEC-04, P2-FEC-05). Code commits `7cdfada`, `6dfe9d8` and `3d871d8`.
+
+**Files changed (production).** Backend: `webhooks/Deliveries`, `webhooks/JdbcDeliveries`, `webhooks/FileDeliveries`, `webhooks/WebhookService`, `web/AdminWebhooksController`, `integration/IntegrationProperties`, `db/migration/V18__webhook_hold.sql`, `application.yml`; `groups/GovernanceClient`, `groups/GroupService`; `audit/AuditSearch`, `web/AdminAuditController`; `web/AdminPermissionsController`. Web and shared: `web/src/api/client.ts`, `web/src/api/hooks.ts`, `pages/admin/AuditPage`, `pages/admin/AnalysisEditorPage`, `AnalysisListPage`, `AnalysisResultsPage`, `pages/metrics/DashboardEditorPage`, `pages/admin/PermissionsPage`, `pages/admin/FormEditorPage`, `pages/admin/DefinitionEditorPage`, `lib/jobWatch.ts`, `components/DirectorySearchConfig`, `DirectorySearchSelect`, `FieldInput`, `components/metrics/WidgetEditor`, `components/metrics/widgets.ts`, `components/analysis/CompareResults`, `QualityResults`; `shared/src/validation.ts`, `shared/src/schema.ts`, `shared/src/types.ts`. Deployment: the environment template and the Helm chart (`integrations.webhooks.maxAge`). README: the Webhooks, governance, Audit, Jobs and licensing sections and an upgrade-notes section.
+
+**Tests added.** New files: `backend/src/test/java/com/winllc/dsp/web/AuditSearchScopeTest.java`, `web/src/api/__tests__/request-cancel.test.tsx`, `web/src/components/__tests__/editor-per-item.test.tsx`, `form-editor.test.tsx`, `widget-editor.test.tsx`. New cases in `SharedStoreTest`, `WebhookThroughputTest`, `WebhooksTest`, `WebhookLimitsTest`, `GovernanceClientTest`, `GovernedRequestsTest`, `AuditSearchTest`, `AuditLogTest`, `LicenseModesTest`, `audit.test.tsx`, `permissions.test.tsx`, and eight patterns in the shared validation fixture. The test helpers `WebhookRuns` and `ForwardingDeliveries` were extended.
+
+**Tests and tools executed.** Full backend suite with a local PostgreSQL 16 (1085 tests, 0 failures, 1 skipped as before); web typecheck, 312 tests, production build; `helm lint` and a template render; the new tests with each fix switched off in place (results in `TESTING_AND_BENCHMARK_PLAN.md` §7.12); measurement M-5 on a scratch database; an independent read of the batch's diff by two reviewers, one for the backend and one for the web code, whose findings are in the implementation log.
+
+**Not reviewed or verified, and why.**
+- A receiver that is down for days with a backlog of production size on real storage: measured with 200,000 waiting rows on a local database with `fsync` off. The V18 index build was timed on 2,020,000 rows locally (1.2 s from disk); a production database's storage and load were not available.
+- Two real browser tabs for the question one tab asks the others before it cancels a job: the tests use an in-memory channel between two ends in one test DOM.
+- A rolling upgrade with both releases sending webhooks from one database: not run; the behaviour described in the implementation log is from reading both versions of the claim.
+- A real governance console (its time to first byte, a stall mid-answer behind a proxy): the tests use a local socket that stalls.
+- The audit search's replacement with several replicas behind a load balancer: it works per replica, so a newer search that lands on another replica does not end the older one, which then runs to its own limit as before.
+- A dropped browser connection as such: the servlet container does not report it to a running request, so nothing was built on it.
+- Browsers other than the test DOM for the editor, permissions and chart-editor fixes; no browser run was made for this batch.
+- Whether licenses without `form-builder` are issued in practice (as noted in the finding): the server tests build one.
 
 **Findings requiring further validation.** None new. The items above are the open validations.

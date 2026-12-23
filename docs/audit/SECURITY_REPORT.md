@@ -357,6 +357,8 @@ The sections above describe revision `5792c26` and the fixes made since. This se
 
 **Batch P2-D (2026-12-23, code commit `82b3e05`):** two Low findings of this report are fixed with regression tests: P2-AUD-08 (a Splunk token with a line break is not used and never shown) and P2-JOB-05 (a chart result is re-checked when its chart named the directory by slug, and one computed with administrator rights is refused once the user is no longer an administrator).
 
+**Batch P2-E (2026-12-23, code commits `7cdfada`, `6dfe9d8` and `3d871d8`):** no finding of this report was in the batch. Two of its changes touch access control and were checked: the new `GET /api/admin/definition-names` is for administrators only (a test asserts 403 for another user) and returns names, not the definitions' forms, filters or lists; the header that lets the audit page replace its own search is scoped to the signed-in user, so one user cannot end another's search (`AuditSearchScopeTest`, added after the review, fails when the user is left out of the key).
+
 ### P2.1 Summary
 
 | ID | Finding | Severity | Confidence | Against the first audit | Effort |
