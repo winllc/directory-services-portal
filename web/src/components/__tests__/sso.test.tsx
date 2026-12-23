@@ -1,9 +1,11 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter } from 'react-router-dom';
 import { App } from '../../App';
 import { AuthProvider, browser } from '../../lib/auth';
+import { api as portalApi } from '../../api/client';
 import { ToastProvider } from '../ui';
 import { ssoErrorMessage } from '../../pages/LoginPage';
 
@@ -128,16 +130,28 @@ describe('single sign-on on the login page', () => {
   // P2-FEC-06: a sign-out the server never received used to show the login page over a session that still worked.
   describe('a sign-out that fails', () => {
     const alice = { username: 'alice', dn: 'uid=alice,dc=x', displayName: 'Alice Anderson', groups: [], isAdmin: false, authMethod: 'password' };
-    const api = (logout: () => Response | Promise<Response>, signedIn: () => boolean = () => true) =>
+    const api = (logout: () => Response | Promise<Response>, signedIn: () => boolean = () => true, signIn?: () => void) =>
       vi.fn(async (url: string, init?: RequestInit) => {
         const path = url.split('?')[0];
         const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
         if (path === '/api/info') return json({ mode: 'ldap', connected: true, version: '1', auth: { password: true, x509: false, x509AutoLogin: false, sso: [] } });
+        if (path === '/api/auth/login' && init?.method === 'POST') {
+          signIn?.();
+          return json({ user: alice });
+        }
         if (path === '/api/auth/me') return json({ user: signedIn() ? alice : null, consentRequired: false });
         if (path === '/api/license') return json({ mode: 'FULL', state: 'VALID', message: '', evaluation: false, features: [] });
         if (path === '/api/auth/logout' && init?.method === 'POST') return logout();
+        if (!signedIn()) return json({ error: 'Not signed in' }, 401);
         return json([]);
       });
+    const signInAgain = async () => {
+      const user = userEvent.setup();
+      await user.type(await screen.findByLabelText('Username'), 'alice');
+      await user.type(screen.getByLabelText('Password'), 'x');
+      await user.click(screen.getByRole('button', { name: 'Sign in' }));
+      expect((await screen.findAllByRole('button', { name: 'Sign out' })).length).toBeGreaterThan(0);
+    };
 
     it('keeps the user signed in and says so when the API answers 503', async () => {
       let up = false;
@@ -199,6 +213,55 @@ describe('single sign-on on the login page', () => {
       signOut.click();
       expect(await screen.findByLabelText('Username')).toBeTruthy();
       expect(screen.queryByRole('dialog', { name: 'You are still signed in' })).toBeNull();
+    });
+
+    // Found in review: the notice outlived the session it was about, and met the next person to sign in.
+    it('does not show the notice of an earlier failed sign-out to whoever signs in next', async () => {
+      let open = true;
+      vi.stubGlobal(
+        'fetch',
+        api(
+          () => new Response('<html>bad gateway</html>', { status: 502 }),
+          () => open,
+          () => (open = true),
+        ),
+      );
+      renderAt('/');
+      (await screen.findAllByRole('button', { name: 'Sign out' }))[0].click();
+      expect(await screen.findByRole('dialog', { name: 'You are still signed in' })).toBeTruthy();
+      // The session then ends on the server (it timed out); a request of the page finds that out.
+      open = false;
+      await portalApi.get('/api/groups').catch(() => undefined);
+      expect(await screen.findByLabelText('Username')).toBeTruthy();
+
+      await signInAgain();
+      expect(screen.queryByRole('dialog', { name: 'You are still signed in' })).toBeNull();
+    });
+
+    // Found in review: any 2xx counted as signed out, also one that did not come from the API.
+    it('does not take a 2xx answer that is not the API\'s for a sign-out', async () => {
+      let page = true;
+      let ended = false;
+      vi.stubGlobal(
+        'fetch',
+        api(
+          () => {
+            if (page) return new Response('<html>Sign in to the gateway</html>', { status: 200 });
+            ended = true;
+            return new Response(JSON.stringify({ ok: true, consentRequired: false }), { status: 200 });
+          },
+          () => !ended,
+        ),
+      );
+      renderAt('/');
+      (await screen.findAllByRole('button', { name: 'Sign out' }))[0].click();
+      expect(await screen.findByRole('dialog', { name: 'You are still signed in' })).toBeTruthy();
+      expect(screen.getByRole('alert').textContent).toContain('did not come from the portal');
+      expect(screen.queryByLabelText('Username')).toBeNull();
+      // The API's own answer signs out.
+      page = false;
+      screen.getByRole('button', { name: 'Try again' }).click();
+      expect(await screen.findByLabelText('Username')).toBeTruthy();
     });
   });
 

@@ -221,6 +221,9 @@ jobs:
           helm template dsp "$CHART" -f "$CHART/ci/metrics-values.yaml" --show-only templates/servicemonitor.yaml \
             | grep -A3 'matchLabels:' | grep -q 'app.kubernetes.io/component: api-metrics'
           if helm template dsp "$CHART" --set metrics.enabled=false | grep -q 'api-metrics'; then echo "a metrics Service without metrics"; exit 1; fi
+          # The longest release name Helm takes (53 characters): every Service name is still a valid one (63 at most).
+          long="$(printf 'r%.0s' $(seq 1 53))"
+          helm template "$long" "$CHART" --show-only templates/services.yaml | awk '/^  name: /{ if (length($2) > 63) { print "Service name too long: " $2; bad=1 } n++ } END { exit (bad || n != 3) }'
 
       - name: Check the replica guards
         run: |

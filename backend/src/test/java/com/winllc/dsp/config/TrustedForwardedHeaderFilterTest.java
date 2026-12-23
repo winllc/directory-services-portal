@@ -67,6 +67,52 @@ class TrustedForwardedHeaderFilterTest {
     assertThat(through(filter, "10.42.7.19").getRemoteAddr()).isEqualTo("10.42.7.19");
   }
 
+  /**
+   * Found in review: a secret file that is named but empty counted as "no secret configured", so
+   * every sender's headers were honoured. It is a secret that cannot be read: nobody is taken for
+   * the web tier.
+   */
+  @Test
+  void anEmptySecretFileTrustsNobody() throws Exception {
+    java.nio.file.Path empty = java.nio.file.Files.createTempFile("proxy-secret", "");
+    try {
+      PortalProperties.X509 x509 = new PortalProperties.X509();
+      x509.setProxySecretFile(empty.toString());
+      org.assertj.core.api.Assertions.assertThatThrownBy(x509::resolvedProxySecret).isInstanceOf(UncheckedIOException.class)
+          .hasMessageContaining("the file is empty");
+      TrustedForwardedHeaderFilter filter = new TrustedForwardedHeaderFilter(x509::resolvedProxySecret, List.of());
+      assertThat(filter.restricted()).isTrue();
+      assertThat(through(filter, "10.42.7.19", "X-Forwarded-For", "203.0.113.9").getRemoteAddr()).isEqualTo("10.42.7.19");
+      // Whitespace only is empty too, and an empty header does not match it.
+      java.nio.file.Files.writeString(empty, " \n");
+      TrustedForwardedHeaderFilter blank = new TrustedForwardedHeaderFilter(x509::resolvedProxySecret, List.of());
+      assertThat(through(blank, "10.42.7.19", "X-Forwarded-For", "203.0.113.9", TrustedForwardedHeaderFilter.PROXY_SECRET_HEADER, "").getRemoteAddr())
+          .isEqualTo("10.42.7.19");
+      // With a value in it, the web tier is honoured again.
+      java.nio.file.Files.writeString(empty, SECRET + "\n");
+      TrustedForwardedHeaderFilter filled = new TrustedForwardedHeaderFilter(x509::resolvedProxySecret, List.of());
+      assertThat(through(filled, "10.42.7.19", "X-Forwarded-For", "203.0.113.9", TrustedForwardedHeaderFilter.PROXY_SECRET_HEADER, SECRET).getRemoteAddr())
+          .isEqualTo("203.0.113.9");
+    } finally {
+      java.nio.file.Files.deleteIfExists(empty);
+    }
+  }
+
+  /**
+   * Found in review: a listed range was compared with a peer of the other address family by its
+   * leading bytes. 42.1.4.248 is 2a 01 04 f8: the IPv6 range 2a01:4f8::/32 matched it, and a
+   * longer prefix failed the request with an error.
+   */
+  @Test
+  void aListedRangeOnlyMatchesAddressesOfItsOwnFamily() throws Exception {
+    TrustedForwardedHeaderFilter v6 = new TrustedForwardedHeaderFilter(() -> SECRET, List.of("2a01:4f8::/32", "2a01:4f8:1::/48"));
+    assertThat(through(v6, "42.1.4.248", "X-Forwarded-For", "203.0.113.9").getRemoteAddr()).isEqualTo("42.1.4.248");
+    assertThat(through(v6, "2a01:4f8:1::7", "X-Forwarded-For", "203.0.113.9").getRemoteAddr()).isEqualTo("203.0.113.9");
+    TrustedForwardedHeaderFilter v4 = new TrustedForwardedHeaderFilter(() -> SECRET, List.of("10.0.0.0/8"));
+    assertThat(through(v4, "a00::1", "X-Forwarded-For", "203.0.113.9").getRemoteAddr()).isEqualTo("a00::1");
+    assertThat(through(v4, "10.1.2.3", "X-Forwarded-For", "203.0.113.9").getRemoteAddr()).isEqualTo("203.0.113.9");
+  }
+
   @Test
   void aListedProxyIsHonouredWithoutTheSecret() throws Exception {
     TrustedForwardedHeaderFilter filter = new TrustedForwardedHeaderFilter(() -> SECRET, List.of("10.9.0.0/24", "2001:db8::/64"));

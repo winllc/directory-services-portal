@@ -339,7 +339,11 @@ public class PortalProperties {
       if (proxySecretFile != null && !proxySecretFile.isBlank()) {
         try {
           String s = Files.readString(Path.of(proxySecretFile.trim())).trim();
-          return s.isEmpty() ? null : s;
+          // A file that is named but empty (an empty key of a Secret, a file read while it is being
+          // rewritten) is a secret that cannot be read, not "no secret configured": the second
+          // means every sender's forwarded headers are honoured.
+          if (s.isEmpty()) throw new IOException("the file is empty");
+          return s;
         } catch (IOException e) {
           throw new UncheckedIOException("Cannot read X509_PROXY_SECRET_FILE " + proxySecretFile + ": " + e.getMessage(), e);
         }

@@ -18,6 +18,8 @@
 
 {{- define "dsp.apiName" -}}{{ include "dsp.fullname" . | trunc 59 | trimSuffix "-" }}-api{{- end -}}
 {{- define "dsp.webName" -}}{{ include "dsp.fullname" . | trunc 59 | trimSuffix "-" }}-web{{- end -}}
+{{- /* The API's metrics Service: "<api name>-metrics", cut so that a long release name still gives a valid (63 character) name. */ -}}
+{{- define "dsp.metricsName" -}}{{ include "dsp.fullname" . | trunc 51 | trimSuffix "-" }}-api-metrics{{- end -}}
 
 {{- define "dsp.chart" -}}
 {{- printf "%s-%s" .Chart.Name .Chart.Version | replace "+" "_" | trunc 63 | trimSuffix "-" -}}

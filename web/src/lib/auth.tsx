@@ -80,6 +80,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     setUnauthorizedHandler((expired) => {
       if (expired) setSessionNotice(expired);
       setUser(null);
+      // The session a failed sign-out left open is over now: its notice is not for whoever signs in next.
+      setSignOutError(null);
       qc.clear();
       // The session is gone (signed out elsewhere, or expired): a new one may need the banner first.
       checkSession().catch(() => undefined);
@@ -93,6 +95,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
         const r = await fn();
         qc.clear();
         setSessionNotice(null);
+        setSignOutError(null);
         setUser(r.user);
       } catch (e) {
         if (e instanceof ApiError && e.code === 'consent_required') setConsentRequired(true);
@@ -123,7 +126,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let next: string | undefined;
     try {
       // redirect: after a single sign-on, the provider's sign-out (the portal's session is over already).
-      const r = await api.post<{ consentRequired?: boolean; redirect?: string }>('/api/auth/logout');
+      const r = await api.post<{ ok?: boolean; consentRequired?: boolean; redirect?: string } | string | undefined>('/api/auth/logout');
+      // The API's own answer says ok. A 2xx without it came from something in between (a gateway's
+      // sign-in page, a captive portal): the API never ended the session.
+      if (typeof r !== 'object' || r === null || r.ok !== true) {
+        setSignOutError('The answer did not come from the portal, so the session may still be open.');
+        return;
+      }
       setConsentRequired(!!r.consentRequired);
       next = r.redirect;
     } catch (e) {

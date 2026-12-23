@@ -148,6 +148,57 @@ class GroupsTest extends ApiTestSupport {
   }
 
   /**
+   * Found in review of P2-GRP-06: the guard looked one level up. A group two levels below the
+   * administrators' group was open to its owners, though single sign-on with an identity provider
+   * that sends nested groups makes its members administrators. And an answer kept for a minute
+   * outlived the portal's own change that nested the group.
+   */
+  @Test
+  void aGroupTwoLevelsBelowAnAdministratorsGroupIsGuardedAndAMemberChangeInThePortalAsksAgain() throws Exception {
+    String social = "cn=social-club,ou=groups," + B;
+    String daveDn = "uid=dave,ou=people," + B;
+    String bobDn = "uid=bob,ou=people," + B;
+    setGroups(groups(Map.of("openFilter", "(cn=social-club)", "ownersManageOwners", true, "allowLeave", true)));
+    Client dave = login("dave");
+    Client erin = login("erin");
+    groupService.forgetNestedGroups();
+    // Asked now, and kept: not nested.
+    assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+    List<String> salesBefore = new ArrayList<>(directory.get(SALES, List.of("member")).values("member"));
+    try {
+      // social-club is put into engineering, and engineering into the administrators' group.
+      directory.modify(ENGINEERING, List.of(new Modification(ModificationType.ADD, "member", social)));
+      directory.modify(ADMINS, List.of(new Modification(ModificationType.ADD, "member", ENGINEERING)));
+      // The answer kept is still the old one, for up to a minute ...
+      assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+      // ... until someone changes a group's members in the portal (here: another group's): it then asks the directory again.
+      List<String> sales = new ArrayList<>(salesBefore);
+      sales.add(List.of(bobDn, "uid=george,ou=people," + B, "uid=alice,ou=people," + B).stream()
+          .filter(dn -> salesBefore.stream().noneMatch(m -> m.equalsIgnoreCase(dn))).findFirst().orElseThrow());
+      MvcResult changed = login("admin").put("/api/directories/groups/entry" + q(SALES), Map.of("values", Map.of("member", sales)));
+      assertThat(status(changed)).as(changed.getResponse().getContentAsString()).isEqualTo(200);
+
+      assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isFalse();
+      MvcResult added = erin.post("/api/groups/def-groups/members" + q(social), Map.of("add", List.of(daveDn), "remove", List.of()));
+      assertThat(status(added)).as(added.getResponse().getContentAsString()).isEqualTo(403);
+      assertThat(added.getResponse().getContentAsString()).contains("makes its members portal administrators");
+      assertThat(status(dave.post("/api/groups/def-groups/join" + q(social), null))).isEqualTo(403);
+      assertThat(member(dave, social)).isFalse();
+      // One level below is guarded as before.
+      assertThat(status(login("carol").post("/api/groups/def-groups/members" + q(ENGINEERING), Map.of("add", List.of(daveDn), "remove", List.of()))))
+          .isEqualTo(403);
+    } finally {
+      directory.modify(ENGINEERING, List.of(new Modification(ModificationType.DELETE, "member", social)));
+      if (directory.get(ADMINS, List.of("member")).values("member").stream().anyMatch(m -> m.equalsIgnoreCase(ENGINEERING))) {
+        directory.modify(ADMINS, List.of(new Modification(ModificationType.DELETE, "member", ENGINEERING)));
+      }
+      directory.modify(SALES, List.of(new Modification(ModificationType.REPLACE, "member", salesBefore.toArray(String[]::new))));
+      groupService.forgetNestedGroups();
+    }
+    assertThat(body(erin.get("/api/groups/def-groups/group" + q(social))).get("canManageOwners").asBoolean()).isTrue();
+  }
+
+  /**
    * P2-GRP-01: the navigation's counter read every open request and one group per request from
    * the directory, for each user, once a minute per open page. It now counts in the store and
    * reads the owners of the groups with open requests in a few searches, kept for all users.

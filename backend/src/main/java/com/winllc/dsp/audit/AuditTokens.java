@@ -95,8 +95,14 @@ public class AuditTokens {
    */
   private volatile List<Token> current = List.of();
   private volatile long checkedAt;
-  /** When the tokens were last read from the database or found current there (P2-CLU-03); a failed check leaves it. */
-  private volatile long confirmedAt = System.currentTimeMillis();
+  /**
+   * When the tokens were last read from the database or found current there (P2-CLU-03); a failed
+   * check leaves it. On the steady clock (the wall clock can be set back), and the moment the read
+   * or check began: what it found may have changed since.
+   */
+  private final java.util.concurrent.atomic.AtomicLong confirmedNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
+  /** One pull at a time records a token's use; the others do not wait for its write. */
+  private final java.util.concurrent.locks.ReentrantLock recordingUse = new java.util.concurrent.locks.ReentrantLock();
   private volatile boolean lastCheckFailed;
   private final long refreshMillis;
   private final java.util.concurrent.locks.ReentrantLock checking = new java.util.concurrent.locks.ReentrantLock();
@@ -126,6 +132,7 @@ public class AuditTokens {
 
   private void load() {
     if (shared != null) {
+      long began = System.nanoTime();
       SharedDocuments.Doc doc = shared.get(DOCUMENT);
       if (!doc.exists() && Files.exists(file)) {
         try {
@@ -136,6 +143,7 @@ public class AuditTokens {
         }
       }
       use(doc);
+      confirmed(began);
       return;
     }
     if (!Files.exists(file)) return;
@@ -158,8 +166,12 @@ public class AuditTokens {
     giveExpiries();
     publish();
     checkedAt = System.currentTimeMillis();
-    confirmedAt = checkedAt;
     lastCheckFailed = false;
+  }
+
+  /** The copy is what the database held at {@code began} (nanoTime) or later; a later confirmation is never replaced by an earlier one. */
+  private void confirmed(long began) {
+    confirmedNanos.accumulateAndGet(began, (kept, fresh) -> fresh - kept > 0 ? fresh : kept);
   }
 
   /**
@@ -201,6 +213,7 @@ public class AuditTokens {
     if (shared != null && System.currentTimeMillis() - checkedAt >= refreshMillis && checking.tryLock()) {
       try {
         if (System.currentTimeMillis() - checkedAt >= refreshMillis) {
+          long began = System.nanoTime();
           try {
             long known = version;
             long stored = shared.version(DOCUMENT);
@@ -212,7 +225,7 @@ public class AuditTokens {
                 if (doc.version() > version || (stored < known && version == known)) use(doc);
               }
             }
-            confirmedAt = System.currentTimeMillis();
+            confirmed(began);
             lastCheckFailed = false;
           } catch (RuntimeException e) {
             // The copy in hand is used on, unconfirmed: see authenticate.
@@ -230,6 +243,7 @@ public class AuditTokens {
 
   /** Applies a change to the latest shared tokens and stores them (shared database only). */
   private void changeShared(Consumer<List<Token>> change) throws IOException {
+    long began = System.nanoTime();
     try {
       use(shared.update(DOCUMENT, current -> {
         List<Token> list = current == null ? new ArrayList<>() : parse(current);
@@ -237,6 +251,7 @@ public class AuditTokens {
         // A newer release's fields are kept through a change made here during an upgrade (CLU-02).
         return com.winllc.dsp.cluster.UnknownFields.keep(mapper, tokensType, current, mapper.writeValueAsString(list));
       }));
+      confirmed(began);
     } catch (RuntimeException e) {
       throw new IOException("Could not store the audit API tokens: " + e.getMessage(), e);
     }
@@ -329,11 +344,17 @@ public class AuditTokens {
       if (t.revokedAt() != null || t.expired(now)) return null;
       if (shared != null) {
         long limit = shared.outageLimit().toMillis();
-        if (limit > 0 && System.currentTimeMillis() - confirmedAt > limit) throw new Unavailable();
+        if (limit > 0 && System.nanoTime() - confirmedNanos.get() > java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(limit)) throw new Unavailable();
         // The use is recorded when the database answers again: no pull waits for it meanwhile.
         if (lastCheckFailed) return t;
       }
-      return stale(t, now) ? recordUse(t) : t;
+      // Recorded by one pull at a time: with a slow write, the others go on (found in review: they queued behind it).
+      if (!stale(t, now) || !recordingUse.tryLock()) return t;
+      try {
+        return recordUse(t);
+      } finally {
+        recordingUse.unlock();
+      }
     }
     return null;
   }

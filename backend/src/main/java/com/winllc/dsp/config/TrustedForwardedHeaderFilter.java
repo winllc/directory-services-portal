@@ -70,7 +70,7 @@ public class TrustedForwardedHeaderFilter extends ForwardedHeaderFilter {
   }
 
   private final Supplier<String> secretSource;
-  private final List<IpAddressMatcher> proxies;
+  private final List<Proxy> proxies;
   private final RemoveOnly removeOnly = new RemoveOnly();
   private final Map<String, Long> warned = new ConcurrentHashMap<>();
   private volatile Secret secret;
@@ -81,8 +81,11 @@ public class TrustedForwardedHeaderFilter extends ForwardedHeaderFilter {
    */
   public TrustedForwardedHeaderFilter(Supplier<String> secretSource, List<String> trustedProxies) {
     this.secretSource = secretSource;
-    this.proxies = trustedProxies.stream().map(IpAddressMatcher::new).toList();
+    this.proxies = trustedProxies.stream().map(range -> new Proxy(new IpAddressMatcher(range), range.indexOf(':') >= 0)).toList();
   }
+
+  /** A listed proxy address or range, and whether it is an IPv6 one. */
+  private record Proxy(IpAddressMatcher matcher, boolean v6) {}
 
   /** Whether anything limits whose headers are honoured (else every peer's are, as before). */
   public boolean restricted() {
@@ -131,11 +134,15 @@ public class TrustedForwardedHeaderFilter extends ForwardedHeaderFilter {
     if (s.digest() != null && presented != null && MessageDigest.isEqual(s.digest(), sha256(presented.trim()))) return true;
     String peer = peer(request);
     if (peer == null) return false;
-    for (IpAddressMatcher m : proxies) {
+    boolean peerV6 = peer.indexOf(':') >= 0;
+    for (Proxy p : proxies) {
+      // Only within one address family: the matcher compares the leading bytes of whatever it is
+      // given, so an IPv6 range could match an IPv4 peer with the same first bytes, or fail on it.
+      if (p.v6() != peerV6) continue;
       try {
-        if (m.matches(peer)) return true;
-      } catch (IllegalArgumentException e) {
-        // An address of the other family: no match.
+        if (p.matcher().matches(peer)) return true;
+      } catch (RuntimeException e) {
+        // Not an address the range can be compared with: no match.
       }
     }
     return false;

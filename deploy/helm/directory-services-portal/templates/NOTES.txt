@@ -61,7 +61,7 @@ Directory Services Portal {{ .Chart.AppVersion }} is installed as release "{{ .R
 
 5. Who can reach the API
    networkPolicy.enabled=false: every pod in the cluster can reach the API Service
-   ({{ include "dsp.apiName" . }}:{{ $v.api.service.port }}){{ if $v.metrics.enabled }} and the metrics Service ({{ include "dsp.apiName" . }}-metrics:{{ $v.metrics.port }}, open
+   ({{ include "dsp.apiName" . }}:{{ $v.api.service.port }}){{ if $v.metrics.enabled }} and the metrics Service ({{ include "dsp.metricsName" . }}:{{ $v.metrics.port }}, open
    without sign-in){{ end }} directly, past the web tier's request limits.
 {{- if include "dsp.proxySecretEnabled" . }}
    The API believes X-Forwarded-For only from the web pods (they send the proxy secret), so such

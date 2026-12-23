@@ -66,7 +66,14 @@ public class SelfMatchNotices {
     boolean trusted = writers.trusted();
     for (DirectoryDefinition def : data.definitions) {
       if (!(def.selfMatch() instanceof SelfMatch.Attribute)) continue;
-      String problem = SelfMatchCheck.writersProblem(def, data.definitions, data.forms, index(def), writers.untrusted(data));
+      SchemaIndex index = index(def);
+      // Matching by the user's DN is never refused, but those who can name themselves in an entry should be known.
+      String note = SelfMatchCheck.writersNote(def, data.definitions, data.forms, index, writers.untrusted(data));
+      if (note != null) {
+        out.add("Self service in \"" + def.name() + "\": " + note + ". It stays on; make that field read-only for them if they should not"
+            + " decide whose the entries are.");
+      }
+      String problem = SelfMatchCheck.writersProblem(def, data.definitions, data.forms, index, writers.untrusted(data));
       if (problem == null) continue;
       out.add(trusted
           ? "Self service in \"" + def.name() + "\" relies on SELF_MATCH_TRUST_WRITERS=true: " + problem + "."

@@ -122,7 +122,12 @@ public class SharedDatabase {
 
   @Bean
   SharedDocuments sharedDocuments(JdbcTemplate jdbc, TransactionTemplate tx, DatabaseProperties props) {
-    return new SharedDocuments(jdbc, tx, props.getConfigRefresh()).outageLimit(props.getTokenOutageLimit());
+    java.time.Duration limit = props.effectiveTokenOutageLimit();
+    if (props.getTokenOutageLimit() != null && !limit.equals(props.getTokenOutageLimit()) && !limit.isZero()) {
+      log.warn("DSP_TOKEN_OUTAGE_LIMIT is {}, shorter than checks of the database can take: {} is used. (0 turns the limit off.)",
+          props.getTokenOutageLimit(), limit);
+    }
+    return new SharedDocuments(jdbc, tx, props.getConfigRefresh()).outageLimit(limit);
   }
 
   // ---------------------------------------------------------------------------

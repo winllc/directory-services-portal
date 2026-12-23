@@ -119,6 +119,73 @@ class SelfMatchCheckTest {
     assertThat(problem(mine, List.of(mine, desk), List.of(more, deskForm), writers(grant("assets", "write")))).isNull();
   }
 
+  /**
+   * Found in review: matching by the user's DN is not refused, but nothing said that writers of
+   * the naming attribute can name themselves and so get what the self-service form gives beyond
+   * their own. The startup notice and the form linter now say it.
+   */
+  @Test
+  void matchingByTheUsersDnSaysWhoCanNameThemselves() {
+    DirectoryDefinition mine = definition("my-assets", "form-mine", ASSETS, "readwrite", BY_ASSIGNEE);
+    DirectoryDefinition desk = definition("assets", "form-desk", ASSETS, "readwrite", null);
+    FormDefinition more = form("form-mine", "cn", "cn:ro", "owner:ro", "seeAlso:self");
+    FormDefinition same = form("form-mine", "cn", "cn:ro", "owner:ro");
+    FormDefinition deskForm = form("form-desk", "cn", "cn", "owner");
+    List<DirectoryDefinition> definitions = List.of(mine, desk);
+    SelfMatchCheck.Writers helpDesk = writers(grant("assets", "write"));
+
+    assertThat(SelfMatchCheck.writersNote(mine, definitions, List.of(more, deskForm), null, helpDesk))
+        .contains("people with write access to \"assets\" can change \"owner\"").contains("can name themselves");
+    // Nothing to say where they gain nothing, cannot write the attribute, or nobody but administrators writes there.
+    assertThat(SelfMatchCheck.writersNote(mine, definitions, List.of(same, deskForm), null, helpDesk)).isNull();
+    assertThat(SelfMatchCheck.writersNote(mine, definitions, List.of(more, form("form-desk", "cn", "cn", "owner:ro")), null, helpDesk)).isNull();
+    assertThat(SelfMatchCheck.writersNote(mine, definitions, List.of(more, deskForm), null, writers())).isNull();
+    // A definition that matches by another attribute has problems, not notes.
+    DirectoryDefinition byBadge = definition("my-assets", "form-mine", ASSETS, "readwrite", BY_OWNER_BADGE);
+    assertThat(SelfMatchCheck.writersNote(byBadge, List.of(byBadge, desk), List.of(more, deskForm), null, helpDesk)).isNull();
+
+    // The linter: on the writers' form and on the definition's own, and it does not say "refused".
+    for (String saved : List.of("form-desk", "form-mine")) {
+      FormDefinition edited = saved.equals("form-desk") ? deskForm : more;
+      List<String> warnings = SelfMatchCheck.lintWarnings(saved, "cn", edited.fields(), definitions, List.of(more, deskForm), null, helpDesk);
+      assertThat(warnings).as(saved).singleElement().asString().contains("can name themselves").contains("Self service stays on").doesNotContain("refused");
+    }
+  }
+
+  /** Found in review: a field written as {@code employeeNumber;lang-en} writes values that a filter on {@code employeeNumber} finds. */
+  @Test
+  void anAttributeWithOptionsCountsAsTheAttribute() {
+    DirectoryDefinition records = definition("records", "form-record", "ou=records,dc=example,dc=com", "readwrite", BY_BADGE);
+    DirectoryDefinition staff = definition("staff", "form-staff", PEOPLE, "readwrite", null);
+    FormDefinition record = form("form-record", "cn", "cn:ro", "employeeNumber:ro", "description:self");
+    FormDefinition withOption = form("form-staff", "uid", "uid", "cn", "employeeNumber;lang-en");
+    assertThat(problem(records, List.of(records, staff), List.of(record, withOption), writers(grant("staff", "write"))))
+        .contains("people with write access to \"staff\" can change \"employeeNumber\"");
+    // And in self service itself (the first-pass rule).
+    FormDefinition selfOption = form("form-record", "cn", "cn:ro", "employeeNumber;x-own:self");
+    assertThat(SelfMatchCheck.problem(records, List.of(records, staff), List.of(selfOption, withOption), null)).contains("users can edit");
+  }
+
+  /**
+   * Found in review: the linter looked only at definitions that use the form being saved as the
+   * writers' form. A field added to the matching definition's own form (so that being matched
+   * gives its writers more) turned self service off with only a line in the log at the next start.
+   */
+  @Test
+  void theFormLinterAlsoWarnsOnTheMatchingDefinitionsOwnForm() {
+    DirectoryDefinition mine = definition("my-assets", "form-mine", ASSETS, "readwrite", BY_OWNER_BADGE);
+    DirectoryDefinition desk = definition("assets", "form-desk", "dc=example,dc=com", "readwrite", null);
+    FormDefinition deskForm = form("form-desk", "cn", "cn", "owner", "description");
+    FormDefinition subset = form("form-mine", "cn", "cn:ro", "owner:ro", "description:self");
+    FormDefinition more = form("form-mine", "cn", "cn:ro", "owner:ro", "description:self", "seeAlso:self");
+    List<DirectoryDefinition> definitions = List.of(mine, desk);
+    SelfMatchCheck.Writers helpDesk = writers(grant("assets", "write"));
+    assertThat(SelfMatchCheck.lintWarnings("form-mine", "cn", subset.fields(), definitions, List.of(subset, deskForm), null, helpDesk)).isEmpty();
+    assertThat(SelfMatchCheck.lintWarnings("form-mine", "cn", more.fields(), definitions, List.of(subset, deskForm), null, helpDesk))
+        .singleElement().asString().contains("People with write access to \"assets\" can change \"owner\", but \"my-assets\" finds a user's own entry by it")
+        .contains("refused until the field is read-only in the form of \"assets\"");
+  }
+
   @Test
   void anInstallationThatTrustsItsWritersIsNotRefusedButStillTold() {
     DirectoryDefinition records = definition("records", "form-record", "ou=records,dc=example,dc=com", "readwrite", BY_BADGE);

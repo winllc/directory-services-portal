@@ -97,6 +97,45 @@ class ApiTokenOutageTest {
     await(() -> here.check(secret).ok());
   }
 
+  /**
+   * Found in review: any positive limit was applied, also one shorter than a quiet replica's
+   * half-minute check or a slow check itself, which answers 503 to valid tokens while the database
+   * is merely slow.
+   */
+  @Test
+  void aLimitShorterThanTheChecksTakeIsRaised() {
+    com.winllc.dsp.cluster.DatabaseProperties props = new com.winllc.dsp.cluster.DatabaseProperties();
+    assertThat(props.effectiveTokenOutageLimit()).isEqualTo(Duration.ofMinutes(5));
+    props.setTokenOutageLimit(Duration.ofSeconds(10));
+    assertThat(props.effectiveTokenOutageLimit()).isEqualTo(Duration.ofMinutes(1));
+    props.setTokenOutageLimit(Duration.ofMinutes(30));
+    assertThat(props.effectiveTokenOutageLimit()).isEqualTo(Duration.ofMinutes(30));
+    props.setTokenOutageLimit(Duration.ZERO);
+    assertThat(props.effectiveTokenOutageLimit()).isEqualTo(Duration.ZERO);
+    props.setTokenOutageLimit(Duration.ofSeconds(-1));
+    assertThat(props.effectiveTokenOutageLimit()).isEqualTo(Duration.ZERO);
+    props.setTokenOutageLimit(null);
+    assertThat(props.effectiveTokenOutageLimit()).isEqualTo(Duration.ZERO);
+  }
+
+  /** Found in review: as for audit pull tokens, a check that took longer than the limit does not make the copy fresh. */
+  @Test
+  void aCheckThatTookLongerThanTheLimitDoesNotMakeTheCopyFresh() throws Exception {
+    GatedDocuments docs = new GatedDocuments(Duration.ofMillis(20));
+    docs.outageLimit(Duration.ofMillis(400));
+    ApiTokens here = replica(docs, "here.json");
+    String secret = here.create("crm", List.of("entries:read"), List.of(), Duration.ofDays(1), null, "admin", "uid=admin,dc=x").secret();
+    await(() -> here.check(secret).ok());
+    Thread.sleep(40);
+    docs.close(GatedDocuments.Call.VERSION);
+    java.util.concurrent.CompletableFuture<ApiTokens.Check> slow = java.util.concurrent.CompletableFuture.supplyAsync(() -> here.check(secret));
+    docs.awaitStalled(GatedDocuments.Call.VERSION);
+    Thread.sleep(600);
+    docs.open(GatedDocuments.Call.VERSION);
+    assertThat(slow.get(5, java.util.concurrent.TimeUnit.SECONDS).problem()).isEqualTo(ApiTokens.UNAVAILABLE);
+    await(() -> here.check(secret).ok());
+  }
+
   @Test
   void withTheLimitAtZeroTheCopyIsUsedForAsLongAsTheOutageLasts() throws Exception {
     GatedDocuments docs = new GatedDocuments(Duration.ofMillis(20));

@@ -38,8 +38,10 @@ import java.util.function.BiPredicate;
  * </ul>
  *
  * A definition that matches by the user's DN (entries that name their user, such as a device's
- * assignee) is left alone: whoever may write that attribute decides whose the entry is, which is
- * what the attribute is for.
+ * assignee) is not refused: whoever may write that attribute decides whose the entry is, which is
+ * what the attribute is for. Where those writers would get more through the definition's
+ * self-service form than their own form gives them, the linter and the startup notices say so
+ * ({@link #writersNote}), because they can then name themselves.
  *
  * <p>An installation can accept that second part ({@link Writers#trusted},
  * SELF_MATCH_TRUST_WRITERS). The form linter warns about all of it, before a form is saved; the
@@ -53,10 +55,21 @@ public final class SelfMatchCheck {
     return name.toLowerCase(Locale.ROOT);
   }
 
+  /**
+   * {@link #key} for comparing a form field with an attribute that matching is done by: without
+   * options. A field {@code mail;lang-en} writes values that a filter on {@code mail} finds, on
+   * servers that know attribute options, so it counts as {@code mail}.
+   */
+  private static String matchKey(String attribute, SchemaIndex index) {
+    String plain = attribute == null ? "" : attribute.trim();
+    int option = plain.indexOf(';');
+    return key(option < 0 ? plain : plain.substring(0, option), index);
+  }
+
   private static boolean selfEditable(List<FormField> fields, String attribute, SchemaIndex index) {
     if (fields == null) return false;
-    String wanted = key(attribute, index);
-    return fields.stream().anyMatch(f -> f.selfEditable() && !f.readOnly() && key(f.attribute(), index).equals(wanted));
+    String wanted = matchKey(attribute, index);
+    return fields.stream().anyMatch(f -> f.selfEditable() && !f.readOnly() && matchKey(f.attribute(), index).equals(wanted));
   }
 
   private static boolean selfService(DirectoryDefinition d) {
@@ -85,6 +98,13 @@ public final class SelfMatchCheck {
     if (form == null || form.fields() == null) return false;
     String wanted = key(attribute, index);
     return form.fields().stream().anyMatch(f -> writable(form, f) && key(f.attribute(), index).equals(wanted));
+  }
+
+  /** {@link #writable(FormDefinition, String, SchemaIndex)} for an attribute matching is done by (options left out). */
+  private static boolean writesMatched(FormDefinition form, String attribute, SchemaIndex index) {
+    if (form == null || form.fields() == null) return false;
+    String wanted = matchKey(attribute, index);
+    return form.fields().stream().anyMatch(f -> writable(form, f) && matchKey(f.attribute(), index).equals(wanted));
   }
 
   /** Whether someone who is not an administrator may write the definition: it has a write grant. */
@@ -121,15 +141,52 @@ public final class SelfMatchCheck {
    */
   private static String[] changedByWritersOf(DirectoryDefinition other, FormDefinition otherForm, DirectoryDefinition def, FormDefinition ownForm,
       SelfMatch.Attribute am, Writers writers, SchemaIndex index) {
-    // By the user's DN: whoever may write the attribute that names the user decides whose the entry is.
-    if ("dn".equalsIgnoreCase(am.userAttribute())) return null;
+    // By the user's DN: whoever may write the attribute that names the user decides whose the entry is (see writersNote).
+    if (byDn(am)) return null;
+    if (entrySide(other, otherForm, def, ownForm, am, writers, index)) return new String[] {am.entryAttribute(), "entry"};
+    if (!otherWriters(other, def, writers)) return null;
+    if (writesMatched(otherForm, am.userAttribute(), index)) return new String[] {am.userAttribute(), "user"};
+    return null;
+  }
+
+  private static boolean byDn(SelfMatch.Attribute am) {
+    return "dn".equalsIgnoreCase(am.userAttribute());
+  }
+
+  /** Whether {@code other} is another definition of {@code def}'s directory that someone other than an administrator writes. */
+  private static boolean otherWriters(DirectoryDefinition other, DirectoryDefinition def, Writers writers) {
     // The definition's own writers already write every entry it can match, through the same form.
-    if (other.id().equals(def.id()) || !writers.sameDirectory().test(other.directory(), def.directory())) return null;
-    if (!writtenByOthers(other, writers.grants())) return null;
-    if (overlap(other, def) && writable(otherForm, am.entryAttribute(), index) && gains(ownForm, otherForm, index)) {
-      return new String[] {am.entryAttribute(), "entry"};
+    if (other.id().equals(def.id()) || !writers.sameDirectory().test(other.directory(), def.directory())) return false;
+    return writtenByOthers(other, writers.grants());
+  }
+
+  /**
+   * Whether writers of {@code other} can set the entry attribute {@code def} matches by, on
+   * entries it may match, and are then given more by {@code def}'s form than by their own.
+   */
+  private static boolean entrySide(DirectoryDefinition other, FormDefinition otherForm, DirectoryDefinition def, FormDefinition ownForm,
+      SelfMatch.Attribute am, Writers writers, SchemaIndex index) {
+    return otherWriters(other, def, writers) && overlap(other, def) && writesMatched(otherForm, am.entryAttribute(), index)
+        && gains(ownForm, otherForm, index);
+  }
+
+  /**
+   * For a definition that matches by the user's DN, which is never refused: who can name
+   * themselves in its entries and get more through its self-service form than their own form
+   * gives them; null when nobody (or it does not match that way, or {@code writers} is null).
+   * Found in review of P2-ENT-02: a help desk that may set {@code manager} on people's entries can
+   * name itself the manager of anyone, and then has what "my reports" gives a manager.
+   */
+  public static String writersNote(DirectoryDefinition def, List<DirectoryDefinition> definitions, List<FormDefinition> forms, SchemaIndex index,
+      Writers writers) {
+    if (!(def.selfMatch() instanceof SelfMatch.Attribute am) || writers == null || !byDn(am) || def.readOnly()) return null;
+    FormDefinition own = form(forms, def.formId());
+    for (DirectoryDefinition d : definitions) {
+      if (entrySide(d, form(forms, d.formId()), def, own, am, writers, index)) {
+        return "people with write access to \"" + d.name() + "\" can change \"" + am.entryAttribute() + "\", which names whose an entry is, and"
+            + " its self-service form gives more than their own form does: they can name themselves in an entry and get that";
+      }
     }
-    if (writable(otherForm, am.userAttribute(), index)) return new String[] {am.userAttribute(), "user"};
     return null;
   }
 
@@ -207,14 +264,29 @@ public final class SelfMatchCheck {
     FormDefinition saved = new FormDefinition(formId, null, null, null, rdnAttribute, fields, null, null);
     for (DirectoryDefinition def : definitions) {
       if (!(def.selfMatch() instanceof SelfMatch.Attribute am)) continue;
+      // This form is the writers' (what they can change) or the matching definition's own (what
+      // being matched gives them). Only the first used to be looked at: a field added to the
+      // definition's own form could turn its self service off without a warning here.
+      boolean ownIsThis = formId.equals(def.formId());
+      FormDefinition own = ownIsThis ? saved : form(forms, def.formId());
       for (DirectoryDefinition other : definitions) {
-        if (!formId.equals(other.formId())) continue;
-        FormDefinition own = formId.equals(def.formId()) ? saved : form(forms, def.formId());
-        String[] changed = changedByWritersOf(other, saved, def, own, am, writers, index);
-        if (changed == null) continue;
-        out.add("People with write access to \"" + other.name() + "\" can change \"" + changed[0] + "\" with this form, but \"" + def.name()
-            + "\" finds a user's own entry by it: one of them could make another person's entry count as their own, so self service"
-            + " there is refused until the field is read-only here or \"" + def.name() + "\" matches by the DN or entryUUID");
+        boolean otherIsThis = formId.equals(other.formId());
+        if (!otherIsThis && !ownIsThis) continue;
+        FormDefinition otherForm = otherIsThis ? saved : form(forms, other.formId());
+        if (byDn(am)) {
+          if (def.readOnly() || !entrySide(other, otherForm, def, own, am, writers, index)) continue;
+          out.add("People with write access to \"" + other.name() + "\" can change \"" + am.entryAttribute() + "\", and \"" + def.name()
+              + "\" takes an entry to be the own entry of whoever that names: they can name themselves and get what its self-service"
+              + " form gives beyond their own form. Self service stays on; make the field read-only for them if they should not decide that");
+          break;
+        }
+        String[] changed = changedByWritersOf(other, otherForm, def, own, am, writers, index);
+        // Its own form only decides the entry side (what being matched gives); the user side was there before this save.
+        if (changed == null || (!otherIsThis && !"entry".equals(changed[1]))) continue;
+        out.add("People with write access to \"" + other.name() + "\" can change \"" + changed[0] + "\"" + (otherIsThis ? " with this form" : "")
+            + ", but \"" + def.name() + "\" finds a user's own entry by it: one of them could make another person's entry count as their own,"
+            + " so self service there is refused until the field is read-only " + (otherIsThis ? "here" : "in the form of \"" + other.name() + "\"")
+            + " or \"" + def.name() + "\" matches by the DN or entryUUID");
         break;
       }
     }

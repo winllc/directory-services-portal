@@ -207,6 +207,74 @@ class MembershipEndDatesTest extends ApiTestSupport {
   }
 
   /**
+   * Found in review of P2-GRP-05: after a rename in the portal the end date is kept under both DNs.
+   * Clearing it (or removing the member) forgot only the record named, and the hourly run then
+   * "followed" the other half to the member's current DN: the end date came back, and the member
+   * was removed on a day the owner had taken away.
+   */
+  @Test
+  void anEndDateClearedAfterARenameInThePortalStaysCleared() throws Exception {
+    Instant start = Instant.now().minusMillis(1);
+    addUntil(GEORGE, TODAY.plusDays(3));
+    addUntil(BOB, TODAY.plusDays(3));
+    Client admin = login("admin");
+    String george = body(admin.put("/api/directories/staff/entry" + q(GEORGE), Map.of("values", Map.of("uid", List.of("george.g"))))).get("dn").asString();
+    String bob = body(admin.put("/api/directories/staff/entry" + q(BOB), Map.of("values", Map.of("uid", List.of("bob.b"))))).get("dn").asString();
+    directory.modify(ENGINEERING, List.of(new Modification(ModificationType.DELETE, "member", GEORGE), new Modification(ModificationType.ADD, "member", george),
+        new Modification(ModificationType.DELETE, "member", BOB), new Modification(ModificationType.ADD, "member", bob)));
+    assertThat(expiries.all()).hasSize(4);
+
+    // The owner clears George's end date, and takes Bob out and puts him back without one.
+    Client carol = login("carol");
+    assertThat(status(carol.post("/api/groups/def-groups/members/until" + q(ENGINEERING), Map.of("member", george)))).isEqualTo(200);
+    String members = "/api/groups/def-groups/members" + q(ENGINEERING);
+    assertThat(status(carol.post(members, Map.of("add", List.of(), "remove", List.of(bob))))).isEqualTo(200);
+    assertThat(status(carol.post(members, Map.of("add", List.of(bob), "remove", List.of())))).isEqualTo(200);
+    assertThat(expiries.all()).isEmpty();
+
+    assertThat(jobs.expireMemberships(at(TODAY.plusDays(1), 0))).isZero();
+    assertThat(until(ENGINEERING, george)).isNull();
+    assertThat(until(ENGINEERING, bob)).isNull();
+    assertThat(systemEndDateEventsSince(start)).isEmpty();
+    assertThat(jobs.expireMemberships(at(TODAY.plusDays(4), 0))).isZero();
+    assertThat(member(ENGINEERING, george)).isTrue();
+    assertThat(member(ENGINEERING, bob)).isTrue();
+  }
+
+  /**
+   * Found in review of P2-GRP-05: when the search for the member's stable id failed (a time-out, a
+   * limit), that counted as "the member is gone" and the end date was dropped: the membership the
+   * end date was for then never ended. It is kept and looked at again at the next run.
+   */
+  @Test
+  void anEndDateIsKeptWhileTheDirectoryCannotSayWhereTheMemberWent() throws Exception {
+    Instant start = Instant.now().minusMillis(1);
+    addUntil(GEORGE, TODAY.plusDays(3));
+    String renamed = directory.rename(GEORGE, new RDN("uid", "george.g"));
+    directory.modify(ENGINEERING, List.of(new Modification(ModificationType.DELETE, "member", GEORGE), new Modification(ModificationType.ADD, "member", renamed)));
+    embedded.intercept(new InMemoryOperationInterceptor() {
+      @Override
+      public void processSearchRequest(com.unboundid.ldap.listener.interceptor.InMemoryInterceptedSearchRequest request) throws LDAPException {
+        if (request.getRequest().getFilter().toString().contains("entryUUID=")) throw new LDAPException(ResultCode.BUSY, "try again later");
+      }
+    });
+    try {
+      assertThat(jobs.expireMemberships(at(TODAY.plusDays(1), 0))).isZero();
+      MembershipExpiries.Expiry kept = expiries.find("def-groups", ENGINEERING, GEORGE);
+      assertThat(kept).as("the end date, while the directory cannot be asked").isNotNull();
+      assertThat(kept.until()).isEqualTo(TODAY.plusDays(3).toString());
+      assertThat(systemEndDateEventsSince(start)).isEmpty();
+    } finally {
+      embedded.intercept(null);
+    }
+    // The directory answers again: the end date follows him, and ends his membership on its day.
+    assertThat(jobs.expireMemberships(at(TODAY.plusDays(1), 1))).isZero();
+    assertThat(until(ENGINEERING, renamed)).isEqualTo(TODAY.plusDays(3).toString());
+    assertThat(jobs.expireMemberships(at(TODAY.plusDays(4), 0))).isEqualTo(1);
+    assertThat(member(ENGINEERING, renamed)).isFalse();
+  }
+
+  /**
    * P2-GRP-05: an organizational unit renamed in the portal takes its groups' end dates and open
    * requests along. Before, only a renamed group's own records moved: these stayed under DNs that
    * no longer exist, the end dates were dropped as "group deleted" and the requests waited for good.

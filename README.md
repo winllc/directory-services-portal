@@ -95,8 +95,8 @@ installers verify. Building from source, the demo compose stack in this reposito
   that trusts everyone with such a grant ([End users](#end-users)).
 - **A group nested in an administrators' group is guarded like one.** Owners who are not
   administrators can no longer add members or owners to it, approve its requests or change its
-  end dates (403), and it is never open to join. `PROTECTED_GROUPS` names further groups to
-  guard ([Group access](#group-access)).
+  end dates (403), and it is never open to join. Nesting is followed up to five levels.
+  `PROTECTED_GROUPS` names further groups to guard ([Group access](#group-access)).
 - **Time-limited memberships follow a renamed member.** With the shared database, migration V17
   adds a column to `dsp_group_membership_expiry` (the member's `entryUUID`, `nsUniqueId` or
   `objectGUID`); it is filled in by the hourly run. A release before this one neither reads nor
@@ -107,7 +107,8 @@ installers verify. Building from source, the demo compose stack in this reposito
   API token or audit pull token with `503` (`code` `store_unavailable`, `Retry-After: 30`) once
   its copy of the tokens is older than `DSP_TOKEN_OUTAGE_LIMIT` (default `5m`), instead of
   accepting them for as long as the outage lasts. Integrations should retry on 503. `0` keeps
-  the previous behaviour ([High availability](#high-availability-several-api-instances)).
+  the previous behaviour; a limit under one minute is raised to one minute
+  ([High availability](#high-availability-several-api-instances)).
 - **Sign out says when it failed.** If the request does not reach the API, the browser stays
   signed in and shows "You are still signed in" with *Try again*, instead of the sign-in page
   over a session that still works.
@@ -790,8 +791,14 @@ seconds after its check ends, so a hung directory never holds the probe past its
   colleague's), or the entry's side on entries the definition may match, where its form shows
   or lets users edit something theirs does not. Matching by the user's DN is left alone (whoever
   may write the naming attribute decides whose the entry is, as for devices assigned to a
-  person). The form editor warns when a form makes such a field writable, and the API logs each
-  definition it refuses at startup. `SELF_MATCH_TRUST_WRITERS=true` accepts the risk for an
+  person): it is not refused, but where people with a write grant on another definition can set
+  that attribute and the self-service form gives more than theirs, the form editor and the
+  startup log say so (`Self service in "…": … It stays on`), so that the field can be made
+  read-only for them if they should not decide it. An attribute written with options
+  (`mail;lang-en`) counts as the attribute. The form editor warns when a form makes such a field
+  writable, also when it is the matching definition's own form, and the API logs each
+  definition it refuses at startup. Adding a write grant or a definition can turn a
+  self-service page off without the editor having warned: the startup log is where that shows. `SELF_MATCH_TRUST_WRITERS=true` accepts the risk for an
   installation where everyone with such a write grant is trusted with every self-service page,
   and keeps matching as it was. Prefer an attribute nobody can change, such as the DN or
   `entryUUID`.
@@ -925,8 +932,10 @@ seconds after its check ends, so a hung directory never holds the probe past its
   directory passes nested membership on at sign-in: where it does (Active Directory's chain
   rule, `memberOf` on 389 Directory Server and FreeIPA) its members are administrators, and
   where it does not they are one configuration change away. The portal asks the directory (the
-  group's `memberOf`, and the group filter with the group's DN) and keeps the answer for a
-  minute; when the directory can't say, the group's page shows it as guarded. `PROTECTED_GROUPS`
+  group's `memberOf`, and the group filter with the group's DN), follows the groups it finds up
+  to five levels (50 groups), and keeps the answer for a minute, or until someone changes a
+  group's members in the portal; a group nested with another tool is seen within the minute.
+  When the directory can't say, the group's page shows it as guarded. `PROTECTED_GROUPS`
   (DNs separated by `;`) names further groups to guard, for example groups that an
   `SSO_*_ADMIN_GROUPS` entry names by a claim value rather than a DN, or ones that grant
   administrator rights in other systems.
@@ -1861,7 +1870,7 @@ later) database:
 | `DSP_DATABASE_PASSWORD_FILE` / `DSP_DATABASE_PASSWORD` | | prefer the file |
 | `DSP_DATABASE_POOL_SIZE` | `10` | connections per instance |
 | `DSP_CONFIG_REFRESH` | `2s` | how soon an instance sees a configuration change made on another |
-| `DSP_TOKEN_OUTAGE_LIMIT` | `5m` | how long an instance that cannot check the database goes on accepting API tokens and audit pull tokens from its own copy; after it, requests with a valid token get `503` (`code` `store_unavailable`, `Retry-After: 30`) until the database answers. A token revoked on another instance meanwhile works on the cut-off one for at most this long. `0`: no limit (as before). Helm: `api.extraEnv` |
+| `DSP_TOKEN_OUTAGE_LIMIT` | `5m` | how long an instance that cannot check the database goes on accepting API tokens and audit pull tokens from its own copy; after it, requests with a valid token get `503` (`code` `store_unavailable`, `Retry-After: 30`) until the database answers. A token revoked on another instance meanwhile works on the cut-off one for at most this long. `0`: no limit (as before). A limit under `1m` is raised to `1m` (a quiet instance checks every half minute, and a check on a slow database can take as long again); the API says so when it starts. Helm: `api.extraEnv` |
 | `DSP_DATABASE_STATEMENT_TIMEOUT` | `30s` | longest a database statement may run before the database cancels it; a transaction left idle is ended after twice this, and the driver gives up on a database that stops answering 15 s after it. `0`: no limits (as before) |
 
 Every database connection is opened with those limits and with TCP keepalives (idle 30 s, then
@@ -2111,7 +2120,7 @@ responses for anyone who reaches it directly:
 |---|---|---|
 | `ENS_CSP_REPORT_ONLY` | `false` | `true` sends `Content-Security-Policy-Report-Only` instead (API and web image): an escape hatch for a page the policy breaks. Report it, and turn this off again |
 | `ENS_COOKIE_SECURE` | `false` | Always mark the session cookie (`DSP_SESSION`) `Secure`, for TLS terminated at a proxy. Over direct TLS it is `Secure` anyway. `COOKIE_SECURE` is the older name and still works |
-| `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works. With `framework`, the API believes `Forwarded` and `X-Forwarded-*` (the client's address, scheme and host) only from a request that carries the proxy secret (`X-DSP-Proxy-Secret`, the value of `X509_PROXY_SECRET_FILE` or `X509_PROXY_SECRET`, which the web tier sends with every request) or comes from an address in `API_TRUSTED_PROXIES`. From anyone else they are removed, the request counts as coming from the address it came from, and the API log says so (once in 10 minutes per address). With neither a secret nor a list set, they are believed from anyone who reaches the API port, as in earlier releases; the API warns when it starts |
+| `SERVER_FORWARD_HEADERS_STRATEGY` | `none` | Spring Boot's own setting: `framework` behind a proxy that overwrites `X-Forwarded-*` (the web tier does; every package sets it). `FORWARD_HEADERS_STRATEGY` is the older name and still works. With `framework`, the API believes `Forwarded` and `X-Forwarded-*` (the client's address, scheme and host) only from a request that carries the proxy secret (`X-DSP-Proxy-Secret`, the value of `X509_PROXY_SECRET_FILE` or `X509_PROXY_SECRET`, which the web tier sends with every request) or comes from an address in `API_TRUSTED_PROXIES`. From anyone else they are removed, the request counts as coming from the address it came from, and the API log says so (once in 10 minutes per address). With neither a secret nor a list set, they are believed from anyone who reaches the API port, as in earlier releases; the API warns when it starts. A secret file that is named but empty or unreadable is not "no secret": until it can be read the headers are believed only from `API_TRUSTED_PROXIES`. A range in that list matches addresses of its own family only (an IPv6 range never an IPv4 peer) |
 | `API_TRUSTED_PROXIES` | | addresses or CIDR ranges, separated by `;`, of proxies of your own in front of the API, other than the portal's web tier, whose `X-Forwarded-*` the API believes: for a proxy that cannot send the proxy secret. Normally empty. The API does not start with an entry that is not an address or a range. Helm: `api.trustedProxies` |
 | `WEB_TRUSTED_PROXIES` | | web tier (and the API, which only warns without it): addresses or CIDRs, comma-separated, of proxies in front of the web tier (an ingress controller's pod CIDR, a load balancer, a TLS proxy on the Docker host as the web container sees it) whose `X-Forwarded-For` names the client. nginx then takes the client's address from it (`set_real_ip_from`, `real_ip_recursive`) and forwards that to the API. Unset, everyone behind such a proxy has its address, for the per-address limits and the audit trail alike. List only proxies; `0.0.0.0/0` is refused. Helm: `web.trustedProxies`; native package: in `portal.env`, then run `install.sh` again |
 | `WEB_SIGN_IN_LIMIT_PER_MINUTE` | `60` | web tier: sign-in requests (`/api/auth/login`, `/x509`, `/consent`) per client address a minute it passes to the API, in a burst of as many (nginx `limit_req`); over it, `429` without reaching the API. `0` = no limit there. Keep it at least twice `LOGIN_RATE_LIMIT_PER_MINUTE`, so the API, which audits refusals, normally answers first. Helm: `web.signInLimitPerMinute` |

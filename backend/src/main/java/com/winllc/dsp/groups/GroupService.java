@@ -37,6 +37,7 @@ import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -319,9 +320,17 @@ public class GroupService {
    * and the guard compared the group's DN with the configured list only. It now asks the directory
    * about the group what sign-in asks about a user: the group's memberOf values, and the group
    * filter with the group's DN. An answer is kept for a minute.
+   *
+   * It asks the same of the groups found, level by level (found in review): where neither memberOf
+   * nor the filter follows nesting, a group two levels below an administrators' group was not
+   * seen, while single sign-on with an identity provider that sends nested groups makes its
+   * members administrators all the same. The walk stops at NESTED_DEPTH levels and NESTED_GROUPS
+   * groups.
    */
   static final long NESTED_TTL_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(60);
   static final int MAX_NESTED = 10_000;
+  static final int NESTED_DEPTH = 5;
+  static final int NESTED_GROUPS = 50;
   /** Directory id | normalized group DN to {when the answer lapses (nanoTime), 1 when nested}. */
   private final java.util.concurrent.ConcurrentHashMap<String, long[]> nested = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -345,6 +354,39 @@ public class GroupService {
     long now = System.nanoTime();
     long[] kept = nested.get(key);
     if (kept != null && kept[0] - now > 0) return kept[1] == 1;
+    boolean answer = false;
+    Set<String> seen = new HashSet<>();
+    seen.add(normal(groupDn));
+    List<String> level = List.of(groupDn);
+    int asked = 0;
+    boolean cut = false;
+    for (int depth = 0; depth < NESTED_DEPTH && !level.isEmpty() && !answer && !cut; depth++) {
+      List<String> above = new ArrayList<>();
+      for (String g : level) {
+        if (asked++ >= NESTED_GROUPS) {
+          cut = true;
+          break;
+        }
+        Set<String> groups = groupsOfGroup(dir, g, administrators);
+        if (anyAdministrators(groups, administrators)) {
+          answer = true;
+          break;
+        }
+        for (String parent : groups) if (Dns.isValid(parent) && seen.add(normal(parent))) above.add(parent);
+      }
+      level = above;
+    }
+    if (!answer && (cut || !level.isEmpty())) {
+      log.warn("{} has more groups above it than are followed ({} levels, {} groups): none of those looked at is an administrators' group",
+          LogSafe.of(groupDn), NESTED_DEPTH, NESTED_GROUPS);
+    }
+    if (nested.size() >= MAX_NESTED) nested.clear();
+    nested.put(key, new long[] {now + NESTED_TTL_NANOS, answer ? 1 : 0});
+    return answer;
+  }
+
+  /** The groups the directory reports {@code groupDn} as a member of, as sign-in finds a user's: memberOf, and the group filter. */
+  private static Set<String> groupsOfGroup(Directories.Directory dir, String groupDn, List<String> administrators) {
     Set<String> groups = new LinkedHashSet<>();
     DirectoryEntry entry = dir.ldap().get(groupDn, List.of("memberOf"));
     if (entry != null) groups.addAll(entry.values("memberOf"));
@@ -354,10 +396,7 @@ public class GroupService {
       Filter f = com.winllc.dsp.service.AuthService.template(filter, Map.of("dn", groupDn));
       dir.ldap().search(dir.config().effectiveGroupSearchBase(), SearchScope.SUB, f, 1000, List.of("1.1")).entries().forEach(g -> groups.add(g.dn()));
     }
-    boolean answer = anyAdministrators(groups, administrators);
-    if (nested.size() >= MAX_NESTED) nested.clear();
-    nested.put(key, new long[] {now + NESTED_TTL_NANOS, answer ? 1 : 0});
-    return answer;
+    return groups;
   }
 
   /**
@@ -908,7 +947,7 @@ public class GroupService {
     AuditLog.Draft event = audit.event("group.membership-end-date").by(user).definition(def.id()).directory(entries.directoryId(def))
         .target("group", e.dn(), title(def, e)).detail("member", value)
         .changes(List.of(new AuditEvent.Change("until", old == null ? List.of() : List.of(old.until()), ends == null ? List.of() : List.of(ends.toString()))));
-    if (ends == null) expiries.clear(def.id(), e.dn(), value);
+    if (ends == null) forgetEndDates(def.id(), e.dn(), List.of(value));
     else expiries.set(identified(def, List.of(record(def, e.dn(), title(def, e), value, ends, user))));
     event.success();
     return new Member(value, null, value, ends == null ? null : ends.toString());
@@ -979,11 +1018,45 @@ public class GroupService {
       Filter f = "objectGUID".equalsIgnoreCase(attribute) ? Filter.createEqualityFilter(attribute, java.util.Base64.getDecoder().decode(value))
           : Filter.createEqualityFilter(attribute, value);
       List<DirectoryEntry> found = dir.ldap().search(dir.config().getBaseDn(), SearchScope.SUB, f, 2, List.of("1.1")).entries();
-      return found.size() == 1 ? found.get(0).dn() : null;
+      if (found.size() > 1) throw new CannotTell("more than one entry has " + attribute + " " + value);
+      return found.isEmpty() ? null : found.get(0).dn();
+    } catch (CannotTell e) {
+      throw e;
     } catch (RuntimeException e) {
-      log.debug("Could not look an entry up by {}: {}", LogSafe.of(attribute), LogSafe.of(String.valueOf(e.getMessage())));
-      return null;
+      // Not "no such entry": the search itself failed (a time-out, a limit, no connection). The caller
+      // keeps the end date and asks again at its next run; it used to drop it, and the membership
+      // then never ended.
+      throw new CannotTell("the directory could not be searched by " + attribute + ": " + e.getMessage());
     }
+  }
+
+  /** The entry behind a stable id could not be determined: neither "there" nor "gone". */
+  private static final class CannotTell extends RuntimeException {
+    CannotTell(String message) {
+      super(message);
+    }
+  }
+
+  /**
+   * Forgets the end dates of these members of a group, and with each the other half of a rename
+   * the portal followed (the same grant, kept under the member's earlier DN, see
+   * {@link #rebaseEndDates}). Forgetting only the record named left that half behind, and the hourly
+   * run, finding it under a DN the group no longer holds, moved it to the member's current DN:
+   * an end date that had been cleared came back.
+   */
+  private void forgetEndDates(String definitionId, String groupDn, Collection<String> members) {
+    if (members.isEmpty()) return;
+    List<MembershipExpiries.Expiry> held = expiries.ofGroup(definitionId, groupDn);
+    if (held.isEmpty()) return;
+    Set<String> named = new HashSet<>();
+    for (String m : members) named.add(normal(m));
+    Set<String> grants = new HashSet<>();
+    for (MembershipExpiries.Expiry x : held) if (x.memberId() != null && named.contains(normal(x.member()))) grants.add(x.memberId());
+    List<String> all = new ArrayList<>(members);
+    for (MembershipExpiries.Expiry x : held) {
+      if (x.memberId() != null && grants.contains(x.memberId()) && !named.contains(normal(x.member()))) all.add(x.member());
+    }
+    expiries.clear(definitionId, groupDn, all);
   }
 
   /**
@@ -1054,7 +1127,7 @@ public class GroupService {
       Memberships.Change change = memberships.change(user, def, groupDn, attribute, add, remove, via);
       List<String> forget = new ArrayList<>(adding);
       forget.addAll(removing);
-      expiries.clear(def.id(), groupDn, forget);
+      forgetEndDates(def.id(), groupDn, forget);
       return change;
     }
     Map<String, MembershipExpiries.Expiry> before = new HashMap<>();
@@ -1083,7 +1156,7 @@ public class GroupService {
       }
     }
     Set<String> added = new TreeSet<>(adding.stream().map(GroupService::normal).toList());
-    expiries.clear(def.id(), groupDn, removing.stream().filter(v -> !added.contains(normal(v))).toList());
+    forgetEndDates(def.id(), groupDn, removing.stream().filter(v -> !added.contains(normal(v))).toList());
     try {
       audit.event("group.membership-end-date").by(user).definition(def.id()).directory(entries.directoryId(def)).target("group", groupDn, groupName)
           .detail("members", String.join("; ", adding.stream().limit(20).toList())).detail("count", adding.size())
@@ -2109,6 +2182,9 @@ public class GroupService {
         }
         if (!due || (x.lastAttempt() != null && Instant.parse(x.lastAttempt()).isAfter(now.minus(EXPIRY_RETRY)))) continue;
         if (expire(def, field, x, now)) removed++;
+      } catch (CannotTell e) {
+        log.warn("Kept the end date of {} in {} as it is, to look again at the next run: the group no longer holds that member, and {}",
+            LogSafe.of(recorded.member()), LogSafe.of(recorded.groupDn()), LogSafe.of(e.getMessage()));
       } catch (RuntimeException e) {
         log.warn("Could not act on the end date of {} in {}: {}", LogSafe.of(recorded.member()), LogSafe.of(recorded.groupDn()), LogSafe.of(e.toString()));
       }
@@ -2233,10 +2309,12 @@ public class GroupService {
     }
     for (AuditEvent.Change ch : c.changes()) {
       if (!ch.attribute().equalsIgnoreCase(attribute)) continue;
+      // A group may just have been put into, or taken out of, another one: what was kept about nesting is asked again.
+      nested.clear();
       // As the editor records it (the lists before and after) or a bulk change (removed, added).
       Set<String> after = new TreeSet<>(ch.after().stream().map(GroupService::normal).toList());
       List<String> gone = ch.before().stream().filter(v -> !after.contains(normal(v))).toList();
-      expiries.clear(def.id(), c.dn(), gone);
+      forgetEndDates(def.id(), c.dn(), gone);
     }
   }
 

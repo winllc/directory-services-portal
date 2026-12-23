@@ -52,9 +52,10 @@ public final class SharedJsonList<T> {
   /**
    * When the copy was last read from the database or found to be its current version there
    * (P2-CLU-03). A check that fails leaves it as it was: the copy is used on, but is no longer
-   * known to be what the database holds.
+   * known to be what the database holds. On the steady clock (the wall clock can be set back),
+   * and the moment the read or check began: what it found may have changed since.
    */
-  private volatile long confirmedAt = System.currentTimeMillis();
+  private final java.util.concurrent.atomic.AtomicLong confirmedNanos = new java.util.concurrent.atomic.AtomicLong(System.nanoTime());
   private volatile boolean lastCheckFailed;
 
   public SharedJsonList(String document, Path file, JsonMapper mapper, Cluster cluster, TypeReference<List<T>> type) {
@@ -77,6 +78,7 @@ public final class SharedJsonList<T> {
 
   private void load() {
     if (shared != null) {
+      long began = System.nanoTime();
       SharedDocuments.Doc doc = shared.get(document);
       if (!doc.exists() && Files.exists(file)) {
         try {
@@ -87,7 +89,7 @@ public final class SharedJsonList<T> {
         }
       }
       use(doc);
-      confirmed();
+      confirmed(began);
       return;
     }
     if (!Files.exists(file)) return;
@@ -116,6 +118,7 @@ public final class SharedJsonList<T> {
   private Snapshot<T> sync() {
     Snapshot<T> s = snapshot.get();
     if (System.currentTimeMillis() - s.checkedAt() < refreshMillis) return s;
+    long began = System.nanoTime();
     try {
       long current = shared.version(document);
       if (current < s.version()) {
@@ -129,7 +132,7 @@ public final class SharedJsonList<T> {
       } else {
         snapshot.compareAndSet(s, new Snapshot<>(s.items(), s.version(), System.currentTimeMillis()));
       }
-      confirmed();
+      confirmed(began);
     } catch (RuntimeException e) {
       // The copy in hand is used; checked again after the refresh interval, not on every read.
       // It is not confirmed: see unconfirmedTooLong.
@@ -140,8 +143,9 @@ public final class SharedJsonList<T> {
     return snapshot.get();
   }
 
-  private void confirmed() {
-    confirmedAt = System.currentTimeMillis();
+  /** The copy is what the database held at {@code began} (nanoTime) or later; a later confirmation is never replaced by an earlier one. */
+  private void confirmed(long began) {
+    confirmedNanos.accumulateAndGet(began, (kept, fresh) -> fresh - kept > 0 ? fresh : kept);
     lastCheckFailed = false;
   }
 
@@ -154,7 +158,7 @@ public final class SharedJsonList<T> {
   public boolean unconfirmedTooLong() {
     if (shared == null) return false;
     long limit = shared.outageLimit().toMillis();
-    return limit > 0 && System.currentTimeMillis() - confirmedAt > limit;
+    return limit > 0 && System.nanoTime() - confirmedNanos.get() > java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(limit);
   }
 
   /** Whether the latest check against the database failed (a write that can wait should). */
@@ -183,13 +187,14 @@ public final class SharedJsonList<T> {
   /** Applies a change to the latest items and stores them; on failure nothing changes. */
   public synchronized void change(Consumer<List<T>> change) throws IOException {
     if (shared != null) {
+      long began = System.nanoTime();
       try {
         use(shared.update(document, current -> {
           List<T> list = current == null ? new ArrayList<>() : parse(current);
           change.accept(list);
           return UnknownFields.keep(mapper, javaType, keys, current, mapper.writeValueAsString(list));
         }));
-        confirmed();
+        confirmed(began);
       } catch (RuntimeException e) {
         throw new IOException("Could not store " + document + ": " + e.getMessage(), e);
       }
