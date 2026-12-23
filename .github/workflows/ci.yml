@@ -116,8 +116,9 @@ jobs:
       - run: npm test -w web
 
   accessibility:
-    # axe-core (WCAG 2.1 A and AA) on the main pages and dialogs, light and dark: a serious or
-    # critical violation fails the build. The built client (vite preview) talks to the API run
+    # axe-core (WCAG 2.1 A and AA) on the pages, dialogs and messages, light, dark and in a window
+    # 320 pixels wide: a serious or critical violation fails the build, and so does a page that shows
+    # an error in place of its content or scrolls sideways. The built client (vite preview) talks to the API run
     # from its test classes (demo directory, a license signed with the published TEST key).
     # Ubuntu 24.04, not ubuntu-latest: ubuntu-latest now gives Ubuntu 26.04, for which Playwright 1.56.1 installs no
     # browser ("Playwright does not support chromium on ubuntu26.04-x64"). Move this to ubuntu-latest again together

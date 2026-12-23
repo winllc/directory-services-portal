@@ -61,41 +61,10 @@ async function check(page: Page, name: string, expected: Expected = {}) {
   await checkReflow(page, name);
 }
 
-// What is wider than a 320 pixel window, on the pages listed below.
-const IDENTITY_CARD = 'the values of the card about the signed-in user take the width of their longest word (.identity-grid)';
-const ACTIONS_HEADING = 'the hidden "Actions" column heading of a wide table is not kept inside the table\'s scroll box (.table-wrap .sr-only)';
-const FORM_GRID = 'the one-column form takes the width of the Base DN field and its Browse button (.form-grid)';
-const ADD_GRANT = 'the access level and the "Grant access" button stay on one line (.add-grant-actions)';
-
-/**
- * The checks whose page scrolls sideways at 320 pixels, and why. Known and reported: these pages
- * stay in the run for everything else. A page that no longer scrolls sideways fails until it is
- * taken off this list, so the list can't outlive the problems.
- */
-const SCROLLS_SIDEWAYS: Record<string, string> = {
-  'my-profile': IDENTITY_CARD,
-  'user-profile': IDENTITY_CARD,
-  'groups-review': ACTIONS_HEADING,
-  'groups-review-selected': ACTIONS_HEADING,
-  'dialog-decide-selected': ACTIONS_HEADING,
-  // The page under the dialog: the requests to join sales.
-  'dialog-request-access': ACTIONS_HEADING,
-  sponsored: ACTIONS_HEADING,
-  'admin-definition': FORM_GRID,
-  'admin-definition-groups': FORM_GRID,
-  'admin-permissions': ADD_GRANT,
-};
-
 /** WCAG 1.4.10 (reflow): the page itself must not scroll sideways. A wide table or chart scrolls in its own box. */
 async function checkReflow(page: Page, name: string) {
   const [content, width] = await page.evaluate(() => [document.documentElement.scrollWidth, document.documentElement.clientWidth]);
-  const known = width <= 320 ? SCROLLS_SIDEWAYS[name] : undefined;
-  if (known === undefined) {
-    expect(content, `${name}: the page scrolls sideways (${content}px of content in a ${width}px window)`).toBeLessThanOrEqual(width);
-  } else {
-    test.info().annotations.push({ type: 'scrolls sideways (known)', description: `${name}: ${known}` });
-    expect(content, `${name} no longer scrolls sideways: take it off SCROLLS_SIDEWAYS`).toBeGreaterThan(width);
-  }
+  expect(content, `${name}: the page scrolls sideways (${content}px of content in a ${width}px window)`).toBeLessThanOrEqual(width);
 }
 
 async function signIn(page: Page, username = 'admin') {

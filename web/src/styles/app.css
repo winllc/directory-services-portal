@@ -1035,7 +1035,9 @@ textarea.input {
 }
 @media (max-width: 700px) {
   .form-grid {
-    grid-template-columns: 1fr;
+    /* Not 1fr: that is never narrower than the widest field (a field with a button beside it), and
+       the page then scrolls sideways on a narrow screen. */
+    grid-template-columns: minmax(0, 1fr);
   }
 }
 
@@ -1317,6 +1319,9 @@ textarea.input {
   border-radius: var(--radius);
   overflow-x: auto;
   box-shadow: var(--shadow-sm);
+  /* Hidden text of a wide table (.sr-only headings, absolutely positioned) scrolls with the table
+     instead of widening the page. */
+  position: relative;
 }
 .card .table-wrap {
   box-shadow: none;
@@ -1588,9 +1593,24 @@ textarea.input {
 }
 .identity-grid {
   display: grid;
-  grid-template-columns: max-content 1fr;
+  grid-template-columns: max-content minmax(0, 1fr);
   gap: 6px 18px;
   align-items: start;
+}
+/* The values: a long address or DN breaks where it must. */
+.identity-grid > :not(.muted) {
+  overflow-wrap: anywhere;
+}
+@media (max-width: 560px) {
+  /* Narrow screens: each label above its value. Beside it, the value's column would be a few
+     characters wide. */
+  .identity-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+  .identity-grid > .muted:not(:first-child) {
+    margin-top: 8px;
+  }
 }
 .self-entry + .self-entry {
   margin-top: 22px;
@@ -2189,6 +2209,7 @@ textarea.input {
   display: flex;
   gap: 8px;
   align-items: center;
+  flex-wrap: wrap;
 }
 .add-grant-actions .select {
   width: auto;

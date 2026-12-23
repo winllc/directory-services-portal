@@ -12,13 +12,21 @@
 
 1. **Automated, in CI on every push** (`accessibility` job, `web/e2e/a11y.spec.ts`): axe-core 4.13
    through Playwright 1.56 and Chromium, rules tagged `wcag2a`, `wcag2aa`, `wcag21a`, `wcag21aa`, on
-   23 views and 3 dialogs, each in the light and the dark colour scheme:
-   sign-in (with and without an error), home, a directory list and search, an entry (view, edit, new),
-   a group, white pages, My profile, metrics, and the administration pages (definitions, a definition,
-   forms, a form, schema, permissions, audit log, integrations, data analysis, license); the import,
-   new-webhook and bulk-members dialogs; home and My profile as a user without administration.
-   **A serious or critical violation fails the build.** The full axe results of each page are kept as
-   the `accessibility-report` artifact.
+   60 views, dialogs and messages, each in the light and the dark colour scheme and in a window
+   320 CSS pixels wide:
+   sign-in (plain, with an error, with a notice to agree to, after a session timed out), home, a
+   directory list and search, an entry (view, edit, new, the question before deleting), a group,
+   white pages, My profile, group access (find, review, a group's page, a new group), sponsored
+   entries, metrics (summary, explorer, a directory's overview, a dashboard and its editor), and the
+   administration pages (definitions, a definition, forms, a form, schema, permissions, audit log,
+   integrations, LDAP directories, data analysis with both kinds of results, license); the dialogs
+   of those pages; the message that a background run is ready and the background tasks panel; the
+   open menu; the page shown without a license; home and My profile as a user without
+   administration.
+   **A serious or critical violation fails the build**, and so does a page that shows an error
+   message in place of its content or scrolls sideways (1.4.10). Each page is checked only once
+   something that arrives with its data is on screen. The full axe results of each page are kept
+   as the `accessibility-report` artifact.
 2. **Scripted keyboard checks** (same job): the skip link is the first tab stop and moves focus to the
    main content; the page title names the page; focus moves into a dialog, Escape closes it and focus
    returns to the control that opened it.
@@ -44,8 +52,12 @@ Found by this review and fixed: no way to bypass the navigation (2.4.1, a skip l
 title for every page (2.4.2, each page now named), form-field and switch borders 1.5:1 against the
 page (1.4.11, now ≥ 3.6:1 light and ≥ 3.2:1 dark).
 
-After the fixes, axe reports **no violations of any impact** on the pages above, in either colour
-scheme. It lists about 40 elements per run as "needs review" for contrast because their background
+After the fixes, axe reported **no violations of any impact** on the 23 views and 3 dialogs checked
+at the time, in either colour scheme. The views and dialogs added to the run since are held to the
+build's rule (no serious or critical violation); their lesser results have not been reviewed one by one.
+Three tables that scroll inside a box of their own could not be reached with the keyboard (the
+sources of a comparison, the rules of a data quality analysis, the LDAP directories at a narrow
+width); the boxes are now focusable, named regions. It lists about 40 elements per run as "needs review" for contrast because their background
 is an image (the chevron of `<select>` fields), a gradient (the license banner) or another element
 (chart labels over bars); their text colours are the same tokens as checked elsewhere, but they have
 not been measured by hand.
@@ -74,7 +86,7 @@ Supports / Partially supports / Does not support / Not applicable, as in the VPA
 | 1.4.3 Contrast (Minimum) | AA | Supports | Checked by axe in both colour schemes (see the "needs review" note above). |
 | 1.4.4 Resize Text | AA | Supports | Relative layout; no text in images. Not yet verified by hand at 200%. |
 | 1.4.5 Images of Text | AA | Supports | None used. |
-| 1.4.10 Reflow | AA | Partially supports | The navigation collapses and forms stack at narrow widths; wide data tables scroll horizontally (allowed for tables). Not yet verified by hand at 320 CSS px; the form builder and metrics editor are dense. |
+| 1.4.10 Reflow | AA | Partially supports | The navigation collapses and forms stack at narrow widths; wide data tables scroll horizontally in a box of their own (allowed for tables). The automated run checks that none of its 60 views, dialogs and messages scrolls sideways at 320 CSS px, the form builder and the dashboard editor among them; six pages did (My profile, the requests to review, a group's requests, sponsored entries, a directory definition, permissions) and were fixed. Not yet verified by hand or with text zoom, nor for the pages and states the run does not reach. |
 | 1.4.11 Non-text Contrast | AA | Supports | Field and switch borders ≥ 3:1; focus ring on every control. Chart series colours are distinguished by labels as well as colour. |
 | 1.4.12 Text Spacing | AA | Supports | No fixed-height text containers that clip; not yet verified with a text-spacing bookmarklet. |
 | 1.4.13 Content on Hover or Focus | AA | Partially supports | Chart tooltips appear on hover and focus and hide on pointer leave or blur; they can't be dismissed with Escape without moving focus. Native `title` tooltips are used for some details. |

@@ -38,8 +38,9 @@ ENS Solutions — *to be completed by ENS (accessibility contact).*
 ## Evaluation methods used
 
 - Automated testing with axe-core 4.13 (Playwright 1.56, Chromium) against WCAG 2.0 and 2.1 Levels A
-  and AA on 23 pages and 3 dialogs, in light and dark colour schemes, run in continuous integration on
-  every change; any serious or critical violation fails the build.
+  and AA on 60 pages, dialogs and messages, in light and dark colour schemes and in a window 320 CSS
+  pixels wide, run in continuous integration on every change; any serious or critical violation fails
+  the build, and so does a page that scrolls sideways.
 - Scripted keyboard tests: skip link, page titles, focus into and out of dialogs.
 - Code review of shared user-interface components against each success criterion.
 - **Not yet performed** (required before publication): screen-reader testing (JAWS, NVDA, VoiceOver),
@@ -115,7 +116,7 @@ ask for them.
 | 1.4.3 Contrast (Minimum) (Level AA) | Supports | Verified automatically in both colour schemes. |
 | 1.4.4 Resize Text (Level AA) | Supports | To be confirmed by manual testing. |
 | 1.4.5 Images of Text (Level AA) | Supports | |
-| 1.4.10 Reflow (Level AA 2.1 only) | Partially Supports | Responsive layout; some dense administration editors (form builder, metrics editor) have not been verified at 320 CSS pixels. Data tables scroll horizontally. |
+| 1.4.10 Reflow (Level AA 2.1 only) | Partially Supports | Responsive layout. The automated checks find no sideways scrolling at 320 CSS pixels on the pages, dialogs and messages they cover, the form builder and the dashboard editor among them; this has not been verified by hand or with text zoom, nor on the pages and states the checks do not cover. Data tables scroll horizontally in a box of their own. |
 | 1.4.11 Non-text Contrast (Level AA 2.1 only) | Supports | |
 | 1.4.12 Text Spacing (Level AA 2.1 only) | Supports | To be confirmed by manual testing. |
 | 1.4.13 Content on Hover or Focus (Level AA 2.1 only) | Partially Supports | Chart tooltips cannot be dismissed with the Escape key without moving the pointer or focus. |
@@ -140,7 +141,7 @@ Not evaluated.
 | Criteria | Conformance Level | Remarks and Explanations |
 | --- | --- | --- |
 | 302.1 Without Vision | Partially Supports | Built with semantic markup and named controls; not yet verified with screen readers. |
-| 302.2 With Limited Vision | Partially Supports | Text resizes with the browser and contrast meets AA; reflow of some administration editors not yet verified. |
+| 302.2 With Limited Vision | Partially Supports | Text resizes with the browser and contrast meets AA; reflow is checked automatically at 320 CSS pixels and not yet verified by hand. |
 | 302.3 Without Perception of Color | Supports | |
 | 302.4 Without Hearing | Not Applicable | No audio. |
 | 302.5 With Limited Hearing | Not Applicable | No audio. |
