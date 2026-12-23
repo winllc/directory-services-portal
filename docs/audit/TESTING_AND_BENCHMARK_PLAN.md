@@ -1277,3 +1277,56 @@ Code commit `0b7c0e0`. Backend: 1,157 tests, 0 failures, 1 skipped (as before), 
 **Reproduce.** `cd backend && DSP_TEST_DATABASE_URL=jdbc:postgresql://127.0.0.1:<port>/postgres DSP_TEST_DATABASE_USERNAME=<role> DSP_TEST_DATABASE_PASSWORD=<password> DSP_TEST_DATABASE_REQUIRED=true ./mvnw -B test`; for one finding, `-Dtest='<Class>#<method>'`.
 
 **Acceptance criterion of R2-5.2** ("the regression test in each finding; the three that need Active Directory or OpenLDAP verified there"): the tests exist and pass; the verification on Active Directory and OpenLDAP is **open** (P2-ENT-11, P2-ENT-12, P2-ENT-13, and P2-ENT-14 as a fourth).
+
+### 7.16 Results after Batch P2-I (2026-12-23)
+
+Code commits `aa145b8` to `84553d8`. Only the web client and the shared validation package changed.
+
+| Check | Result |
+|---|---|
+| `npm run typecheck -w web` | Pass |
+| `npm test -w web`, two runs | 413 tests in 44 files, 0 failures, both runs (before the batch: 312 in 35) |
+| `npm run build -w web` | Pass; 714,283 bytes of JavaScript in `web/dist/assets` (commit before the batch, built here: 705,090) |
+| Accessibility suite (`npm run test:a11y -w web`, light and dark) | 66 of 66 |
+| Backend `ValidationParityTest` with the changed fixture | 4 tests, 0 failures |
+
+**Tests without their fix.** The production file of the fix was put back as it was before the fix's commit, the finding's test file was run, and the file was restored.
+
+| Finding | Test file | With the fix off |
+|---|---|---|
+| P2-FEC-11 | `components/__tests__/line-chart.test.tsx` | 2 of 2 fail |
+| P2-FEC-13 | `components/__tests__/session.test.tsx` | 1 of 3 fails |
+| P2-FEC-15 | `__tests__/validation-parity.test.ts` | 1 of 103 fails |
+| P2-FEP-07 | `components/__tests__/url-search.test.tsx` | 2 of 4 fail |
+| P2-FEP-10 | `components/__tests__/permissions.test.tsx` | 3 of 11 fail |
+| P2-FEP-11 | `components/__tests__/explorer-url.test.tsx` | 1 of 2 fails |
+| P2-FEP-15 | `components/__tests__/directories.test.tsx` | 3 of 11 fail |
+
+The other fourteen fixes were not switched off by the lead; their author reports that each test fails without its fix.
+
+**In a browser.** Chromium (Playwright), the built client served by `vite preview`, the API's demo server (`A11yDemoServer`), signed in as the demo administrator. Failures were injected by answering chosen requests in the browser.
+
+| Check | Result |
+|---|---|
+| Sign-in while the directory is unavailable (503, `directory_unavailable`) | The server's message is shown, the page stays, the button can be used again |
+| P2-FEC-10: 30 Tab and Shift+Tab presses in the import dialog | None left the dialog |
+| P2-FEP-12: a click on a link in a list row; a click elsewhere in the row | The list stays; the entry opens |
+| P2-FEP-18: search on "Find groups", open a group, Back | The search is in the address and in the box again |
+| P2-FEP-17: form editor untouched, then changed, then a menu link | Untouched: leaves at once. Changed: asks; Cancel keeps the text; "Leave without saving" goes on |
+| P2-FEC-14: a list answered with an HTML page and status 200 | "Unexpected answer from the server" after the client's two further attempts (about 3 s); no page error |
+| P2-FEP-13: the license status answered 500 | 3 requests until the notice, none in the next 8 s; "Try again" reads the status |
+| P2-FEC-13: every request of a page answered 401 | One notice on the sign-in page |
+| Console and page errors not caused by the injected failures | None |
+
+**P2-FEC-17, measured on this build.**
+
+| Measurement | Result |
+|---|---|
+| Entry chunks, raw (gzip) | `index` 148,278 (41,176) bytes; `vendor` 296,146 (91,486); `hooks` 57,595 (18,756) |
+| Recorded at the second pass | `index` 140.89 kB, `vendor` 297.70 kB, `hooks` 48.41 kB |
+| `index.html` | `modulepreload` for `vendor` and `hooks` (and the 599-byte runtime) |
+| Router's cookie parsing in `vendor` | The string `set-cookie` does not occur in it |
+| Script run by the sign-in page (Chromium coverage) | 117,330 of 502,468 characters loaded (23.4 %): `vendor` 29 %, `index` 16 %, `hooks` 14 % |
+| Splitting `api/hooks.ts` | Not tried |
+
+**To repeat.** With the demo API on port 3001 and `npx vite preview --port 8080 --strictPort` in `web`: the accessibility suite as CI runs it; the browser checks are a Playwright script of the steps in the table above (sign in, then one `page.route` per injected failure).

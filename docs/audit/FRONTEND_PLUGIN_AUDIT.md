@@ -207,6 +207,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. Fix incomplete (FE-03).
 - **Status:** fix incomplete for FE-03 (the same defect class; FE-03 fixed `ImportDialog` only)
+- **Remediation:** **Fixed in Batch P2-I** (`13a79e4`): the bulk member change, the request to join a group and the decision dialogs (one request or several) are not dismissible, and their Cancel is disabled, until the server has answered, as the import dialog already was. Tests in `components/__tests__/modal-focus.test.tsx`.
 - **Category / Severity / Confidence:** Functional bug, lost feedback / Low / Confirmed by code analysis, including the installed TanStack source for what `reset()` does.
 - **Location:** `web/src/components/MembersCard.tsx:49-52`, `:76-97` (bulk member change); `web/src/components/groups/GroupParts.tsx` `RequestAccessDialog` (`close`, lines 111-116) and `DecisionDialog` (same pattern).
 - **What happens:** While "Apply" is pending (a bulk member change on a large group takes seconds on the server), Escape, the backdrop, the close button and Cancel all call `close`, which calls `change.reset()`. `reset()` detaches the observer from the running mutation, so the per-call `onSuccess` (toast, clearing the text areas) and the error display never run. The change is applied or fails on the server and the user is told neither. The text areas keep their lines, which invites applying them again.
@@ -229,6 +230,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New.
 - **Status:** new (FE-01 fixed the focus jump; containment was not covered)
+- **Remediation:** **Fixed in Batch P2-I** (`af0b0b7`): Tab and Shift+Tab go round inside the dialog on top; a picker that closed its list on Escape marks the key press as handled and the dialog ignores it. Tests in `components/__tests__/modal-focus.test.tsx`. In a browser (Chromium): of 30 Tab and Shift+Tab presses in the import dialog none left it (TESTING_AND_BENCHMARK_PLAN §7.16).
 - **Category / Severity / Confidence:** Accessibility and functional bug / Low / Confirmed by code analysis; not run with a keyboard or screen reader.
 - **Location:** `web/src/components/ui.tsx:147-210` (`Modal`); `web/src/components/FieldInput.tsx:248-249` and `web/src/components/DirectorySearchSelect.tsx:88` (Escape handlers without `stopPropagation`); affected dialogs include the schema editors (`SchemaPage.tsx`, `TagSelect` inside `Modal`).
 - **What happens:**
@@ -258,6 +260,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. New.
 - **Status:** new (hardening; FE-07 added the boundary around page content only)
+- **Remediation:** **Fixed in Batch P2-I** (`89d144a`): a 2xx answer whose body is not JSON is an error (`ApiError` with the code `unexpected_answer`, "Unexpected answer from the server"), and the application has an error boundary of its own around the bell, the menu, the banners and the sign-in page. Checked against the API: no endpoint the JSON client calls answers 2xx with anything but JSON or no body; the four that answer with text (the three exports and the schema export) are fetched as files. Like every failure that is not a 4xx, such an answer is asked for twice more before it is shown (about 3 s). Test: `components/__tests__/shell-errors.test.tsx`. In a browser: a list answered with an HTML page and status 200 shows the message, with no page error.
 - **Category / Severity / Confidence:** Reliability / Low / Potential: the two code facts are certain; no trigger inside the product's own deployment was found.
 - **Location:** `web/src/main.tsx` (no boundary above `App`); `web/src/components/Layout.tsx:261-263`, `:312` (`PageFrame` wraps the page only); `web/src/api/client.ts:57-65`, `:72`.
 - **What happens:** `request` parses the body as JSON and, if that fails, returns the raw text as `T`. If something in front of the API answers 200 with HTML (a gateway's re-authentication page, a maintenance page, a captive portal), `useJobs` receives a string and `JobsMenu` calls `list.filter(...)` on it. `JobsMenu`, the sidebar, `SiteBanners`, `LicenseGate` and the login page are outside any error boundary, so a throw there unmounts the whole app and leaves a blank page with no way back.
@@ -271,6 +274,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. Fix incomplete (FE-13).
 - **Status:** fix incomplete for FE-13 (its fix covered "Withdraw" loading on GroupPage; the same class remains elsewhere).
+- **Remediation:** **Fixed in Batch P2-I** (`ab23deb`): one export runs at a time on the directory list, the audit log and an entry's members; the export of a group's members and "Send test event" wait for their answer; "Withdraw request" and "Join" stay pending until the lists they are in have been read again. Test: `components/__tests__/double-submit.test.tsx`. Seen and left: the other changes of a group (leave, owners, members, the decisions) ask for their lists again without waiting for them; no double action was shown for them.
 - **Category / Severity / Confidence:** Double submit / **Low** / **Confirmed by code analysis**.
 - **Locations:**
   - `pages/admin/AuditPage.tsx:426-431` and `pages/DirectoryPage.tsx` export buttons: `loading={exporting === 'csv'}` disables only the button that was pressed; the other format can be started while the first runs. On the audit page each export is a full scan holding one of the two search places (P2-FEP-04), so CSV + NDJSON together block every other audit search.
@@ -285,6 +289,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S–M (guard), M (conflict check). First-pass gap.
 - **Status:** first-pass gap; neither is recorded as a deliberate trade-off in `docs/audit` (grep for unsaved/leave/beforeunload and for a conflict check on forms, definitions, dashboards, analyses found nothing).
+- **Remediation:** **Fixed in part in Batch P2-I** (`f8380e1`): part (a), the guard: while an editor has unsaved changes the browser asks before the tab is closed or reloaded, and a link of the application opens "Leave without saving?" first (`components/UnsavedGuard.tsx`). Covered: the form, directory definition, analysis and dashboard editors and the entry forms (edit, create, my profile, new group); what is typed into the form builder's preview is not guarded. Not covered: the browser's Back and Forward buttons (the router in use cannot hold them back), and "Sign out", which is a button and not a link. Part (b), the conflict check on configuration saves (two administrators saving over each other), is server work and **stays open**. Test: `components/__tests__/unsaved-guard.test.tsx`. In a browser: an untouched form editor is left at once; a changed one asks, Cancel keeps the text, "Leave without saving" goes on.
 - **Category / Severity / Confidence:** Reliability, lost work / **Low** / **Confirmed by code analysis**.
 - **Location:** `FormEditorPage`, `DefinitionEditorPage`, `AnalysisEditorPage`, `DashboardEditorPage`, `EntryPage`/`CreateEntryPage` (`EntryForm`), `SchemaPage` editor modals (dismissible by Escape/backdrop while typing); backend `AdminFormsController`, `AdminDefinitionsController`, `AdminDashboardsController.update`, `AdminAnalysisController.update` (no version or `If-Match`; only directory entries have the ENT-11 version check).
 - **What happens:** (a) a long form definition or dashboard being edited is lost without a question on any in-app navigation: a menu click, the Back button, a "View" link in a job toast (which appears on its own while the user is typing), or the page-chunk reload recovery of `lazyPage` after a deployment (one automatic `location.reload()`); there is no `beforeunload` handler and no router blocker. (b) two administrators editing the same form, definition, dashboard or analysis overwrite each other without notice: the second Save replaces the first in full, because the PUT carries the whole object and the server compares nothing. With more administrators and longer editing sessions the chance grows.
@@ -297,6 +302,7 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
 
 - **Classification (lead):** severity **Informational**, confidence **Confirmed**, effort –. Inventory.
 - **Status / Severity:** Informational. The build was not run, as instructed.
+- **Remediation:** **Nothing changed (looked at in Batch P2-I, 2026-12-23):** nothing to fix, as the finding says. Four of its five measurements were made on the build of this batch (TESTING_AND_BENCHMARK_PLAN §7.16): (1) `index` 148.28 kB, `vendor` 296.15 kB, `hooks` 57.60 kB (gzip 41.2, 91.5 and 18.8 kB), against the recorded 140.89, 297.70 and 48.41 kB; (2) the string `set-cookie` does not occur in the `vendor` chunk, so the router's cookie parsing is not shipped; (3) `index.html` preloads `vendor` and `hooks` with `modulepreload`; (4) the sign-in page loads 502,468 characters of script and runs 117,330 of them (23.4 %: `vendor` 29 %, `index` 16 %, `hooks` 14 %). (5) Splitting `api/hooks.ts` into user and administration modules was not tried: it is 18.8 kB of the first load after compression, and no measurement shows that the split would be noticed.
 - **Inventory (root `package-lock.json`, lockfile version 3, 246 packages).** Runtime packages: `react` and `react-dom` 19.3.1, `scheduler` 0.28.0, `@tanstack/react-query` and `query-core` 5.104.2, `react-router` and `react-router-dom` 7.18.5 (BUILD-01's bump is in place), `lucide-react` 1.57.0, and the router's `cookie` 1.1.1 and `set-cookie-parser` 2.7.2. No unused runtime dependency. Duplicated versions exist only among development tools (`dom-accessibility-api`, `ansi-styles`, `supports-color`, `rrweb-cssom`, `fsevents`). One deprecation notice, development only: `whatwg-encoding` 3.1.1 through `jsdom`. No date, chart, table, form or validation library. I could not check advisories (no network); several of these versions are newer than what I can vouch for from memory.
 - **Entry chunk, by reasoning from `App.tsx` and `vite.config.ts`.** Eager: login, home, directory list, entry and create, profile, groups, group, new group, sponsored, "not licensed", the layout with `JobsMenu`, and everything they import (`EntryForm`, `FieldInput`, `DirectorySearchSelect`, `MembersCard`, `ImportDialog`, `GroupParts`, `shared/validation.ts`, `shared/dn.ts`). Lazy: 13 administration and 5 metrics pages, with the charts, `WidgetEditor`, the analysis components and `DirectorySearchConfig`. Two things are eager although only administrators need them: the whole of `api/hooks.ts` (one module, so the administration hooks cannot be split off; the first pass measured it as a 48 kB shared chunk), and `shared/schema.ts` (`SchemaIndex`, `lintForm`), which the barrel `shared/src/index.ts` re-exports and which lazy pages import from wherever the entry put it. `lucide-react` is not in the `vendor` group, which is right: icons are tree-shaken into the chunks that use them.
 - **What the lead should measure:**
@@ -306,3 +312,28 @@ The line "Classification (lead)" is the audit's rating. Probe names in evidence 
   4. Chrome's Coverage panel on the login page: how much of the entry an unauthenticated visitor executes.
   5. Whether splitting `hooks.ts` into user and administration modules moves a meaningful part of the 48 kB out of the first load.
 - **Lead verification:** Build numbers are the lead's (see the bundle table).
+
+### P2.5 After Batch P2-I (2026-12-23)
+
+The six findings of this report, and the sixteen frontend findings placed in BUG_REPORT and PERFORMANCE_REPORT that were still open, were worked on in Batch P2-I (R2-5.3; code commits `aa145b8` to `84553d8`). Each finding has its remediation line; the batch's log is in REMEDIATION_PLAN, its results in TESTING_AND_BENCHMARK_PLAN §7.16.
+
+**Libraries.** Nothing was added, removed or upgraded. The one new module is the application's own `components/UnsavedGuard.tsx`.
+
+**Lifecycle and clean-up, as it stands now.**
+
+| Component | What it registers | When it lets go |
+|---|---|---|
+| `UnsavedGuard` (new) | `beforeunload` on the window and a capture-phase `click` on the document, only while its editor has unsaved changes | When the changes are saved or undone, and when the editor goes away |
+| `Modal` | A `keydown` handler that keeps Tab inside the dialog on top and closes it on Escape, unless a picker inside already handled the key | With the dialog |
+| `DirectorySearchSelect` | Its close-on-blur timer | Now also when the focus comes back (it ran on, and closed the list under the cursor) |
+| `saveBlob` | An object URL for the downloaded file | After 40 s (was 1 s) |
+| `useOptionLabels` | One cached request per 50 values of a field | With the query cache, as before; a changed list asks only for what is new |
+| Session end (`lib/auth.tsx`) | One check of the session per ended session | A burst of 401 answers no longer starts one each |
+
+**Duplicate requests removed.** The list of jobs is asked for again alone on cancel, "seen" and dismiss, not together with every job and result a page shows. A license status that failed is not asked for again by every part of the page that appears. Exports, "Send test event", "Withdraw request" and "Join" cannot be started a second time while the first is on its way.
+
+**Bundle.** 714,283 bytes of JavaScript against 705,090 before the batch (+1.3 %). The entry chunks and what the sign-in page runs of them are in TESTING_AND_BENCHMARK_PLAN §7.16 (P2-FEC-17's measurements). The first load was not measured again through nginx; the batch adds about 9 kB of script before compression.
+
+**In a browser.** The second pass had run nothing in a browser. Ten checks were run in Chromium for this batch (dialog focus, the unsaved-changes question, failed and unexpected answers, a session's end, the license status, the sign-in page during a directory outage), and the accessibility suite passes (66 of 66).
+
+**Still open in the frontend.** P2-FEP-17 part (b), the conflict check on configuration saves (it needs the server). Labels for very large multi-valued fields are still asked for every value (P2-FEC-08). The six small observations listed in the batch's log.

@@ -291,7 +291,7 @@ Sections 1 to 9 record the first pass and its remediation batches. This section 
 | 5 Cross-layer analysis | Done (PERFORMANCE_REPORT P2.4, ARCHITECTURE_REVIEW §10.3 and §10.4) |
 | 6 Reporting | Done (this commit) |
 | 7 Remediation approval | Batch P2-A approved 2026-12-22; all remaining batches approved the same day ("complete all batches"), with three owner decisions recorded in REMEDIATION_PLAN |
-| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13), P2-F (§10.14), P2-G (§10.15) and P2-H (§10.16) done; of P2-F the parts that need a container engine, a cluster or a release tag are written and not run. R2-5.3 to R2-5.5 follow |
+| 8 Implementation | Batches P2-A (§10.9), P2-B (§10.10), P2-C (§10.11), P2-D (§10.12), P2-E (§10.13), P2-F (§10.14), P2-G (§10.15), P2-H (§10.16) and P2-I (§10.17) done; of P2-F the parts that need a container engine, a cluster or a release tag are written and not run. R2-5.4 and R2-5.5 follow |
 | 9 Final verification | Done for Batches P2-A to P2-E (§10.9 to §10.13); the final pass over everything follows the last batch |
 
 ### 10.3 Slices, files and findings
@@ -589,3 +589,28 @@ Critical execution paths traced end to end in this pass: chart request → job �
 | The tests of P2-GRP-09, P2-GRP-13, P2-GRP-14 and P2-CLU-08 against the earlier code | They need hooks this batch adds to the stand-ins | Not possible; the earlier behaviour is described in each finding |
 
 **Findings requiring further validation, updated.** P2-ENT-11 to P2-ENT-14 and P2-CLU-04 are fixed against stand-ins and stay on the list for a real directory and a real pooler.
+
+### 10.17 Batch P2-I (2026-12-23)
+
+**Scope.** R2-5.3 of the second-pass plan: 22 frontend findings (P2-FEC-08 to P2-FEC-17, P2-FEP-07 to P2-FEP-18). Code commits `aa145b8` to `84553d8` (21, one per finding; none for P2-FEC-17).
+
+**How it was done.** A separate agent wrote the fixes and their tests in a working copy of its own. The lead read the whole production diff (39 files), merged the commits, and ran the checks below on the merged branch.
+
+**Files changed (production).** `shared/src/validation.ts`; in `web/src`: `App.tsx`, `api/client.ts`, `api/hooks.ts`, `lib/auth.tsx`, `lib/csv.ts`, `lib/license.tsx`; components `UnsavedGuard.tsx` (new), `PageFrame.tsx`, `ui.tsx`, `DirectorySearchSelect.tsx`, `DnBrowser.tsx`, `EntryDetails.tsx`, `EntryForm.tsx`, `FieldInput.tsx`, `MembersCard.tsx`, `groups/GroupParts.tsx`, `analysis/useAnalysisRun.ts`, `charts/LineChart.tsx`, `metrics/widgets.ts`; pages `DirectoryPage`, `EntryPage`, `GroupPage`, `GroupsPage`, `HomePage`, `MyProfilePage`, `admin/AnalysisEditorPage`, `admin/AnalysisResultsPage`, `admin/AuditPage`, `admin/DefinitionEditorPage`, `admin/FormEditorPage`, `admin/IntegrationsPage`, `admin/LicensePage`, `admin/PermissionsPage`, `admin/SchemaPage`, `metrics/DashboardEditorPage`, `metrics/DashboardPage`, `metrics/ExplorerPage`, `metrics/OverviewPage`.
+
+**Tests added.** Nine new test files (`api/__tests__/analysis-save.test.tsx`; `components/__tests__/double-submit`, `explorer-url`, `failed-requests`, `line-chart`, `metrics-overview`, `option-labels`, `shell-errors`, `unsaved-guard`), new tests in 19 existing ones, and new lines in the shared fixture `shared/fixtures/validation-parity.json`, which the backend's `ValidationParityTest` reads too. 101 tests more than before (312 → 413).
+
+**Tests and tools executed here.** Web typecheck; the web suite twice (413 tests, 44 files); the production build, also of the commit before the batch for the size comparison; the accessibility suite (66 of 66) against the demo API; `ValidationParityTest`; seven fixes switched off in place and restored, with their tests; a browser script of ten checks (Chromium through Playwright, with injected failures); script coverage of the sign-in page; `Dates.parse` called directly for the rare dates of P2-FEC-15.
+
+**Not run, and why.**
+
+| What | Why | Where it would be verified |
+|---|---|---|
+| The full backend suite | No backend code changed; only the shared fixture, whose backend test was run | Stage 9 runs it |
+| Browsers other than Chromium; phones | Only Chromium is installed here | Manual, or a Playwright matrix in CI |
+| The browser's own question on close or reload | A headless browser shows no such dialog; the unit test checks that the page asks for it | Manual, in any desktop browser |
+| A burst of 401 answers with certificate sign-in | No client certificate set-up here | A deployment with mutual TLS |
+| The permissions matrix with thousands of grants, timed | Not set up; the change removes a search of all grants per cell | A browser profile on a large installation |
+| Each new test without its fix, beyond the seven sampled | Sampled by the lead; the implementing agent reports the rest | TESTING_AND_BENCHMARK_PLAN §7.16 names the seven |
+
+**Open after this batch.** P2-FEP-17 part (b): a conflict check when two administrators save the same form, definition, dashboard or analysis (server work). The six small observations listed in the batch's log.

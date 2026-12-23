@@ -562,6 +562,8 @@ Sections 1 to 8 above describe revision `5792c26` and the fixes made since. This
 
 **Batch P2-H (2026-12-23, code commit `0b7c0e0`):** the two Informational findings of this report in R2-5.2, P2-GRP-15, P2-GRP-16, were looked at again and are left as they are, each with its reason in its remediation line: the measured cost is small at the store's caps, and the results are correct with any number of replicas.
 
+**Batch P2-I (2026-12-23, code commits `aa145b8` to `84553d8`):** the one frontend finding of this report in R2-5.3, P2-FEP-10, is fixed: the permissions matrix has a row per person and directory and one look-up per cell. Its rendering time with thousands of grants was not measured, before or after. The build grew by 9,193 bytes of JavaScript (705,090 to 714,283, 1.3 %); P2-FEC-17's measurements of the entry chunks are in TESTING_AND_BENCHMARK_PLAN §7.16.
+
 ### P2.1 Measurement environment and its limits
 
 - One cloud VM: 4 vCPUs, 15 GB RAM, Linux 6.18, JDK 21.0.13, no Docker. Load generator, servers and the embedded directory share the machine, so absolute numbers are low and noisy; ratios between two revisions run side by side are the result.
@@ -1498,6 +1500,7 @@ Evidence lines name throwaway probe programs and sessions (`ProbeX`, `p3`, "sess
 
 - **Classification (lead):** severity **Low**, confidence **Confirmed**, effort S. First-pass gap.
 - **Status:** first-pass gap (PERFORMANCE_REPORT has no entry for this view).
+- **Remediation:** **Fixed in Batch P2-I** (`a89f23c`): the matrix has a row per person or group and LDAP directory, and names the directory when there are several; rows and cells are worked out once per list of grants, and a cell is one look-up in a map instead of a search of all grants. Tests in `components/__tests__/permissions.test.tsx` (three fail with the fix switched off). The rendering time with thousands of grants was not measured, before or after.
 - **Category / Severity / Confidence:** Functional bug (display) and measured inefficiency / **Low** / the merge: **Confirmed by code analysis**; the cost: **Confirmed by probe** (the expression timed in Node, not the React render).
 - **Location:** `web/src/pages/admin/PermissionsPage.tsx:287` (`Matrix`), and the row key built from `` `${g.subjectType}:${g.subject.toLowerCase()}` `` a few lines above.
 - **What happens:** (a) rows are keyed by type and name only, so `jsmith` of Corporate and `jsmith` of Partners (different people, P2-FEP-05) are one row, and each cell shows whichever grant `find` meets first; revoking from the matrix acts on that one. (b) every cell runs `grants.find(…)` with a string built per comparison; the table is not virtualised.
